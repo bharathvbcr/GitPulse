@@ -11,6 +11,7 @@ import {
   openPullRequestWorktree,
   prActionFailure,
   pullRequestEdit,
+  setPullRequestFileViewed,
   withVerdict,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -249,6 +250,20 @@ describe("a pull request's lifecycle actions", () => {
     expect(prActionFailure({ kind: "close", number: 7 })).toEqual({ verb: "close", object: "#7" });
     expect(prActionFailure({ kind: "ready", number: 7 })).toEqual({ verb: "mark", object: "#7 ready for review" });
     expect(prActionFailure({ kind: "update_branch", number: 7 })).toEqual({ verb: "update", object: "the branch of #7" });
+  });
+});
+
+describe("setPullRequestFileViewed", () => {
+  it("goes through the gated pull-request action", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({ policy: null, output: "" });
+    await setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("cmd_github_pr_action", {
+      repoPath: "/repo",
+      action: { kind: "set_file_viewed", number: 7, pull_request_id: "PR_1", path: "src/a.ts", viewed: true },
+    });
+    invoke.mockRejectedValue(new Error("refused by policy"));
+    await expect(setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", false)).rejects.toThrow("refused by policy");
   });
 });
 

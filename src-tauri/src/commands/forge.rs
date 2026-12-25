@@ -508,9 +508,20 @@ pub async fn cmd_github_pr_threads(
     off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
 }
 
+/// Which files of a pull request the reader has marked viewed on GitHub.
+/// Read-only and lazily loaded with the review threads.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_viewed_files(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestViewedFiles, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_viewed_files(&repo_path, number)).await
+}
+
 /// Creates, reviews, comments on, edits, answers review threads of, closes,
 /// reopens, updates or merges a pull request through gh. Each is published on
-/// GitHub, so the frontend confirms first. The argv is built once, judged, and
+/// GitHub, so the frontend confirms first; the reader's own viewed mark on a
+/// file is the one that is not. The argv is built once, judged, and
 /// that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
@@ -605,7 +616,8 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Edit { .. }
             | crate::github::PrAction::Close { .. }
             | crate::github::PrAction::Reopen { .. }
-            | crate::github::PrAction::UpdateBranch { .. } => {}
+            | crate::github::PrAction::UpdateBranch { .. }
+            | crate::github::PrAction::SetFileViewed { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

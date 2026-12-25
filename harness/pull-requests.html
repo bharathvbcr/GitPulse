@@ -91,6 +91,9 @@
         },
       ];
       /** #7's review threads; thread actions edit them, as GitHub would. */
+      /** The reader's viewed marks, and whether GitHub can be asked for them. */
+      const viewedMarks = [{ path: "src/search.ts", state: "DISMISSED" }];
+      let viewedOffline = true;
       const reviewThreads = [
         {
           id: "PRRT_1", path: "src/search.ts", line: 2, original_line: 2, start_line: null, diff_side: "RIGHT",
@@ -169,6 +172,9 @@
           case "cmd_github_pr_threads":
             threadReads += 1;
             return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
+          case "cmd_github_pr_viewed_files":
+            if (viewedOffline) throw new Error("error connecting to api.github.com");
+            return { number: args.number, pull_request_id: "PR_1", truncated: false, files: structuredClone(viewedMarks) };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -183,6 +189,9 @@
             if (args.action.kind === "reply_thread") {
               const thread = reviewThreads.find(t => t.id === args.action.thread_id);
               thread.comments.push({ ...thread.comments[0], id: `PRRC_NEW_${sent.length}`, author: "reviewer", body: args.action.body });
+            }
+            if (args.action.kind === "set_file_viewed") {
+              viewedMarks.find(file => file.path === args.action.path).state = args.action.viewed ? "VIEWED" : "UNVIEWED";
             }
             if (args.action.kind === "resolve_thread") {
               reviewThreads.find(t => t.id === args.action.thread_id).is_resolved = args.action.resolved;
@@ -569,6 +578,32 @@
             sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
             card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
             open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
+
+          // --- which files were read: kept here offline, on GitHub otherwise ----
+          const viewedBox = () => open.querySelector('[data-testid="unified-file-viewed"]');
+          const viewedNotice = () => open.querySelector('[data-testid="pr-viewed-notice"]');
+          await until(() => !!viewedNotice());
+          check("without GitHub's marks the notice says where marks are kept", () =>
+            viewedNotice().textContent.includes("kept on this computer") && !!button(viewedNotice(), "Try again"));
+          const sentBeforeViewed = sent.length;
+          viewedBox().click();
+          await until(() => viewedBox().checked);
+          check("a file marked viewed offline folds, is counted and sends nothing", () =>
+            open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed && !card("PRRT_1") &&
+            viewedNotice().textContent.includes("only on this computer"));
+          viewedOffline = false;
+          button(viewedNotice(), "Try again").click();
+          await until(() => !!button(viewedNotice(), "Mark on GitHub"));
+          check("GitHub's marks are read again without sending anything", () => sent.length === sentBeforeViewed && viewedBox().checked);
+          button(viewedNotice(), "Mark on GitHub").click();
+          await until(() => !viewedNotice());
+          check("the kept mark goes to GitHub when asked, with no question", () =>
+            !prompt() && sent.length === sentBeforeViewed + 1 &&
+            JSON.stringify(sent.at(-1)) === '{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"src/search.ts","viewed":true}');
+          viewedBox().click();
+          await until(() => sent.length === sentBeforeViewed + 2);
+          check("taking the mark back opens the file and tells GitHub", () =>
+            sent.at(-1).viewed === false && !viewedBox().checked && !!card("PRRT_1"));
 
           // --- a row closed while its comment is on the way ---------------------
           const openRow = async () => {

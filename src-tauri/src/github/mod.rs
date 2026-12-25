@@ -4781,8 +4781,9 @@ pub struct PrReviewComment {
     pub start_side: Option<PrReviewCommentSide>,
 }
 
-/// An outward-facing pull-request action. Every variant publishes something
-/// on GitHub, so the frontend confirms each one before sending it.
+/// An outward-facing pull-request action. Every variant but
+/// [`PrAction::SetFileViewed`] publishes something on GitHub, so the frontend
+/// confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
@@ -4890,11 +4891,21 @@ pub enum PrAction {
         #[serde(default)]
         rebase: bool,
     },
+    /// Sets the reader's own "Viewed" mark on one changed file. Only they see
+    /// it. GitHub finds the pull request by `pull_request_id` alone.
+    SetFileViewed {
+        number: u64,
+        pull_request_id: String,
+        path: String,
+        viewed: bool,
+    },
 }
 
 const REPLY_THREAD_MUTATION: &str = "mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }";
 const RESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id } } }";
 const UNRESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { id } } }";
+const MARK_FILE_VIEWED_MUTATION: &str = "mutation($pullRequestId: ID!, $path: String!) { markFileAsViewed(input: {pullRequestId: $pullRequestId, path: $path}) { pullRequest { id } } }";
+const UNMARK_FILE_VIEWED_MUTATION: &str = "mutation($pullRequestId: ID!, $path: String!) { unmarkFileAsViewed(input: {pullRequestId: $pullRequestId, path: $path}) { pullRequest { id } } }";
 
 /// One inline review comment: in a review on the timeline, or in a review thread.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5371,6 +5382,32 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
     })
 }
 
+/// One page of a paged `gh api graphql` read; `after` is bound when there is a cursor.
+fn capture_pr_graphql_page(
+    remote: &GitHubRepoRef,
+    query: &str,
+    after: Option<&str>,
+) -> Result<String, CommandError> {
+    let out = match after {
+        Some(after) => capture_gh_graphql_with_vars(
+            remote,
+            query,
+            &[("after", after)],
+            Duration::from_secs(30),
+        )?,
+        None => capture_gh_graphql(remote, query, Duration::from_secs(30))?,
+    };
+    let stdout = out.stdout_text();
+    // gh exits non-zero on a GraphQL error but still prints the body that says why.
+    if !out.success
+        && !serde_json::from_str::<Value>(stdout.trim())
+            .is_ok_and(|v| v.get("errors").is_some() || v.get("data").is_some())
+    {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    Ok(stdout)
+}
+
 /// Fetches a pull request's review threads via `gh api graphql`, up to
 /// [`MAX_PR_THREAD_PAGES`]. Read-only and lazily requested by the UI.
 pub fn fetch_pull_request_threads(
@@ -5395,23 +5432,7 @@ pub fn fetch_pull_request_threads(
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PR_THREAD_PAGES {
         let query = pr_threads_graphql_query(number, cursor.is_some());
-        let out = match cursor.as_deref() {
-            Some(after) => capture_gh_graphql_with_vars(
-                &remote,
-                &query,
-                &[("after", after)],
-                Duration::from_secs(30),
-            )?,
-            None => capture_gh_graphql(&remote, &query, Duration::from_secs(30))?,
-        };
-        let stdout = out.stdout_text();
-        // gh exits non-zero on a GraphQL error but still prints the body that says why.
-        if !out.success
-            && !serde_json::from_str::<Value>(stdout.trim())
-                .is_ok_and(|v| v.get("errors").is_some() || v.get("data").is_some())
-        {
-            return Err(bounded_error(gh_api_error_message(&out)).into());
-        }
+        let stdout = capture_pr_graphql_page(&remote, &query, cursor.as_deref())?;
         let page = parse_pr_threads_page(number, &stdout)?;
         report.total_count = page.total_count;
         for thread in page.threads {
@@ -5425,6 +5446,127 @@ pub fn fetch_pull_request_threads(
             break;
         }
         cursor = page.end_cursor;
+    }
+    Ok(report)
+}
+
+/// One changed file and the reader's own mark on it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileViewed {
+    pub path: String,
+    /// `"VIEWED"`, `"UNVIEWED"`, or `"DISMISSED"`: viewed, and changed since.
+    pub state: String,
+}
+
+/// Which files of a pull request the signed-in reader has marked viewed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestViewedFiles {
+    pub number: u64,
+    /// GraphQL node ID, which [`PrAction::SetFileViewed`] needs.
+    pub pull_request_id: String,
+    pub files: Vec<PullRequestFileViewed>,
+    /// True when GitHub has files that are not in `files`.
+    pub truncated: bool,
+}
+
+/// Pages of viewed marks read for one pull request, 100 files each: GitHub
+/// lists no more than 3,000 files of a pull request.
+const MAX_PR_VIEWED_PAGES: usize = 30;
+
+/// Builds the GraphQL query for one page of a pull request's viewed marks.
+/// `owner`, `name` and (with `has_cursor`) `after` are bound as raw variables.
+fn pr_viewed_files_graphql_query(number: u64, has_cursor: bool) -> String {
+    let (after_var, after_arg) = if has_cursor {
+        (", $after: String!", ", after: $after")
+    } else {
+        ("", "")
+    };
+    format!(
+        r#"query($owner: String!, $name: String!{after_var}) {{
+repository(owner: $owner, name: $name) {{
+  pullRequest(number: {number}) {{
+    id
+    files(first: 100{after_arg}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ path viewerViewedState }}
+    }}
+  }}
+}}
+}}"#
+    )
+}
+
+/// Adds one `gh api graphql` response for [`pr_viewed_files_graphql_query`] to
+/// `report` and returns the cursor of the next page.
+fn append_pr_viewed_page(
+    report: &mut PullRequestViewedFiles,
+    stdout: &str,
+) -> Result<Option<String>, CommandError> {
+    let pr = graphql_pull_request(report.number, stdout, "viewed files")?;
+    // GitHub answers `files: null` when it can't compute the diff.
+    let files = pr
+        .get("files")
+        .filter(|files| !files.is_null())
+        .ok_or_else(|| "GitHub did not list the files of this pull request".to_string())?;
+    report.pull_request_id = graphql_text(&pr, "id");
+    for node in files
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let path = graphql_text(node, "path");
+        if path.is_empty() {
+            continue;
+        }
+        report.files.push(PullRequestFileViewed {
+            path,
+            state: match node.get("viewerViewedState").and_then(Value::as_str) {
+                Some(state @ ("VIEWED" | "DISMISSED")) => state.to_string(),
+                _ => "UNVIEWED".to_string(),
+            },
+        });
+    }
+    report.truncated = files
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(files
+        .pointer("/pageInfo/endCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| report.truncated && !cursor.is_empty())
+        .map(String::from))
+}
+
+/// Reads the reader's viewed marks via `gh api graphql`, up to
+/// [`MAX_PR_VIEWED_PAGES`]. Read-only and lazily requested by the UI.
+pub fn fetch_pull_request_viewed_files(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestViewedFiles, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let mut report = PullRequestViewedFiles {
+        number,
+        pull_request_id: String::new(),
+        files: Vec::new(),
+        truncated: false,
+    };
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PR_VIEWED_PAGES {
+        let query = pr_viewed_files_graphql_query(number, cursor.is_some());
+        let stdout = capture_pr_graphql_page(&remote, &query, cursor.as_deref())?;
+        cursor = append_pr_viewed_page(&mut report, &stdout)?;
+        if cursor.is_none() {
+            break;
+        }
     }
     Ok(report)
 }
@@ -5670,6 +5812,14 @@ fn thread_mutation_argv(
     args
 }
 
+/// A changed file's path, as GitHub listed it.
+fn validate_viewed_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+        return Err("The file to mark is not a path GitHub can be asked about".into());
+    }
+    Ok(())
+}
+
 fn pr_number_arg(number: u64) -> Result<String, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
@@ -5913,6 +6063,36 @@ pub fn pr_action_argv(
                 args.push("--rebase".into());
             }
         }
+        PrAction::SetFileViewed {
+            number,
+            pull_request_id,
+            path,
+            viewed,
+        } => {
+            pr_number_arg(*number)?;
+            validate_gh_node_id("Pull request", pull_request_id)?;
+            validate_viewed_path(path)?;
+            let mutation = if *viewed {
+                MARK_FILE_VIEWED_MUTATION
+            } else {
+                UNMARK_FILE_VIEWED_MUTATION
+            };
+            let mut args: Vec<String> = [
+                "gh",
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={mutation}"),
+                "-f",
+                &format!("pullRequestId={pull_request_id}"),
+                "-f",
+                &format!("path={path}"),
+            ]
+            .map(String::from)
+            .to_vec();
+            args.extend(api_host_flags(remote));
+            return Ok(args);
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
@@ -6041,16 +6221,39 @@ fn is_pr_reviews_endpoint(endpoint: &str) -> bool {
         && parts[5] == "reviews"
 }
 
-/// Whether `argv` is one of the three review-thread mutations exactly as
-/// [`thread_mutation_argv`] builds them. Any other GraphQL document is not.
-fn is_thread_mutation_argv(argv: &[String]) -> bool {
-    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let words = match words.as_slice() {
+/// `words` without the trailing `--hostname <host>` of [`api_host_flags`].
+fn without_hostname<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    match words {
         [command @ .., "--hostname", host] if !host.trim().is_empty() && !host.starts_with('-') => {
             command
         }
         command => command,
+    }
+}
+
+/// Whether `argv` sets one viewed mark exactly as [`pr_action_argv`] builds it.
+fn is_file_viewed_argv(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let ["gh", "api", "graphql", "-f", query, "-f", id, "-f", path] = without_hostname(&words)
+    else {
+        return false;
     };
+    matches!(
+        query.strip_prefix("query="),
+        Some(MARK_FILE_VIEWED_MUTATION | UNMARK_FILE_VIEWED_MUTATION)
+    ) && id
+        .strip_prefix("pullRequestId=")
+        .is_some_and(|id| validate_gh_node_id("Pull request", id).is_ok())
+        && path
+            .strip_prefix("path=")
+            .is_some_and(|path| validate_viewed_path(path).is_ok())
+}
+
+/// Whether `argv` is one of the three review-thread mutations exactly as
+/// [`thread_mutation_argv`] builds them. Any other GraphQL document is not.
+fn is_thread_mutation_argv(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let words = without_hostname(&words);
     let (query, thread, has_body) = match words {
         ["gh", "api", "graphql", "-f", query, "-f", thread] => (*query, *thread, false),
         ["gh", "api", "graphql", "-f", query, "-f", thread, "-f", body]
@@ -6079,7 +6282,11 @@ fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, Com
     }
     match argv.get(1).map(String::as_str) {
         Some("pr") => Ok(false),
-        Some("api") if !has_stdin && is_thread_mutation_argv(argv) => Ok(false),
+        Some("api")
+            if !has_stdin && (is_thread_mutation_argv(argv) || is_file_viewed_argv(argv)) =>
+        {
+            Ok(false)
+        }
         Some("api") => {
             let mut saw_method_post = false;
             let mut saw_input_stdin = false;
@@ -6146,7 +6353,8 @@ fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, Com
 
 /// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
 /// never a rebuild of it. Accepts `gh pr ...`, a scoped `gh api` pull-request
-/// reviews POST with JSON stdin bytes, or a review-thread GraphQL mutation.
+/// reviews POST with JSON stdin bytes, or a review-thread or viewed-mark
+/// GraphQL mutation.
 pub fn run_pr_action(
     repo_path: &str,
     argv: &[String],
@@ -6185,7 +6393,7 @@ pub fn run_pr_action(
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     if argv.get(1).map(String::as_str) == Some("api") {
-        // A thread mutation prints the response document, which is not a message
+        // These mutations print the response document, which is not a message
         // to show. gh exits non-zero when it carries GraphQL errors.
         return Ok(String::new());
     }
@@ -7937,7 +8145,126 @@ mod tests {
     }
 
     #[test]
+    fn a_viewed_mark_renders_one_exact_mutation() {
+        let set = |id: &str, path: &str, viewed: bool| PrAction::SetFileViewed {
+            number: 7,
+            pull_request_id: id.into(),
+            path: path.into(),
+            viewed,
+        };
+        for (viewed, mutation) in [
+            (true, MARK_FILE_VIEWED_MUTATION),
+            (false, UNMARK_FILE_VIEWED_MUTATION),
+        ] {
+            let action = set("PR_kwDO123", "@src/a b.ts", viewed);
+            let argv = pr_action_argv(&acme(), &action, None).unwrap();
+            assert_eq!(
+                argv,
+                [
+                    "gh",
+                    "api",
+                    "graphql",
+                    "-f",
+                    &format!("query={mutation}"),
+                    "-f",
+                    "pullRequestId=PR_kwDO123",
+                    "-f",
+                    "path=@src/a b.ts",
+                ]
+            );
+            assert!(!validate_pr_action_argv(&argv, false).unwrap());
+            assert!(validate_pr_action_argv(&argv, true).is_err());
+            assert!(pr_action_stdin(&action).unwrap().is_none());
+        }
+        for refused in [
+            set("", "a.ts", true),
+            set("-evil", "a.ts", true),
+            set("PR_1", "", true),
+            set("PR_1", "a\nb", true),
+        ] {
+            assert!(
+                pr_action_argv(&acme(), &refused, None).is_err(),
+                "{refused:?}"
+            );
+        }
+        let parsed: PrAction = serde_json::from_str(
+            r#"{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"a.ts","viewed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, set("PR_1", "a.ts", true));
+    }
+
+    #[test]
+    fn viewed_files_query_and_parser_read_states_and_pages() {
+        assert!(!pr_viewed_files_graphql_query(7, false).contains("$after"));
+        let next = pr_viewed_files_graphql_query(7, true);
+        assert!(next.contains("$after: String!"));
+        assert!(next.contains("files(first: 100, after: $after)"));
+
+        let mut report = PullRequestViewedFiles {
+            number: 7,
+            pull_request_id: String::new(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        let page = |nodes: Value, more: bool| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "id": "PR_1",
+                "files": {
+                    "pageInfo": { "hasNextPage": more, "endCursor": "c1" },
+                    "nodes": nodes,
+                },
+            } } } })
+            .to_string()
+        };
+        let first = page(
+            serde_json::json!([
+                { "path": "a.ts", "viewerViewedState": "VIEWED" },
+                { "path": "b.ts", "viewerViewedState": "DISMISSED" },
+                null,
+            ]),
+            true,
+        );
+        assert_eq!(
+            append_pr_viewed_page(&mut report, &first)
+                .unwrap()
+                .as_deref(),
+            Some("c1")
+        );
+        assert!(report.truncated);
+        let last = page(
+            serde_json::json!([{ "path": "c.ts", "viewerViewedState": "SOMETHING_NEW" }]),
+            false,
+        );
+        assert_eq!(append_pr_viewed_page(&mut report, &last).unwrap(), None);
+        assert!(!report.truncated);
+        assert_eq!(report.pull_request_id, "PR_1");
+        let states: Vec<(&str, &str)> = report
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.state.as_str()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("a.ts", "VIEWED"),
+                ("b.ts", "DISMISSED"),
+                ("c.ts", "UNVIEWED")
+            ]
+        );
+
+        // No file list is an error, not "nothing viewed yet".
+        let unknown = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":null}}}}"#;
+        assert!(append_pr_viewed_page(&mut report, unknown).is_err());
+        let refused = r#"{"data":null,"errors":[{"message":"API rate limit exceeded"}]}"#;
+        assert!(append_pr_viewed_page(&mut report, refused)
+            .unwrap_err()
+            .contains("rate limit"));
+    }
+
+    #[test]
     fn run_pr_action_refuses_any_other_graphql_document() {
+        let mark = format!("query={MARK_FILE_VIEWED_MUTATION}");
         let resolve = format!("query={RESOLVE_THREAD_MUTATION}");
         let reply = format!("query={REPLY_THREAD_MUTATION}");
         let cases: &[&[&str]] = &[
@@ -7955,6 +8282,17 @@ mod tests {
             &["-f", &reply, "-f", "threadId=PRRT_1"],
             &["-f", &resolve, "-f", "threadId=PRRT_1", "--hostname", "-x"],
             &["-f", &resolve, "-f", "threadId=PRRT_1", "--paginate"],
+            &["-f", &mark, "-f", "pullRequestId=PR_1"],
+            &["-f", &mark, "-f", "pullRequestId=-x", "-f", "path=a.ts"],
+            &["-f", &mark, "-f", "pullRequestId=PR_1", "-F", "path=@a.ts"],
+            &[
+                "-f",
+                &resolve,
+                "-f",
+                "pullRequestId=PR_1",
+                "-f",
+                "path=a.ts",
+            ],
         ];
         for case in cases {
             let argv: Vec<String> = ["gh", "api", "graphql"]

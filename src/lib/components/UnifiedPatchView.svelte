@@ -17,6 +17,7 @@
   } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import type { PullRequestReviewThread } from "../github/types";
+  import Checkbox from "./Checkbox.svelte";
   import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
   import {
     composerDraftStore,
@@ -46,6 +47,12 @@
     threadDraftKey?: (threadId: string) => string;
     onReplyThread?: (threadId: string, body: string) => Promise<boolean>;
     onResolveThread?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    /** Files the reader has marked viewed; they start folded. */
+    viewedPaths?: ReadonlySet<string>;
+    /** Files that changed after the reader marked them viewed. */
+    changedSinceViewed?: ReadonlySet<string>;
+    /** Gives every file a "Viewed" box. Without it none is drawn. */
+    onToggleViewed?: (path: string, viewed: boolean) => void;
   }
 
   let {
@@ -67,6 +74,9 @@
     threadDraftKey,
     onReplyThread,
     onResolveThread,
+    viewedPaths,
+    changedSinceViewed,
+    onToggleViewed,
   }: Props = $props();
 
   interface DraftAnchor {
@@ -189,6 +199,9 @@
     return { additions, deletions };
   });
 
+  const viewedCount = $derived(files.filter((file) => viewedPaths?.has(file.path)).length);
+
+  /** What the reader opened or folded. Any other file is as {@link isExpanded} has it. */
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
 
@@ -258,28 +271,31 @@
   $effect(() => {
     // A list that grows or fills in is the same diff: keep what the reader opened.
     if (fileList) return;
-    const initial: Record<string, boolean> = {};
-    const expandAll = files.length <= defaultExpandLimit;
-    for (let i = 0; i < files.length; i += 1) {
-      initial[`${i}:${files[i].path}`] = expandAll || i < 2;
-    }
-    expandedMap = initial;
+    void files;
+    expandedMap = {};
     lineLimits = {};
     fileFilter = "";
   });
 
-  function isExpanded(key: string): boolean {
+  function isExpanded(key: string, path: string): boolean {
     if (key in expandedMap) return expandedMap[key];
+    if (viewedPaths?.has(path)) return false;
     const sep = key.indexOf(":");
     const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
   function toggleFile(key: string, path: string) {
-    const opening = !isExpanded(key);
+    const opening = !isExpanded(key, path);
     expandedMap = { ...expandedMap, [key]: opening };
     const state = fileStates[path];
     if (opening && state?.missing && !state.loading && !state.error) onLoadFile?.(path);
+  }
+
+  /** Folds a file marked viewed and opens one that no longer is, as GitHub does. */
+  function toggleViewed(key: string, path: string, viewed: boolean) {
+    if (isExpanded(key, path) === viewed) toggleFile(key, path);
+    onToggleViewed?.(path, viewed);
   }
 
   function setAllExpanded(open: boolean) {
@@ -371,6 +387,9 @@
         <span class="text-ok">+{totals.additions}</span>
         <span class="mx-0.5">/</span>
         <span class="text-danger">−{totals.deletions}</span>
+        {#if onToggleViewed}
+          · <span data-testid="unified-viewed-count">{viewedCount}/{files.length} viewed</span>
+        {/if}
       </span>
       {#if files.length > 1}
         <span class="flex items-center gap-1">
@@ -399,13 +418,14 @@
 
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
-        {@const open = isExpanded(key)}
+        {@const open = isExpanded(key, file.path)}
         {@const fileState = fileStates[file.path]}
         {@const threadCounts = threadPlacement.byFile.get(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
+          <div class="flex items-center">
           <button
             type="button"
-            class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
+            class="min-w-0 flex-1 flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
             aria-expanded={open}
             onclick={() => toggleFile(key, file.path)}
           >
@@ -441,8 +461,23 @@
                 <span class="text-ok">+{file.additions}</span>
                 <span class="text-danger">−{file.deletions}</span>
               {/if}
+              {#if changedSinceViewed?.has(file.path)}
+                <span class="gp-chip" data-tone="warn" title="This file changed after you marked it viewed" data-testid="unified-file-changed-since">changed since</span>
+              {/if}
             </span>
           </button>
+          {#if onToggleViewed}
+            <div class="shrink-0 px-2.5">
+              <Checkbox
+                label="Viewed"
+                ariaLabel="Viewed: {file.path}"
+                testId="unified-file-viewed"
+                checked={viewedPaths?.has(file.path) ?? false}
+                onchange={(next) => toggleViewed(key, file.path, next)}
+              />
+            </div>
+          {/if}
+          </div>
 
           {#if open}
             {#if fileState?.truncated}

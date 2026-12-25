@@ -251,6 +251,7 @@
     "allow-cmd-github-pr-preflight",
     "allow-cmd-github-pr-sync-refs",
     "allow-cmd-github-pr-threads",
+    "allow-cmd-github-pr-viewed-files",
     "allow-cmd-github-pr-timeline",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",

@@ -695,7 +695,8 @@ fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> 
         | PrAction::Edit { .. }
         | PrAction::Close { .. }
         | PrAction::Reopen { .. }
-        | PrAction::UpdateBranch { .. } => None,
+        | PrAction::UpdateBranch { .. }
+        | PrAction::SetFileViewed { .. } => None,
     }
 }
 

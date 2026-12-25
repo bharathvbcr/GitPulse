@@ -34,6 +34,7 @@
     mapReviewCommentsToGitHub,
     openPullRequestWorktree,
     prActionFailure,
+    setPullRequestFileViewed,
     withVerdict,
   } from "../../github/prActions";
   import type {
@@ -52,7 +53,10 @@
     PullRequestThreadsReport,
     PullRequestTimelineItem,
     PullRequestTimelinePage,
+    PullRequestViewedFiles,
   } from "../../github/types";
+  import { createViewedSync, type ViewedFiles, type ViewedSync } from "../../github/prViewedSync";
+  import { viewedFilesStore } from "../../diff/viewedFiles";
   import { shortHash } from "../../format";
   import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import MarkdownBody from "../MarkdownBody.svelte";
@@ -689,6 +693,10 @@
   let loadedThreadsKey = $state("");
   const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
   const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
+  /** Which files the reader has viewed; null until the Files tab first asks. */
+  let viewedFiles = $state.raw<ViewedFiles | null>(null);
+  let viewedSync: ViewedSync | null = null;
+  let viewedKey = "";
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -836,6 +844,34 @@
       if (guard.isLive()) threadsLoading = false;
     }
   }
+
+  /** Reads the viewed marks of the head on screen; a moved head starts over with its own. */
+  function loadViewed() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (viewedKey === key) return;
+    viewedSync?.dispose();
+    viewedKey = key;
+    // Bound now: a write can outlive this row, which a list reload may take away.
+    const [repo, pr, scope] = [repoPath, number, `pr:${key}`];
+    viewedSync = createViewedSync({
+      read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
+      write: (id, path, viewed) => setPullRequestFileViewed(repo, pr, id, path, viewed),
+      local: {
+        paths: () => viewedFilesStore.getSet(scope),
+        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+      },
+      onChange: (next) => (viewedFiles = next),
+    });
+    void viewedSync.load();
+  }
+
+  const viewedError = $derived.by(() => {
+    if (!viewedFiles?.error) return null;
+    const { action, cause } = viewedFiles.error;
+    return action === "read"
+      ? failure("read", "the viewed files from GitHub", cause)
+      : failure("save", "a viewed file on GitHub", cause);
+  });
 
   /** Confirms and sends one review-thread action; `true` once GitHub took it. */
   async function runThreadAction(
@@ -1035,6 +1071,7 @@
     if (tab === "files") {
       void loadDiff();
       void loadThreads();
+      loadViewed();
     }
   }
 
@@ -1068,6 +1105,10 @@
     threadsLoading = false;
     threadsError = null;
     loadedThreadsKey = "";
+    viewedSync?.dispose();
+    viewedSync = null;
+    viewedKey = "";
+    viewedFiles = null;
     triage = null;
     triageLoading = false;
     triageError = null;
@@ -1076,6 +1117,7 @@
       triageGuard?.cancel();
       timelineGuard?.cancel();
       threadsGuard?.cancel();
+      viewedSync?.dispose();
     };
   });
 
@@ -1087,6 +1129,7 @@
     if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
       void loadThreads();
     }
+    if (activeTab === "files" && detail && viewedKey !== "" && viewedKey !== key) untrack(loadViewed);
   });
 </script>
 
@@ -1485,6 +1528,23 @@
             <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={diffLoading} onclick={() => void (prFiles ? loadMoreFiles() : loadDiff(true))}>Try again</button>
           </div>
         {/if}
+        {#if viewedFiles && (viewedError || viewedFiles.localOnly.length > 0)}
+          <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-viewed-notice">
+            <span class="min-w-0 flex-1">
+              {#if viewedError}{viewedError}{/if}
+              {#if viewedFiles.localOnly.length > 0}
+                {viewedFiles.localOnly.length} viewed {viewedFiles.localOnly.length === 1 ? "file is" : "files are"} marked only on this computer.
+              {:else if !viewedFiles.synced}
+                Files you mark are kept on this computer.
+              {/if}
+            </span>
+            {#if viewedFiles.synced && viewedFiles.localOnly.length > 0}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => viewedSync?.sendLocal()}>Mark on GitHub</button>
+            {:else if !viewedFiles.synced}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={viewedFiles.loading} onclick={() => void viewedSync?.load()}>Try again</button>
+            {/if}
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff?.patch ?? ""}
           fileList={prFiles}
@@ -1502,6 +1562,9 @@
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
           onReplyThread={replyToThread}
           onResolveThread={resolveThread}
+          viewedPaths={viewedFiles?.viewed}
+          changedSinceViewed={viewedFiles?.changed}
+          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
         />
       {/if}
     {:else}

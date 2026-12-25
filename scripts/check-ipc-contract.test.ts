@@ -494,7 +494,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // tokens in the OS credential store).
     // 578 with cmd_mavi_list_commands.
     // 579 with cmd_github_run_failed_jobs (what failed in one workflow run).
-    expect(found.size).toBe(579);
+    // 580 with cmd_github_pr_viewed_files (the reader's viewed marks on a pull request).
+    expect(found.size).toBe(580);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

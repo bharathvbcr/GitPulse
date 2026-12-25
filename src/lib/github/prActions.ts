@@ -90,14 +90,40 @@ export async function checkoutPullRequestInPlace(
 
 export { withVerdict };
 
+/** Every action others can see, so every one the person is asked about. */
+export type PublishedPrAction = Exclude<PrAction, { kind: "set_file_viewed" }>;
+
 /**
- * Confirms, sends and journals one pull-request action — the only way the
- * panel sends one. Resolves `null` when the person cancels; a refusal or a
+ * Sets the reader's own viewed mark on one file, through the same gate as any
+ * pull-request action. Only they see it, so it is not confirmed.
+ */
+export async function setPullRequestFileViewed(
+  repoPath: string,
+  number: number,
+  pullRequestId: string,
+  path: string,
+  viewed: boolean,
+): Promise<void> {
+  const action: PrAction = { kind: "set_file_viewed", number, pull_request_id: pullRequestId, path, viewed };
+  const label = `pr ${viewed ? "mark" : "unmark"} viewed #${number} ${path}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
+    throw error;
+  }
+}
+
+/**
+ * Confirms, sends and journals one published pull-request action — the only way
+ * the panel sends one. Resolves `null` when the person cancels; a refusal or a
  * gh failure rejects with gh's own message.
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
-  action: PrAction,
+  action: PublishedPrAction,
   slug: string,
   context: { pr?: PullRequestDetail | null; headBranch?: string | null },
 ): Promise<Guarded<string> | null> {
@@ -149,7 +175,7 @@ export function pullRequestEdit(
 }
 
 /** "Couldn't <verb> <object>" for an action that did not go through. */
-export function prActionFailure(action: PrAction): { verb: string; object: string } {
+export function prActionFailure(action: PublishedPrAction): { verb: string; object: string } {
   switch (action.kind) {
     case "create":
       return { verb: "open", object: "the pull request" };
@@ -246,7 +272,7 @@ export function mapReviewCommentsToGitHub(
  * merge is pinned to.
  */
 export function describePrAction(
-  action: PrAction,
+  action: PublishedPrAction,
   slug: string,
   context: { pr?: PullRequestDetail | null; headBranch?: string | null },
 ): PrActionConfirmation {

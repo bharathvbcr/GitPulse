@@ -777,7 +777,25 @@ export type PrAction =
   | { kind: "edit"; number: number; title?: string; body?: string; expected_body?: string; base?: string }
   | { kind: "close"; number: number }
   | { kind: "reopen"; number: number }
-  | { kind: "update_branch"; number: number; rebase?: boolean };
+  | { kind: "update_branch"; number: number; rebase?: boolean }
+  /** The reader's own mark, which only they see: the one action that is not confirmed. */
+  | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
+
+/** Mirrors `PullRequestFileViewed` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileViewed {
+  path: string;
+  /** "VIEWED", "UNVIEWED", or "DISMISSED": viewed, and changed since. */
+  state: string;
+}
+
+/** Mirrors `PullRequestViewedFiles` in src-tauri/src/github/mod.rs. */
+export interface PullRequestViewedFiles {
+  number: number;
+  /** GraphQL node ID, which `set_file_viewed` needs. */
+  pull_request_id: string;
+  files: PullRequestFileViewed[];
+  truncated: boolean;
+}
 
 /** Mirrors `GitHubRemoteOption` in src-tauri/src/github/remote_choice.rs. */
 export interface GitHubRemoteOption {
