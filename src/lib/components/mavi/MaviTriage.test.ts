@@ -264,4 +264,17 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
   });
+
+  it("lets the diff it opens send review comments back to the thread", () => {
+    const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+    expect(read("./MaviView.svelte")).toContain("threadKey={record.key}");
+    const changes = read("./MaviChanges.svelte");
+    const open = changes.slice(changes.indexOf("async function openInDiff"));
+    expect(open.indexOf("maviStore.diffOrigin = { key: threadKey, root }")).toBeGreaterThan(-1);
+    const diff = read("../DiffViewer.svelte");
+    expect(diff).toContain('data-testid="diff-send-review-comments-thread"');
+    expect(diff).toContain("maviSummary.diffThread($currentRepoPath)");
+    // The way to a new thread stays beside it.
+    expect(diff).toContain('data-testid="diff-send-review-comments-mavi"');
+  });
 });

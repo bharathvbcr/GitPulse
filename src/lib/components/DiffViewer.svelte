@@ -410,7 +410,8 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
+  import { composeMaviThread, continueMaviThread } from "../mavi/navigate";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { contextLines, contextSourceFor } from "../diff/contextSource";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
@@ -1328,16 +1329,23 @@
     ).length;
   }
 
-  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+  /** The thread this checkout's uncommitted changes were last opened from, if any. */
+  const originThread = $derived(
+    selectionKind === "file" && currentCommitId === null ? maviSummary.diffThread($currentRepoPath) : null,
+  );
+
+  async function sendReviewComments(target: "terminal" | "mavi", thread: { key: string; title: string } | null = null): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
       const outcome = await sendReviewQueue(
         reviewComments,
-        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel },
+        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel, thread: thread?.title },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
+          sendToMavi: (text, onSent) => {
+            if (!thread || !continueMaviThread(thread.key, text, { onSent })) composeMaviThread(text, { onSent });
+          },
         },
       );
       if (outcome) toastStore[outcome.kind](outcome.message);
@@ -3855,6 +3863,19 @@
               {/if}
             </span>
           </button>
+          {#if originThread}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              data-testid="diff-send-review-comments-thread"
+              title="Put these comments in the message box of “{originThread.title}”, the thread you last opened a change in this checkout from"
+              onclick={() => void sendReviewComments("mavi", originThread)}
+            >
+              Send to its thread
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn"

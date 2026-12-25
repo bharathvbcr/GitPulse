@@ -353,6 +353,84 @@ describe("maviStore", () => {
     expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
   });
 
+  it("places review text in a thread's draft once, and says so when a message carries it", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "idle" }));
+    store.setDraft(key, "half typed");
+    const onSent = vi.fn();
+    expect(store.placeInDraft(key, "review $& one\n", onSent)).toBe(true);
+    expect(store.placeInDraft(key, "review $& one, two", onSent)).toBe(true);
+    expect(store.drafts[key]).toBe("half typed\n\nreview $& one, two");
+    expect(store.placeInDraft("gone", "text", onSent)).toBe(false);
+
+    await store.send(key, "something else");
+    host.sendError = new Error("The agent has ended.");
+    await expect(store.send(key, store.drafts[key]!)).rejects.toThrow("ended");
+    expect(onSent).not.toHaveBeenCalled();
+    host.sendError = null;
+
+    // Written while a turn runs, it counts only when the queue goes out.
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "half typed\n\nreview $& one, two");
+    expect(onSent).not.toHaveBeenCalled();
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
+    await vi.waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
+    expect(onSent).toHaveBeenCalledWith("half typed\n\nreview $& one, two");
+    await store.send(key, "review $& one, two");
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts placed text that waits in the queue when more is placed meanwhile", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const first = vi.fn();
+    const second = vi.fn();
+    store.placeInDraft(key, "comment one", first);
+    await store.send(key, "comment one");
+    store.setDraft(key, "");
+    store.placeInDraft(key, "comment two", second);
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
+    await vi.waitFor(() => expect(first).toHaveBeenCalledWith("comment one"));
+    expect(second).not.toHaveBeenCalled();
+    await store.send(key, store.drafts[key]!);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not repeat text a kept draft already holds", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    store.setDraft(key, "mine\n\ncomment one");
+    store.placeInDraft(key, "comment one");
+    expect(store.drafts[key]).toBe("mine\n\ncomment one");
+    // A comment removed since is gone from the message too.
+    store.placeInDraft(key, "comment");
+    expect(store.drafts[key]).toBe("mine\n\ncomment");
+  });
+
+  it("offers the thread a diff came from only where a message can still reach it", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "idle" }));
+    expect(store.diffThread("/repo")).toBeNull();
+    store.diffOrigin = { key, root: "/repo/" };
+    expect(store.diffThread("/repo")?.key).toBe(key);
+    expect(store.diffThread("/other")).toBeNull();
+    expect(store.diffThread(null)).toBeNull();
+
+    host.status!(summary("s1", { phase: "ended" }));
+    expect(store.diffThread("/repo")).toBeNull();
+    store.record(key)!.conversationId = "c1";
+    expect(store.diffThread("/repo")?.key).toBe(key);
+    store.markMoved(key, true);
+    expect(store.diffThread("/repo")).toBeNull();
+
+    store.forget(key);
+    expect(store.diffOrigin).toBeNull();
+  });
+
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
     const store = await freshStore();
     const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
