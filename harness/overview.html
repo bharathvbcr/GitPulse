@@ -96,10 +96,11 @@
           cmd_worktree_task: a => scenario === "task" ? (a.worktreePath === root || a.worktreePath === "/workspace/release" ? "T1" : a.worktreePath.includes("review-flow") ? "T2" : "T3") : null,
           cmd_task_scopes: a => a.taskIds.map(id => ({ id, title: id === "T1" ? "Partly scanned task" : id, status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] })),
           cmd_collision_risk: () => {
+            const overlap = scenario === "partial" || scenario === "overlap";
             if (scenario === "unavailable") throw new Error("Fixture overlap scan unavailable");
-            return { ok: scenario !== "partial", error: scenario === "partial" ? "Fixture one worktree inaccessible" : "", overlapping_files: scenario === "partial" ? 1 : 0, worktrees_involved: scenario === "partial" ? 2 : 0,
+            return { ok: scenario !== "partial", error: scenario === "partial" ? "Fixture one worktree inaccessible" : "", overlapping_files: overlap ? 1 : 0, worktrees_involved: overlap ? 2 : 0,
               scanned_worktrees: worktrees.length, unscanned_worktrees: 0, failed_worktrees: scenario === "partial" ? 1 : 0,
-              truncated: false, items: scenario === "partial" ? [{ path: "shared-overlap.ts", worktrees: worktrees.slice(0, 2).map(w => ({ path: w.path, branch: w.branch, agent_kind: "" })) }] : [],
+              truncated: false, items: overlap ? [{ path: "shared-overlap.ts", worktrees: worktrees.slice(0, 2).map(w => ({ path: w.path, branch: w.branch, agent_kind: "" })) }] : [],
               shared_worktree_files: scenario === "partial" ? 2 : 0, sessions_ok: false, sessions_error: "codex: not observable",
               shared_worktrees: scenario === "partial" ? [{ path: root, branch: "main", scanned: true, truncated: false, files: ["src/a.ts", "src/b.ts"],
                 sessions: [11, 12].map(pid => ({ kind: "claude", pid, entrypoint: "cli", status: "busy", cwd: root })) }] : [] };
@@ -160,6 +161,10 @@
                 check("known overlaps remain visible after another probe fails", () => target.textContent.includes("shared-overlap.ts"));
                 check("two live sessions in one worktree are surfaced", () => target.textContent.includes("Live agent sessions are sharing a worktree") && target.textContent.includes("2 sessions") && target.textContent.includes("2 dirty files"));
                 check("actual workflow outcome shown", () => target.textContent.includes("Build: failure"));
+              } else if (scenario === "overlap") {
+                // Every worktree was scanned, so the overlap alone has to open the warning.
+                check("a complete scan that found an overlap warns and names the file", () => target.textContent.includes("1 file dirty in more than one worktree") && target.textContent.includes("shared-overlap.ts"));
+                check("a complete scan is not described as partial", () => !target.textContent.includes("Overlap results are incomplete") && !target.textContent.includes("Couldn't check overlapping files"));
               } else if (scenario === "failed") {
                 check("failed sources do not claim nothing is in flight", () => target.textContent.includes("Workspace data unavailable") && !target.textContent.includes("Nothing in flight"));
                 const blocked = [...target.querySelectorAll("button")].find(b => b.textContent.trim().startsWith("Blocked"));
@@ -311,7 +316,7 @@
         }
       }
 
-      const SCENARIOS = ["populated", "detached", "bare", "bare_probe_failed", "conflicted", "task", "partial", "failed", "probe_failed", "stress", "empty", "closed", "unavailable", "long"];
+      const SCENARIOS = ["populated", "detached", "bare", "bare_probe_failed", "conflicted", "task", "partial", "overlap", "failed", "probe_failed", "stress", "empty", "closed", "unavailable", "long"];
       const SCENARIO_DEADLINE_MS = 40000;
 
       /**
