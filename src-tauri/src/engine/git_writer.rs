@@ -5,7 +5,8 @@ use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_global_observed_with_env, git_rebase_with_todo,
     git_text, git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    read_objects_batch, resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -14,7 +15,7 @@ use crate::engine::git_reader::{
 use crate::engine::merge_tree::Move;
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
-    OutputStream, ProcessObserver, NETWORK_TIMEOUT,
+    OutputStream, ProcessObserver, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
 use crate::engine::remote_error::explain as explain_remote_failure;
@@ -7728,6 +7729,15 @@ fn read_op_payload(
     snapshot_oid: &str,
 ) -> Result<OpSnapshotPayload, CommandError> {
     let raw = git_text(repo, &["cat-file", "commit", snapshot_oid])?;
+    parse_op_payload(&raw, seq, op_ref, snapshot_oid)
+}
+
+fn parse_op_payload(
+    raw: &str,
+    seq: u64,
+    op_ref: &str,
+    snapshot_oid: &str,
+) -> Result<OpSnapshotPayload, CommandError> {
     let (_, body) = raw
         .split_once("\n\n")
         .ok_or_else(|| format!("Snapshot {op_ref} ({snapshot_oid}) has no commit message body"))?;
@@ -7742,6 +7752,37 @@ fn read_op_payload(
         .into());
     }
     Ok(payload)
+}
+
+/// The payloads of `tips` by ref name, read in one process. A snapshot whose
+/// payload cannot be read is left out, which is never a reason to delete it.
+fn read_op_payloads(
+    repo: &Path,
+    tips: &[(u64, String, String)],
+) -> HashMap<String, OpSnapshotPayload> {
+    const SNAPSHOT_COMMIT: BatchObject = BatchObject {
+        kind: "commit",
+        noun: "op snapshot",
+    };
+    let oids: Vec<String> = tips.iter().map(|(_, _, oid)| oid.clone()).collect();
+    let commits = read_objects_batch(
+        repo,
+        &oids,
+        SNAPSHOT_COMMIT,
+        MAX_OUTPUT_BYTES,
+        &|bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned(),
+    );
+    tips.iter()
+        .filter_map(|(seq, op_ref, oid)| {
+            let payload = match commits.get(oid) {
+                Some(Ok(raw)) => parse_op_payload(raw, *seq, op_ref, oid),
+                // Every payload lists all refs, so many together can pass the
+                // output limit that each one alone stays under.
+                _ => read_op_payload(repo, *seq, op_ref, oid),
+            };
+            Some((op_ref.clone(), payload.ok()?))
+        })
+        .collect()
 }
 
 fn resolve_snapshot_tree_oid(repo: &Path, head_oid: Option<&str>) -> Result<String, CommandError> {
@@ -7769,6 +7810,7 @@ fn prune_op_snapshots_locked(
     let needed = crate::engine::post_land_restack::needed_snapshots(repo)?;
     let mut tips = list_op_ref_tips(repo)?;
     tips.retain(|(_, op_ref, _)| !needed.contains(op_ref));
+    let payloads = read_op_payloads(repo, &tips);
     let mut survivors: Vec<(u64, String, String)> = Vec::new();
     let mut removed = 0usize;
 
@@ -7777,14 +7819,11 @@ fn prune_op_snapshots_locked(
         let expired = if is_kept {
             false
         } else {
-            match read_op_payload(repo, seq, &op_ref, &snapshot_oid) {
-                Ok(payload) => {
-                    now_secs > payload.created_at
-                        && (now_secs - payload.created_at) as u64 > expiry_secs
-                }
-                // Corrupt/unparseable op ref is cleaned up on prune only when expired isn't known? Keep readable-only expiry, avoid silent data loss unless unreadable? Wait: don't delete valid newer refs on transient read errors; only delete verified expired ones.
-                Err(_) => false,
-            }
+            // Only a payload that was read can say that it is old.
+            payloads.get(&op_ref).is_some_and(|payload| {
+                now_secs > payload.created_at
+                    && (now_secs - payload.created_at) as u64 > expiry_secs
+            })
         };
         if expired {
             let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
@@ -8978,11 +9017,12 @@ impl GitWriter {
             live_refs.into_iter().map(|r| (r.refname, r.oid)).collect();
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
+        let mut payloads = read_op_payloads(&repo, &tips);
 
         let cap = limit.clamp(1, OP_MAX_LIST_LIMIT);
         let mut parsed = Vec::new();
         for (seq, op_ref, snapshot_oid) in tips {
-            let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
+            let Some(payload) = payloads.remove(&op_ref) else {
                 continue;
             };
             let refs = payload
@@ -16358,6 +16398,70 @@ mod bound_to_checked_state {
             config_after, config_before,
             "pruning must write no .git/config"
         );
+    }
+
+    /// Listing and pruning used to start one git process per snapshot. What
+    /// cannot be read as a snapshot is not listed, and is not taken for expired.
+    #[test]
+    fn op_snapshots_are_read_in_one_process_and_unreadable_ones_never_expire() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+        std::fs::write(p.join("file.txt"), "one\n").unwrap();
+        git_in(p, &["add", "--", "file.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+
+        for idx in 1..=6_u64 {
+            GitWriter::record_op_snapshot_with_limits(
+                repo_str,
+                &format!("git commit --allow-empty -m op-{idx}"),
+                None,
+                None,
+                (1_700_000_000 + idx * 10) * 1000,
+                MAX_OPS,
+                OP_EXPIRY_SECS,
+            )
+            .expect("record snapshot");
+        }
+        // 98 carries snapshot 1's payload, whose number is not its own; the
+        // message of 99 is no payload at all.
+        git_in(
+            p,
+            &["update-ref", "refs/gitpulse/ops/98", "refs/gitpulse/ops/1"],
+        );
+        git_in(p, &["update-ref", "refs/gitpulse/ops/99", "HEAD"]);
+        let reads = |labels: &[String]| {
+            labels
+                .iter()
+                .filter(|label| label.contains("cat-file"))
+                .count()
+        };
+
+        let (listed, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::list_op_snapshots(repo_str, 50).expect("list snapshots")
+        });
+        let seqs: Vec<u64> = listed.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![6, 5, 4, 3, 2, 1]);
+        assert_eq!(reads(&labels), 1, "{labels:?}");
+
+        // An hour after snapshot 4, so 1 to 3 have expired.
+        let now_secs = 1_700_000_040 + 3600;
+        let (removed, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::prune_op_snapshots(repo_str, now_secs, MAX_OPS, 3600).expect("prune")
+        });
+        assert_eq!(removed, 3);
+        assert_eq!(reads(&labels), 1, "{labels:?}");
+        let left: Vec<u64> = list_op_ref_tips(&repo_canon)
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _, _)| seq)
+            .collect();
+        assert_eq!(left, vec![4, 5, 6, 98, 99]);
     }
 
     #[test]
