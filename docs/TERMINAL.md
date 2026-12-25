@@ -57,6 +57,13 @@ the session in one step. Each repository keeps its own tabs. The tab strip scrol
 horizontally — including with a vertical wheel — and compresses labels once more
 than four tabs are open.
 
+Terminal launchers saved in **Settings → Agents → Custom CLI Launchers** are listed
+after the built-in types: in **New session type**, in **New Split With…** and in the
+status bar's terminal pill. One starts the saved program with exactly the saved
+arguments and environment, at the repository root, with none of the flags Waylode adds
+to its own agents. Under Contained isolation it runs in Waylode's OS sandbox, whatever
+the program is called. Under Container isolation it does not start.
+
 **Find terminal session** searches this repository's tabs. **All terminal sessions**
 searches across repositories and shows each session's repository, launcher, and
 status. **Go to** brings a session on screen wherever it is running, switching

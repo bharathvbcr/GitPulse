@@ -110,6 +110,8 @@ export function createSessionLifecycle(options: {
   label: string;
   /** See `TerminalSessionRecord.launcher`. */
   launcher?: LauncherKind;
+  /** See `TerminalSessionRecord.customLauncher`. */
+  customLauncher?: boolean;
   bus: PtyBus;
   registry: ReturnType<typeof createSessionRegistry>;
   transport: SessionTransport;
@@ -345,6 +347,7 @@ export function createSessionLifecycle(options: {
           key: options.key, repoPath: options.repoPath, label: options.label, status: "starting", close,
           ...(options.checkout ? { checkout: options.checkout } : {}),
           ...(options.launcher ? { launcher: options.launcher } : {}),
+          ...(options.customLauncher ? { customLauncher: true } : {}),
           reveal: options.reveal, confirmClose: options.confirmClose,
           ...(currentTitle ? { title: currentTitle } : {}),
           ...(currentPlacement.isActive ? { isActive: true } : {}),

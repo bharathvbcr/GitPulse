@@ -19,6 +19,11 @@ use crate::ipc_error::CommandError;
 /// this session alone and is open before the shell starts, so its first prompt
 /// cannot be missed; exit lands as a `terminal-exit` event keyed by the
 /// returned session id, after the channel's last message.
+///
+/// `custom_launcher_id` names a Terminal launcher saved in Settings. The caller
+/// sends the id alone: the program, arguments and environment are read from
+/// `tools.json`, where a person confirmed them, and any field that would add to
+/// them is refused.
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
@@ -40,6 +45,7 @@ pub async fn cmd_terminal_spawn(
     purpose: Option<String>,
     prompt: Option<String>,
     override_conflicts: Option<bool>,
+    custom_launcher_id: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
@@ -50,6 +56,41 @@ pub async fn cmd_terminal_spawn(
         // model (`model_for_launch`) and nothing else below.
         let purpose = crate::tool_config::LaunchPurpose::parse(purpose.as_deref())
             .map_err(CommandError::plain)?;
+        let custom = match custom_launcher_id {
+            Some(id) => {
+                if program.is_some()
+                    || args.is_some()
+                    || env.is_some()
+                    || permission_mode.is_some()
+                    || resume.is_some()
+                    || session_id.is_some()
+                    || reopen_row_id.is_some()
+                {
+                    return Err(CommandError::plain(format!(
+                        "Custom launcher '{id}' runs as it was saved. It takes no other \
+                         program, arguments, environment, permission mode or conversation."
+                    )));
+                }
+                Some(crate::tool_config::terminal_launcher(&id).map_err(CommandError::plain)?)
+            }
+            None => None,
+        };
+        let (program, args, env) = match &custom {
+            Some(launcher) => (
+                Some(launcher.binary.clone()),
+                Some(launcher.args.clone()),
+                Some(launcher.env.clone().into_iter().collect()),
+            ),
+            None => (program, args, env),
+        };
+        // What the launch gates know the program by. A saved launcher's program
+        // is a path, and `opencode` found by path is still gated as `opencode`.
+        let gated_as = match &custom {
+            Some(launcher) => std::path::Path::new(&launcher.binary)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned()),
+            None => program.clone(),
+        };
         // Expanded here, at the boundary, rather than in the caller: the flags
         // for a mode and for resuming/starting a conversation are the
         // workbench's single table (`terminal_command::interactive_args`) and
@@ -64,7 +105,7 @@ pub async fn cmd_terminal_spawn(
             Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
-        let collision_hook = match program.as_deref() {
+        let collision_hook = match gated_as.as_deref() {
             Some(provider) => crate::workbench::claude_hook::for_collision_guard(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
@@ -82,7 +123,7 @@ pub async fn cmd_terminal_spawn(
         let trusted_repo = match enforce_terminal_spawn_preflight(
             &repo_path,
             &checkout_for_resume,
-            program.as_deref(),
+            gated_as.as_deref(),
             args.as_deref(),
             prompt.as_deref(),
             session_id.as_deref(),
@@ -102,7 +143,7 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
-        let env = if let (Some(provider), Some(ref trusted)) = (program.as_deref(), trusted_repo) {
+        let env = if let (Some(provider), Some(ref trusted)) = (gated_as.as_deref(), trusted_repo) {
             let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
                 provider.trim(),
                 trusted,
@@ -113,24 +154,30 @@ pub async fn cmd_terminal_spawn(
             env
         };
         let is_fork = resume.as_ref().is_some_and(|r| r.fork);
-        let args = match crate::workbench::terminal_command::interactive_args(
-            program.as_deref(),
-            permission_mode.as_deref(),
-            acknowledged.unwrap_or(false),
-            &crate::workbench::terminal_command::LaunchOptions {
-                notify: crate::tool_config::session_alerts().configure_agents,
-                setting_sources: sources.as_deref(),
-                model: program
-                    .as_deref()
-                    .and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
-                hook: hook.binary(),
-            },
-            &checkout_for_resume,
-            resume.as_ref().map(|r| r.session_id.as_str()),
-            session_id.as_deref(),
-            is_fork,
-            args,
-        ) {
+        // A saved launcher runs with exactly the arguments the person confirmed.
+        let built = if custom.is_some() {
+            Ok(args)
+        } else {
+            crate::workbench::terminal_command::interactive_args(
+                program.as_deref(),
+                permission_mode.as_deref(),
+                acknowledged.unwrap_or(false),
+                &crate::workbench::terminal_command::LaunchOptions {
+                    notify: crate::tool_config::session_alerts().configure_agents,
+                    setting_sources: sources.as_deref(),
+                    model: program
+                        .as_deref()
+                        .and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
+                    hook: hook.binary(),
+                },
+                &checkout_for_resume,
+                resume.as_ref().map(|r| r.session_id.as_str()),
+                session_id.as_deref(),
+                is_fork,
+                args,
+            )
+        };
+        let args = match built {
             Ok(built) => built,
             Err(message) => {
                 if let Some(ref row_id) = reopen_row_id {
@@ -147,13 +194,18 @@ pub async fn cmd_terminal_spawn(
         };
         let isolation_policy =
             crate::commands::effective_isolation_policy().map_err(CommandError::plain)?;
-        let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
-            program.as_deref(),
-            permission_mode.as_deref(),
-            &checkout_for_resume,
-            &isolation_policy,
-            args,
-        )
+        let (args, isolation) = match &custom {
+            Some(launcher) => {
+                custom_launcher_isolation(launcher, &checkout_for_resume, &isolation_policy)
+            }
+            None => crate::workbench::terminal_command::apply_isolation_posture(
+                program.as_deref(),
+                permission_mode.as_deref(),
+                &checkout_for_resume,
+                &isolation_policy,
+                args,
+            ),
+        }
         .map_err(CommandError::plain)?;
         let resumes =
             resume
@@ -215,6 +267,42 @@ pub async fn cmd_terminal_spawn(
         Ok(spawned)
     })
     .await
+}
+
+/// The isolation in force applied to a custom launcher's own arguments.
+///
+/// Judged by the launcher's id, which can never be a provider's name, and not by
+/// its program: a program someone saved that is merely called `codex` is not
+/// trusted to sandbox itself, so under `Contained` it runs in Waylode's OS
+/// sandbox. `Container` starts a program by name from the container's image and
+/// hands it none of the environment, so what was saved would not be what runs:
+/// it is refused, as it is for a custom ACP agent.
+fn custom_launcher_isolation(
+    launcher: &crate::tool_config::CustomLauncherProfile,
+    checkout: &std::path::Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
+    if policy.posture == crate::isolation::policy::IsolationPosture::Container {
+        return Err(format!(
+            "Waylode cannot apply the 'container' isolation posture to the custom launcher '{}', \
+             so it did not start it. To run it, set the isolation level to Contained \
+             (Waylode's sandbox) or Native (no containment).",
+            launcher.label
+        ));
+    }
+    crate::workbench::terminal_command::apply_isolation_posture(
+        Some(&launcher.id),
+        None,
+        checkout,
+        policy,
+        Some(launcher.args.clone()),
+    )
 }
 
 /// What a live session is running and where, read once on request: the
@@ -1033,6 +1121,74 @@ pub(crate) fn enforce_terminal_spawn_preflight(
                 refusal.reason,
             ),
         })
+}
+
+#[cfg(test)]
+mod custom_launcher_tests {
+    use super::custom_launcher_isolation;
+    use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+
+    fn launcher(args: &[&str]) -> crate::tool_config::CustomLauncherProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": "mine",
+            "label": "Mine",
+            "binary": "/opt/tools/codex",
+            "args": args,
+        }))
+        .unwrap()
+    }
+
+    fn policy(posture: IsolationPosture) -> IsolationPolicy {
+        IsolationPolicy {
+            posture,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn native_runs_a_custom_launcher_with_the_arguments_it_was_saved_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let (args, spec) = custom_launcher_isolation(
+            &launcher(&["--profile", "work"]),
+            dir.path(),
+            &policy(IsolationPosture::Native),
+        )
+        .unwrap();
+        assert_eq!(args, Some(vec!["--profile".to_owned(), "work".to_owned()]));
+        assert!(spec.is_none());
+    }
+
+    #[test]
+    fn container_refuses_a_custom_launcher_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = custom_launcher_isolation(
+            &launcher(&[]),
+            dir.path(),
+            &policy(IsolationPosture::Container),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("'container'"), "{refusal}");
+        assert!(refusal.contains("'Mine'"), "{refusal}");
+    }
+
+    /// The program is called `codex`, but only Waylode's sandbox holds it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn contained_puts_a_custom_launcher_in_the_os_sandbox_whatever_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let contained = policy(IsolationPosture::Contained);
+        let (args, spec) =
+            custom_launcher_isolation(&launcher(&["--serve"]), dir.path(), &contained).unwrap();
+        assert_eq!(args, Some(vec!["--serve".to_owned()]));
+        assert!(spec.unwrap().owner.is_waylode_os_sandbox());
+
+        assert!(custom_launcher_isolation(
+            &launcher(&["--dangerously-skip-permissions"]),
+            dir.path(),
+            &contained,
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]

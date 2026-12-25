@@ -32,6 +32,8 @@ export interface PillSession {
   label: string;
   /** Canonical launcher/tab kind for agent icon rendering. */
   launcher?: TabKind;
+  /** The process is a launcher saved in Settings (`TerminalSessionRecord.customLauncher`), named by `label`. */
+  customLauncher?: boolean;
   status: string;
   title?: string;
   /** Checkout the process runs in, when the registry published one. */
@@ -153,15 +155,18 @@ export function sessionName(session: Pick<PillSession, "title" | "label" | "laun
  * Agent CLIs (`claude`, `codex`, `manvi`, `grok`, `agy`) are the PTY's root
  * process (`busy: false`) and spawn MCP/helper children (`jobs: true`), so
  * Unix shell job-control labels (`"Idle"` / `"Background job"`) never apply
- * to them.
+ * to them. A launcher saved in Settings (`customLauncher`) is the root process
+ * in the same way.
  */
 export function activityPhrase(
   status: string,
   context: TerminalContext | null,
   launcherKind?: TabKind,
+  customLauncher = false,
 ): string | null {
   const procBase = processBaseName(context?.process);
   const isAgentRoot =
+    customLauncher ||
     (launcherKind !== undefined && isHandoffCapableLauncher(launcherKind)) ||
     (context?.busy === false && AGENT_PROCESS_BINARIES.has(procBase));
   if (!isAgentRoot) {
@@ -251,9 +256,9 @@ export function terminalPillView(
     const context = input.activity?.[session.key] ?? null;
     const launcherKind = inferLauncherKind(session);
     const waiting = session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null;
-    const phrase = waiting ?? activityPhrase(session.status, context, launcherKind);
+    const phrase = waiting ?? activityPhrase(session.status, context, launcherKind, session.customLauncher);
     const place = placeOf(context?.cwd ?? session.checkout, context?.repo_dir);
-    const agentLabel = launcherLabel(launcherKind);
+    const agentLabel = session.customLauncher ? session.label : launcherLabel(launcherKind);
     const rawTitle = cleanSessionTitle(session.title, 120);
     const meaningfulTitle =
       rawTitle && !isGenericLauncherTitle(rawTitle, launcherKind)

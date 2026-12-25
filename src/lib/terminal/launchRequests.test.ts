@@ -480,3 +480,16 @@ describe("a session start in a repository that is not trusted", () => {
     expect(requests.take("/repo")).toBeNull();
   });
 });
+
+it("carries a saved launcher to the panel, and only in place of a shell", async () => {
+  const requests = createTerminalLaunchRequests();
+  const customLauncher = { id: "goose", label: "Goose" };
+  const launch = requests.request("/repo", "shell", undefined, undefined, { customLauncher });
+  const claimed = requests.take("/repo");
+  expect(claimed).toMatchObject({ launcher: "shell", customLauncher });
+  claimed?.complete();
+  await launch;
+
+  await expect(requests.request("/repo", "claude", undefined, undefined, { customLauncher })).rejects.toThrow("custom launcher");
+  expect(requests.take("/repo")).toBeNull();
+});

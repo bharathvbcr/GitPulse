@@ -81,6 +81,7 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
     ...(tab.pinned ? { pinned: true } : {}),
     ...(tab.kept ? { kept: true } : {}),
     ...(backendId ? { backendSessionId: backendId } : {}),
+    ...(tab.customLauncher ? { customLauncher: tab.customLauncher } : {}),
     ...(tab.parentSessionId ? { parentSessionId: tab.parentSessionId } : {}),
     ...(tab.filePath ? { filePath: tab.filePath } : {}),
     ...(tab.revealLine != null ? { revealLine: tab.revealLine } : {}),
