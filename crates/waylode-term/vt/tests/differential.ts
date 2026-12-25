@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { SearchAddon } from "../../../../node_modules/@xterm/addon-search/lib/addon-search.mjs";
 import { Unicode11Addon } from "../../../../node_modules/@xterm/addon-unicode11/lib/addon-unicode11.mjs";
 import { Terminal } from "../../../../node_modules/@xterm/xterm/lib/xterm.mjs";
+import { followPromptRepaints } from "../../../../src/lib/terminal/promptRepaint.ts";
 
 type Op =
   | { kind: "feed"; bytes: Uint8Array; piece: number }
@@ -301,6 +302,9 @@ function runXterm(test: Case): { text: string; numbered: boolean; anchored: bool
       return true;
     });
   }
+  // After the handler above, which takes the marks.
+  let follower = followPromptRepaints(term);
+  if (!follower) throw new Error("xterm lacks a part promptRepaint.ts needs");
   const one = new Uint8Array(1);
   for (const op of test.ops) {
     if (op.kind === "feed") {
@@ -334,7 +338,10 @@ function runXterm(test: Case): { text: string; numbered: boolean; anchored: bool
     } else {
       numbered = false;
       anchored = false;
-      // What output cannot say: half a sequence, and that the first row goes on from one that is gone.
+      // What output cannot say: that a shell has yet to answer a new width.
+      follower.dispose();
+      follower = followPromptRepaints(term)!;
+      // Or half a sequence, and that the first row goes on from one that is gone.
       core._inputHandler.parse(Uint8Array.of(0x18));
       core.buffers.normal.lines.get(0)._isWrapped = false;
       const top = core.buffers.alt.lines.get(0);
@@ -527,7 +534,7 @@ function avoid(text: string): string {
   return text.replace(/59/g, "49");
 }
 
-const KINDS = ["output", "resize", "output", "resize", "restore", "input", "search"] as const;
+const KINDS = ["output", "resize", "output", "resize", "restore", "input", "search", "prompt"] as const;
 
 function generate(seed: number): Case {
   const r = random(seed);
@@ -539,6 +546,7 @@ function generate(seed: number): Case {
   const { cols, rows } = kind === "input" && r.chance(0.5) ? { cols: 300, rows: 5 } : size();
   if (kind === "input") return { cols, rows, history: 0, ops: generateInput(r) };
   if (kind === "search") return { cols: SEARCH_COLS, rows, history: r.pick([3, 10, 200]), ops: generateSearch(r) };
+  if (kind === "prompt") return { cols, rows, history: r.pick([1, 3, 10, 200]), ops: generatePrompt(r, size) };
   const ops: Op[] = [];
   for (let at = 1 + r.below(resizes ? 6 : 2); at > 0; at--) {
     let text = "";
@@ -561,6 +569,25 @@ function generate(seed: number): Case {
     ops.push({ kind: "feed", bytes: encoder.encode(text), piece: 0 });
   }
   return { cols, rows, history: r.pick(resizes ? [1, 3, 10, 200] : [0, 1, 3, 10, 200]), ops };
+}
+
+/** A shell that goes up over its prompt after new widths and draws it again, right or wrong, with others in between. */
+function generatePrompt(r: Random, size: () => { cols: number; rows: number }): Op[] {
+  const ops: Op[] = [];
+  const text = () => { let out = ""; for (let i = 1 + r.below(8); i > 0; i--) out += r.pick(["word ", "0123456789", "x".repeat(23), "\u4e2d", "\r\n", "\r\n"]); return out; };
+  const feed = (bytes: string) => ops.push({ kind: "feed", bytes: encoder.encode(bytes), piece: r.pick([0, 0, 1, 3]) });
+  feed(text());
+  for (let round = 1 + r.below(3); round > 0; round--) {
+    feed(`\x1b]133;${r.pick(["A", "A;redraw=1", "A", "B"])}\x07${text()}`);
+    for (let widths = 1 + r.below(4); widths > 0; widths--) {
+      for (let i = 1 + r.below(2); i > 0; i--) ops.push({ kind: "resize", ...size() });
+      let moves = "";
+      for (let i = r.below(6); i > 0; i--) moves += r.pick(["\r", "\x1b[A", "\x1b[A", "\x1b[2A", "\x1b[B", "\x1b[9A", "\x1b[F", "\x1b[E", "\n", "\x1b[K", "\x1b[m", "\x1b[?2004l"]);
+      feed(moves + (r.chance(0.8) ? r.pick(["\x1b[J", ""]) + text() : ""));
+    }
+    if (r.chance(0.3)) feed(`\r\n\x1b]133;C\x07${text()}\x1b]133;D;0\x07`);
+  }
+  return ops;
 }
 
 /** Browser key code, `key` without and with Shift, `code`. */

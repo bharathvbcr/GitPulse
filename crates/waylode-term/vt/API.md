@@ -36,7 +36,7 @@ every change, wanted or not: a program that turns focus reports on is told the s
 `clear` replaces the rows, and loses the rows that history drops. Searching does not touch it, unlike the
 xterm.js addon, which selects what it finds.
 
-**`serialize`** writes output that brings rows, styles, links, cursor and modes back in a new terminal of the
+**`serialize`** writes output that brings rows, styles, links, cursor, modes and an open prompt (as `OSC 133;B`) back in a new terminal of the
 same size. Not kept: the saved cursor, tab stops, character sets, colours set by OSC 4 and 10 to 12, and
 anchors. The second half of a wide character that lost its first comes back as a blank, since no output
 prints one.
@@ -49,8 +49,9 @@ On purpose, because xterm.js is wrong or a program cannot tell:
 - SGR 59 takes the underline back to the text's colour instead of white.
 - RIS shows the cursor and ends newline mode (SM 20).
 - DECRC brings back the underline's kind and colour too.
-- `OSC 133;A;redraw=1` says that the shell draws its whole prompt again on a new size. The rows from there to the
-  cursor are then not laid out anew, unless another program has written below the prompt (`src/prompt.rs`).
+- While a shell's prompt is open (`OSC 133;A`), its first moves up and down after a new width count the rows of the
+  old one, so that it draws its prompt over the first copy (`src/prompt.rs`). `src/lib/terminal/promptRepaint.ts`
+  has xterm.js do the same.
 - A reflow that history has no room for keeps the newest rows intact, and markers on their rows.
 - Markers follow their row when a region below the first row scrolls.
 - The alternate screen never has a history, and drops the cells a narrower size hides.

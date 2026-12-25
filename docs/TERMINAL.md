@@ -561,12 +561,21 @@ the refusal is the fallback reason.
 - If you have scrolled up and the width changes, the text you were reading stays at the
   top. xterm.js keeps the number of the row, and the text moves when lines above it wrap
   anew.
-- After a split or a resize a zsh prompt of several lines, or a typed line longer than the window, stands there
-  once. xterm.js lays the prompt out anew while zsh draws it again, and leaves the first copy above the second.
-  This needs the shell integration, whose zsh mark says `redraw=1`; bash draws only its last line again, so its
-  prompt is laid out as any other text
 - In both engines an agent that redraws a picture taller than the window can leave a copy of its upper part in
   the history after a resize. The terminal cannot tell those rows from output
+
+### A prompt after a resize
+
+On a new width a shell draws its prompt and the typed text again. It goes up as many rows as they took at the
+old width, which the terminal has laid out anew by then. In both engines those first moves count the old rows, so
+the new prompt covers the first copy: in bash, zsh and fish, also with a text of several lines, and without cutting
+what other programs printed. This needs the shell integration, whose mark says that a prompt is open.
+
+What remains:
+
+- If the width changes again before a slow shell has answered the last change, its late answer can leave a copy.
+  The app sends a drag's last size only, so this takes a shell that is slower than your next drag
+- After a background job has printed into the prompt, the shell starts its prompt anew below that, as in any terminal
 
 ### Comparing the engines
 

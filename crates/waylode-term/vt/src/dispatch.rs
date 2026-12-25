@@ -53,20 +53,35 @@ impl Handler for Screen {
 
     #[inline]
     fn print_ascii(&mut self, text: &[u8]) {
+        self.repaint_begins();
         Self::print_ascii(self, text);
     }
 
     fn print_text(&mut self, text: &[u8]) -> usize {
-        Self::print_text(self, text)
+        let taken = Self::print_text(self, text);
+        // None for bytes that are no character.
+        if taken > 0 {
+            self.repaint_begins();
+        }
+        taken
     }
 
     fn control(&mut self, code: u8) {
         self.join = 0;
+        if matches!(code, 0x84 | 0x85) {
+            self.repaint_begins();
+        }
         match code {
             0x07 => self.bell(),
             0x08 => self.backspace(),
             0x09 => self.tab(1),
-            0x0a..=0x0c => self.line_feed(),
+            0x0a..=0x0c => {
+                if !self.move_old_rows(1, false) {
+                    self.line_feed();
+                } else if self.newline {
+                    self.buf.x = 0;
+                }
+            }
             0x0d => self.buf.x = 0,
             0x0e => self.shift = 1,
             0x0f => self.shift = 0,
@@ -80,6 +95,12 @@ impl Handler for Screen {
     fn esc(&mut self, key: u32) {
         self.join = 0;
         let last = key as u8;
+        if matches!(
+            (key >> 8, last),
+            (0, b'8' | b'D' | b'E' | b'M') | (0x23, b'8')
+        ) {
+            self.repaint_begins();
+        }
         match (key >> 8, last) {
             (0, b'7') => self.save_cursor(),
             (0, b'8') => self.restore_cursor(),
@@ -159,6 +180,33 @@ impl Screen {
         let count = params.count();
         if matches!(key, ED | DECSED | SD | SD_ALIAS | SL | SR | DECIC | DECDC) {
             self.work += self.cols * self.rows;
+        }
+        // A shell on its way to its prompt moves, clears rows and sets modes. Anything else is drawing.
+        if matches!(
+            key,
+            CUP | HVP
+                | VPA
+                | VPR
+                | ED
+                | DECSED
+                | IL
+                | DL
+                | ICH
+                | DCH
+                | ECH
+                | SU
+                | SD
+                | SD_ALIAS
+                | SL
+                | SR
+                | DECIC
+                | DECDC
+                | REP
+                | DECSTBM
+                | SCORC
+                | DECSTR
+        ) {
+            self.repaint_begins();
         }
         match key {
             CUP | HVP => {
@@ -313,12 +361,7 @@ impl Screen {
                     self.restore_cursor();
                 }
             }
-            2004 => {
-                self.flags.bracketed_paste = on;
-                if on {
-                    self.prompt_complete();
-                }
-            }
+            2004 => self.flags.bracketed_paste = on,
             2026 if !on => self.end_update(),
             2026 if self.update.is_none() => {
                 self.updates += 1;

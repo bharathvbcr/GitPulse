@@ -3,6 +3,14 @@
 
 export type PortalTarget = string | HTMLElement;
 
+/** Where a moved node stood before, for whoever must know what page it belongs to. */
+const origins = new WeakMap<Element, Element>();
+
+/** The element `node` was rendered in: its first parent if `portal` moved it, else the one it has. */
+export function renderedIn(node: Element): Element | null {
+  return origins.get(node) ?? node.parentElement ?? null;
+}
+
 /**
  * Resolve a portal destination without assuming a DOM exists. Under SSR or a
  * bare Node test environment (`typeof document === "undefined"`) there is
@@ -39,6 +47,7 @@ export function portal(node: HTMLElement, target: PortalTarget = "body") {
       destination.appendChild(node);
     }
   };
+  if (node.parentElement) origins.set(node, node.parentElement);
   attach(target);
   return {
     update(next: PortalTarget) {
