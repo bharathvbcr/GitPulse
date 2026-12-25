@@ -339,6 +339,21 @@ describe("Sidebar quick actions", () => {
   });
 });
 
+describe("Sidebar pull and push options", () => {
+  it("opens the lazily loaded menu for the checked-out branch and closes it on a repository switch", () => {
+    expect(source).toContain("let isDiverged = $derived(aheadCount > 0 && behindCount > 0);");
+    expect(source).toContain("load={loadSidebarPushMenu}");
+    expect(source).toContain("branch: currentBranchInfo,");
+    const scope = source.slice(source.indexOf("repoScope(\n"));
+    expect(scope.slice(0, scope.indexOf("\n  );"))).toContain("pushMenuOpen = false;");
+    const start = source.indexOf("data-sidebar-push-trigger");
+    const trigger = source.slice(start, source.indexOf("</button>", start));
+    expect(trigger).toContain('aria-haspopup="menu"');
+    expect(trigger).toContain("aria-expanded={pushMenuOpen}");
+    expect(trigger).toContain('aria-label="Pull and push options"');
+  });
+});
+
 describe("Sidebar change lists", () => {
   it("filters both lists through one shared case-insensitive input", () => {
     expect(source).toContain('placeholder="Filter files…"');

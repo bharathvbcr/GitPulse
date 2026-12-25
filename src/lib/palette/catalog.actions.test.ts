@@ -5,6 +5,7 @@ import { get } from "svelte/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { interfaceStore } from "../stores/interfaceStore";
+import { completePrompt } from "../stores/modalStore";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
@@ -68,6 +69,37 @@ describe("palette commands that hand off to the stores and views", () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
     await find(ready(), "pull-rebase").action();
     expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+  });
+
+  it("force pushes only a diverged branch, after a confirmation, naming its remote and branch", async () => {
+    const push = vi.spyOn(repoStore, "push").mockResolvedValue({ ok: true });
+    const on = (name: string, behind_count: number, is_default = false) =>
+      ready({
+        currentBranch: name,
+        branches: [{ name, is_current: true, is_remote: false, is_default, is_gone: false, upstream: `origin/${name}`, ahead_count: 1, behind_count }] as RepoState["branches"],
+      });
+    expect(find(on("main", 1, true), "push-force").disabledReason).toContain("protected");
+    expect(find(on("feat/a", 0), "push-force").disabledReason).toContain("plain push");
+
+    const command = find(on("feat/a", 1), "push-force");
+    expect(command.disabledReason).toBeUndefined();
+    const cancelled = command.action();
+    completePrompt(false);
+    await expect(cancelled).resolves.toEqual({ ok: false });
+    expect(push).not.toHaveBeenCalled();
+
+    const running = command.action();
+    completePrompt(true);
+    await running;
+    expect(push).toHaveBeenCalledExactlyOnceWith("origin", "feat/a", true, { tabId: "tab-1", path: "/repo" });
+
+    // The palette is closed by then, so a refusal nobody has shown is said here.
+    const said = vi.spyOn(toastStore, "error").mockImplementation(() => 0 as never);
+    push.mockResolvedValue({ ok: false, error: "The repository changed.", surfaced: false });
+    const refused = command.action();
+    completePrompt(true);
+    await refused;
+    expect(said).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Couldn't force push the branch"));
   });
 
   it("drives each repository-group command through the store", async () => {

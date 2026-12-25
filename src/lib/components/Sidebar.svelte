@@ -60,7 +60,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPushMenu, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -406,6 +406,7 @@
       stagedScroll = 0;
       unstagedScroll = 0;
       fileMenu = null;
+      pushMenuOpen = false;
       if (bodyScroller) bodyScroller.scrollTop = 0;
     },
   );
@@ -439,6 +440,11 @@
   );
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
+  /** Neither side contains the other, so a plain push is refused: after an amend, rebase or restack. */
+  let isDiverged = $derived(aheadCount > 0 && behindCount > 0);
+
+  let pushMenuOpen = $state(false);
+  let pushMenuTrigger = $state<HTMLButtonElement | null>(null);
 
   let query = $derived(fileFilter.trim().toLowerCase());
   let isFiltering = $derived(query.length > 0);
@@ -810,6 +816,22 @@
             <ArrowUpFromLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Push</span>
           </button>
+          {#if isDiverged}
+            <button
+              bind:this={pushMenuTrigger}
+              type="button"
+              class="gp-btn shrink-0 justify-center px-1! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+              data-sidebar-push-trigger
+              onclick={() => (pushMenuOpen = !pushMenuOpen)}
+              disabled={$repoStore.isLoading}
+              aria-haspopup="menu"
+              aria-expanded={pushMenuOpen}
+              title="Pull and push options"
+              aria-label="Pull and push options"
+            >
+              <ChevronDown size={12} class="shrink-0" />
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -1324,6 +1346,18 @@
       x: fileMenu.x,
       y: fileMenu.y,
       onClose: closeFileMenu,
+    }}
+  />
+{/if}
+
+{#if pushMenuOpen && pushMenuTrigger}
+  <LazyMount
+    load={loadSidebarPushMenu}
+    name="Pull and push options"
+    props={{
+      anchor: pushMenuTrigger,
+      branch: currentBranchInfo,
+      onClose: () => (pushMenuOpen = false),
     }}
   />
 {/if}
