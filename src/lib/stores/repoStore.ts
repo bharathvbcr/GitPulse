@@ -858,24 +858,31 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return list.entries.find((entry) => entry.oid === oid);
   }
 
-  async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
+  /** Every file `kind` applies to, or only those of them that `only` names. */
+  async function runStageBatch(kind: IndexAction, only?: readonly string[]): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
-      kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
+    const named = only && new Set(only);
+    const files = session.statuses.filter(
+      (file) =>
+        (kind === "unstage" ? file.is_staged : hasUnstagedChanges(file)) &&
+        (!named || named.has(file.path)),
     );
     if (files.length === 0) return { ok: true };
     if (kind === "stage" && files.some((file) => file.is_conflicted)) {
       return {
         ok: false,
-        error: "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
+        error: named
+          ? "Some of these files have conflicts. Resolve them, then stage each resolved file explicitly."
+          : "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
       };
     }
     const filePaths = indexSelectionPaths(files, kind);
-    const finishActivity = beginMutation(session.path, `${kind}-all`);
+    const activity = named ? kind : `${kind}-all`;
+    const finishActivity = beginMutation(session.path, activity);
     try {
       const outcome = await runMutating(
-        `${kind}-all`,
+        activity,
         `${filePaths.length} paths`,
         (path) => invokeFn("cmd_change_index", { repoPath: path, filePaths, action: kind }),
         { session, trackActivity: false, ...WORKTREE_ONLY },
@@ -993,6 +1000,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
+    /** Stages those of `filePaths` that have something to stage, in one index write. */
+    stageFiles: (filePaths: readonly string[]) => runStageBatch("stage", filePaths),
+    unstageFiles: (filePaths: readonly string[]) => runStageBatch("unstage", filePaths),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
       runMutating(
         "discard",

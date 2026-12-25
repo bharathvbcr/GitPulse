@@ -2771,6 +2771,43 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({});
   });
 
+  it("stageFiles and unstageFiles touch only the files named, and refuse a named conflict", async () => {
+    const calls: unknown[] = [];
+    const row = (path: string, status_code: string, is_staged: boolean, more = {}) => ({
+      path, status_code, is_staged, is_conflicted: false, additions: 1, deletions: 0, ...more,
+    });
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => [
+        row("a.ts", " M", false),
+        row("b.ts", " M", false),
+        row("conflict.ts", "UU", false, { is_conflicted: true }),
+        row("s1.ts", "M ", true),
+        row("new.ts", "R ", true, { old_path: "old.ts" }),
+      ] as never,
+      cmd_change_index: async (_cmd, args) => {
+        calls.push(args);
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/named");
+
+    // A conflict elsewhere does not stop the named files; a named one does.
+    expect((await store.stageFiles(["a.ts"])).ok).toBe(true);
+    const refused = await store.stageFiles(["a.ts", "conflict.ts"]);
+    expect(refused).toMatchObject({ ok: false });
+    expect(refused.error).toContain("conflicts");
+    // A staged rename is undone on both of its paths.
+    expect((await store.unstageFiles(["new.ts"])).ok).toBe(true);
+    // Nothing named, or nothing to do for it, is not "everything".
+    expect(await store.stageFiles([])).toEqual({ ok: true });
+    expect(await store.unstageFiles(["a.ts", "gone.ts"])).toEqual({ ok: true });
+    expect(calls).toEqual([
+      { repoPath: "/r/named", filePaths: ["a.ts"], action: "stage" },
+      { repoPath: "/r/named", filePaths: ["new.ts", "old.ts"], action: "unstage" },
+    ]);
+    expect(get(store.mutationActivity)).toEqual({});
+  });
+
   it("listRebaseCommits invokes cmd_list_rebase_commits for the active repository without mutating activity", async () => {
     const calls: Array<{ repoPath: unknown; ontoCommit: unknown }> = [];
     const { store } = makeStore(

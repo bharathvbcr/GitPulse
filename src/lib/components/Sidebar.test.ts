@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import type { RepoState } from "../stores/repoStore";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import { functionBody } from "../stores/sourceScan";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const mockRepo = vi.hoisted(() => ({
@@ -109,6 +110,18 @@ describe("Sidebar batch staging", () => {
     expect(source).toContain("unstageAll");
     expect(source).toContain("stage all");
     expect(source).toContain("unstage all");
+  });
+
+  it("acts on the listed files only while a filter hides the others, and says so", () => {
+    const stage = functionBody(source, "stageListed");
+    expect(stage).toMatch(/isFiltering\s*\? await repoStore\.stageFiles\(filteredUnstaged\.map\(\(f\) => f\.path\)\)\s*: await repoStore\.stageAll\(\)/);
+    const unstage = functionBody(source, "unstageListed");
+    expect(unstage).toMatch(/isFiltering\s*\? await repoStore\.unstageFiles\(filteredStaged\.map\(\(f\) => f\.path\)\)\s*: await repoStore\.unstageAll\(\)/);
+    // The labels name the same lists the actions take.
+    expect(source).toContain('{isFiltering ? `stage ${filteredUnstaged.length} matching` : "stage all"}');
+    expect(source).toContain('{isFiltering ? `unstage ${filteredStaged.length} matching` : "unstage all"}');
+    expect(source).toContain("disabled={filteredUnstaged.length === 0}");
+    expect(source).toContain("disabled={filteredStaged.length === 0}");
   });
 });
 

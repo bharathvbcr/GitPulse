@@ -103,6 +103,7 @@
   import Search from "@lucide/svelte/icons/search";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { reportFailure } from "../stores/mutationOutcome";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -470,11 +471,24 @@
   let stagedKeys = $derived(uniqueRowKeys(filteredStaged.map((f) => f.path)));
   let unstagedKeys = $derived(uniqueRowKeys(filteredUnstaged.map((f) => f.path)));
 
-  function stageAll() {
-    void repoStore.stageAll();
+  // With a filter on, the lists show part of the files, and only that part is
+  // staged or unstaged: the rest is out of sight.
+  async function stageListed() {
+    const outcome = isFiltering
+      ? await repoStore.stageFiles(filteredUnstaged.map((f) => f.path))
+      : await repoStore.stageAll();
+    reportFailure(outcome, "Couldn't stage the files");
   }
-  function unstageAll() {
-    void repoStore.unstageAll();
+  async function unstageListed() {
+    const outcome = isFiltering
+      ? await repoStore.unstageFiles(filteredStaged.map((f) => f.path))
+      : await repoStore.unstageAll();
+    reportFailure(outcome, "Couldn't unstage the files");
+  }
+
+  /** "2 files that match the filter", for the tooltips of the two actions above. */
+  function matching(count: number): string {
+    return `${count} file${count === 1 ? " that matches" : "s that match"} the filter`;
   }
 
   function pathClass(conflicted: boolean): string {
@@ -916,11 +930,12 @@
           {#if !sections.staged && stagedFiles.length > 0}
             <button
               type="button"
-              onclick={unstageAll}
-              title="Unstage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-danger transition-colors"
+              onclick={() => void unstageListed()}
+              disabled={filteredStaged.length === 0}
+              title={isFiltering ? `Unstage the ${matching(filteredStaged.length)}` : "Unstage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-danger disabled:pointer-events-none disabled:opacity-50 transition-colors"
             >
-              unstage all
+              {isFiltering ? `unstage ${filteredStaged.length} matching` : "unstage all"}
             </button>
           {/if}
         </div>
@@ -1010,11 +1025,12 @@
           {#if !sections.unstaged && unstagedFiles.length > 0}
             <button
               type="button"
-              onclick={stageAll}
-              title="Stage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-ok transition-colors"
+              onclick={() => void stageListed()}
+              disabled={filteredUnstaged.length === 0}
+              title={isFiltering ? `Stage the ${matching(filteredUnstaged.length)}` : "Stage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-ok disabled:pointer-events-none disabled:opacity-50 transition-colors"
             >
-              stage all
+              {isFiltering ? `stage ${filteredUnstaged.length} matching` : "stage all"}
             </button>
           {/if}
         </div>
