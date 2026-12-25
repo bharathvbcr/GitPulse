@@ -3271,8 +3271,17 @@ describe("repoStore ignore-whitespace preference", () => {
     await flushMicro();
     expect(recorded.at(-1)).toEqual([
       "cmd_get_range_diff",
-      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", ignoreWhitespace: true },
+      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", filePath: null, ignoreWhitespace: true },
     ]);
+    await store.selectRangeFileDiff("main", "feat/ws", "src/r.ts");
+    await store.setIgnoreWhitespace(false);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_range_diff",
+      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", filePath: "src/r.ts", ignoreWhitespace: false },
+    ]);
+    await store.setIgnoreWhitespace(true);
+    await flushMicro();
 
     // 4. Compare diff (whole and single-file)
     await store.selectCompareDiff("base1", "head2");

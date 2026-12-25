@@ -198,7 +198,7 @@ async function baseAncestry(cwd: string, base: string, head: string): Promise<An
  * the checkout is brought forward and awaited first: selecting at once would
  * diff whatever is in front. False when the checkout never became ready.
  */
-async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
+export async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
   const opts = options();
   const here = get(repoStore);
   if (here.currentPath && identityKey(here.currentPath, opts) === identityKey(cwd, opts) && !here.isLoading && !here.error) {
@@ -236,7 +236,7 @@ export async function openAttemptDiff(
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedRangeFrom === from && view.selectedRangeTo === to;
     if (!here) {
       notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
     } else if (view.selectedDiffError) {

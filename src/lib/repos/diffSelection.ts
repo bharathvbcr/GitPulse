@@ -47,6 +47,9 @@ export interface DiffSelectionSpec {
    * is how every other kind of selection clears a comparison it replaces.
    */
   compareBase?: string | null;
+  /** The ends of a "range" selection. Omitted is null, as for `compareBase`. */
+  rangeFrom?: string | null;
+  rangeTo?: string | null;
   isStaged: boolean;
   kind: SelectionKind;
   /**
@@ -95,6 +98,8 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       commitId: string | null;
       commitParentIndex: number | null;
       compareBase: string | null;
+      rangeFrom: string | null;
+      rangeTo: string | null;
       isStaged: boolean;
       ignoreWhitespace: boolean;
     },
@@ -104,6 +109,8 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedCommitId === target.commitId &&
       (session.selectedCommitParentIndex ?? null) === target.commitParentIndex &&
       session.selectedCompareBase === target.compareBase &&
+      session.selectedRangeFrom === target.rangeFrom &&
+      session.selectedRangeTo === target.rangeTo &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
       session.selectedDiff !== null;
@@ -146,12 +153,16 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const ignoreWhitespace = session.selectedIgnoreWhitespace;
       const token = selectionGeneration.next();
       const compareBase = spec.compareBase ?? null;
+      const rangeFrom = spec.rangeFrom ?? null;
+      const rangeTo = spec.rangeTo ?? null;
       const commitParentIndex = spec.commitParentIndex ?? null;
       beginFetch(session, {
         filePath: spec.filePath,
         commitId: spec.commitId,
         commitParentIndex,
         compareBase,
+        rangeFrom,
+        rangeTo,
         isStaged: spec.isStaged,
         ignoreWhitespace,
       });
@@ -160,6 +171,8 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         selectedCommitId: spec.commitId,
         selectedCommitParentIndex: commitParentIndex,
         selectedCompareBase: compareBase,
+        selectedRangeFrom: rangeFrom,
+        selectedRangeTo: rangeTo,
         selectedIsStaged: spec.isStaged,
         selectionKind: spec.kind,
       };

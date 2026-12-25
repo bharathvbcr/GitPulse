@@ -82,11 +82,24 @@ describe("buildFileRail", () => {
     expect(truncationNote(rail)).toBe("showing the first 1 files");
   });
 
-  it("renders nothing for a range diff rather than inventing a list", () => {
-    // The backend returns one combined patch for `from..to`; parsing file
-    // names out of the diff text would produce a list that silently disagrees
-    // with what is on screen.
-    expect(buildFileRail(input({ selectionKind: "range" }))).toEqual(EMPTY_RAIL);
+  it("lists a range's files from its own read, never the working tree's", () => {
+    const rail = buildFileRail(
+      input({
+        selectionKind: "range",
+        commitFiles: [commitFile("src/a.ts"), commitFile("src/b.ts")],
+        commitFilesTruncated: true,
+      }),
+    );
+    expect(rail.source).toBe("range");
+    expect(rail.entries.map((e) => e.path)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(isCurrent(rail.entries[0], "src/a.ts", true, rail.source)).toBe(true);
+    expect(truncationNote(rail)).toBe("showing the first 2 files");
+  });
+
+  it("renders nothing for a range whose files have not landed", () => {
+    // Parsing names out of the diff text instead would produce a list that
+    // silently disagrees with what is on screen.
+    expect(buildFileRail(input({ selectionKind: "range", commitFiles: null }))).toEqual(EMPTY_RAIL);
   });
 
   it("tells a commit whose details have not landed from one that changed nothing", () => {

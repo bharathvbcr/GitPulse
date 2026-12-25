@@ -52,13 +52,16 @@
   import Layers from "@lucide/svelte/icons/layers";
   import {
     buildBatchMergeLanes,
-    dirtyReviewQueue,
     eligibleLandWorktrees,
+    isCleanAheadWorktree,
+    laneReviewBase,
     stepReviewQueue,
+    worktreeReviewQueue,
   } from "../worktrees/reviewQueue";
   import {
     LAND_QUEUE_TRAIN_EVENT,
     planWorktreeMergeQueue,
+    selectRangeInCheckout,
     type LandQueueStatusSnapshot,
     type LandQueueTrainEvent,
     type MergeQueuePlanReport,
@@ -245,9 +248,9 @@
   let batchPlanGuard: AsyncGuard | null = null;
   let inflight: AsyncGuard | null = null;
 
-  const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
-  const dirtyQueueIndex = $derived(
-    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
+  const reviewQueue = $derived(worktreeReviewQueue(worktrees));
+  const reviewQueueIndex = $derived(
+    reviewQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
@@ -1139,10 +1142,20 @@
     }
   }
 
-  async function stepDirtyWorktree(delta: 1 | -1) {
-    const next = stepReviewQueue(dirtyQueue, $currentRepoPath, delta);
+  async function stepReviewWorktree(delta: 1 | -1) {
+    const next = stepReviewQueue(reviewQueue, $currentRepoPath, delta);
     if (!next) {
-      toastStore.info("No dirty worktrees in review queue.");
+      toastStore.info("No worktrees in review queue.");
+      return;
+    }
+    if (isCleanAheadWorktree(next) && next.branch) {
+      // The branches are the repository's, the same in every worktree.
+      const base = laneReviewBase($repoStore.branches, next.branch, $repoStore.defaultBranch);
+      if (!base) {
+        toastStore.error("Couldn't tell the default branch, so there is nothing to compare this worktree with.");
+        return;
+      }
+      await selectRangeInCheckout(next.path, base, next.branch);
       return;
     }
     const opened = await repoStore.openRepo(next.path);
@@ -1389,9 +1402,9 @@
       if (seqHit?.kind === "action") {
         if (seqHit.action === "worktree.next_review" || seqHit.action === "worktree.prev_review") {
           wtBracketPrefix = null;
-          if (dirtyQueue.length > 0) {
+          if (reviewQueue.length > 0) {
             event.preventDefault();
-            void stepDirtyWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
+            void stepReviewWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
           }
           return;
         }
@@ -1406,11 +1419,11 @@
       }, 800);
       return;
     }
-    if (event.key.toLowerCase() === "l" && wtBracketPrefix && dirtyQueue.length > 0) {
+    if (event.key.toLowerCase() === "l" && wtBracketPrefix && reviewQueue.length > 0) {
       const delta = wtBracketPrefix === "]" ? 1 : -1;
       wtBracketPrefix = null;
       event.preventDefault();
-      void stepDirtyWorktree(delta);
+      void stepReviewWorktree(delta);
       return;
     }
     wtBracketPrefix = null;
@@ -1423,7 +1436,7 @@
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action === "worktree.next_review" || action === "worktree.prev_review") {
         rawEvent.preventDefault();
-        void stepDirtyWorktree(action === "worktree.next_review" ? 1 : -1);
+        void stepReviewWorktree(action === "worktree.next_review" ? 1 : -1);
       }
     };
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
@@ -1598,12 +1611,12 @@
     <div role="alert" class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
-  {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
+  {#if reviewQueue.length > 0 || eligibleLand.length > 0}
     <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edgeSoft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
-      {#if dirtyQueue.length > 0}
+      {#if reviewQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
-            Review queue: {dirtyQueueIndex >= 0 ? `${dirtyQueueIndex + 1}/` : ""}{dirtyQueue.length} dirty
+            Review queue: {reviewQueueIndex >= 0 ? `${reviewQueueIndex + 1}/` : ""}{reviewQueue.length} to review
           </span>
           <div class="flex items-center gap-1">
             <button
@@ -1611,9 +1624,9 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-prev"
-              title="Previous dirty worktree ([l)"
-              aria-label="Previous dirty worktree"
-              onclick={() => void stepDirtyWorktree(-1)}
+              title="Previous worktree to review ([l)"
+              aria-label="Previous worktree to review"
+              onclick={() => void stepReviewWorktree(-1)}
             >
               <ChevronLeft size={11} />
             </button>
@@ -1622,9 +1635,9 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-next"
-              title="Next dirty worktree (]l)"
-              aria-label="Next dirty worktree"
-              onclick={() => void stepDirtyWorktree(1)}
+              title="Next worktree to review (]l)"
+              aria-label="Next worktree to review"
+              onclick={() => void stepReviewWorktree(1)}
             >
               <ChevronRight size={11} />
             </button>

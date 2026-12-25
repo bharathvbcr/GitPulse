@@ -998,6 +998,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_commit_diff,
             cmd_get_commit_file_diff,
             cmd_get_range_diff,
+            cmd_get_range_files,
             cmd_get_compare_diff,
             cmd_get_compare_files,
             cmd_get_commit_notes,

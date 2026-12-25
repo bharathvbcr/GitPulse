@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// The Diff view's two-commit comparison: what the store records and sends,
+// The Diff view's two-commit comparison and merge-base range: what the store records and sends,
 // and that every other selection clears it.
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
@@ -148,5 +148,52 @@ describe("compare selection", () => {
     expect(state.selectedDiff).toBeNull();
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCompareBase).toBe("base1");
+  });
+});
+
+describe("range selection", () => {
+  it("records the two ends apart from the file, and narrows to one file of the range", async () => {
+    const { store, calls } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range");
+    await store.selectRangeDiff("main", "feat/auth");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: { repoPath: "/r/range", from: "main", to: "feat/auth", filePath: null, ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({
+      selectionKind: "range",
+      selectedRangeFrom: "main",
+      selectedRangeTo: "feat/auth",
+      selectedFilePath: null,
+      selectedCommitId: null,
+    });
+    await store.selectRangeFileDiff("main", "feat/auth", "src/a.ts");
+    expect(calls.at(-1)?.args).toMatchObject({ from: "main", to: "feat/auth", filePath: "src/a.ts" });
+    expect(get(store)).toMatchObject({
+      selectionKind: "range",
+      selectedRangeFrom: "main",
+      selectedRangeTo: "feat/auth",
+      selectedFilePath: "src/a.ts",
+    });
+  });
+
+  it("is cleared by every other kind of selection", async () => {
+    const { store } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range-clear");
+    for (const [label, next] of [
+      ["commit", () => store.selectCommitDiff("c1")],
+      ["compare", () => store.selectCompareDiff("base1", "target1")],
+      ["worktree file", () => store.selectFileDiff("a.ts")],
+      ["uncommitted", () => store.previewUncommitted()],
+      ["inspect", async () => store.inspectCommitInHistory("c1")],
+      ["file path", async () => store.selectFilePath("a.ts")],
+    ] as const) {
+      await store.selectRangeFileDiff("main", "feat", "src/a.ts");
+      expect(get(store).selectedRangeTo, label).toBe("feat");
+      await next();
+      expect(get(store).selectedRangeFrom, label).toBeNull();
+      expect(get(store).selectedRangeTo, label).toBeNull();
+      expect(get(store).selectionKind, label).not.toBe("range");
+    }
   });
 });

@@ -647,3 +647,15 @@ describe("WorktreesPanel move and repair actions", () => {
     expect(fn).not.toContain("captureTarget()");
   });
 });
+
+describe("WorktreesPanel review queue", () => {
+  it("opens a clean lane's commits as a range from the default branch, in the lane's checkout", () => {
+    const step = source.slice(source.indexOf("async function stepReviewWorktree"), source.indexOf("function clearBatchPlan"));
+    expect(source).toContain("const reviewQueue = $derived(worktreeReviewQueue(worktrees));");
+    expect(step).toContain("if (isCleanAheadWorktree(next) && next.branch) {");
+    expect(step).toContain("laneReviewBase($repoStore.branches, next.branch, $repoStore.defaultBranch)");
+    expect(step).toContain("await selectRangeInCheckout(next.path, base, next.branch);");
+    // Uncommitted work still opens as uncommitted work.
+    expect(step).toContain("repoStore.previewUncommitted(next.path)");
+  });
+});
