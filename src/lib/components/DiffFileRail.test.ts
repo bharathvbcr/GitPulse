@@ -7,6 +7,9 @@ import { createRawSnippet } from "svelte";
 import { render } from "svelte/server";
 import DiffFileRail from "./DiffFileRail.svelte";
 import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
+import CommitGraphRail from "./CommitGraphRail.svelte";
+import { filterStore } from "../stores/filterStore";
+import { graphStore } from "../stores/graphStore";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -332,6 +335,8 @@ const historyProps = (over = {}) => ({
   onHover: () => {},
   onVisible: () => {},
   onLoadMore: () => {},
+  onRetry: () => {},
+  onClearFilters: () => {},
   onOpenCommit: () => {},
   onCompare: () => {},
   onExitCompare: () => {},
@@ -423,6 +428,96 @@ describe("DiffHistoryGraph", () => {
     const graphSource = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
     expect(graphSource).not.toContain("hidden group-hover:inline-flex");
     expect(graphSource).toContain("armed || index === cursor ? 'opacity-100' : 'opacity-0'");
+  });
+});
+
+describe("DiffHistoryGraph with nothing to list", () => {
+  const body = (over = {}) => render(DiffHistoryGraph, { props: historyProps({ rows: [], ...over }) }).body;
+
+  it("shows a load that failed, with a way to repeat it", () => {
+    const failed = body({ error: "walk exploded", filtered: true });
+    expect(failed).toContain('role="alert"');
+    expect(failed).toContain("Couldn't load commits. walk exploded");
+    expect(failed).toContain("Try again");
+    expect(failed).not.toContain("No commits");
+  });
+
+  it("shows a load in flight instead of claiming there is nothing", () => {
+    const loading = body({ loading: true, filtered: true });
+    expect(loading).toContain("data-graph-loading");
+    expect(loading).not.toContain("No commits");
+  });
+
+  it("tells a filter that matched nothing from an empty list, and offers to clear it", () => {
+    const filtered = body({ filtered: true });
+    expect(filtered).toContain("No commits match the filters");
+    expect(filtered).toContain("Clear filters");
+    expect(body()).toContain("No commits loaded yet.");
+    expect(body()).not.toContain("Clear filters");
+  });
+
+  it("keeps the rows under a failed reload and says a failure once", () => {
+    const stale = render(DiffHistoryGraph, { props: historyProps({ error: "walk exploded" }) }).body;
+    expect(stale).toContain("Couldn't load commits. walk exploded");
+    expect(stale).toContain("Add the parser");
+    const page = render(DiffHistoryGraph, {
+      props: historyProps({ error: "walk exploded", loadError: "walk exploded" }),
+    }).body;
+    expect(page).toContain("Couldn't load older history. walk exploded");
+    expect(page).not.toContain("Couldn't load commits.");
+    // Trying that page again clears the rail's own copy before the store's.
+    const again = render(DiffHistoryGraph, {
+      props: historyProps({ error: "walk exploded", loadingMore: true }),
+    }).body;
+    expect(again).toContain("Loading older history");
+    expect(again).not.toContain("Couldn't load commits.");
+  });
+});
+
+describe("CommitGraphRail", () => {
+  const repo = "/repo/rail-states";
+  const body = () =>
+    render(CommitGraphRail, {
+      props: {
+        consumer: "rail-test",
+        idPrefix: "rail-test",
+        width: 240,
+        selectedCommitId: null,
+        onOpenCommit: () => {},
+        onCompare: () => {},
+        onExitCompare: () => {},
+        onPickWorkingTree: () => {},
+      },
+    }).body;
+
+  it("hands the graph the store's loading, failed and filtered states", async () => {
+    try {
+      filterStore.setSearch("nothing-matches");
+      expect(body()).toContain("No commits match the filters");
+      filterStore.setSearch("  ");
+      expect(body()).not.toContain("No commits match the filters");
+      filterStore.selectBranch("feature");
+      expect(body()).toContain("No commits match the filters");
+      filterStore.clear();
+
+      graphStore.showRepo(repo);
+      expect(body()).toContain("data-graph-loading");
+      // No backend answers in a unit test, so the load fails for real.
+      await graphStore.loadGraph(repo);
+      expect(body()).toContain("Couldn't load commits.");
+    } finally {
+      filterStore.clear();
+      graphStore.evict(repo);
+    }
+  });
+
+  it("repeats the failed request, page size included, and clears both filters", () => {
+    const rail = readFileSync(new URL("./CommitGraphRail.svelte", import.meta.url), "utf8");
+    const retry = rail.slice(rail.indexOf("function retryLoad"), rail.indexOf("async function loadOlderHistory"));
+    expect(retry).toContain("$graphStore.errorRequest?.limit");
+    expect(retry).toContain("{ forceLimit: limit }");
+    expect(rail).toContain("onRetry={retryLoad}");
+    expect(rail).toContain("onClearFilters={() => filterStore.clear()}");
   });
 });
 

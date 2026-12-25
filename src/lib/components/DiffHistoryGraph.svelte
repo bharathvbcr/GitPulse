@@ -21,9 +21,11 @@
    * GitPulse provenance from the shared freshness table.
    */
   import { onMount } from "svelte";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
   import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
   import Pencil from "@lucide/svelte/icons/pencil";
   import X from "@lucide/svelte/icons/x";
+  import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
     GraphRenderer,
@@ -74,6 +76,9 @@
     idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
+    loading = false,
+    error = null,
+    filtered = false,
     hasMore = false,
     loadingMore = false,
     loadError = null,
@@ -86,6 +91,8 @@
     onHover,
     onVisible,
     onLoadMore,
+    onRetry,
+    onClearFilters,
     onOpenCommit,
     onCompare,
     onExitCompare,
@@ -100,6 +107,12 @@
     idPrefix?: string;
     headId?: string | null;
     mainlineName?: string | null;
+    /** The graph store is loading the rows, or a filter's answer to them. */
+    loading?: boolean;
+    /** Why the last graph load failed, when it did. */
+    error?: string | null;
+    /** A commit search or a branch filter narrows the rows. */
+    filtered?: boolean;
     /** Older history exists past the loaded rows. */
     hasMore?: boolean;
     loadingMore?: boolean;
@@ -122,6 +135,9 @@
     /** The commits now in view, so their provenance can be read in one batch. */
     onVisible: (commitIds: string[]) => void;
     onLoadMore: () => void;
+    /** Repeats the graph load that failed. */
+    onRetry: () => void;
+    onClearFilters: () => void;
     onOpenCommit: (commitId: string) => void;
     onCompare: (base: string, target: string) => void;
     onExitCompare: () => void;
@@ -531,7 +547,29 @@
     </p>
   {/if}
 
-  {#if rows.length === 0}
+  <!-- A failed page of older history reports itself at the end of the list,
+       and the store carries the same message: say it once. The store keeps that
+       message while the page is asked for again, so it stays quiet then too. -->
+  {#if error && (rows.length === 0 || (!loadingMore && error !== loadError))}
+    <div class="shrink-0 px-2 py-1.5" data-graph-error>
+      <div class="gp-notice flex-col items-stretch gap-1.5 text-meta" data-tone="danger" role="alert">
+        <span class="line-clamp-4 min-w-0 break-words" title={error}>Couldn't load commits. {error}</span>
+        <button type="button" class="gp-btn self-end" data-size="sm" onclick={onRetry}>Try again</button>
+      </div>
+    </div>
+  {:else if rows.length === 0 && loading}
+    <div class="px-2.5 py-2" role="status" aria-label="Loading commits" data-graph-loading>
+      <Skeleton variant="tree-row" count={6} />
+    </div>
+  {:else if rows.length === 0 && filtered}
+    <EmptyState
+      icon={GitCommit}
+      title="No commits match the filters"
+      hint="Clear the search or the branch filter to see the full history."
+      compact
+      action={{ label: "Clear filters", onClick: onClearFilters, variant: "secondary" }}
+    />
+  {:else if rows.length === 0}
     <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
   {/if}
 

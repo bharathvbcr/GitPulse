@@ -1277,7 +1277,16 @@
         {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
           <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
         {:else}
-          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
+          <!-- The overlay lets the pointer through; the card has a button to press. -->
+          <div class="pointer-events-auto">
+            <EmptyState
+              icon={GitCommit}
+              title="No commits match the filters"
+              hint="Clear the search or the branch filter to see the full history."
+              compact
+              action={{ label: "Clear filters", onClick: () => filterStore.clear(), variant: "secondary" }}
+            />
+          </div>
         {/if}
       </div>
     {/if}

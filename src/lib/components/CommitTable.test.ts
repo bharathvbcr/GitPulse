@@ -371,3 +371,15 @@ describe("CommitTable keyboard stepping", () => {
     expect(source).toContain("!isSurfaceShortcutVisible(container)");
   });
 });
+
+describe("CommitTable filtered to nothing", () => {
+  it("offers a Clear filters button the pointer can reach", () => {
+    // The overlay is pointer-events-none, so a button in it is inert unless
+    // its own wrapper takes the pointer back.
+    const start = source.indexOf("{#if totalCommits === 0 && !$graphStore.isLoading");
+    const block = source.slice(start, source.indexOf("{#if $graphStore.hasMore}", start));
+    const filtered = block.slice(block.indexOf("{:else}"));
+    expect(filtered).toMatch(/pointer-events-auto[\s\S]*No commits match the filters/);
+    expect(filtered).toContain('label: "Clear filters", onClick: () => filterStore.clear()');
+  });
+});
