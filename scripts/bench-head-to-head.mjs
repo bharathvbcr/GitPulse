@@ -10,11 +10,15 @@
  * asked whether it is ready, so none can flatter itself.
  *
  *   first_window  spawn until the picture first changes
- *   settled       spawn until the last change before the picture holds still
- *   status        a tracked file is modified, until the picture changes again
+ *   ready         spawn until the picture reaches, and stays in, the state it
+ *                 has at the end of a fixed watch. The watch is the same length
+ *                 for every app, so a still splash screen is not "loaded"
+ *   status        a tracked file is modified, until the part of the window that
+ *                 lists changed files changes (`statusRect`), so a clock or a
+ *                 gauge elsewhere does not count
  *   scroll        distinct pictures per second while the wheel turns
  *   memory        proportional resident memory (PSS) of the app's whole process
- *                 tree, once settled
+ *                 tree, at the end of the watch
  *
  * Runs are interleaved: every round runs each app once, and the starting app
  * moves on by one each round, so drift on the host reaches all of them.
@@ -22,8 +26,9 @@
  * The config lists apps and repositories (see docs/parity/runs/README.md):
  *   { "apps": [{ "id", "name", "version", "argv": ["...", "{repo}"], "env": {},
  *                "profile": "<folder copied in, may hold {repoId}>",
- *                "scrollAt": [x, y] }],
- *     "repos": [{ "id", "url", "path", "touch": "<tracked file>" }] }
+ *                "scrollAt": [x, y], "statusRect": [x, y, width, height] }],
+ *     "repos": [{ "id", "url", "path", "touch": "<tracked file>",
+ *                 "watchMs": 15000 }] }
  *
  * Read an app's licence before adding it. Some forbid benchmarking.
  *
@@ -46,7 +51,11 @@ const WIDTH = 1440;
 const HEIGHT = 900;
 const POLL_MS = 8;
 const SETTLE_MS = 2500;
-const START_TIMEOUT_MS = 90_000;
+const WATCH_MS = 15_000;
+/** The picture is compared in tiles of this many samples each way. */
+const TILE = 8;
+/** Two pictures are the same state when at most this share of tiles differ: a gauge or a caret may tick. */
+export const SAME_STATE = 0.02;
 const STATUS_TIMEOUT_MS = 20_000;
 const SCROLL_MS = 3000;
 /** Fewer changed samples than this is a blinking caret or a spinner tick, not a new picture. */
@@ -66,13 +75,29 @@ export function changedSamples(a, b) {
 }
 
 /**
- * Reduces frame changes to the two startup times.
- * @param {{ at: number, changed: number }[]} changes
+ * One number per tile of a frame, so a whole startup can be kept in memory.
+ * @param {Uint32Array} frame @param {number} columns samples per row
  */
-export function startupTimes(changes) {
-  const real = changes.filter((c) => c.changed >= MIN_CHANGED);
-  if (real.length === 0) return null;
-  return { firstWindowMs: real[0].at, settledMs: real[real.length - 1].at };
+export function tiles(frame, columns) {
+  const across = Math.ceil(columns / TILE);
+  const out = new Uint32Array(across * Math.ceil(frame.length / columns / TILE));
+  for (let i = 0; i < frame.length; i += 1) {
+    const t = Math.floor(Math.floor(i / columns) / TILE) * across + Math.floor((i % columns) / TILE);
+    out[t] = Math.imul(out[t] ^ frame[i], 16777619) + 1;
+  }
+  return out;
+}
+
+/**
+ * When the window first drew, and when it reached the state it ended in.
+ * @param {{ at: number, tiles: Uint32Array }[]} states every picture seen, in order
+ */
+export function startupTimes(states) {
+  if (states.length === 0) return null;
+  const end = states[states.length - 1].tiles;
+  let ready = states.length - 1;
+  while (ready > 0 && changedSamples(states[ready - 1].tiles, end) <= end.length * SAME_STATE) ready -= 1;
+  return { firstWindowMs: states[0].at, readyMs: states[ready].at };
 }
 
 /**
@@ -95,13 +120,14 @@ class Screen {
     this.stride = this.raw.readUInt32BE(48);
     this.offset = this.raw.readUInt32BE(0) + this.raw.readUInt32BE(76) * 12;
   }
-  frame() {
+  /** @param {number[]} rect x, y, width and height of the part to read */
+  frame([left, top, width, height] = [0, 0, WIDTH, HEIGHT]) {
     readSync(this.fd, this.raw, 0, this.raw.length, 0);
-    const out = new Uint32Array(Math.ceil(WIDTH / 3) * Math.ceil(HEIGHT / 3));
+    const out = new Uint32Array(Math.ceil(width / 3) * Math.ceil(height / 3));
     let n = 0;
-    for (let y = 0; y < HEIGHT; y += 3) {
+    for (let y = top; y < top + height; y += 3) {
       const row = this.offset + y * this.stride;
-      for (let x = 0; x < WIDTH; x += 3) out[n++] = this.raw.readUInt32LE(row + x * 4) & 0xffffff;
+      for (let x = left; x < left + width; x += 3) out[n++] = this.raw.readUInt32LE(row + x * 4) & 0xffffff;
     }
     return out;
   }
@@ -126,26 +152,40 @@ class Screen {
 }
 
 /**
- * Watches the screen until `quietMs` pass without a real change.
- * @param {Screen} screen @param {number} start @param {number} quietMs @param {number} timeoutMs
+ * Keeps every distinct picture for a fixed time.
+ * @param {Screen} screen @param {number} start @param {number} watchMs @param {Uint32Array} blank
  */
-async function watch(screen, start, quietMs, timeoutMs, before = screen.frame()) {
-  /** @type {{ at: number, changed: number }[]} */
-  const changes = [];
-  let last = before;
-  let lastChange = Number.NaN;
-  while (now() - start < timeoutMs) {
+async function watchStartup(screen, start, watchMs, blank) {
+  /** @type {{ at: number, tiles: Uint32Array }[]} */
+  const states = [];
+  let last = blank;
+  while (now() - start < watchMs) {
     const frame = screen.frame();
-    const changed = changedSamples(last, frame);
-    if (changed >= MIN_CHANGED) {
-      lastChange = now();
-      changes.push({ at: lastChange - start, changed });
+    const at = now() - start;
+    if (changedSamples(last, frame) >= MIN_CHANGED) {
+      states.push({ at, tiles: tiles(frame, Math.ceil(WIDTH / 3)) });
       last = frame;
     }
-    if (now() - lastChange > quietMs) return { changes, quiet: true };
     await sleep(POLL_MS);
   }
-  return { changes, quiet: false };
+  return states;
+}
+
+/**
+ * Waits until nothing in a part of the screen has changed for `quietMs`.
+ * @param {Screen} screen @param {number[]} rect @param {number} quietMs @param {number} timeoutMs
+ */
+async function holdStill(screen, rect, quietMs, timeoutMs) {
+  const start = now();
+  let since = start;
+  let last = screen.frame(rect);
+  while (now() - since < quietMs && now() - start < timeoutMs) {
+    const frame = screen.frame(rect);
+    if (changedSamples(last, frame) > 0) since = now();
+    last = frame;
+    await sleep(POLL_MS);
+  }
+  return last;
 }
 
 /** @param {string} marker an environment entry every process of the app inherits */
@@ -207,9 +247,10 @@ async function runOnce(app, repo, shot) {
     /** @type {Error | null} */
     let failed = null;
     child.on("error", (e) => (failed = e));
-    const boot = await watch(screen, start, SETTLE_MS, START_TIMEOUT_MS, blank);
+    const watchMs = repo.watchMs ?? WATCH_MS;
+    const states = await watchStartup(screen, start, watchMs, blank);
     if (failed) throw failed;
-    const times = startupTimes(boot.changes);
+    const times = startupTimes(states);
     if (!times) throw new Error("nothing was drawn");
     const memory = pssBytes(processTree(marker));
     if (shot) writeFileSync(shot, screen.ppm());
@@ -234,19 +275,27 @@ async function runOnce(app, repo, shot) {
     wheel.kill();
     if (shot) writeFileSync(shot.replace(/\.ppm$/, "-scrolled.ppm"), screen.ppm());
 
-    // Let the picture hold still first, so the change seen is the file's.
+    // Let that part hold still first, so the change seen is the file's.
+    const rect = app.statusRect ?? [0, 0, WIDTH, HEIGHT];
     await sleep(500);
-    await watch(screen, now(), SETTLE_MS, 10_000);
+    const before = await holdStill(screen, rect, SETTLE_MS, 10_000);
     const statusStart = now();
     writeFileSync(touched, Buffer.concat([original, Buffer.from("\nbench\n")]));
-    const status = await watch(screen, statusStart, 400, STATUS_TIMEOUT_MS);
+    /** @type {number | null} */
+    let statusMs = null;
+    while (statusMs === null && now() - statusStart < STATUS_TIMEOUT_MS) {
+      if (changedSamples(before, screen.frame(rect)) >= MIN_CHANGED) statusMs = now() - statusStart;
+      else await sleep(POLL_MS);
+    }
+    await sleep(400);
     if (shot) writeFileSync(shot.replace(/\.ppm$/, "-status.ppm"), screen.ppm());
     return {
       ...times,
-      settled: boot.quiet,
+      // False when the last state arrived in the closing seconds: the watch was too short to trust.
+      held: times.readyMs < watchMs - SETTLE_MS,
       memoryBytes: memory,
       scrollFps: (frames * 1000) / SCROLL_MS,
-      statusMs: status.changes[0]?.at ?? null,
+      statusMs,
     };
   } finally {
     writeFileSync(touched, original);
@@ -322,7 +371,8 @@ async function main(argv) {
         app: app.id,
         repo: repo.id,
         first_window_ms: summary(list, "firstWindowMs"),
-        settled_ms: summary(list, "settledMs"),
+        ready_ms: summary(list, "readyMs"),
+        ready_held: list.every((/** @type {any} */ r) => r.held === true),
         memory_bytes: summary(list, "memoryBytes"),
         scroll_fps: summary(list, "scrollFps"),
         status_ms: summary(list, "statusMs"),
