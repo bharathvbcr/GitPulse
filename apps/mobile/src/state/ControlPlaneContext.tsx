@@ -19,6 +19,7 @@ import {
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
+  NotConnectedError,
   type ControlPlaneState,
 } from "../client/ControlPlaneClient";
 import {
@@ -240,7 +241,12 @@ export function ControlPlaneProvider({
           decision,
           expires_at: expiresAt,
         }).then((signed) => {
-          client.submitApprovalDecision(signed);
+          try {
+            client.submitApprovalDecision(signed);
+          } catch (e) {
+            // The client already left a "Decision Not Sent" banner for the inbox.
+            if (!(e instanceof NotConnectedError)) throw e;
+          }
         });
       });
       subRemove = () => subscription?.remove();
@@ -262,6 +268,9 @@ export function ControlPlaneProvider({
       configureRelayUrl,
       client,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
+        if (!client) {
+          throw new Error(UNCONFIGURED_ERROR);
+        }
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
           ticket_id: ticket.ticket_id,
@@ -276,7 +285,7 @@ export function ControlPlaneProvider({
           harness_label: ticket.harness,
           expires_at: ticket.expires_at,
         });
-        if (outcome.status === "signed" && outcome.signed_decision && client) {
+        if (outcome.status === "signed" && outcome.signed_decision) {
           client.submitApprovalDecision(outcome.signed_decision);
         }
         return outcome;
@@ -318,7 +327,10 @@ export function ControlPlaneProvider({
       confirmSteering: (req) =>
         client ? client.confirmSteering(req) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) => {
-        client?.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs);
+        if (!client) {
+          throw new Error(UNCONFIGURED_ERROR);
+        }
+        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs);
       },
       revokeDevice: (deviceId) =>
         client ? client.revokeDevice(deviceId) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
