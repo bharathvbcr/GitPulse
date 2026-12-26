@@ -737,16 +737,18 @@ fn ask_while_deferred<T>(
         let answer = ask();
         let deferred =
             matches!(&answer, Err(QuarantineError::Git(e)) if is_deferred_under_load(e.message()));
-        let cancelled = || read_cancel::current().is_some_and(|read| read.is_cancelled());
-        if !deferred
-            || patience.is_zero()
-            || Instant::now() + DEFERRAL_PAUSE >= deadline
-            || cancelled()
-        {
+        let given_up = |patience: &Duration| {
+            patience.is_zero() || read_cancel::current().is_some_and(|read| read.is_cancelled())
+        };
+        if !deferred || given_up(patience) || Instant::now() + DEFERRAL_PAUSE >= deadline {
             return answer;
         }
         std::thread::sleep(DEFERRAL_PAUSE);
         *patience = patience.saturating_sub(asked.elapsed());
+        // The wait may have used up what was left, or the read was cancelled in it.
+        if given_up(patience) {
+            return answer;
+        }
     }
 }
 
@@ -1534,7 +1536,8 @@ mod stream_tests {
                 asked
             };
         assert_eq!(refusals(Duration::ZERO, far, &deferred), 1);
-        assert_eq!(refusals(DEFERRAL_PAUSE, far, &deferred), 2);
+        // One pause uses it up, and then it is not asked for again.
+        assert_eq!(refusals(DEFERRAL_PAUSE, far, &deferred), 1);
         assert_eq!(
             refusals(Duration::from_secs(60), Instant::now(), &deferred),
             1

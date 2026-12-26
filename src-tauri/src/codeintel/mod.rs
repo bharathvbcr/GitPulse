@@ -14,8 +14,8 @@ use devmap_query::devmap_analyze::{
     DeadClusterReport, DeadEvidence, DeadSymbolReport, ExcludedPopulation, TestReachability,
 };
 use devmap_query::{
-    model::RecoveryKind, Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung,
-    RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
+    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
+    ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{CoverageGaps, Store, CURRENT_SCHEMA_VERSION};
@@ -2501,7 +2501,7 @@ fn trace_whole_path_at_rung(
             let hit_a_limit = any
                 .recovery
                 .as_ref()
-                .is_some_and(|hint| hint.kind == RecoveryKind::PathExhausted);
+                .is_some_and(|hint| hint.kind == devmap_query::model::RecoveryKind::PathExhausted);
             if !hit_a_limit {
                 return Ok(any);
             }
