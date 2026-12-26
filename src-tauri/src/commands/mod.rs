@@ -15,8 +15,8 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_reader::{
     BlameLine, BlameOptions, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles,
-    ConfigEntry, DiffPayload, DoraReport, FileBlob, KnowledgeReport,
-    LanguageStatsReport, PulseReport, ReflogEntry, ResetPreview,
+    ConfigEntry, DiffPayload, DoraReport, FileBlob, KnowledgeReport, LanguageStatsReport,
+    PulseReport, ReflogEntry, ResetPreview,
 };
 use crate::engine::git_writer::{
     list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,

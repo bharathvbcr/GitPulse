@@ -172,13 +172,14 @@ describe("CodeViewer", () => {
     expect(body).toContain("package");
   });
 
-  it("asks the backend for languages the regex tokenizer has no rules for, and names them", () => {
+  it("asks the backend for every language it knows, not only those the script tokenizer is sure of, and names them", () => {
     expect(source).toContain("detectLanguageHintFromPath(filePath)");
     expect(source).toContain("const lang = highlightLanguage;");
     const { body } = render(CodeViewer, {
       props: { filePath: "src/Main.java", content: "class Main {}\n", readOnly: true },
     });
-    expect(body).toContain("class Main {}");
+    // Java is coloured before the backend answers, so its text spans several tags.
+    expect(body.replace(/<[^>]*>/g, "")).toContain("class Main {}");
     expect(body).toContain("JAVA");
     expect(body).not.toContain("PLAINTEXT");
   });

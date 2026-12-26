@@ -97,7 +97,7 @@ describe("MediaViewer", () => {
     await preloadMountForTests(loadAssetViewer);
     const text = { path: "", is_binary: false, is_image: false, mime: "", text: "%PDF-1.4" };
     const binary = { ...text, text: null, is_binary: true, base64: btoa("\0\u0001") };
-    const body = (filePath: string, blob: typeof text | typeof binary) =>
+    const body = (filePath: string, blob: typeof text | (typeof binary & { prefix_stamp?: string })) =>
       render(MediaViewer, { props: { filePath, blob, repoPath: "/repo" } }).body;
     expect(body("a.csv", text)).toContain('data-format="table"');
     expect(body("a.ipynb", text)).toContain('data-format="notebook"');

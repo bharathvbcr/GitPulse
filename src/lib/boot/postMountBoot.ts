@@ -23,7 +23,6 @@ import { readBackgroundDocument } from "../runtime/foreground";
 import { startIdleShedder, stopIdleShedder } from "../runtime/idleShedderWiring";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
-import { parsePopoutQuery } from "../windowing/popout";
 import { startResourceBudgets } from "../stores/resourceBudgetWiring";
 import { toastStore } from "../stores/toastStore";
 import { formatError } from "../ui/formatError";
