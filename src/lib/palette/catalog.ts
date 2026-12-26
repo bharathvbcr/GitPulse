@@ -6,6 +6,7 @@ import Bot from "@lucide/svelte/icons/bot";
 import Bug from "@lucide/svelte/icons/bug";
 import Compass from "@lucide/svelte/icons/compass";
 import MessagesSquare from "@lucide/svelte/icons/messages-square";
+import ClipboardCopy from "@lucide/svelte/icons/clipboard-copy";
 import CircleUserRound from "@lucide/svelte/icons/circle-user-round";
 import Download from "@lucide/svelte/icons/download";
 import FileCode from "@lucide/svelte/icons/file-code";
@@ -44,6 +45,10 @@ import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
 import { MARGIN_SIDES, marginPref } from "../files/margin/marginPref";
+import { hasUnstagedChanges } from "../files/fileStatus";
+import { filterStore } from "../stores/filterStore";
+import { graphStore } from "../stores/graphStore";
+import { headTip } from "../stores/headTip";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
 import { openSetupWizard } from "../tools/onboardingStore";
@@ -62,6 +67,7 @@ import { harnessStore } from "../stores/harnessStore";
 import { activeSelection } from "../terminal/activeSelection";
 import { trayFor, trayProblem, trayText } from "../terminal/contextTray";
 import { sendToAgentFromPage } from "../terminal/sendFromPage";
+import { copyText } from "../desktop/clipboard";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
@@ -205,6 +211,69 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
         // The file is already the selection, so the trees' own reveal-on-selection
         // would not fire. Ask them directly; the selection is left alone.
         requestTreeReveal(file);
+      },
+    },
+  ];
+}
+
+/** Copies `text`, and says so: nothing else on screen shows that a copy worked. */
+export async function copyFromPalette(text: string, what: string): Promise<{ ok: boolean; error?: string }> {
+  if (!(await copyText(text))) return { ok: false, error: `The ${what} couldn't be copied. The clipboard refused it.` };
+  toastStore.success(`Copied ${what}: ${text.length > 80 ? `${text.slice(0, 79)}…` : text}`);
+  return { ok: true };
+}
+
+/** The graph's query splits on spaces and has no quoting, so a path with one has none. */
+function graphPathQuery(path: string): string | null {
+  return !path || /\s/.test(path) ? null : `path:${path}`;
+}
+const GRAPH_PATH_REASON = "The graph can't be filtered by a path with spaces. Use History in Explorer's path bar.";
+
+/** One-step commands for the repository, branch and file in front. */
+function quickCommands(state: RepoState, unavailable: string | undefined, worktree: string | undefined, checkOrigin: () => void): PaletteItem[] {
+  const file = state.selectedFilePath;
+  const noFile = file ? undefined : "Open a file in Explorer first.";
+  const line = file ? lineInEditor(file) : undefined;
+  const head = headTip(state, get(graphStore));
+  const copy = (id: string, label: string, keywords: string, text: string | null | undefined, what: string, missing: string): PaletteItem => ({
+    id, label, description: text || undefined, keywords: `clipboard yank ${keywords}`, category: "Copy", icon: ClipboardCopy,
+    disabledReason: unavailable ?? (text ? undefined : missing),
+    action: () => copyFromPalette(text ?? "", what),
+  });
+  const fallback = state.defaultBranch;
+  const history = file ? graphPathQuery(file) : null;
+  // A partly staged file still has something to stage.
+  const unstaged = state.statuses.some(hasUnstagedChanges);
+  const local = state.branches.some((branch) => !branch.is_remote && branch.name === fallback);
+  return [
+    copy("copy_branch", "Copy branch name", "current git", state.currentBranch, "branch name", "HEAD is not on a branch."),
+    copy("copy_head", "Copy HEAD commit hash", "sha revision current", head, "commit hash", "HEAD has no commit yet."),
+    copy("copy_file_path", "Copy path of open file", "relative filename", file, "path", noFile ?? ""),
+    copy("copy_file_line", "Copy path and line of open file", "relative reference location selection", file && line ? `${file}:${line}` : null, "path", noFile ?? "Select a line in the open file first."),
+    copy("copy_repo_path", "Copy repository path", "folder directory absolute", state.currentPath, "path", "Open a repository first."),
+    {
+      id: "checkout_default", label: `Check out ${fallback ?? "default branch"}`, description: "Go back to the default branch", keywords: "checkout switch default main master trunk", category: "Git actions", icon: GitBranch,
+      disabledReason: worktree ?? (!fallback || !local ? "The default branch has no local copy to check out." : state.currentBranch === fallback ? `Already on ${fallback}.` : undefined),
+      action: () => { checkOrigin(); return repoStore.checkoutBranch(fallback ?? ""); },
+    },
+    {
+      id: "stage_all", label: "Stage all changes", keywords: "add index", category: "Git actions", icon: Plus,
+      disabledReason: worktree ?? (unstaged ? undefined : "Nothing left to stage."),
+      action: () => { checkOrigin(); return repoStore.stageAll(); },
+    },
+    {
+      id: "unstage_all", label: "Unstage all changes", keywords: "reset index", category: "Git actions", icon: Layers,
+      disabledReason: worktree ?? (state.stagedCount > 0 ? undefined : "Nothing is staged."),
+      action: () => { checkOrigin(); return repoStore.unstageAll(); },
+    },
+    {
+      id: "history:file", label: "Show history of open file", description: file ? `Commits that changed ${file}, in the graph` : undefined, keywords: "log commits changed file", category: "Views", icon: icons.history,
+      disabledReason: unavailable ?? noFile ?? (history ? undefined : GRAPH_PATH_REASON),
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("history", "graph");
+        repoStore.setHistoryList("commits");
+        filterStore.setSearch(history ?? "");
       },
     },
   ];
@@ -405,6 +474,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // Sending code to an agent. Each is listed with its reason when it cannot run
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
+    ...quickCommands(state, unavailable, worktree, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.quick_commit"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, shortcut: shortcutFor("git.create_branch"), closeBefore: true, disabledReason: worktree, action: async () => {
@@ -487,7 +557,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
 
 export function helpCommands(changeMode: (mode: PaletteMode) => void): PaletteItem[] {
   return [
-    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
+    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: entry.prefix ? `Type ${entry.prefix} to search ${entry.label.toLowerCase()}` : "Just type to search everything", description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "help_shortcuts", label: "View all keyboard shortcuts", category: "Help", icon: Keyboard, closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
   ];

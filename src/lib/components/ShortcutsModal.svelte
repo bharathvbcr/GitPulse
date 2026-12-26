@@ -307,12 +307,20 @@
         })),
       },
       {
-        title: "Palette Modes",
+        title: "Command Palette",
         icon: Layers,
-        shortcuts: PALETTE_MODES.map((mode) => ({
-          keys: [mode.prefix],
-          description: `${mode.label} — ${mode.hint}`,
-        })),
+        shortcuts: [
+          ...PALETTE_MODES.map((mode) => ({
+            keys: [mode.prefix || "No prefix"],
+            description: `${mode.label} — ${mode.hint}`,
+          })),
+          ...[
+            { keys: ["⌘", "↵"], description: "Open the highlighted file, symbol or match in your editor" },
+            { keys: ["⇧", "↵"], description: "Copy the highlighted result's path, name or hash" },
+            { keys: ["↑"], description: "In an empty field, bring back earlier searches" },
+            { keys: ["Ctrl", "N / P"], description: "Move down or up the results" },
+          ].map((item) => ({ keys: shortcutKeyLabels(item.keys, os), description: item.description })),
+        ],
       },
     ].filter((cat) => cat.shortcuts.length > 0);
   }

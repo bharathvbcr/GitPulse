@@ -43,7 +43,7 @@ export interface PaletteFieldCopy {
 export function paletteFieldCopy({ subject, width }: PaletteFieldInput): PaletteFieldCopy {
   const label = subject ? `Search ${subject}` : "Search commands";
   const long = subject
-    ? `Search ${subject}: commands, / files, @ branches, # commits`
+    ? `Search ${subject}: commands, files, branches, text`
     : "Search commands, % repositories";
   const showKeycap = width === null || width >= FIELD_KEYCAP_MIN_WIDTH;
   if (width === null) return { placeholder: long, label, showKeycap };

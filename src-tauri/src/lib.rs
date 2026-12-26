@@ -92,6 +92,7 @@ pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
+pub mod palette;
 mod pools;
 pub mod portable_repo_id;
 pub mod preflight_policy;
@@ -1062,6 +1063,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_file_blame,
             cmd_get_file_history,
             cmd_list_repo_files,
+            cmd_palette_warm,
+            cmd_palette_files,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,

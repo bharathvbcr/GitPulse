@@ -190,7 +190,6 @@ describe("array operations on $repoStore", () => {
     "App.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
     "lib/components/BranchList.svelte": 1,
-    "lib/components/CommandPalette.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
     "lib/components/FleetView.svelte": 1,
     "lib/components/GitHubPanel.svelte": 2,

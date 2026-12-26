@@ -80,6 +80,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - `wl workspace export --no-index` leaves out the code index, which can be rebuilt and
   can be too large for the archive.
 - The headless container image and `bootstrap.sh --from-source` include `wl`.
+- **The command palette searches everything at once.** Type in `⌘K` or the view
+  bar's field to find commands, files, branches, commits, symbols and text inside
+  files in one list. A prefix still searches one kind: `>` is commands, and `"` is
+  new and finds text. A misspelt command or file is found anyway, and so are other
+  words for a command (`preferences`, `undo`). `model.ts:42` opens the file at that
+  line, and `*.ts` and `!test` narrow a file search.
+- Before anything is typed, the palette suggests what the repository needs: conflicts
+  to resolve, files to commit, commits to push or pull.
+- In the palette, `⌘↵` opens a file in your editor, `⇧↵` copies its path, `↑` in an
+  empty field brings back earlier searches, and `Ctrl+N` / `Ctrl+P` move the
+  selection. New commands copy the branch, commit hash, path or line, stage or
+  unstage all changes, check out the default branch, and show the open file's history.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -237,6 +249,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Searching files in the palette no longer stalls typing in large repositories.**
+  Files are ranked in native code on another thread instead of in the window, and the
+  list is prepared before you open the palette. Text typed with no prefix now
+  searches everything; type `>` first for commands only.
 - The runners panel says that its AWS option needs a separate `gitpulse-cloud`
   helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a

@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 225 contracts over
- * 612 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 226 contracts over
+ * 615 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -391,6 +391,7 @@ export const CONTRACTS = Object.freeze([
   { label: "restore-loss", rustPath: rust("engine", "restore_loss.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["RestoreLoss"] },
   { label: "rebase-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseRangeCommit"] },
   { label: "content-search", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentMatch", "ContentSearchReport", "ContentSearchOptions"] },
+  { label: "palette-files", rustPath: rust("palette", "index.rs"), tsPath: ts("palette", "files.ts"), structs: ["PaletteContext", "PaletteFileHit", "PaletteFileReport"] },
   { label: "stash-clear", rustPath: rust("engine", "stash_clear.rs"), tsPath: ts("repos", "stashBackup.ts"), structs: ["StashBackup", "StashBackups", "StashesCleared", "StashesBroughtBack"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList", "PruneTagsPreview"] },

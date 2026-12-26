@@ -388,6 +388,8 @@
     "allow-cmd-open-popout-window",
     "allow-cmd-open-system-settings-pane",
     "allow-cmd-open-worktree-path",
+    "allow-cmd-palette-files",
+    "allow-cmd-palette-warm",
     "allow-cmd-pick-folder",
     "allow-cmd-preview-clone-destination",
     "allow-cmd-preview-conflict",

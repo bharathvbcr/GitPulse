@@ -4,16 +4,22 @@ The palette is a lazy-loaded entry point to Waylode's existing stores, dialogs a
 views. Open it with Cmd/Ctrl+K, the native menu, or the status bar. App handles the
 first keyboard/event request before the component exists; subsequent requests use
 the mounted palette. Clone and Rebase delegate to the same App functions as the
-native menu. No additional package or backend command is required.
+native menu.
 
 ## Ownership and extensions
 
-- `src/lib/palette/model.ts`: typed item contract, eight mode definitions, bounded
-  query parsing, local relevance ranking, validated optional history and action outcomes.
+- `src/lib/palette/model.ts`: typed item contract, local relevance ranking, validated optional history and action outcomes.
 - `src/lib/palette/catalog.ts`: global/repository commands, contextual availability,
   navigation from `VIEW_REGISTRY`, and host dialog callbacks. All sections get a
   command, including sections without an explicit palette label.
-- `src/lib/palette/search.ts`: the existing files/code-intelligence IPC adapters under
+- `src/lib/palette/modes.ts`: the ten modes and bounded query parsing.
+- `src/lib/palette/match.ts`, `wording.ts`: scoring and highlighting; synonyms,
+  word forms and spelling.
+- `src/lib/palette/files.ts`, `prepare.ts`: asking the native file index, and having
+  it built before the palette opens. `src-tauri/src/palette/` is the index.
+- `src/lib/palette/results.ts`, `suggest.ts`: rows for each kind of result, the mixed
+  list, and what is offered before anything is typed.
+- `src/lib/palette/search.ts`: the symbol, workspace and text IPC adapters under
   one debounced, deadline-bound lifecycle; exact workspace registry resolution.
 - `src/lib/components/CommandPalette.svelte`: presentation, selection, paging,
   focus, request lifecycle and execution. It derives rows from live repository state.
@@ -38,8 +44,10 @@ an explanation.
 
 | Prefix | Source | Completeness |
 | --- | --- | --- |
-| `>` or none | Command catalog and open/recent repositories | All matched commands, paged by 50 |
-| `/` | `cmd_list_repo_files` | All returned tracked/untracked non-ignored paths; the backend rejects inventories above its file cap |
+| none | All of the below except `%`, `::` and `?`, a few rows of each under a heading | *All n matching …* opens the mode with the rest; a source that failed is named under the list |
+| `>` | Command catalog and open/recent repositories | All matched commands, paged by 50 |
+| `/` | `cmd_palette_files` | Every tracked/untracked non-ignored path, a page at a time with the full count; the backend rejects inventories above its file cap |
+| `"` | `cmd_search_content`, literal text | The first 200 matches; a capital letter makes the case count; an early stop is said |
 | `%` | Open tabs, recent paths and tab actions | Bounded by the workspace store's existing limits |
 | `#` | Active repository's loaded graph commits | Loaded history only; older history and unavailable history are disclosed |
 | `@` | Active repository's branch snapshot | Current branch and unavailable checkout states are explained |
@@ -47,18 +55,69 @@ an explanation.
 | `::` | `cmd_workspace_search` plus `cmd_workspace_list` | Producer ranking, unavailable repositories and truncation retained |
 | `?` | Mode descriptions, shortcuts and Map navigation | Help text is itself searchable; selecting a mode stays open |
 
-Local matching accepts unordered whitespace-separated tokens across the name,
-description, path, category and keywords. It reuses the existing fuzzy matcher and
-highlighter, with label matches weighted above metadata and fuzzy matches. Usage
-only breaks relevance ties. Workspace TF-IDF name ranking (`::query~`) stays in
-producer order and is not refiltered with a literal substring predicate.
+### The engine
 
-Queries are capped at 256 characters. Remote searches debounce for 180 ms and have
-a 12-second UI deadline. Opening, retrying, switching repository generation, or
-switching provider creates a new lifecycle. File-name typing filters the inventory
-already returned rather than fetching it again. Cleanup invalidates callbacks and
-cancels queued timers. The search IPC commands do not accept cancellation tokens:
-an already-running backend call may finish after UI cancellation and is ignored.
+Files are ranked in Rust (`src-tauri/src/palette/`), and everything already held
+in the page (commands, branches, commits) in TypeScript
+(`src/lib/palette/match.ts`). Ranking a few hundred rows takes a fraction of a
+millisecond, less than asking the backend to do it. Both sides score on one scale,
+in tiers 100 apart, so the mixed list can order one kind against another. Length,
+usage and context add less than one tier: a file you just opened never outranks
+the file whose name you typed.
+
+The native index keeps up to four repositories' paths. The page has it built
+shortly after a repository settles on screen, and each query names the state of
+the working tree it was asked in. A listing from an earlier state still answers at
+once, marked `stale`; the page then has it rebuilt and asks again. Typing another
+letter searches only what matched before it. Memory pressure and idle trimming
+drop the indexes.
+
+Queries accept, in any order:
+
+- several words, all of which must match;
+- letters off word starts (`qckcmt`, `cmdplt`);
+- for files, a place (`model.ts:42`, `model.ts:42:7`, `#L42`, `(42,7)`), an
+  extension (`*.ts` or `ext:ts`) and words to leave out (`!test`);
+- for commands, other words for the same thing (`preferences`, `undo`), other
+  forms of a word (`committing`) and filler (`how do i …`).
+
+A misspelt word is repaired when nothing has it in one piece: to a word used in
+the repository's paths for files, or in a command for commands. The palette says
+what it is showing instead. Where the letters also read as an abbreviation
+(`gitrdr`), only a one-letter slip is repaired. A repaired command scores half, never
+lets Enter skip the wait for files, and takes a second Enter when it would change the
+repository at once (fetch, pull, push, stage, stash, check out). A word that goes on
+past a known one is left alone: `pusher` is not `push`. Branch and commit names are
+never guessed. The Rust
+and TypeScript edit distances are held to one table,
+`src-tauri/src/palette/spelling_cases.json`.
+
+With nothing typed, the list starts with what the repository's state calls for
+(conflicts, uncommitted files, commits to push or pull), then recently used
+commands and the files being worked on.
+
+### Keys
+
+| Key | Does |
+| --- | --- |
+| `↵` | Runs or opens the row |
+| `⌘↵` / `Ctrl+Enter` | Opens the file, symbol or match in your editor, at its line |
+| `⇧↵` | Copies the row's path, name or hash |
+| `↑` in an empty field | Brings back earlier queries from this session |
+| `Ctrl+N` / `Ctrl+P` | Moves down and up |
+
+File rows from the previous query stay until the next answer, so the list does not
+blink. An Enter pressed in between waits for the answer and then opens its best
+match; typing or moving cancels it. It never runs a command that was not under the
+highlight when Enter was pressed. A command named by its first letters does not
+wait. Symbols and text, which take longer, are added below the rest, so no row
+moves when they arrive.
+
+Queries are capped at 256 characters. Symbol, workspace and text searches debounce
+for 180 ms and have a 12-second UI deadline; file search does neither, and sends
+one request at a time, always for the latest text. A text search is stopped when
+the query changes. The symbol and workspace commands accept no cancellation: one
+already running may finish after the UI has moved on, and is ignored.
 
 History uses the existing `gitpulse_palette_frecency` key, migrates legacy numeric
 counts, validates parsed values, and retains the most recent 120 records. It rejects
@@ -82,10 +141,11 @@ Before implementation, the rendered harness reproduced these four failures:
 4. Selecting a workspace symbol left the original repository active.
 
 The same cases now pass. The harness additionally checks bounded/paged rendering,
-full-inventory file search, no repeated file fetch on typing, duplicate execution,
+full-inventory file search, the mixed list, Enter typed ahead of an answer, typo
+repair, copy and editor keys, duplicate execution,
 failed navigation and mutation outcomes, disabled states, malformed history, IME,
 keyboard navigation, focus restoration, prompt handoff and cold-start event wiring
-(the App source contract). Unit tests exercise 100,000 file candidates, provider
+(the App source contract). Unit tests exercise provider
 timeouts/retry/cancellation, corrupt storage, registry ambiguity, command coverage
 of every view/section, and callback routing to existing stores.
 
@@ -108,6 +168,22 @@ macOS rendering engine. These checks do not prove an installed Tauri build's nat
 menu dispatch, file editor navigation, signing or release readiness.
 
 Svelte lifecycle cleanup follows the [official effect documentation](https://svelte.dev/docs/svelte/$effect).
+
+### Measured on December 25, 2026
+
+Generated paths, release build of the index alone on a 4-core Linux container; IPC
+and `git ls-files` are not included. "Before" is the page's old ranking of the same
+100,000 paths in Node on the same machine, per keystroke on the thread that draws.
+
+| | Before | Now, 100,000 files | Now, 200,000 files |
+| --- | --- | --- | --- |
+| Median keystroke | 117–150 ms | 2.4 ms | 2.8 ms |
+| Slowest keystroke | 156–247 ms | 8.0 ms | 15.5 ms |
+| Building the index | none | 31 ms | 69 ms |
+
+The slowest case found is a three-word abbreviation over 200,000 paths of 143
+characters that all contain its letters: 233 ms, off the drawing thread. The native
+macOS app was not run for this change.
 
 ### Verified on September 9, 2026
 
