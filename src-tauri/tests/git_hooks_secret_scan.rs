@@ -21,9 +21,9 @@ fn token() -> String {
     format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5")
 }
 
-/// The hook's log goes to this process's own test home, whoever starts it.
+/// Where the hook logs, whether a test or git starts it: this process's own home.
 fn log_dir() -> std::path::PathBuf {
-    Path::new(&std::env::var_os("HOME").expect("the test home")).join("hook-logs")
+    std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("logs")
 }
 
 /// Whether `program` succeeded, and what it said on stderr.
