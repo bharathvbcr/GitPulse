@@ -32,6 +32,8 @@ struct Section {
     title: SharedString,
     diff: SplitDiff,
     truncated: Option<String>,
+    /// Bytes in the longest line, which limits the sideways scroll.
+    longest: usize,
     /// Changed words per row, filled as rows come into view.
     words: Vec<Option<WordDiff>>,
 }
@@ -74,6 +76,10 @@ fn sections(change: FileChange) -> Vec<Section> {
             Section {
                 title: title.into(),
                 words: vec![None; diff.rows().len()],
+                longest: (0..diff.lines().len())
+                    .map(|line| diff.text(line).len())
+                    .max()
+                    .unwrap_or(0),
                 diff,
                 truncated: patch.truncated,
             }
@@ -386,15 +392,7 @@ impl DiffPane {
         let longest = self
             .sections()
             .iter()
-            .flat_map(|section| {
-                section
-                    .diff
-                    .lines()
-                    .iter()
-                    .enumerate()
-                    .map(move |l| (section, l.0))
-            })
-            .map(|(section, line)| section.diff.text(line).len())
+            .map(|section| section.longest)
             .max()
             .unwrap_or(0)
             .min(super::text::MAX_DRAWN_LINE_BYTES);
