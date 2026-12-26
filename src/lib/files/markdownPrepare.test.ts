@@ -62,9 +62,6 @@ class Node_ {
 
 class Element_ extends Node_ {
   readonly children: Node_[] = [];
-  get childNodes() {
-    return this.children;
-  }
   override readonly nodeType: number = 1;
   readonly attributes = new Map<string, string>();
   readonly ownerDocument = { createElement: (tag: string) => new Element_(tag) };

@@ -7447,7 +7447,13 @@ mod tests {
             assembly_remote(),
             (Vec::new(), false, None),
             (Vec::new(), false, None),
-            Ok((Vec::new(), false)),
+            Ok(PullRequestPage {
+                pull_requests: Vec::new(),
+                has_next_page: false,
+                end_cursor: None,
+                total_count: None,
+                state: PrState::Open,
+            }),
             Ok((Vec::new(), false)),
             None,
         );
