@@ -790,12 +790,12 @@ pub fn with_inheritance_lock<T>(body: impl FnOnce() -> T) -> T {
 /// reported here, so the file can still be open for writing in that child.
 #[cfg(test)]
 fn once_not_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let began = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
     loop {
         match start() {
             Err(error)
                 if error.kind() == io::ErrorKind::ExecutableFileBusy
-                    && began.elapsed() < Duration::from_millis(500) =>
+                    && std::time::Instant::now() < deadline =>
             {
                 std::thread::yield_now();
             }

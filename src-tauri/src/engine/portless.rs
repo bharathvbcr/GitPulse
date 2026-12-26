@@ -1882,6 +1882,10 @@ mod tests {
             "is_port_available must check live socket state, not cache"
         );
 
+        // That check listens on the port for a moment, and a child forked
+        // meanwhile keeps a copy of that listener too.
+        crate::test_support::wait_refused(([127, 0, 0, 1], port).into());
+
         // Clearing the probe cache lets probe_ports observe the closed state immediately.
         clear_probe_cache();
         let (after_clear, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
