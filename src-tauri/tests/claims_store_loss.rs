@@ -15,6 +15,8 @@ use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use waylode_lib::insights::claims::{
     append_claim, read_store, ClaimSource, FileClaim, DEFAULT_CAP, DEFAULT_TTL_MS,
@@ -79,6 +81,27 @@ fn fill_to_threshold(store: &Path) -> usize {
     rows
 }
 
+/// Appends until the claim lock was free. An append waits 20 ms for the lock
+/// and then says it was busy, with nothing written: a hook reports that and
+/// goes on, and on a loaded host it happens. What must never happen is a claim
+/// that is missing after its append returned `Ok`, so a busy lock is asked for
+/// again here, and any other error is still a failure.
+#[cfg(unix)]
+fn once_unlocked(mut append: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match append() {
+            Err(error)
+                if error.starts_with("timed out waiting for claim lock")
+                    && Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            done => return done,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn child_main(store: &Path) {
     let id: usize = std::env::var("W9R4_CHILD_ID").unwrap().parse().unwrap();
@@ -91,9 +114,9 @@ fn child_main(store: &Path) {
             let batch: Vec<FileClaim> = (0..BATCH_ROWS)
                 .map(|j| declared(id, k, j, pad, ts))
                 .collect();
-            if let Err(error) =
+            if let Err(error) = once_unlocked(|| {
                 append_claims_repairing(store, &batch, DEFAULT_CAP, DEFAULT_TTL_MS, ts)
-            {
+            }) {
                 failed += BATCH_ROWS;
                 println!("W9R4_ERR=batch of {BATCH_ROWS}: {error}");
             }
@@ -105,7 +128,9 @@ fn child_main(store: &Path) {
             file.write_all(TORN_FRAGMENT).unwrap();
         }
         let claim = observed(&format!("c{id}"), k, ts);
-        if let Err(error) = append_claim(store, &claim, DEFAULT_CAP, DEFAULT_TTL_MS, ts) {
+        if let Err(error) =
+            once_unlocked(|| append_claim(store, &claim, DEFAULT_CAP, DEFAULT_TTL_MS, ts))
+        {
             failed += 1;
             println!("W9R4_ERR=append {k}: {error}");
         }
