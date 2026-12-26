@@ -13,8 +13,8 @@
 
 import { clipUtf8, fenceFor, pageLine } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
-import { hunkTail, threadLineLabel } from "./pullRequestTimeline";
-import type { PrReviewThread, PullRequestDetail } from "./types";
+import { hunkTail, threadPlace } from "./reviewThread";
+import type { PullRequestDetail, PullRequestReviewThread } from "./types";
 
 /** Comments of a thread carried: the first, which asks, and the latest. */
 const MAX_THREAD_COMMENTS = 10;
@@ -105,14 +105,14 @@ export function pullRequestDiscussionPrompt(pr: PullRequestDetail, slug: string)
 export function reviewThreadPrompt(
   pr: Pick<PullRequestDetail, "number" | "head_oid">,
   slug: string,
-  thread: PrReviewThread,
+  thread: PullRequestReviewThread,
 ): string {
   const kept =
     thread.comments.length > MAX_THREAD_COMMENTS
       ? [thread.comments[0], ...thread.comments.slice(-(MAX_THREAD_COMMENTS - 1))]
       : thread.comments;
-  const missing = Math.max(thread.comments_total, thread.comments.length) - kept.length;
-  const states = [thread.resolved ? "resolved" : "", thread.outdated ? "outdated: the lines have changed since" : ""]
+  const missing = thread.comments.length - kept.length;
+  const states = [thread.is_resolved ? "resolved" : "", thread.is_outdated ? "outdated: the lines have changed since" : ""]
     .filter(Boolean)
     .join(", ");
   return fit((perBody) => {
@@ -125,12 +125,13 @@ export function reviewThreadPrompt(
     const hunk = hunkTail(thread.diff_hunk).map((line) => line.text).join("\n");
     const quoted = [
       `File: ${field(thread.path)}`,
-      `Place: ${threadLineLabel(thread)}`,
+      `Place: ${threadPlace(thread)}`,
       ...(hunk ? ["Diff:", clip(hunk)] : []),
       ...kept.flatMap((comment) => [`Comment by ${login(comment.author)}:`, clip(comment.body.trim())]),
     ].join("\n");
     const cuts = [
       ...(missing > 0 ? [`${missing} ${missing === 1 ? "reply is" : "replies are"} missing from the thread`] : []),
+      ...(thread.comments_truncated ? ["the latest replies are missing from the thread"] : []),
       ...(cut ? ["long text was cut"] : []),
     ];
     return assemble(

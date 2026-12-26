@@ -32,7 +32,7 @@ const logs = (over: Partial<CheckRunLogsReport> = {}): CheckRunLogsReport => ({
 const check = (id: number | null = 11, report: CheckRunLogsReport | null = logs()): PullRequestTaskSubject =>
   ({ kind: "check", check: { name: "build", workflow_name: "CI", check_run_id: id }, logs: report });
 const thread = (id: string, body: string, resolved = false): PullRequestReviewThread => ({
-  id, path: "src/search.ts", line: 9, original_line: 9, start_line: 4, diff_side: "RIGHT", is_resolved: resolved, is_outdated: false,
+  id, path: "src/search.ts", line: 9, original_line: 9, start_line: 4, diff_side: "RIGHT", is_resolved: resolved, is_outdated: false, resolved_by: "", diff_hunk: "",
   comments: [{ id: `${id}-c`, author: "grace", body, body_truncated: false, path: "src/search.ts", line: 9, created_at: "", url: "" }],
   comments_truncated: false,
 });

@@ -435,85 +435,6 @@ export interface PullRequestDetail {
   repository: string;
 }
 
-/** Mirrors `PrIssueComment` in src-tauri/src/github/pr_conversation.rs. */
-export interface PrIssueComment {
-  id: string;
-  /** `ghost` for a deleted account, as GitHub shows it. */
-  author: string;
-  /** GitHub's OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE. */
-  author_association: string;
-  body: string;
-  body_truncated: boolean;
-  created_at: string;
-  edited: boolean;
-  /** Why GitHub hides it (`outdated`, `resolved`, `spam`); empty when it does not. */
-  minimized_reason: string;
-  url: string;
-}
-
-/** Mirrors `PrReviewEntry` in src-tauri/src/github/pr_conversation.rs. */
-export interface PrReviewEntry {
-  id: string;
-  author: string;
-  /** GitHub's APPROVED / CHANGES_REQUESTED / COMMENTED / DISMISSED / PENDING. */
-  state: string;
-  body: string;
-  body_truncated: boolean;
-  submitted_at: string;
-  commit_oid: string;
-  url: string;
-}
-
-/** Mirrors `PrThreadComment` in src-tauri/src/github/pr_conversation.rs. */
-export interface PrThreadComment {
-  id: string;
-  author: string;
-  body: string;
-  body_truncated: boolean;
-  created_at: string;
-  url: string;
-}
-
-/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_conversation.rs. */
-export interface PrReviewThread {
-  id: string;
-  path: string;
-  /** Null for a comment on the whole file. An outdated thread keeps its original line. */
-  line: number | null;
-  start_line: number | null;
-  resolved: boolean;
-  outdated: boolean;
-  resolved_by: string;
-  /** The end of the hunk the thread was written on. */
-  diff_hunk: string;
-  comments: PrThreadComment[];
-  comments_total: number;
-}
-
-/**
- * Mirrors `PullRequestConversation` in src-tauri/src/github/pr_conversation.rs.
- *
- * `available: false` means nothing could be read, and `partial_sections`
- * (`comments`, `reviews`, `threads`) names each part GitHub did not answer:
- * neither may be shown as "no comments".
- */
-export interface PullRequestConversation {
-  available: boolean;
-  number: number;
-  comments: PrIssueComment[];
-  comments_total: number;
-  reviews: PrReviewEntry[];
-  reviews_total: number;
-  threads: PrReviewThread[];
-  threads_total: number;
-  /** Counted over the threads returned: a floor when `truncated`. */
-  unresolved_threads: number;
-  /** True when anything was left out: entries past the page or bytes past the cap. */
-  truncated: boolean;
-  partial_sections: string[];
-  error: string | null;
-}
-
 /** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
 export interface PullRequestReviewComment {
   id: string;
@@ -536,6 +457,12 @@ export interface PullRequestTimelineItem {
   body_truncated: boolean;
   created_at: string;
   url: string;
+  /** GitHub's OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE; empty for a review. */
+  author_association: string;
+  /** A comment changed after it was written. */
+  edited: boolean;
+  /** Why GitHub hides the comment (`outdated`, `spam`), `hidden` without a reason; empty when it does not. */
+  minimized_reason: string;
   /** Review verdict (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`); empty for issue comments. */
   state: string;
   review_comments: PullRequestReviewComment[];
@@ -563,6 +490,10 @@ export interface PullRequestReviewThread {
   diff_side: string;
   is_resolved: boolean;
   is_outdated: boolean;
+  /** Empty when the thread is open or GitHub does not say. */
+  resolved_by: string;
+  /** The end of the hunk the thread was written on. */
+  diff_hunk: string;
   comments: PullRequestReviewComment[];
   comments_truncated: boolean;
 }
