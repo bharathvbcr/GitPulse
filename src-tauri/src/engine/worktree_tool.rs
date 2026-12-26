@@ -68,6 +68,13 @@ pub enum Contents<'a> {
         scope: &'a [String],
         share_caches: bool,
     },
+    /// Build caches when asked for, a DevMap store as `devmap` says, and the
+    /// repository's approved `post_create` hooks. What the `waylode-worktree`
+    /// command line makes.
+    Seeded {
+        share_caches: bool,
+        devmap: DevmapMode,
+    },
     /// For a delegated thread: the build caches, a DevMap store as `devmap`
     /// says, the repository's approved `post_create` hooks, and of the files
     /// `.worktreeinclude` names all but agents' settings.
@@ -139,6 +146,29 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 zero_copy_devmap: made.zero_copy_devmap,
                 sparse_cone: Some(made.materialized_cone_dirs),
                 hook_error: None,
+            })
+        }
+        Contents::Seeded {
+            share_caches,
+            devmap,
+        } => {
+            let caches = CacheSelection::for_new_worktree();
+            add_worktree_with_devmap(
+                repo,
+                target,
+                Some(branch),
+                base,
+                false,
+                share_caches.then_some(&caches),
+                true,
+                devmap,
+            )
+            .map(|made| Made {
+                path: made.path,
+                devmap: made.devmap,
+                zero_copy_devmap: false,
+                sparse_cone: None,
+                hook_error: made.hook_error,
             })
         }
         Contents::Delegated { devmap } => {
