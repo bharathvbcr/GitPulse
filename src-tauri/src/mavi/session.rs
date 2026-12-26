@@ -3353,6 +3353,7 @@ mod tests {
             emit,
             None,
             ctrl_tx,
+            ThreadTies::default(),
         )
         .unwrap();
         *session.judge.lock().unwrap() = Some(Arc::new(judge));

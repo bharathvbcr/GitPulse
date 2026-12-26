@@ -1089,7 +1089,7 @@ describe("maviStore Codex and ACP threads", () => {
     expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", resume: conversation, model: "gpt-5" });
     // The host replays no Codex transcript, so the page's copy is not thrown away.
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user", "notice"]);
-    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Started a new agent for this thread." });
+    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Resumed this conversation." });
 
     const reloaded = await freshStore();
     expect(reloaded.record(key)).toMatchObject({ backend: "codex", conversationId: conversation });

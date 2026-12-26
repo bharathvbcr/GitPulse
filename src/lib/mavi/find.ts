@@ -51,6 +51,7 @@ export function rowSearchText(row: Row, root: string | null): string {
     case "assistant":
     case "thinking":
     case "notice":
+    case "delegation_results":
       return item.text;
     case "turn_end":
       return [item.summary?.category ?? "", item.summary?.detail ?? "", item.summary?.needsAction ?? ""].join("\n");

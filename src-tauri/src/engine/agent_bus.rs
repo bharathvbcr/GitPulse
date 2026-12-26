@@ -8181,6 +8181,8 @@ struct RadarScanInternal {
     worktrees: Vec<WorktreeInfo>,
     layer1_holders: Vec<AgentLaneClaim>,
     overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    /// [`OverlayScan::signature_changed`], with the peer refs' own.
+    signature_changed: HashMap<String, RoaringBitmap>,
     csr_opt: Option<(devmap_store::CsrGraphReader, u64)>,
     /// `report.truncated`, had the list of semantic conflicts not been cut.
     truncated_elsewhere: bool,
@@ -8343,6 +8345,7 @@ fn scan_parallel_agent_radar_internal(
         worktrees,
         layer1_holders,
         overlays,
+        signature_changed,
         csr_opt,
         deadline: radar_deadline,
     })
@@ -9327,6 +9330,7 @@ fn judge_launch(
         worktrees,
         layer1_holders,
         mut overlays,
+        signature_changed,
         csr_opt,
         truncated_elsewhere,
         deadline,
@@ -9569,7 +9573,8 @@ fn judge_launch(
         let before = overlays.len();
         overlays = overlays_beyond_launch(req, checkout_ref, &non_bare, overlays, &clean, deadline);
         if overlays.len() < before {
-            report.semantic_conflicts = compute_semantic_conflicts(&overlays, csr);
+            report.semantic_conflicts =
+                compute_semantic_conflicts(&overlays, &signature_changed, csr);
             pairs_cut = report.semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER;
             report
                 .semantic_conflicts
