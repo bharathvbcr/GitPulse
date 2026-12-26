@@ -810,6 +810,44 @@
     };
   }
 
+  /**
+   * Takes every row off screen. Nothing on it is about the repository now in
+   * use, and a failed reload keeps what it finds.
+   */
+  function dropRemoteRows() {
+    ctx = null;
+    workflows = null;
+    liveRuns = null;
+    prPageInflight?.cancel();
+    prState = "open";
+    prOverride = null;
+    prsPageLoading = false;
+    prsStateLoading = false;
+    prsPageError = null;
+    dropPrSearch();
+    placement = NOTHING_OPEN;
+    prsReadAt = null;
+    failureNotice = null;
+    creatingPr = false;
+  }
+
+  /**
+   * Drops the rows when `next` is about another repository than they are: the
+   * default was changed outside the app (`gh repo set-default`). An action takes
+   * its repository from the context, so a row left from the old one would act on
+   * the new one's pull request of the same number, or its workflow file.
+   */
+  function followRepository(repo: string, next: GitHubContext) {
+    if (!ctx?.owner || !next.owner) return;
+    const shown = repositoryRef(ctx.host, ctx.owner, ctx.repo);
+    if (shown === repositoryRef(next.host, next.owner, next.repo)) return;
+    // A run poll that began before is about the old repository.
+    remoteEpoch += 1;
+    dropRemoteRows();
+    workflowsCache.clear();
+    void loadWorkflowsFor(repo);
+  }
+
   /** Puts a read that worked on screen, keeping good pull requests when only their listing failed. */
   function showContext(repo: string, next: GitHubContext) {
     ctx = mergeContext(ctx, next);
@@ -844,6 +882,7 @@
         reportRefreshFailure(next.error);
         return;
       }
+      followRepository(repo, next);
       showContext(repo, next);
       // Somebody asked for the truth: extra pages were read before it, so an
       // open listing starts over from the page that came with it.
@@ -894,6 +933,7 @@
         return;
       }
       backgroundError = null;
+      followRepository(repo, next);
       showContext(repo, next);
       if (prOverride?.state === "open" && !next.prs_error) {
         prOverride = next.prs_truncated
@@ -1409,22 +1449,7 @@
       ctxCache.clear();
       workflowsCache.clear();
       if ($repoStore.currentPath !== repo) return;
-      // Nothing on screen is about the chosen repository, and a failed reload
-      // keeps what it finds: drop it first.
-      ctx = null;
-      workflows = null;
-      liveRuns = null;
-      prPageInflight?.cancel();
-      prState = "open";
-      prOverride = null;
-      prsPageLoading = false;
-      prsStateLoading = false;
-      prsPageError = null;
-      dropPrSearch();
-      placement = NOTHING_OPEN;
-      prsReadAt = null;
-      failureNotice = null;
-      creatingPr = false;
+      dropRemoteRows();
       await reloadThenNotice(actionMessage(result, `Now using ${name}.`));
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) actionError = failure("switch to", name, err);

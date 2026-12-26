@@ -341,3 +341,28 @@ describe("GitHubPanel pull request search on GitHub", () => {
     expect(source.match(/dropPrSearch\(\);/g)!.length).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe("GitHubPanel when the default repository changes outside the app", () => {
+  const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to));
+
+  it("drops the old repository's rows before either refresh shows the new one", () => {
+    // Actions take their repository from `ctx`. A row kept from the old one would
+    // check out, or dispatch, whatever has the same number or file in the new one.
+    for (const body of [
+      between("async function loadFor(", "async function refreshQuietly("),
+      between("async function refreshQuietly(", "/** \"Couldn't <verb>"),
+    ]) {
+      const follow = body.indexOf("followRepository(repo, next);");
+      expect(follow).toBeGreaterThan(-1);
+      expect(follow).toBeLessThan(body.indexOf("showContext(repo, next);"));
+    }
+    const follow = between("function followRepository(", "/** Puts a read that worked on screen");
+    expect(follow).toContain("dropRemoteRows();");
+    expect(follow).toContain("remoteEpoch += 1;");
+    expect(follow).toContain("void loadWorkflowsFor(repo);");
+    const drop = between("function dropRemoteRows(", "function followRepository(");
+    for (const cleared of ["workflows = null;", "prOverride = null;", "dropPrSearch();"]) {
+      expect(drop).toContain(cleared);
+    }
+  });
+});
