@@ -2970,8 +2970,10 @@
 </script>
 
 <!-- Root-level: `svelte:window` may not sit inside a block, and the
-     shortcuts must work in every body branch. -->
-<svelte:window onkeydown={onWindowKeydown} />
+     shortcuts must work in every body branch. A staging drag ends with its
+     pointer capture: when the row it started on is scrolled out of the list,
+     no row hears the release, and the browser reports the loss up here. -->
+<svelte:window onkeydown={onWindowKeydown} onlostpointercapture={onLinePointerUp} />
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
   <!-- Identity: what is on screen, taken from the diff itself.
