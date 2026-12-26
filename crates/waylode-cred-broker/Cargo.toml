@@ -19,7 +19,7 @@ path = "src/main.rs"
 # no windows-sys, no Windows Named Pipes).
 [dependencies]
 base64 = "=0.23.1"
-libc = "=0.2.191"
+libc = "=0.2.192"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 zeroize = "=1.9.2"
