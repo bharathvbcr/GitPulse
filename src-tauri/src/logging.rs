@@ -92,12 +92,13 @@ const GENERATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// The file is named from `current_exe()`, so without this gate every `cargo
 /// test` binary would drop a log into the user's real log directory. Unknown
 /// stems fail closed and get no file; [`LOG_DIR_ENV`] opts anything in.
-const LOGGED_BINARIES: [&str; 6] = [
+const LOGGED_BINARIES: [&str; 7] = [
     "waylode",
     "wayloded",
     "waylode-mcp",
     "waylode-hook",
     "waylode-ptyd",
+    "waylode-worktree",
     "wl",
 ];
 
@@ -947,6 +948,10 @@ impl RingLogger {
     }
 
     fn write_entry(&self, level: Level, target: &str, message: &str) {
+        self.write_to(level, target, message, self.mirror_stderr);
+    }
+
+    fn write_to(&self, level: Level, target: &str, message: &str, mirror_stderr: bool) {
         let inside = InsideLogger::enter();
         if inside.nested() {
             self.reentrant_drops.fetch_add(1, Ordering::Relaxed);
@@ -959,7 +964,7 @@ impl RingLogger {
         if let Some(sink) = self.sink.as_ref() {
             sink.write_line(&line);
         }
-        if !self.mirror_stderr {
+        if !mirror_stderr {
             return;
         }
         if self.stderr_failed.load(Ordering::Relaxed) {
@@ -1173,6 +1178,20 @@ pub(crate) fn record_devmap(message: &str) {
         .write_entry(Level::Info, "devmap", message);
 }
 
+/// A warning for the log file and the diagnostics alone. What a process writes to stderr can
+/// reach an agent: a hook's does.
+pub(crate) fn record_in_file(message: &str) {
+    if let Some(logger) = LOGGER.get() {
+        logger.write_to(Level::Warn, "process", message, false);
+    }
+}
+
+/// The log file this process writes to, if it keeps one.
+pub(crate) fn file_in_use() -> Option<PathBuf> {
+    let sink = LOGGER.get()?.sink.as_ref()?;
+    Some(sink.current.clone())
+}
+
 /// The durable record, which unlike [`diagnostic_tail`] survives the process
 /// that wrote it — so the lines it returns after a relaunch include the ones
 /// the previous session died producing.
@@ -1267,10 +1286,14 @@ pub(crate) fn sink_degraded() -> Option<String> {
         .clone()
 }
 
-/// Runs `work` on the blocking pool. Every log-file command below reads or
-/// writes a disk another process may hold a lock on.
+/// Runs `work` on the blocking pool; a panic in it reaches the caller as the
+/// error. For the log-file commands below, which read or write a disk another
+/// process may hold a lock on, and for the desktop commands that block (a
+/// dialog, a file read, a process launch) and do not use `off_thread`.
+/// `tests/supervised_threads.rs` fails on a raw
+/// `tauri::async_runtime::spawn_blocking` in a file it does not list.
 #[cfg(feature = "gui")]
-async fn on_blocking_pool<T: Send + 'static>(
+pub(crate) async fn on_blocking_pool<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)

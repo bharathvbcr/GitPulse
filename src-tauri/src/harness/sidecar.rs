@@ -41,6 +41,7 @@ use super::claude_key::CLAUDE_KEY_ENV;
 use super::hosted;
 use super::protocol::*;
 use super::scratch::{self, ScratchDir};
+use crate::tool_install::ExternalTool;
 
 /// How long a single request may take before the child is considered wedged.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -293,6 +294,9 @@ struct Sidecar {
     stderr: std::sync::Arc<Mutex<VecDeque<String>>>,
     hello: HelloResult,
     binary: String,
+    /// What else this Manvi was started with that may not come from inside a repository;
+    /// see [`hosted::Origin`].
+    handed: Vec<PathBuf>,
     next_id: AtomicU64,
     /// Calls currently waiting on this child, so a timeout is never read as
     /// "the child is wedged" while others are still being answered.
@@ -1232,10 +1236,69 @@ pub fn resolve_binary() -> Option<String> {
         Err(_) => return None,
         Ok(None) => {}
     }
-    crate::tool_capability::resolve_cached(crate::tool_install::ExternalTool::Manvi, || {
+    crate::tool_install::companion::resolve_cached(ExternalTool::Manvi, || {
         resolve_binary_uncached().ok_or_else(resolve_binary_absence)
     })
     .ok()
+}
+
+/// Whether the Manvi started from `binary` with `handed` may go on answering. Both were
+/// picked for the repositories that were open then; one opened since can be the one they
+/// are in. Judged against all of them together: they only get more while the app runs, so
+/// one Manvi is not replaced back and forth for two repositories.
+fn may_answer(binary: &str, handed: &[PathBuf]) -> bool {
+    if binary.is_empty() || !crate::engine::process::none_is_inside_known_repositories(handed) {
+        return false;
+    }
+    #[cfg(test)]
+    if test_binary_override().as_deref() == Some(binary) {
+        return true;
+    }
+    // Only a person names one by a relative path.
+    let path = Path::new(binary);
+    !path.is_absolute() || crate::tool_install::companion::may_answer(ExternalTool::Manvi, path)
+}
+
+/// What `command` hands the Manvi it starts: the folders of its `PATH`, and the store Waylode
+/// picked. A store the person named, or one of Waylode's own, is taken as it is.
+fn handed_to(command: &Command) -> Vec<PathBuf> {
+    let value = |wanted: &str| {
+        command
+            .get_envs()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .and_then(|(_, value)| value)
+    };
+    let mut handed: Vec<PathBuf> = value("PATH")
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    let named = std::env::var_os("MANVI_STORE_BINARY");
+    handed.extend(
+        value("MANVI_STORE_BINARY")
+            .filter(|store| named.as_deref() != Some(*store))
+            .map(PathBuf::from)
+            .filter(|store| !crate::tool_install::companion::is_in_own_folder(store)),
+    );
+    handed
+}
+
+/// Why there is no Manvi to start. One that is only inside a project counts as a failed
+/// gate, never as a machine without Manvi, on which actions run unchecked.
+fn no_binary() -> HarnessError {
+    match there_but_not_used() {
+        Some(message) => HarnessError::Unavailable(message),
+        None => HarnessError::NotInstalled(resolve_binary_absence()),
+    }
+}
+
+/// What to tell the person when a Manvi is there and Waylode doesn't use it.
+pub(crate) fn there_but_not_used() -> Option<String> {
+    #[cfg(test)]
+    if test_binary_absent() {
+        return None;
+    }
+    crate::tool_install::companion::there_but_not_used(ExternalTool::Manvi)
 }
 
 /// Uncached resolve used by the capability cache and by tool_install status.
@@ -1252,7 +1315,7 @@ pub fn resolve_binary_uncached() -> Option<String> {
         crate::tool_install::companion::CompanionQuery {
             bin_name: "manvi",
             explicit_envs: MANVI_EXPLICIT_ENVS,
-            managed: Some(crate::tool_install::ExternalTool::Manvi),
+            managed: Some(ExternalTool::Manvi),
         },
     )
     .ok()
@@ -1267,7 +1330,7 @@ pub fn resolve_binary_absence() -> String {
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Manvi) {
         return "manvi is disabled in GitPulse settings".into();
     }
-    not_installed_message()
+    there_but_not_used().unwrap_or_else(not_installed_message)
 }
 
 /// Test seam: a binary path [`resolve_binary`] returns ahead of every real
@@ -1920,15 +1983,11 @@ fn sidecar_command(
     // hand all of that the minimal `/usr/bin:/bin:/usr/sbin:/sbin`. Same
     // reason the capture seam extends it — a tool found only because we
     // searched the fallback dirs must not then fail to find its own.
-    if !cfg!(windows) {
-        let path_var = std::env::var_os("PATH");
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        if let Some(child_path) =
-            crate::engine::process::extended_child_path(path_var.as_deref(), home.as_deref())
-        {
-            command.env("PATH", child_path);
-        }
+    // Without the folders inside a repository: this one process judges all of them.
+    if let Some(child_path) = crate::engine::process::companion_child_path() {
+        command.env("PATH", child_path);
     }
+    crate::engine::process::look_on_path_alone(&mut command);
     #[cfg(target_os = "linux")]
     match crate::tool_install::companion::resolve_manvi_proxy_bridge(Some(binary)) {
         Ok(resolved) => {
@@ -2030,8 +2089,7 @@ fn spawn_with_profile(
     profile: Option<&Path>,
     selection: Option<&ModelSelection>,
 ) -> Result<Sidecar, HarnessError> {
-    let binary =
-        resolve_binary().ok_or_else(|| HarnessError::NotInstalled(resolve_binary_absence()))?;
+    let binary = resolve_binary().ok_or_else(no_binary)?;
 
     let claude = match selection {
         Some(ModelSelection::Claude { .. }) => Some(claude_credential_for(&binary)?),
@@ -2051,6 +2109,7 @@ fn spawn_with_profile(
         let store = crate::tool_install::components::verified_store_binary();
         attach_workbench(&mut command, &dir, profile, store.as_deref());
     }
+    let handed = handed_to(&command);
     // Its own process group, and registered, so this long-lived child dies
     // with us rather than outliving the app that started it.
     let started = crate::procguard::spawn(
@@ -2124,6 +2183,7 @@ fn spawn_with_profile(
         stderr: tail,
         hello: HelloResult::default(),
         binary: binary.clone(),
+        handed,
         next_id: AtomicU64::new(0),
         in_flight: AtomicUsize::new(0),
         hosted: Mutex::new(HashSet::new()),
@@ -2325,6 +2385,7 @@ fn socket_sidecar(
         stderr: Arc::new(Mutex::new(VecDeque::new())),
         hello: HelloResult::default(),
         binary: binary.to_string(),
+        handed: Vec::new(),
         next_id: AtomicU64::new(0),
         in_flight: AtomicUsize::new(0),
         hosted: Mutex::new(HashSet::new()),
@@ -2369,6 +2430,7 @@ fn spawn_hosted(
         // The server this pass started, if it did: when it cannot be used it
         // is ended, so the stdio child that replaces it is not beside it.
         let mut started: Option<hosted::Launched> = None;
+        let mut origin = hosted::Origin::default();
         let stream = match hosted::connect(&plan.paths.socket) {
             Ok(stream) => stream,
             Err(Reach::Refused(why)) => {
@@ -2405,6 +2467,10 @@ fn spawn_hosted(
                     .arg("--listen")
                     .arg(&plan.paths.socket)
                     .args(["--idle-exit", hosted::IDLE_EXIT]);
+                origin = hosted::Origin {
+                    handed: handed_to(&command),
+                    program: binary,
+                };
                 let launched =
                     (plan.launch)(command, &plan.paths).map_err(HostedFailure::Fallback)?;
                 let stream = match hosted::wait_for_socket(&plan.paths, &launched.exited) {
@@ -2420,7 +2486,7 @@ fn spawn_hosted(
         };
         match attach(
             stream,
-            binary.as_deref().unwrap_or_default(),
+            origin,
             profile,
             &wanted,
             plan,
@@ -2486,11 +2552,12 @@ fn connect_as_controller(
 
 /// Verifies whose server it is and makes a usable connection of `stream`.
 /// `launched` is the server this call just started, if it did: the one process
-/// the answering server must be, which is checked before anything is recorded.
+/// the answering server must be, which is checked before anything is recorded. `origin` is
+/// where that one came from; for a server that was already there the record says it.
 #[cfg(unix)]
 fn attach(
     stream: std::os::unix::net::UnixStream,
-    binary: &str,
+    mut origin: hosted::Origin,
     profile: &Path,
     wanted: &str,
     plan: &hosted::HostPlan,
@@ -2507,7 +2574,7 @@ fn attach(
             HostedFailure::Blocked(error)
         })
     };
-    let (sidecar, status) = match connect_as_controller(stream, &plan.paths, binary) {
+    let (sidecar, status) = match connect_as_controller(stream, &plan.paths, &origin.program) {
         Ok(connected) => connected,
         Err(error) => return fail(error),
     };
@@ -2580,6 +2647,25 @@ fn attach(
                 record.profile
             )));
         }
+        // Before it is asked anything: what it was started from, not what would be started
+        // now. One that nobody knows about any more, or that is inside a project, goes.
+        origin = record.origin.clone().unwrap_or_default();
+        if !Path::new(&origin.program).is_absolute() || !may_answer(&origin.program, &origin.handed)
+        {
+            return match end_unused_server(&sidecar, &plan.paths, &record, &status) {
+                Ok(()) if mode == HostMode::Adopt => Attach::Failed(HostedFailure::Gone),
+                Ok(()) => Attach::Replaced,
+                Err(why) => {
+                    crate::logging::record_in_file(&format!(
+                        "the hosted Manvi (pid {}) was not ended: {why}",
+                        status.process_id
+                    ));
+                    fail(HarnessError::Unavailable(server_not_used(
+                        status.process_id,
+                    )))
+                }
+            };
+        }
         started_with = record.selection.clone();
         // Judged against what this connection wants in either mode: an adopted
         // server that holds runs still keeps the model it was started with, and
@@ -2616,7 +2702,11 @@ fn attach(
 
     let holds_key = started_with.starts_with("claude|");
     let sidecar = match handshake_sidecar(sidecar, holds_key) {
-        Ok(sidecar) => sidecar,
+        Ok(mut sidecar) => {
+            sidecar.binary.clone_from(&origin.program);
+            sidecar.handed.clone_from(&origin.handed);
+            sidecar
+        }
         Err(error) => return fail(error),
     };
     if let Some(missing) = HOSTED_OPS.iter().find(|op| !serves(&sidecar.hello, op)) {
@@ -2625,7 +2715,10 @@ fn attach(
         )));
     }
     if fresh {
-        let record = hosted::Record::new(&plan.paths, &status, wanted, profile);
+        let record = hosted::Record {
+            origin: Some(origin),
+            ..hosted::Record::new(&plan.paths, &status, wanted, profile)
+        };
         if let Err(why) = hosted::write_record(&plan.paths, &record) {
             return fail(HarnessError::Unavailable(format!(
                 "could not record the hosted Manvi: {why}"
@@ -2634,6 +2727,46 @@ fn attach(
     }
     hosted::observe_hosted(conn_id);
     Attach::Ready(Box::new(sidecar))
+}
+
+/// What to say about a server that is not used and is still there.
+#[cfg(unix)]
+pub(super) fn server_not_used(pid: u32) -> String {
+    let why = format!(
+        "The agent runtime that is still running (process {pid}) is not known to come from \
+         outside your projects. Waylode doesn't use it and could not end it. End that process, \
+         then try again."
+    );
+    crate::engine::process::not_used("manvi", why)
+}
+
+/// Ends a server that is not used any more, and the runs it holds with it: it would go on
+/// judging what they do. It is asked to stop them first. One whose process is not the
+/// recorded one is left alone.
+#[cfg(unix)]
+fn end_unused_server(
+    sidecar: &Sidecar,
+    paths: &hosted::HostPaths,
+    record: &hosted::Record,
+    status: &hosted::ServeStatus,
+) -> Result<(), String> {
+    hosted::is_ours_to_end(record, status)?;
+    let mut runs: Vec<String> = status.jobs.iter().map(|job| job.id.clone()).collect();
+    let going = if runs.is_empty() {
+        Vec::new()
+    } else {
+        sidecar.stop_hosted_runs().unwrap_or_else(|error| {
+            log::warn!(target: "harness", "the hosted Manvi did not stop its runs before it was ended: {error}");
+            runs.clone()
+        })
+    };
+    let ended = hosted::end_server(paths, record, status);
+    // With the server gone they all ended. If it is still there, only the ones it stopped.
+    if ended.is_err() {
+        runs.retain(|run| !going.contains(run));
+    }
+    hosted::note_interrupted(runs);
+    ended
 }
 
 /// The profile sidecar: hosted when the person chose that and it works,
@@ -2814,7 +2947,12 @@ pub fn managed_hosting() -> hosted::ManagedHosting {
     .flatten();
     #[cfg(not(unix))]
     let support = None;
-    hosted::describe(requested, &observed, support.as_ref())
+    let mut hosting = hosted::describe(requested, &observed, support.as_ref());
+    if let Some(sentence) = hosted::interrupted_sentence() {
+        // First, because the page shows only so much of it.
+        hosting.detail = format!("{sentence} {}", hosting.detail);
+    }
+    hosting
 }
 
 /// The quit's choice for hosted managed runs (see `cmd_exit_app`).
@@ -2985,6 +3123,15 @@ impl Slot {
                 "this harness session has been closed".into(),
             ));
         }
+        // Before it is asked anything: a Manvi from inside a repository does not judge it.
+        // The next one is looked for right below, and with none the caller is refused.
+        if self
+            .sidecar
+            .as_ref()
+            .is_some_and(|sidecar| !may_answer(&sidecar.binary, &sidecar.handed))
+        {
+            self.drop_sidecar().notify();
+        }
         if self.sidecar.is_none() {
             if let Some(until) = self.backoff_until {
                 if Instant::now() < until {
@@ -2999,6 +3146,13 @@ impl Slot {
                 }
                 None => spawn(),
             };
+            if self.hosting.is_some() {
+                Dropped {
+                    runs: hosted::take_interrupted(),
+                    listener: self.runs_lost.clone(),
+                }
+                .notify();
+            }
             match started {
                 Ok(s) => {
                     self.install(s);
@@ -4104,6 +4258,7 @@ mod tests {
             stderr: tail,
             hello: HelloResult::default(),
             binary: "scripted".into(),
+            handed: Vec::new(),
             next_id: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             hosted: Mutex::new(HashSet::new()),
@@ -4329,6 +4484,183 @@ done"#;
         // Tear the fake down without waiting out the probe.
         let _ = relock(owner).drop_sidecar();
         let _ = probe.join();
+    }
+
+    /// A checkout with a `manvi` in it, by the files Git keeps, and that program's path.
+    #[cfg(unix)]
+    fn repository_with_a_manvi(top: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [".git/objects", ".git/refs", "tools"] {
+            std::fs::create_dir_all(top.join(dir)).expect("folder");
+        }
+        std::fs::write(top.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        let manvi = top.join("tools/manvi");
+        std::fs::write(&manvi, "#!/bin/sh\nexit 0\n").expect("manvi");
+        std::fs::set_permissions(&manvi, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        manvi
+    }
+
+    /// A Manvi that was running before the repository it is in was opened does not answer
+    /// for it: it is stopped, and with no other one the question fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_manvi_stops_answering_when_its_repository_is_opened() {
+        let serial = test_serial();
+        let _none = bind_no_binary(&serial);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let manvi = repository_with_a_manvi(&repo);
+        let script = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":{"action":"allow"}}\n' "$id"
+done"#;
+        let mut running = scripted_sidecar(script, WRITE_DEADLINE);
+        running.binary = manvi.to_string_lossy().into_owned();
+        let owner = Mutex::new(Slot {
+            sidecar: Some(Arc::new(running)),
+            last_error: None,
+            backoff_until: None,
+            profile: None,
+            selection: None,
+            closed: false,
+            hosting: None,
+            runs_lost: None,
+        });
+        let ask = || {
+            call_in_slot(
+                &owner,
+                OP_POLICY_CHECK_COMMAND,
+                Some(serde_json::json!({"command": "git status"})),
+                Budget::Fixed(Duration::from_secs(5)),
+                None,
+            )
+        };
+        assert_eq!(ask().expect("answered")["action"], "allow");
+        crate::engine::process::note_repository(&repo);
+        let error = ask().expect_err("nobody is left to ask");
+        assert_eq!(error.code(), "not_installed");
+        assert!(relock(&owner).sidecar.is_none());
+    }
+
+    /// A Manvi whose `PATH` has a folder of a repository that is opened later starts its git
+    /// from there. It is replaced by one without that folder, once, and not for a
+    /// repository that has none of its folders.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_manvi_is_replaced_when_a_folder_of_its_path_is_in_a_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let serial = test_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let top = tmp.path().canonicalize().expect("canonical");
+        let (one, two) = (top.join("one"), top.join("two"));
+        let tools = repository_with_a_manvi(&one)
+            .parent()
+            .expect("tools")
+            .to_path_buf();
+        repository_with_a_manvi(&two);
+        let log = top.join("paths");
+        let binary = top.join("manvi");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$PATH" >> '@LOG@'
+result='{"protocol":1,"ops":["hello","policy.check.command"],"posture":"host"}'
+while IFS= read -r line; do
+  id=${line#*\"id\":\"}
+  printf '{"id":"%s","ok":true,"result":%s}\n' "${id%%\"*}" "$result"
+  result='{"action":"allow"}'
+done
+"#;
+        std::fs::write(&binary, script.replace("@LOG@", &log.to_string_lossy())).expect("manvi");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let _binary = bind_test_binary(&serial, binary.to_str().expect("path"));
+        let path = std::env::join_paths([
+            tools.as_path(),
+            // Not there, like some of the folders Waylode adds itself.
+            &top.join("go/bin"),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ]);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", top.join("home"))
+            .set("PATH", path.expect("PATH"));
+        let owner = Mutex::new(Slot {
+            sidecar: None,
+            last_error: None,
+            backoff_until: None,
+            profile: None,
+            selection: None,
+            closed: false,
+            hosting: None,
+            runs_lost: None,
+        });
+        // Whether each Manvi started so far had the folder.
+        let started = || -> Vec<bool> {
+            let answer = call_in_slot(
+                &owner,
+                OP_POLICY_CHECK_COMMAND,
+                Some(serde_json::json!({"command": "git status"})),
+                Budget::Fixed(Duration::from_secs(20)),
+                None,
+            );
+            assert_eq!(answer.expect("answered")["action"], "allow");
+            let paths = std::fs::read_to_string(&log).expect("paths");
+            paths
+                .lines()
+                .map(|path| std::env::split_paths(path).any(|folder| folder == tools))
+                .collect()
+        };
+        assert_eq!(started(), [true]);
+        assert_eq!(started(), [true], "the same one answers again");
+        crate::engine::process::note_repository(&two);
+        assert_eq!(started(), [true]);
+        crate::engine::process::note_repository(&one);
+        assert_eq!(started(), [true, false]);
+        crate::engine::process::note_repository(&two);
+        assert_eq!(started(), [true, false]);
+        assert_eq!(started(), [true, false], "and so does the new one");
+        relock(&owner).drop_sidecar().notify();
+    }
+
+    /// A Manvi nobody can name the program of does not answer.
+    #[test]
+    fn a_manvi_of_unknown_origin_does_not_answer() {
+        assert!(!may_answer("", &[]));
+    }
+
+    /// A Manvi that is only inside a project is a gate that could not judge. It is not a
+    /// machine without Manvi, where actions run unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn a_manvi_only_inside_a_project_fails_the_gate() {
+        let serial = test_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let manvi = repository_with_a_manvi(&repo);
+        let config = tmp.path().join("cfg/tools.json");
+        std::fs::create_dir_all(tmp.path().join("cfg")).expect("cfg");
+        std::fs::write(&config, "{}").expect("tools.json");
+        // Tests in the same process go on needing the system's own programs.
+        let folder = manvi.parent().expect("folder");
+        let path = std::env::join_paths([folder, Path::new("/usr/bin"), Path::new("/bin")]);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(MANVI_BIN_ENV)
+            .remove(LEGACY_MANVI_BIN_ENV)
+            .remove(crate::tool_install::companion::WAYLODE_BIN_DIR_ENV)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .set("HOME", tmp.path().join("home"))
+            .set("PATH", path.expect("PATH"))
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(|| crate::tool_capability::invalidate(ExternalTool::Manvi));
+        crate::engine::process::note_repository(&repo);
+        assert_eq!(resolve_binary(), None);
+        let error = no_binary();
+        assert_eq!(error.code(), "unavailable", "{}", error.message());
+        let shown = crate::engine::process::for_a_person(error.message());
+        assert!(
+            shown.contains("manvi was found only inside a project"),
+            "{shown}"
+        );
+        let verdict = crate::harness::policy::PolicyVerdict::unchecked("git push", &error);
+        assert!(verdict.gate_failed());
     }
 
     /// Regression: the response byte budget is enforced by `call`, so it did

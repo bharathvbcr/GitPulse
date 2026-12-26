@@ -64,7 +64,7 @@ import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLog
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { createLazyCustomWallpaper, installLazyWallpaperMotion } from "../ui/appearance/lazyWallpaper";
-import { hostLoadPulseArrivals, startHostLoad } from "./hostLoadStore";
+import { hostLoadTicks, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
@@ -1556,8 +1556,7 @@ installLazyWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
   custom: lazyCustomWallpaper,
-  // Every arrival: the motion gate counts quiet pulses and expires missing ones.
-  pulse: hostLoadPulseArrivals,
+  pulse: hostLoadTicks,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);

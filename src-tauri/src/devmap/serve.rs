@@ -647,9 +647,9 @@ impl Drop for PooledMcpClient {
 impl PooledMcpClient {
     fn spawn(repo_root: &Path, binary_path: &str, timeout: Duration) -> Result<Self, CommandError> {
         use std::io::{BufReader, Write};
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
-        let mut cmd = Command::new(binary_path);
+        let mut cmd = super::cli::devmap_command(binary_path);
         cmd.current_dir(repo_root)
             .args([
                 "--root",
@@ -1314,7 +1314,7 @@ pub fn call_mcp_tool_uncached(
     let resolved = resolve_binary()?;
     let stdin_bytes = build_mcp_tool_call_stdin(tool_name, &arguments)?;
 
-    let mut cmd = std::process::Command::new(&resolved.path);
+    let mut cmd = super::cli::devmap_command(&resolved.path);
     cmd.current_dir(repo)
         .args(["--root", &repo.to_string_lossy(), "mcp", "--tools", "all"]);
     let label = format!("devmap mcp call '{tool_name}'");

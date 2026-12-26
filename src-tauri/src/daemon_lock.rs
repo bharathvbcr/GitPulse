@@ -401,7 +401,7 @@ pub fn status_with_legacy(
 #[tauri::command(async)]
 pub async fn cmd_daemon_status() -> DaemonStatus {
     let app_version = env!("CARGO_PKG_VERSION");
-    tauri::async_runtime::spawn_blocking(daemon_status)
+    crate::logging::on_blocking_pool(daemon_status)
         .await
         .unwrap_or_else(|error| DaemonStatus {
             running: false,

@@ -726,8 +726,9 @@ pub(crate) fn apply(
                 .args()
                 .judged_in(repo, &mut |argv| checks.ask(argv))
                 .map_err(|error| policy(&step.branch, error))?;
-            let copied = GitWriter::replay_branch(repo, allowed, &step.branch, &step.old_tip)
-                .map_err(|error| failed(&step.branch, error))?;
+            let copied =
+                GitWriter::replay_branch(repo, allowed, &below, &step.branch, &step.old_tip)
+                    .map_err(|error| failed(&step.branch, error))?;
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {

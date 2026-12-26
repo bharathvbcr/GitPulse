@@ -5679,27 +5679,39 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "it needs `git replay --ref-action`, which came with Git 2.53, and Waylode uses {} \
              from {}. Install a newer Git.{}`git rebase --onto` does without it",
             version.trim(),
-            crate::engine::git_cli::git_program(),
+            crate::engine::git_cli::git_program(repo_canon),
             crate::engine::restack_facts::BY_HAND,
         )
         .into())
     }
 
-    /// Runs `replay`, an allowed [`Self::replay_branch_argv`] for `branch`, and answers with
-    /// the commit `branch` would point at. Writes objects only: no ref, index or
-    /// file changes.
+    /// Runs `replay`, an allowed [`Self::replay_branch_argv`] for `branch` from
+    /// `base_oid`, and answers with the commit `branch` would point at. Writes
+    /// objects only: no ref, index or file changes.
     pub(crate) fn replay_branch(
         repo_canon: &Path,
         replay: Allowed<'_>,
+        base_oid: &str,
         branch: &str,
         old_tip: &str,
     ) -> Result<BranchReplay, CommandError> {
+        let copied_nothing =
+            || CommandError::from(format!("git replay found no commits of '{branch}' to copy"));
         Self::refuse_fixture_identity(repo_canon, false)?;
         let run = replay.run(git_captured)?.require_complete("git replay")?;
         let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
         match run.status_code {
             0 => {}
-            1 => return Ok(BranchReplay::Conflict),
+            1 => {
+                // Git 2.53 also exits with 1 when the range is empty, and says
+                // nothing about it; later versions exit with 0 then.
+                let range = format!("{base_oid}..{old_tip}");
+                let own = git_text(repo_canon, &["rev-list", "--max-count=1", &range, "--"])?;
+                if own.trim().is_empty() {
+                    return Err(copied_nothing());
+                }
+                return Ok(BranchReplay::Conflict);
+            }
             code => {
                 return Err(match stderr.is_empty() {
                     true => format!("git replay exited {code}"),
@@ -5713,7 +5725,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Ok(BranchReplay::NewTip(only.new_oid.clone()))
             }
             // It copied nothing. That is never a branch that has been restacked.
-            [] => Err(format!("git replay found no commits of '{branch}' to copy").into()),
+            [] => Err(copied_nothing()),
             _ => Err(format!("git replay did not answer for '{branch}' at {old_tip} alone").into()),
         }
     }

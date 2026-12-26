@@ -102,9 +102,9 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    history, profile, pulse_of, set_app_hibernated, should_emit_pulse, start, start_app, status,
-    HostLoadPulse, HostLoadStatus, PressureInput, Role, SamplerOptions, StopHandle,
-    MAX_PULSE_HISTORY, PULSE_HEARTBEAT,
+    history, profile, pulse_of, set_app_hibernated, should_emit_pulse, should_send_pulse, start,
+    start_app, status, HostLoadPulse, HostLoadStatus, PressureInput, Role, SamplerOptions,
+    StopHandle, MAX_PULSE_HISTORY, PULSE_RESEND_AFTER,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

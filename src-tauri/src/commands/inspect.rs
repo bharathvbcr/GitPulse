@@ -18,7 +18,7 @@ use crate::ipc_error::CommandError;
 /// work for the admission budget to shed or defer.
 #[tauri::command(async)]
 pub async fn cmd_pick_folder() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    crate::logging::on_blocking_pool(|| {
         rfd::FileDialog::new()
             .set_title("Select Git Repository Directory")
             .pick_folder()

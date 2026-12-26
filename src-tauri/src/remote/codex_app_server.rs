@@ -352,6 +352,7 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::engine::process::look_on_path_alone(&mut cmd);
         for name in &config.env_remove {
             cmd.env_remove(name);
         }

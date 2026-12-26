@@ -40,6 +40,7 @@ import { replaceProtection } from "./protection";
 import { retryListing } from "./retryListing";
 
 import { DETACHED_STATUS, ENDING_STATUS } from "./sessionStatus";
+import { rememberListedRunnerSessions } from "./runnerSessions";
 export { DETACHED_STATUS, ENDING_STATUS };
 
 /** `desktop::SESSIONS_DETACHED_EVENT`: a popout closed or reloaded and let its sessions go. */
@@ -369,7 +370,10 @@ export async function adoptDetachedSessions(deps: {
     let adopted = 0;
     const listings = raw.map(parseListing);
     // The locks a reload would otherwise forget: protection lives on the ledger.
-    replaceProtection(listings.filter((row): row is TerminalListing => row !== null));
+    const rows = listings.filter((row): row is TerminalListing => row !== null);
+    replaceProtection(rows);
+    // Before any is listed: Sessions reopens one by its id alone.
+    rememberListedRunnerSessions(rows);
     for (const listing of listings) {
       if (!listing?.detached) continue;
       // Adopting twice must not list a session twice.

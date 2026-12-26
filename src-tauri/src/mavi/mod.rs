@@ -800,6 +800,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     if let Some(path) = path {
         command.env("PATH", path);
     }
+    crate::engine::process::look_on_path_alone(&mut command);
     for name in inherited_identity() {
         command.env_remove(name);
     }

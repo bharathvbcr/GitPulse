@@ -819,7 +819,9 @@ fn rewrite(
             .args()
             .judged_in(repo, &mut |argv| checks.ask(argv))
             .map_err(refused)?;
-        match GitWriter::replay_branch(repo, allowed, &branch, &old_tip).map_err(failed)? {
+        match GitWriter::replay_branch(repo, allowed, &fork_point, &branch, &old_tip)
+            .map_err(failed)?
+        {
             BranchReplay::NewTip(tip) => tip,
             BranchReplay::Conflict => {
                 return Err(Stopped {

@@ -3816,6 +3816,9 @@ fn main() {
         }
     };
 
+    if let Some(note) = waylode_lib::engine::process::where_it_is_written() {
+        let _ = writeln!(io::stderr().lock(), "{note}");
+    }
     let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
     if sweep.is_complete() {
         log::info!(target: "shutdown", "{}", sweep.describe());

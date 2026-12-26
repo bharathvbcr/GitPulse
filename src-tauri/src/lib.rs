@@ -184,9 +184,8 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 struct HostLoadPulseGate {
     last_pulse: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
-    /// The last pulse sent to the page and when, so an unchanged one is still
-    /// repeated every [`sysload::PULSE_HEARTBEAT`].
-    last_emitted: std::sync::Mutex<Option<(std::time::Instant, sysload::HostLoadPulse)>>,
+    /// The last pulse sent to the page, and when.
+    last_emitted: std::sync::Mutex<Option<(sysload::HostLoadPulse, std::time::Instant)>>,
     suppressed: std::sync::atomic::AtomicBool,
 }
 
@@ -194,8 +193,8 @@ struct HostLoadPulseGate {
 #[cfg(feature = "gui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PulseAudience {
-    /// The main window is on screen: every change is delivered, and an
-    /// unchanged reading every [`sysload::PULSE_HEARTBEAT`].
+    /// The main window is on screen: every change is delivered, and a steady
+    /// reading again after [`sysload::PULSE_RESEND_AFTER`].
     OnScreen,
     /// The window is hidden or minimized but its WebView lives. Nobody reads
     /// the meters, yet the page's idle shedder frees memory on a pressure
@@ -216,7 +215,12 @@ impl HostLoadPulseGate {
     }
 
     fn on_tick<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, pulse: sysload::HostLoadPulse) {
-        self.deliver(app, pulse, host_load_pulse_audience(app));
+        self.deliver(
+            app,
+            pulse,
+            host_load_pulse_audience(app),
+            std::time::Instant::now(),
+        );
     }
 
     fn deliver<R: tauri::Runtime>(
@@ -224,6 +228,7 @@ impl HostLoadPulseGate {
         app: &tauri::AppHandle<R>,
         pulse: sysload::HostLoadPulse,
         audience: PulseAudience,
+        now: std::time::Instant,
     ) {
         use std::sync::atomic::Ordering;
         use tauri::Emitter as _;
@@ -244,17 +249,20 @@ impl HostLoadPulseGate {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let wanted = match audience {
-                PulseAudience::OnScreen => guard.as_ref().is_none_or(|(sent, last)| {
-                    sent.elapsed() >= sysload::PULSE_HEARTBEAT
-                        || sysload::should_emit_pulse(Some(last), &pulse)
-                }),
+                PulseAudience::OnScreen => sysload::should_send_pulse(
+                    guard.as_ref().map(|(last, _)| last),
+                    &pulse,
+                    guard
+                        .as_ref()
+                        .map(|(_, sent)| now.saturating_duration_since(*sent)),
+                ),
                 PulseAudience::Hidden => guard
                     .as_ref()
-                    .is_none_or(|(_, last)| last.pressure != pulse.pressure),
+                    .is_none_or(|(last, _)| last.pressure != pulse.pressure),
                 PulseAudience::Asleep => false,
             };
             if wanted {
-                *guard = Some((std::time::Instant::now(), pulse));
+                *guard = Some((pulse, now));
             }
             wanted
         };
@@ -286,7 +294,7 @@ impl HostLoadPulseGate {
             .last_emitted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((std::time::Instant::now(), pulse));
+            Some((pulse, std::time::Instant::now()));
         if let Err(error) = app.emit("host-load-pulse", pulse) {
             log::debug!(target: "host_load", "catch-up pulse not delivered: {error}");
             return false;
@@ -1697,40 +1705,6 @@ mod host_load_pulse_tests {
         assert_eq!(received.load(Ordering::SeqCst), 2);
     }
 
-    /// The page's moving wallpaper counts readings and gives up when none
-    /// arrive, so a steady machine must still be heard from while on screen.
-    #[test]
-    fn an_unchanged_pulse_is_repeated_on_the_heartbeat_only_on_screen() {
-        let app = tauri::test::mock_builder()
-            .build(context())
-            .expect("mock app");
-        let received = Arc::new(AtomicUsize::new(0));
-        let counter = received.clone();
-        app.listen("host-load-pulse", move |_event| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        let gate = HostLoadPulseGate::new();
-        let pulse = sample_pulse();
-        let send = |audience| {
-            gate.deliver(app.handle(), pulse, audience);
-            received.load(Ordering::SeqCst)
-        };
-        let age_last_emit = || {
-            let mut last = gate.last_emitted.lock().unwrap();
-            let (sent, _) = last.as_mut().expect("a pulse went out");
-            *sent = sent
-                .checked_sub(sysload::PULSE_HEARTBEAT)
-                .expect("the clock is older than one heartbeat");
-        };
-        assert_eq!(send(PulseAudience::OnScreen), 1);
-        assert_eq!(send(PulseAudience::OnScreen), 1, "nothing changed yet");
-
-        age_last_emit();
-        assert_eq!(send(PulseAudience::Hidden), 1, "nobody is looking");
-        assert_eq!(send(PulseAudience::OnScreen), 2, "the heartbeat is due");
-        assert_eq!(send(PulseAudience::OnScreen), 2, "and starts over");
-    }
-
     /// The page's idle shedder acts on critical pressure while the window is
     /// hidden, so that change is delivered then; the meters' own are not.
     #[test]
@@ -1745,7 +1719,7 @@ mod host_load_pulse_tests {
         });
         let gate = HostLoadPulseGate::new();
         let send = |pulse, audience| {
-            gate.deliver(app.handle(), pulse, audience);
+            gate.deliver(app.handle(), pulse, audience, std::time::Instant::now());
             received.load(Ordering::SeqCst)
         };
         let mut pulse = sample_pulse();
@@ -1761,6 +1735,51 @@ mod host_load_pulse_tests {
         pulse.pressure = sysload::PressureInput::Normal;
         assert_eq!(send(pulse, PulseAudience::Asleep), 2, "nobody listens");
         assert!(gate.suppressed.load(Ordering::SeqCst));
+    }
+
+    /// A steady host still sends a window on screen something: the page takes a
+    /// long silence for a sensor that stopped.
+    #[test]
+    fn identical_pulses_are_sent_again_only_on_screen_and_only_after_the_limit() {
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let gate = HostLoadPulseGate::new();
+        let pulse = sample_pulse();
+        let start = std::time::Instant::now();
+        let limit = sysload::PULSE_RESEND_AFTER;
+        let just = std::time::Duration::from_millis(1);
+        let send = |pulse, audience, after| {
+            gate.deliver(app.handle(), pulse, audience, start + after);
+            received.load(Ordering::SeqCst)
+        };
+        let on = PulseAudience::OnScreen;
+
+        assert_eq!(send(pulse, on, std::time::Duration::ZERO), 1);
+        assert_eq!(send(pulse, on, limit - just), 1, "not yet");
+        assert_eq!(send(pulse, on, limit), 2, "the limit has passed");
+        assert_eq!(
+            send(pulse, on, limit * 2 - just),
+            2,
+            "counted from the last sent"
+        );
+        assert_eq!(send(pulse, on, limit * 2), 3);
+
+        let mut changed = pulse;
+        changed.enabled = !changed.enabled;
+        assert_eq!(
+            send(changed, on, limit * 2 + just),
+            4,
+            "a change goes at once"
+        );
+
+        assert_eq!(send(changed, PulseAudience::Hidden, limit * 10), 4);
+        assert_eq!(send(changed, PulseAudience::Asleep, limit * 20), 4);
     }
 }
 

@@ -69,6 +69,13 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
+      # No debug info on Linux, for disk space: the build ran out of it while
+      # linking (run 51708647892). Backtraces lose file and line; a panic
+      # message keeps its location. Set before the Rust cache, which keys on it.
+      - name: Build without debug info (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+
       - name: Key the Rust cache to this runner image
         shell: bash
         run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
@@ -188,3 +195,9 @@ jobs:
           else
             cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --test-threads=8
           fi
+
+      - name: Disk space used
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh src-tauri/target src-tauri/crates/target src-tauri/crates/waylode-vt/target crates/*/target 2>/dev/null || true

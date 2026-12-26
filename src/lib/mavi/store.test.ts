@@ -349,6 +349,28 @@ describe("maviStore", () => {
     expect(refused).not.toHaveBeenCalled();
   });
 
+  it("counts a text placed twice and sent once a single time", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const again = vi.fn();
+    store.requestCompose("the batch", { onSent: first });
+    store.requestCompose("the batch", { onSent: again });
+    store.composeRequest?.onSent?.("the batch");
+    expect(first.mock.calls.length + again.mock.calls.length).toBe(1);
+  });
+
+  it("still tells an earlier sender when more is added to the form", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const second = vi.fn();
+    store.requestCompose("first batch", { onSent: first });
+    store.requestCompose("@src/a.ts ");
+    store.requestCompose("second batch", { onSent: second });
+    store.composeRequest?.onSent?.("first batch\n\nsecond batch");
+    expect(first).toHaveBeenCalledWith("first batch\n\nsecond batch");
+    expect(second).toHaveBeenCalledWith("first batch\n\nsecond batch");
+  });
+
   it("hands a compose request's sent callback to the form that takes it", async () => {
     const store = await freshStore();
     const onSent = vi.fn();
@@ -358,11 +380,19 @@ describe("maviStore", () => {
     const pane = read("../components/mavi/MaviPane.svelte");
     expect(pane).toContain("composeSent = request.onSent;");
     expect(pane).toContain("onSent={composeSent}");
-    // A form refilled for something else no longer answers to the batch.
-    expect(pane.split("composeSent = undefined;")).toHaveLength(3);
+    // A form refilled for something else no longer answers to that request, only
+    // to texts that are in what it sends: the draft it starts from may hold one.
+    expect(pane.split("composeSent = maviStore.tellOwed;")).toHaveLength(3);
+    expect(pane).not.toContain("composeSent = undefined;");
     const form = read("../components/mavi/MaviNewThread.svelte");
-    expect(form).toContain("onFirstMessageSent: () => onSent?.(finalMessage),");
-    expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
+    // The callback is taken as the send starts: the pane can be refilled while
+    // the worktree is still being made, and the prop is then another form's.
+    const start = form.slice(form.indexOf("async function start() {"), form.indexOf("async function createWorktree("));
+    expect(start.indexOf("const sent = onSent;")).toBeGreaterThan(-1);
+    expect(start.indexOf("const sent = onSent;")).toBeLessThan(start.indexOf("await "));
+    expect(start).not.toContain("onSent?.(");
+    expect(start).toContain("onFirstMessageSent: () => sent?.(finalMessage),");
+    expect(start).toMatch(/await opened;\s*sent\?\.\(finalMessage\);/);
   });
 
   it("places review text in a thread's draft once, and says so when a message carries it", async () => {
@@ -734,6 +764,24 @@ describe("maviStore", () => {
     const first = store.composeRequest!.id;
     store.requestCompose("And the docs", { newWorktree: true });
     expect(store.composeRequest).toEqual({ id: first + 1, message: "And the docs", newWorktree: true });
+  });
+
+  it("still tells who placed a text when the form comes back on the draft", async () => {
+    const store = await freshStore();
+    const onSent = vi.fn();
+    store.requestCompose("Review these", { onSent });
+    store.takeCompose(store.composeRequest!.id);
+    // The page went away and came back: no request is left to fill the form
+    // over what was typed since, and the draft still holds the placed text.
+    expect(store.composeRequest).toBeNull();
+    store.tellOwed("Something else");
+    expect(onSent).not.toHaveBeenCalled();
+    store.tellOwed("Review these\n\nand the tests");
+    store.tellOwed("Review these\n\nand the tests");
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledWith("Review these\n\nand the tests");
+    const pane = readFileSync(new URL("../components/mavi/MaviPane.svelte", import.meta.url), "utf8");
+    expect(pane).toContain("$state.raw<((message: string) => void) | undefined>(maviStore.tellOwed)");
   });
 
   it("keeps sessions as they were when the host cannot be asked, and can try again", async () => {

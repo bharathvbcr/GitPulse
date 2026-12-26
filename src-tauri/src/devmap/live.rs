@@ -1349,12 +1349,13 @@ fn refresh_leaving_finished_builds(repo_path: &str) -> LiveRefreshOutcome {
             return outcome;
         }
     }
-    live_refresh_uncollected(
+    live_refresh_collecting(
         repo_path,
         false,
         Instant::now(),
         LiveBuildRun::Detached,
         crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        false,
     )
 }
 
@@ -1790,28 +1791,18 @@ fn live_refresh_gated(
     run: LiveBuildRun,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
-    // A build an earlier ask started has finished: its outcome is the answer,
-    // whatever this ask was for. It is stored before the writer slot is
-    // released, so no ask can find the repository idle with it still pending.
-    let collected = lock_finished_builds().remove(repo_path);
-    if let Some(mut finished) = collected {
-        // What is left of the wait it set, not the whole of it: the outcome
-        // may have waited for this ask.
-        finished.cooldown_remaining_ms =
-            live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
-        return finished;
-    }
-    live_refresh_uncollected(repo_path, repo_changed, now, run, edits_refresh)
+    live_refresh_collecting(repo_path, repo_changed, now, run, edits_refresh, true)
 }
 
-/// [`live_refresh_gated`] past the collecting: an outcome that is parked for
-/// `repo_path` stays parked.
-fn live_refresh_uncollected(
+/// [`live_refresh_gated`], with `collect` off for an ask that must leave an
+/// outcome parked for `repo_path` where it is.
+fn live_refresh_collecting(
     repo_path: &str,
     repo_changed: bool,
     now: Instant,
     run: LiveBuildRun,
     edits_refresh: bool,
+    collect: bool,
 ) -> LiveRefreshOutcome {
     // Held from the first question to the last answer: the probe and the build
     // are one operation per repository, so a concurrent caller is turned away
@@ -1823,6 +1814,23 @@ fn live_refresh_uncollected(
         Err(cli::ClaimRefusal::Busy(_)) => (None, true),
         Err(cli::ClaimRefusal::Invalid(_)) => (None, false),
     };
+    // A build an earlier ask started has finished: its outcome is the answer,
+    // whatever this ask was for. A build that ran to its end stores it before
+    // the writer slot is released, and it is looked for only after this ask
+    // claimed the slot: the other way round a build could finish between the
+    // two questions, and the ask would find the repository idle with the
+    // outcome still pending. (A build thread that panicked frees the slot first
+    // and stores its failure a moment later.)
+    let collected = collect
+        .then(|| lock_finished_builds().remove(repo_path))
+        .flatten();
+    if let Some(mut finished) = collected {
+        // What is left of the wait it set, not the whole of it: the outcome
+        // may have waited for this ask.
+        finished.cooldown_remaining_ms =
+            live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
+        return finished;
+    }
     if already_building {
         // Busy retries must not launch status children against the active
         // writer. No status was examined, so do not claim available/fresh/ok.
@@ -2484,6 +2492,45 @@ exit 2
         assert!(collected.build.as_ref().is_some_and(|build| build.ok));
         let next = start_refresh_if(&path, true, false);
         assert_eq!(next.decision, LiveRefreshDecision::SkipDisabled, "{next:?}");
+    }
+
+    /// A build that finishes while an ask is on its way to the writer slot is
+    /// collected by that ask. The held slot table stops the ask exactly there.
+    #[test]
+    #[cfg(unix)]
+    fn a_build_that_finishes_while_an_ask_claims_the_slot_is_collected() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, _bound) = stub_repository("#!/bin/sh\nexit 2\n");
+        let path = repo.path().to_string_lossy().into_owned();
+        let answer = std::thread::scope(|scope| {
+            let table = cli::hold_build_guards_for_test();
+            let ask = scope.spawn(|| start_refresh_if(&path, true, false));
+            // Long enough for the ask to reach the slot. Too short a sleep
+            // could only hide the old order, never fail the right one.
+            std::thread::sleep(Duration::from_millis(500));
+            park_finished_build(
+                &path,
+                LiveRefreshOutcome {
+                    decision: LiveRefreshDecision::Refresh,
+                    ..skip_disabled_outcome()
+                },
+            );
+            drop(table);
+            ask.join().expect("the ask answers")
+        });
+        assert_eq!(
+            answer.decision,
+            LiveRefreshDecision::Refresh,
+            "the finished build is handed to the ask that waited: {answer:?}"
+        );
+        assert!(
+            lock_finished_builds().remove(&path).is_none(),
+            "an outcome is handed out once"
+        );
     }
 
     /// Off covers edits only: opening a repository whose index is stale still

@@ -71,6 +71,8 @@ pub async fn cmd_terminal_spawn(
                          program, arguments, environment, permission mode or conversation."
                     )));
                 }
+                // The launcher is looked for outside this repository too.
+                crate::engine::process::note_repository(std::path::Path::new(&repo_path));
                 Some(crate::tool_config::terminal_launcher(&id).map_err(CommandError::plain)?)
             }
             None => None,
@@ -764,10 +766,12 @@ pub async fn cmd_terminal_backend(
     state: State<'_, crate::terminal::TerminalSessions>,
 ) -> Result<crate::terminal::TerminalBackendStatus, String> {
     crate::terminal::control_async(&state, "terminal_backend", |state| {
+        let mut managed = crate::harness::sidecar::managed_hosting();
+        managed.detail = crate::engine::process::for_a_person(managed.detail);
         Ok(crate::terminal::TerminalBackendStatus {
             backend: state.backend().to_owned(),
             trouble: state.host_trouble(),
-            managed: crate::harness::sidecar::managed_hosting(),
+            managed,
         })
     })
     .await

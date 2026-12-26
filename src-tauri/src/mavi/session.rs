@@ -958,11 +958,16 @@ pub(crate) fn apply_acp_isolation(
         std::env::var_os("PATH").as_deref(),
         home.as_deref(),
     );
-    let agent = crate::engine::process::resolve_spawn_program_with(
+    let agent = crate::engine::process::program_to_start(
         &config.program,
         path.as_deref().or(std::env::var_os("PATH").as_deref()),
         home.as_deref(),
+        &config.cwd,
     );
+    // The sandbox would look for a bare name once more, and say nothing about the reason.
+    if let Some(why) = crate::engine::process::not_startable(std::ffi::OsStr::new(&agent)) {
+        return Err(why);
+    }
     let granted: Vec<&std::ffi::OsStr> = config.env.keys().map(std::ffi::OsStr::new).collect();
     let start = sandboxed_thread_start(&agent, &config.args, &granted, spec)?;
     config.program = start.program;
@@ -6236,6 +6241,37 @@ mod thread_isolation_tests {
         };
         assert!(refusal.contains(instead), "{refusal}");
         assert_eq!(config.program, "my-agent");
+    }
+
+    /// The sandbox is handed a path, never a name it would look for itself. An agent that is
+    /// only inside the repository is not started, and the person reads where it was found.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_contained_acp_agent_comes_from_outside_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (repo, tools) = (root.join("repo"), root.join("repo/tools"));
+        std::fs::create_dir_all(&tools).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let agent = tools.join("agent-under-test");
+        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The rest of PATH stays: the sandbox's rules ask Git for its settings.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders = std::iter::once(tools.clone()).chain(std::env::split_paths(&path));
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config"))
+            .set("HOME", root.join("home"))
+            .set("PATH", std::env::join_paths(folders).unwrap());
+        let mut config = AcpLaunchConfig::new("agent-under-test", &repo);
+        let contained = policy(IsolationPosture::Contained);
+        let why = apply_acp_isolation(&mut config, "ask", Some(&contained)).unwrap_err();
+        let why = crate::engine::process::for_a_person(why);
+        assert!(why.contains("found only inside this project"), "{why}");
+        assert!(why.contains(&*tools.to_string_lossy()), "{why}");
+        assert_eq!(config.program, "agent-under-test");
     }
 
     #[cfg(target_os = "macos")]
