@@ -16,7 +16,6 @@ pub mod forge;
 pub mod inbox_sync;
 pub mod orchestrate;
 pub mod outcome;
-pub mod pr_conversation;
 pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
@@ -4253,6 +4252,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
     ]
 }
 
+/// Text people wrote on GitHub, cleaned and cut to what the detail view shows.
 fn cap_gh_body(raw: &str) -> (String, bool) {
     markdown_cut(sanitize_gh_body(raw), PR_BODY_DISPLAY_BYTES)
 }
@@ -5410,6 +5410,13 @@ pub struct PullRequestTimelineItem {
     pub body_truncated: bool,
     pub created_at: String,
     pub url: String,
+    /// GitHub's OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE; empty for a review.
+    pub author_association: String,
+    /// A comment changed after it was written. Always false for a review.
+    pub edited: bool,
+    /// Why GitHub hides the comment (`outdated`, `spam`), `hidden` when it
+    /// gives no reason, and empty when it does not hide it.
+    pub minimized_reason: String,
     /// Review verdict (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`); empty for issue comments.
     pub state: String,
     /// Inline review comments belonging to this review; empty for issue comments.
@@ -5473,8 +5480,12 @@ repository(owner: $owner, name: $name) {{
         ... on IssueComment {{
           id
           author {{ login }}
+          authorAssociation
           body
           createdAt
+          lastEditedAt
+          isMinimized
+          minimizedReason
           url
         }}
         ... on PullRequestReview {{
@@ -5535,6 +5546,19 @@ fn graphql_text(node: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// Why GitHub hides a comment, empty when it does not.
+fn minimized_reason(node: &Value) -> String {
+    if node.get("isMinimized").and_then(Value::as_bool) != Some(true) {
+        return String::new();
+    }
+    let reason = sanitize_gh_title(&graphql_text(node, "minimizedReason")).to_ascii_lowercase();
+    if reason.is_empty() {
+        "hidden".to_string()
+    } else {
+        reason
+    }
+}
+
 /// One `PullRequestReviewComment` node, anchored to the line it was written on
 /// when the diff has moved past it.
 fn parse_review_comment_node(node: &Value) -> PullRequestReviewComment {
@@ -5566,6 +5590,8 @@ pub fn parse_pr_timeline_response(
     let pr = graphql_pull_request(number, stdout, "timeline")?;
     let timeline = pr
         .get("timelineItems")
+        // Refused is null, not absent; neither is an empty conversation.
+        .filter(|section| section.is_object())
         .ok_or_else(|| "Pull request timeline response was missing timelineItems".to_string())?;
     let total_count = timeline
         .get("totalCount")
@@ -5626,6 +5652,9 @@ pub fn parse_pr_timeline_response(
                         body_truncated,
                         created_at,
                         url,
+                        author_association: graphql_text(node, "authorAssociation"),
+                        edited: !graphql_text(node, "lastEditedAt").is_empty(),
+                        minimized_reason: minimized_reason(node),
                         state: String::new(),
                         review_comments: Vec::new(),
                         review_comments_truncated: false,
@@ -5670,6 +5699,9 @@ pub fn parse_pr_timeline_response(
                         body_truncated,
                         created_at,
                         url,
+                        author_association: String::new(),
+                        edited: false,
+                        minimized_reason: String::new(),
                         state,
                         review_comments,
                         review_comments_truncated,
@@ -5732,6 +5764,11 @@ pub struct PullRequestReviewThread {
     pub diff_side: String,
     pub is_resolved: bool,
     pub is_outdated: bool,
+    /// Who resolved it; empty when it is open or GitHub does not say.
+    pub resolved_by: String,
+    /// The end of the hunk the thread was written on: the code it is about,
+    /// which the current diff no longer has once the thread is outdated.
+    pub diff_hunk: String,
     pub comments: Vec<PullRequestReviewComment>,
     /// True when the thread holds more comments than the per-thread fetch cap.
     pub comments_truncated: bool,
@@ -5770,10 +5807,13 @@ repository(owner: $owner, name: $name) {{
         isResolved
         isOutdated
         path
+        subjectType
         line
         originalLine
         startLine
         diffSide
+        resolvedBy {{ login }}
+        opening: comments(first: 1) {{ nodes {{ diffHunk }} }}
         comments(first: 50) {{
           pageInfo {{ hasNextPage }}
           nodes {{
@@ -5795,6 +5835,27 @@ repository(owner: $owner, name: $name) {{
     )
 }
 
+/// How much of the hunk above a thread is carried. The end is kept: the thread
+/// hangs off its last line.
+const MAX_HUNK_BYTES: usize = 4 * 1024;
+
+/// The last [`MAX_HUNK_BYTES`] of a hunk, starting at a line.
+fn hunk_tail(hunk: &str) -> String {
+    if hunk.len() <= MAX_HUNK_BYTES {
+        return hunk.to_string();
+    }
+    let mut start = hunk.len() - MAX_HUNK_BYTES;
+    while !hunk.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &hunk[start..];
+    // The cut line is dropped even when it was cut exactly at its start, which
+    // costs one line of context. A single line longer than the cap is kept as is.
+    tail.split_once('\n')
+        .map_or(tail, |(_, whole)| whole)
+        .to_string()
+}
+
 struct ReviewThreadsPage {
     threads: Vec<PullRequestReviewThread>,
     total_count: u64,
@@ -5807,6 +5868,7 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
     let pr = graphql_pull_request(number, stdout, "review threads")?;
     let connection = pr
         .get("reviewThreads")
+        .filter(|section| section.is_object())
         .ok_or_else(|| "Review threads response was missing reviewThreads".to_string())?;
     let has_next_page = |connection: &Value| {
         connection
@@ -5838,6 +5900,15 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
                 },
                 is_resolved: flag(node, "isResolved"),
                 is_outdated: flag(node, "isOutdated"),
+                resolved_by: node
+                    .get("resolvedBy")
+                    .map(|account| graphql_text(account, "login"))
+                    .unwrap_or_default(),
+                diff_hunk: node
+                    .pointer("/opening/nodes/0/diffHunk")
+                    .and_then(Value::as_str)
+                    .map(|hunk| hunk_tail(&sanitize_gh_body(hunk)))
+                    .unwrap_or_default(),
                 comments: nodes(comments)
                     .iter()
                     .map(parse_review_comment_node)
@@ -6080,8 +6151,9 @@ pub fn fetch_pr_body(
 }
 
 /// The checked state of every task checkbox the Markdown renderer draws for
-/// `body`, in document order: the boxes the reader sees and clicks. The
-/// description is shown through the same call, so both count the same boxes.
+/// `body`, in document order: the boxes the reader sees and clicks. Rendered
+/// as the description is, with fold tags taken out: a list inside `<details>`
+/// can have boxes there that it has nowhere else, and they count.
 fn rendered_task_states(body: &str) -> Result<Vec<bool>, CommandError> {
     let html = crate::markdown::render_github(body)?.html;
     Ok(html
@@ -9215,6 +9287,43 @@ mod tests {
         }
     }
 
+    /// The description is shown with GitHub's hidden comments and fold tags
+    /// taken out. Taking a fold out can turn plain text into a list, so the
+    /// boxes on screen are more than the source alone would draw, and a click
+    /// must still reach the line it was made on.
+    #[test]
+    fn a_checklist_click_lands_on_its_line_when_folds_and_comments_are_taken_out() {
+        let body = concat!(
+            "Fix. <!-- - [ ] not a box -->\r\n\r\n",
+            "<details><summary>Steps</summary>\r\n",
+            "- [ ] folded, tight\r\n",
+            "</details>\r\n\r\n",
+            "<details>\r\n<summary>More</summary>\r\n\r\n",
+            "- [x] folded, spaced\r\n",
+            "  <!-- - [ ] hidden -->\r\n",
+            "\r\n</details>\r\n\r\n",
+            "- [ ] <sub>last</sub>\r\n",
+        );
+        let boxes = |html: &str| html.matches("type=\"checkbox\"").count();
+        assert_eq!(
+            boxes(&crate::markdown::render_github(body).unwrap().html),
+            3
+        );
+        // The case this pins: the source rendered as is has one box fewer.
+        assert_eq!(boxes(&crate::markdown::render(body, None).unwrap().html), 2);
+        for (index, checked, before, after) in [
+            (0, false, "- [ ] folded, tight", "- [x] folded, tight"),
+            (1, true, "- [x] folded, spaced", "- [ ] folded, spaced"),
+            (2, false, "- [ ] <sub>last", "- [x] <sub>last"),
+        ] {
+            assert_eq!(
+                patch_checklist_item_body(body, body, index, checked).unwrap(),
+                body.replace(before, after),
+                "item {index}"
+            );
+        }
+    }
+
     #[test]
     fn patch_checklist_item_body_compares_what_was_shown_and_keeps_the_rest() {
         // The detail view strips hidden characters; the source keeps them.
@@ -9339,6 +9448,143 @@ mod tests {
         assert!(parse_pr_timeline_response(1880, &err_payload.to_string())
             .unwrap_err()
             .contains("Could not resolve"));
+    }
+
+    #[test]
+    fn a_timeline_comment_says_who_wrote_it_whether_it_changed_and_why_it_is_hidden() {
+        let q = pr_timeline_graphql_query(7, None, None).unwrap();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        for field in [
+            "authorAssociation",
+            "lastEditedAt",
+            "isMinimized",
+            "minimizedReason",
+        ] {
+            assert!(tokens.contains(&field), "{field} in {q}");
+        }
+        let payload = serde_json::json!({ "data": { "repository": { "pullRequest": { "timelineItems": {
+            "totalCount": 3,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [
+                { "__typename": "IssueComment", "id": "1", "body": "a", "authorAssociation": "MEMBER",
+                  "lastEditedAt": "2026-12-14T10:00:00Z", "isMinimized": true, "minimizedReason": "SPAM" },
+                { "__typename": "IssueComment", "id": "2", "body": "b", "isMinimized": true, "minimizedReason": null },
+                // A reason without the flag: GitHub shows this one.
+                { "__typename": "IssueComment", "id": "3", "body": "c", "lastEditedAt": null,
+                  "isMinimized": false, "minimizedReason": "RESOLVED" },
+            ]
+        } } } } });
+        let page = parse_pr_timeline_response(7, &payload.to_string()).unwrap();
+        let said: Vec<_> = page
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.author_association.as_str(),
+                    i.edited,
+                    i.minimized_reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("MEMBER", true, "spam"),
+                ("", false, "hidden"),
+                ("", false, "")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_section_github_refused_is_an_error_not_an_empty_answer() {
+        for section in ["timelineItems", "reviewThreads"] {
+            let read = |stdout: &str| match section {
+                "timelineItems" => parse_pr_timeline_response(7, stdout).err(),
+                _ => parse_pr_threads_page(7, stdout).err(),
+            };
+            let mut answer = serde_json::json!({
+                "data": { "repository": { "pullRequest": { section: null } } }
+            });
+            assert!(
+                read(&answer.to_string()).is_some_and(|e| e.contains(section)),
+                "{section}: null"
+            );
+            // GitHub sends its reason beside whatever part it did answer.
+            answer["errors"] = serde_json::json!([{ "message": "Resource not accessible" }]);
+            assert!(
+                read(&answer.to_string()).is_some_and(|e| e.contains("Resource not accessible")),
+                "{section}: partial data"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_account_leaves_the_author_of_a_timeline_entry_empty() {
+        let payload = serde_json::json!({ "data": { "repository": { "pullRequest": { "timelineItems": {
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [{ "__typename": "IssueComment", "id": "1", "author": null, "body": "a" }]
+        } } } } });
+        let page = parse_pr_timeline_response(7, &payload.to_string()).unwrap();
+        assert_eq!(page.items[0].author, "");
+    }
+
+    #[test]
+    fn a_thread_on_a_whole_file_has_no_line() {
+        assert!(pr_threads_graphql_query(7, false).contains("subjectType"));
+        // GitHub gives a file thread a line of 1 that nobody chose.
+        let payload = serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "totalCount": 2,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [
+                { "id": "T1", "path": "a.rs", "subjectType": "FILE", "line": 1, "originalLine": 1, "startLine": 1,
+                  "comments": { "nodes": [] } },
+                { "id": "T2", "path": "a.rs", "subjectType": "LINE", "line": null, "originalLine": 1,
+                  "comments": { "nodes": [] } },
+            ]
+        } } } } });
+        let threads = parse_pr_threads_page(7, &payload.to_string())
+            .unwrap()
+            .threads;
+        let lines = |t: &PullRequestReviewThread| (t.line, t.original_line, t.start_line);
+        assert_eq!(lines(&threads[0]), (None, None, None));
+        assert_eq!(lines(&threads[1]), (None, Some(1), None));
+    }
+
+    #[test]
+    fn a_review_thread_carries_the_end_of_the_code_it_was_written_on() {
+        let q = pr_threads_graphql_query(7, false);
+        assert!(q.contains("opening: comments(first: 1) { nodes { diffHunk } }"));
+        assert!(q.contains("resolvedBy { login }"));
+        let long = format!(
+            "@@ -1 +1 @@\n{}\n+last\u{202E}",
+            "+é\n".repeat(MAX_HUNK_BYTES)
+        );
+        let payload = serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "totalCount": 2,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [
+                { "id": "T1", "path": "a.rs", "isResolved": true, "resolvedBy": { "login": "ada" },
+                  "opening": { "nodes": [{ "diffHunk": long }] }, "comments": { "nodes": [] } },
+                { "id": "T2", "path": "a.rs", "resolvedBy": null, "opening": null, "comments": { "nodes": [] } },
+            ]
+        } } } } });
+        let threads = parse_pr_threads_page(7, &payload.to_string())
+            .unwrap()
+            .threads;
+        assert_eq!(threads[0].resolved_by, "ada");
+        let hunk = &threads[0].diff_hunk;
+        assert!(
+            hunk.len() <= MAX_HUNK_BYTES && hunk.starts_with("+é\n") && hunk.ends_with("+last")
+        );
+        assert_eq!(
+            (
+                threads[1].resolved_by.as_str(),
+                threads[1].diff_hunk.as_str()
+            ),
+            ("", "")
+        );
     }
 
     #[test]
@@ -10809,6 +11055,35 @@ mod tests {
         );
         assert_eq!(pr.head_owner, "bharathvbcr");
         assert_eq!(pr.head_oid, "0123456789abcdef0123456789abcdef01234567");
+    }
+
+    /// A row of the paged listing carries the same facts as one of `gh pr list`,
+    /// and the author's own replies are not a review of it.
+    #[test]
+    fn a_graphql_row_carries_its_author_and_size_and_skips_the_authors_own_reviews() {
+        let payload = serde_json::json!({ "data": { "repository": { "pullRequests": {
+            "totalCount": 1, "pageInfo": { "hasNextPage": false },
+            "nodes": [{
+                "number": 7, "title": "T", "state": "OPEN", "headRefName": "a", "baseRefName": "main", "url": "u",
+                "author": { "login": "ada" }, "additions": 12, "deletions": 0, "changedFiles": 3,
+                "reviews": { "nodes": [
+                    { "submittedAt": "2026-12-09T10:00:00Z", "state": "COMMENTED", "author": { "login": "Ada" } },
+                    { "submittedAt": "2026-12-09T12:00:00Z", "state": "APPROVED", "author": { "login": "bea" } }
+                ] }
+            }]
+        } } } });
+        let page = parse_pr_graphql_page(payload.to_string().as_bytes(), PrState::Open).unwrap();
+        let pr = &page.pull_requests[0];
+        assert_eq!(pr.author, "ada");
+        assert_eq!(
+            (pr.additions, pr.deletions, pr.changed_files),
+            (Some(12), Some(0), Some(3))
+        );
+        assert_eq!(pr.first_review_at, "2026-12-09T12:00:00Z");
+        let query = pr_list_graphql_query(PrState::Open, 50, false);
+        for field in ["author { login }", "additions", "deletions", "changedFiles"] {
+            assert!(query.contains(field), "{field} in {query}");
+        }
     }
 
     #[test]

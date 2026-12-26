@@ -211,6 +211,8 @@
           pull_requests: a.search === "nothing" ? [] : [pr(31, { state: a.prState.toUpperCase(), title: "Found by its description" })],
           truncated: false,
         }),
+        cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
+        cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false }),
         cmd_github_pr_page: (a) => {
           if (a.prState === "open" && a.cursor === "cursor-open-1") {
             return {
@@ -250,8 +252,6 @@
             state: a.prState,
           };
         },
-        cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
-        cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false }),
         cmd_github_pr_viewed_files: (a) => ({ number: a.number, pull_request_id: "PR_1", truncated: false, files: [] }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: async (a) => {
@@ -619,7 +619,7 @@
             !!section("Merged pull requests") &&
             text().includes("Merged lookup fix"));
           check("a merged listing drops the open queue's numbers and ages", () =>
-            !text().includes("median open") && !text().includes("awaiting review") &&
+            !text().includes("median open") && !text().includes("awaiting review") && !text().includes("no review yet") &&
             !$('[role="tablist"][aria-label="Pull request filter"]', stage));
 
           stateSelect.value = "open";

@@ -7,6 +7,7 @@ import type { GitHubContext, PullRequestInfo } from "./types";
 import {
   lookupPullRequest,
   MAX_REMEMBERED_REPOSITORIES,
+  forgetPullRequests,
   notePullRequests,
   pullRequestReads,
   readForCheckout,
@@ -64,6 +65,16 @@ describe("pullRequestReads", () => {
     notePullRequests("/r/overlap", context({ pull_requests: [] }), 300, 200);
     notePullRequests("/r/overlap", context(), 400, 100);
     expect(get(pullRequestReads).get("/r/overlap")).toMatchObject({ prs: [], at: 300 });
+  });
+
+  it("forgets a repository whose remote changed, and a read asked for before the change", () => {
+    notePullRequests("/r/remote", context(), 200, 100);
+    forgetPullRequests("/r/remote", 300);
+    expect(get(pullRequestReads).has("/r/remote")).toBe(false);
+    notePullRequests("/r/remote", context(), 500, 250);
+    expect(get(pullRequestReads).has("/r/remote")).toBe(false);
+    notePullRequests("/r/remote", context(), 600, 300);
+    expect(get(pullRequestReads).get("/r/remote")?.at).toBe(600);
   });
 });
 

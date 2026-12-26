@@ -191,6 +191,8 @@ describe("GitHub review threads on the diff", () => {
     diff_side: "RIGHT",
     is_resolved: false,
     is_outdated: false,
+    resolved_by: "",
+    diff_hunk: "",
     comments_truncated: false,
     comments: [
       {

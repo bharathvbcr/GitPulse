@@ -52,6 +52,7 @@
     PullRequestDiff,
     PullRequestFileDiff,
     PullRequestFilesPage,
+    PullRequestReviewThread,
     PullRequestThreadsReport,
     PullRequestTimelineItem,
     PullRequestTimelinePage,
@@ -75,7 +76,7 @@
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
-  import { pullRequestDiscussionPrompt } from "../../github/prAgentPrompt";
+  import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
   import {
     arrangeChecks,
     checksSummary,
@@ -87,18 +88,21 @@
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
   import type { PullRequestTab } from "../../github/pullRequestFocus";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
+  import { associationLabel, hiddenLabel } from "../../github/reviewThread";
   import { parseTimestamp } from "../../github/prVelocity";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import { formatAge, formatSnapshotTime } from "../../storage/format";
-  import { sendToAgentFromPage } from "../../terminal/sendFromPage";
+  import { sendToAgentFromPage, sendUntrustedToAgentFromPage } from "../../terminal/sendFromPage";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { openReviewThreads } from "../../github/failureText";
   import { failedCheckMessage, handToAgent, reviewThreadsMessage, type AgentTarget } from "../../github/agentHandoff";
   import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import PullRequestBody from "./PullRequestBody.svelte";
-  import PullRequestConversationView from "./PullRequestConversation.svelte";
+  import PullRequestByline from "./PullRequestByline.svelte";
+  import ReviewThreadCard from "./ReviewThreadCard.svelte";
   import { onDestroy, tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
@@ -443,9 +447,10 @@
     }
   }
 
-  /** The reader's Refresh: the detail, and the conversation once that has been opened. */
+  /** The reader's Refresh: the detail, and the conversation and threads once those have been read. */
   async function refresh() {
-    conversationRevision += 1;
+    if (timelineLoaded) void loadTimeline({ force: true });
+    if (threads !== null) void loadThreads(true);
     await load();
   }
 
@@ -572,18 +577,16 @@
       } else if ((action.kind === "review" || action.kind === "merge") && draftKey === reviewDraftKey) reviewBody = "";
       if (action.kind === "edit" && from === detailKey) editing = false;
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      if (gone || from !== detailKey) return;
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
       if (action.kind === "comment") {
-        conversationRevision += 1;
-        // From the last cursor on, so pages already loaded stay and the new
-        // comment is what arrives.
-        if (timelineLoaded) await loadTimeline({ append: timelineCursor !== null, force: true });
+        await showPostedComment();
       } else {
         if (action.kind === "review" && timelineLoaded) void loadTimeline({ force: true });
         // The inline comments just sent are review threads on GitHub now.
         if (submittedInline && threads !== null) void loadThreads(true);
-        await refresh();
+        await load();
       }
     } catch (error) {
       const { verb, object } = prActionFailure(action);
@@ -697,6 +700,16 @@
       `Merged #${target.number}.`,
     );
   }
+  const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
+  /** Unique per instance: a pinned detail can stand beside the same number's row. */
+  const uid = $props.id();
+  const tabGroup = $derived(`pr-${number}-${uid}`);
+  let activeTab = $state<PullRequestTab>("overview");
+  let tablist = $state<HTMLElement | null>(null);
+  /** The conversation is read when its tab is first opened, and then kept. */
+  let conversationOpened = $state(false);
+  /** Comments GitHub hides that the reader opened, by id. */
+  const shownHidden = new SvelteSet<string>();
 
   function postComment() {
     if (!commentBody.trim()) return;
@@ -718,18 +731,6 @@
     );
   }
 
-  const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
-  /** Unique per instance: a pinned detail can stand beside the same number's row. */
-  const uid = $props.id();
-  const tabGroup = $derived(`pr-${number}-${uid}`);
-  let activeTab = $state<PullRequestTab>("overview");
-  let tablist = $state<HTMLElement | null>(null);
-  /** The conversation is read when its tab is first opened, and then kept. */
-  let conversationOpened = $state(false);
-  let conversationRevision = $state(0);
-  let unresolved = $state<PrFact | null>(null);
-  /** The paged history under the conversation: read when it is first opened, then kept. */
-  let timelineOpen = $state(false);
   let timelineItems = $state<PullRequestTimelineItem[]>([]);
   let timelineTotalCount = $state(0);
   let timelineHasNext = $state(false);
@@ -737,6 +738,8 @@
   let timelineLoaded = $state(false);
   let timelineLoading = $state(false);
   let timelineError = $state<string | null>(null);
+  /** A comment was posted past the pages on screen. */
+  let postedBelow = $state(false);
   let timelineGuard: AsyncGuard | null = null;
   /** What "Try again" repeats. */
   let lastTimelineLoad = { append: false, force: true };
@@ -751,7 +754,7 @@
   let prFilesHasMore = $state(false);
   let prFilesLoading = $state(false);
   let prFilesError = $state<string | null>(null);
-  /** The number and head on screen when `diff` was asked for. */
+  /** The number and head on screen when the files were asked for. */
   let loadedDiffKey = $state("");
   let threads = $state<PullRequestThreadsReport | null>(null);
   let threadsLoading = $state(false);
@@ -765,6 +768,7 @@
   let viewedSync: ViewedSync | null = null;
   let viewedKey = "";
   let sendingComments = $state(false);
+  let sendingThread = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
   let includeInlineComments = $state(true);
@@ -939,6 +943,19 @@
       : "",
   );
 
+  async function sendThreadToAgent(thread: PullRequestReviewThread) {
+    if (!detail || sendingThread) return;
+    sendingThread = true;
+    try {
+      // It reports its own refusal: with no live agent the text goes nowhere.
+      if (await sendUntrustedToAgentFromPage(reviewThreadPrompt(detail, slug, thread), repoPath)) {
+        toastStore.success("Placed the thread in the agent's prompt. Read it there, then send it.");
+      }
+    } finally {
+      sendingThread = false;
+    }
+  }
+
   async function loadThreads(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key && threads !== null) return;
@@ -1000,7 +1017,7 @@
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return false;
       onChanged(withVerdict(result.output || done, result.policy));
-      conversationRevision += 1;
+      if (gone || from !== detailKey) return true;
       if (action.kind === "reply_thread" && timelineLoaded) void loadTimeline({ force: true });
       await loadThreads(true);
       return true;
@@ -1138,16 +1155,28 @@
     return state ? state.toLowerCase().replaceAll("_", " ") : "reviewed";
   }
 
-  function formatTimelineTimestamp(iso: string): string {
-    if (!iso) return "";
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  /** Pages read after posting a comment, so it is on screen; past these the notice says where it is. */
+  const POSTED_COMMENT_PAGES = 6;
+
+  /**
+   * Reads on from the last cursor to the end, where a new comment is, so the
+   * pages already loaded stay.
+   */
+  async function showPostedComment() {
+    const from = detailKey;
+    postedBelow = false;
+    for (let page = 0; page < POSTED_COMMENT_PAGES; page += 1) {
+      const cursor = timelineCursor;
+      await loadTimeline({ append: cursor !== null, force: true, pageSize: 50 });
+      if (gone || from !== detailKey) return;
+      if (timelineError || !timelineHasNext || timelineCursor === cursor) break;
+    }
+    postedBelow = timelineHasNext;
   }
 
-  async function loadTimeline(options: { append?: boolean; force?: boolean } = {}) {
-    const { append = false, force = false } = options;
-    if (!append && !force && timelineLoaded) return;
+  async function loadTimeline(options: { append?: boolean; force?: boolean; pageSize?: number } = {}) {
+    const { append = false, force = false, pageSize = 25 } = options;
+    if (!append && !force && (timelineLoaded || timelineLoading)) return;
     if (append && !timelineCursor) return;
     if (append && !force && (!timelineHasNext || timelineLoading)) return;
     lastTimelineLoad = { append, force: true };
@@ -1161,7 +1190,7 @@
         repoPath,
         number,
         after: append ? timelineCursor : null,
-        pageSize: 25,
+        pageSize,
       });
       if (!guard.isLive()) return;
       if (append) {
@@ -1173,6 +1202,7 @@
       }
       timelineTotalCount = page.total_count;
       timelineHasNext = page.has_next_page;
+      if (!timelineHasNext) postedBelow = false;
       // An empty page carries no cursor; keep the one it was read from.
       timelineCursor = page.end_cursor ?? (append ? timelineCursor : null);
       timelineLoaded = true;
@@ -1183,14 +1213,11 @@
     }
   }
 
-  function toggleTimeline() {
-    timelineOpen = !timelineOpen;
-    if (timelineOpen) void loadTimeline();
-  }
-
   function selectTab(tab: PullRequestTab) {
     activeTab = tab;
-    if (tab === "conversation") conversationOpened = true;
+    if (tab !== "conversation") return;
+    conversationOpened = true;
+    void loadTimeline();
   }
 
   function onTabKeydown(event: KeyboardEvent) {
@@ -1208,14 +1235,13 @@
     timelineGuard?.cancel();
     threadsGuard?.cancel();
     conversationOpened = false;
-    timelineOpen = false;
-    unresolved = null;
-    untrack(() => selectTab(initialTab ?? "overview"));
+    shownHidden.clear();
     showFilesReviewForm = false;
     includeInlineComments = true;
     timelineItems = [];
     timelineTotalCount = 0;
     timelineHasNext = false;
+    postedBelow = false;
     timelineCursor = null;
     timelineLoaded = false;
     timelineLoading = false;
@@ -1241,6 +1267,7 @@
     triage = null;
     triageLoading = false;
     triageError = null;
+    untrack(() => selectTab(initialTab ?? "overview"));
     return () => {
       diffGuard?.cancel();
       triageGuard?.cancel();
@@ -1294,9 +1321,9 @@
   <button
     type="button"
     {...tabProps(tabGroup, id, activeTab === id)}
-    data-testid="pr-tab-{id}"
     class="gp-seg-btn px-2! text-micro"
     data-active={activeTab === id ? "true" : "false"}
+    data-testid="pr-tab-{id}"
     onclick={() => selectTab(id)}
     onkeydown={onTabKeydown}
   >
@@ -1311,7 +1338,7 @@
     {#if id === "overview"}
       <span>Overview</span>
     {:else if id === "conversation"}
-      <span>Conversation{unresolved && unresolved.tone !== "ok" ? ` (${unresolved.label.toLowerCase()})` : ""}</span>
+      <span>Conversation{timelineLoaded ? ` (${timelineTotalCount})` : ""}</span>
     {:else}
       <span>Files ({detail?.changed_files ?? 0})</span>
     {/if}
@@ -1473,6 +1500,11 @@
           <span class="gp-chip" data-tone={fact.tone}>{fact.label}</span>
         {/each}
         {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
+        {#if threads && threads.threads.length > 0}
+          <span class="gp-chip" data-tone={unresolvedThreads > 0 ? "warn" : "neutral"} data-testid="pr-unresolved-threads">
+            {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
+          </span>
+        {/if}
         <span class="ml-auto flex flex-wrap items-center gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Mavi</button>
           <button
@@ -1498,11 +1530,6 @@
         <span>by {authorName(detail.author) || "unknown"}</span>
         <span class="[overflow-wrap:anywhere]">{prHeadLabel(detail)} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
         <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} file{detail.changed_files === 1 ? "" : "s"}</span>
-        {#if threads && threads.threads.length > 0}
-          <span data-testid="pr-unresolved-threads" class:text-warn={unresolvedThreads > 0}>
-            {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
-          </span>
-        {/if}
         {#if openedAt !== null}<span title={formatDate(openedAt / 1000)}>opened {formatAge(openedAt, readAt)}</span>{/if}
         {#if updatedAt !== null}<span title={formatDate(updatedAt / 1000)}>updated {formatAge(updatedAt, readAt)}</span>{/if}
         <span>as of {formatSnapshotTime(readAt)}</span>
@@ -1552,132 +1579,178 @@
     >
       {#each TABS as id (id)}{@render tab(id)}{/each}
     </div>
-    <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "conversation")} aria-labelledby="{tabGroup}-tab-conversation" hidden={activeTab !== "conversation"} data-testid="pr-conversation-panel">
+    <div role="tabpanel" id={panelId(tabGroup, "conversation")} aria-labelledby="{tabGroup}-tab-conversation" hidden={activeTab !== "conversation"}>
       {#if conversationOpened}
-        <PullRequestConversationView
-          {repoPath}
-          {number}
-          {slug}
-          pr={detail}
-          revision={conversationRevision}
-          onUnresolved={(fact) => (unresolved = fact)}
-        />
-        <!-- The view above is newest first and bounded; this pages through everything. -->
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="ghost"
-              data-size="sm"
-              aria-expanded={timelineOpen}
-              data-testid="pr-timeline-open"
-              onclick={toggleTimeline}
-            >{timelineOpen ? "Hide the full history" : "Show the full history, oldest first"}</button>
-            {#if timelineOpen}
-              {#if timelineLoaded}
-                <span>Showing {timelineItems.length} of {timelineTotalCount} {timelineTotalCount === 1 ? "entry" : "entries"}</span>
-              {/if}
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                aria-label="Refresh the full history"
-                disabled={timelineLoading}
-                onclick={() => void loadTimeline({ force: true })}
-              >Refresh</button>
+      <div class="space-y-3" data-testid="pr-conversation-panel">
+        <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+          <span>
+            {#if timelineLoaded}
+              Showing {timelineItems.length} of {timelineTotalCount} {timelineTotalCount === 1 ? "entry" : "entries"}
+            {:else if timelineLoading}
+              Loading conversation…
+            {:else}
+              Conversation
             {/if}
-          </div>
-          {#if timelineOpen}
-          {#if timelineLoading && !timelineLoaded}
-            <Skeleton variant="text" count={3} />
-          {/if}
-          {#if timelineError}
-            <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-              <span>{timelineError}</span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
-            </div>
-          {/if}
-          {#if timelineLoaded && timelineItems.length === 0}
-            <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
-          {:else if timelineItems.length > 0}
-            <div class="space-y-2.5 max-h-96 overflow-auto pr-1" data-testid="pr-timeline-list">
-              {#each timelineItems as item (item.id || `${item.kind}:${item.created_at}:${item.author}`)}
-                <article class="rounded-lg border border-edge bg-surface/50 p-2.5 space-y-1.5" data-timeline-kind={item.kind}>
-                  <header class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
-                    <span class="font-medium text-textPrimary">{authorName(item.author) || "ghost"}</span>
-                    {#if item.kind === "review"}
-                      <span class="gp-chip" data-tone={reviewStateTone(item.state)}>{reviewStateLabel(item.state)}</span>
-                    {:else}
-                      <span>commented</span>
-                    {/if}
-                    {#if item.created_at}
-                      <span class="font-mono">{formatTimelineTimestamp(item.created_at)}</span>
-                    {/if}
-                  </header>
-                  {#if item.body.trim() || item.body_truncated}
-                    <PullRequestBody source={item.body} truncated={item.body_truncated} {repoPath} what={item.kind === "review" ? "review" : "comment"} />
-                  {/if}
-                  {#if item.review_comments.length > 0}
-                    <div class="mt-2 space-y-2 pl-2.5">
-                      {#each item.review_comments as rc (rc.id || `${rc.path}:${rc.line}:${rc.created_at}`)}
-                        <div class="space-y-1 rounded-md bg-background/40 p-2">
-                          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted font-mono">
-                            <span class="text-textPrimary/90">{rc.path}{rc.line ? `:${rc.line}` : ""}</span>
-                            <span>by {authorName(rc.author) || "ghost"}</span>
-                          </div>
-                          {#if rc.body.trim() || rc.body_truncated}
-                            <PullRequestBody source={rc.body} truncated={rc.body_truncated} {repoPath} what="comment" />
-                          {/if}
-                        </div>
-                      {/each}
-                      {#if item.review_comments_truncated}
-                        <div class="text-micro text-warn">More inline comments are on GitHub.</div>
-                      {/if}
-                    </div>
-                  {/if}
-                </article>
-              {/each}
-            </div>
-
-            {#if timelineHasNext && timelineCursor}
-              <div>
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-size="sm"
-                  disabled={timelineLoading}
-                  data-testid="pr-timeline-load-more"
-                  onclick={() => void loadTimeline({ append: true })}
-                >{timelineLoading ? "Loading…" : "Load more"}</button>
-              </div>
-            {/if}
-          {/if}
-          {/if}
-        </div>
-      <div class="space-y-1.5 pt-2">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Write a comment (Markdown supported)"
-          aria-label="Discussion comment for #{number}"
-          bind:value={commentBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex items-center gap-1.5">
+          </span>
           <button
             type="button"
             class="gp-btn"
             data-size="sm"
-            data-testid="pr-post-comment-btn"
-            disabled={busy || locked || !commentBody.trim()}
-            onclick={postComment}
-          >Comment…</button>
+            disabled={timelineLoading}
+            onclick={() => void loadTimeline({ force: true })}
+          >Refresh</button>
+        </div>
+
+        {#if timelineLoading && !timelineLoaded}
+          <Skeleton variant="text" count={3} />
+        {/if}
+        {#if timelineError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{timelineError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
+          </div>
+        {/if}
+        {#if timelineLoaded && timelineItems.length === 0}
+          <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
+        {:else if timelineItems.length > 0}
+          <div class="space-y-2.5" data-testid="pr-timeline-list">
+            {#each timelineItems as item (item.id || `${item.kind}:${item.created_at}:${item.author}`)}
+              <article class="rounded-lg border border-edge bg-surface/50 p-2.5 space-y-1.5" data-timeline-kind={item.kind}>
+                <PullRequestByline
+                  author={authorName(item.author) || "ghost"}
+                  at={item.created_at}
+                  url={item.url}
+                  what={item.kind === "review" ? "review" : "comment"}
+                >
+                  {#if item.kind === "review"}
+                    <span class="gp-chip" data-size="inline" data-tone={reviewStateTone(item.state)}>{reviewStateLabel(item.state)}</span>
+                  {:else}
+                    {@const association = associationLabel(item.author_association)}
+                    <span>commented</span>
+                    {#if association}<span class="gp-chip" data-size="inline" data-tone="neutral">{association}</span>{/if}
+                    {#if item.edited}<span>edited</span>{/if}
+                  {/if}
+                </PullRequestByline>
+                {#if item.minimized_reason}
+                  <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted">
+                    <span>{hiddenLabel(item.minimized_reason)}</span>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      aria-expanded={shownHidden.has(item.id)}
+                      onclick={() => (shownHidden.has(item.id) ? shownHidden.delete(item.id) : shownHidden.add(item.id))}
+                    >{shownHidden.has(item.id) ? "Hide comment" : "Show comment"}</button>
+                  </div>
+                {/if}
+                {#if (item.body.trim() || item.body_truncated) && (!item.minimized_reason || shownHidden.has(item.id))}
+                  <PullRequestBody source={item.body} truncated={item.body_truncated} {repoPath} what={item.kind === "review" ? "review" : "comment"} />
+                {/if}
+                {#if item.review_comments.length > 0}
+                  <div class="mt-2 space-y-2 pl-2.5">
+                    {#each item.review_comments as rc (rc.id || `${rc.path}:${rc.line}:${rc.created_at}`)}
+                      <div class="space-y-1 rounded-md bg-background/40 p-2">
+                        <PullRequestByline author={authorName(rc.author) || "ghost"} at={rc.created_at} url={rc.url} what="comment">
+                          <span class="font-mono text-textPrimary [overflow-wrap:anywhere]">{rc.path}{rc.line ? `:${rc.line}` : ""}</span>
+                        </PullRequestByline>
+                        {#if rc.body.trim() || rc.body_truncated}
+                          <PullRequestBody source={rc.body} truncated={rc.body_truncated} {repoPath} what="comment" />
+                        {/if}
+                      </div>
+                    {/each}
+                    {#if item.review_comments_truncated}
+                      <div class="text-micro text-warn">More inline comments are on GitHub.</div>
+                    {/if}
+                  </div>
+                {/if}
+              </article>
+            {/each}
+          </div>
+
+          {#if timelineHasNext && timelineCursor}
+            <div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={timelineLoading}
+                data-testid="pr-timeline-load-more"
+                onclick={() => void loadTimeline({ append: true })}
+              >{timelineLoading ? "Loading…" : "Load more"}</button>
+            </div>
+          {/if}
+        {/if}
+
+        {#if postedBelow}
+          <div class="gp-notice" data-tone="info" role="status" data-testid="pr-comment-posted-below">
+            Your comment is posted. It comes after the entries loaded here.
+          </div>
+        {/if}
+        <div class="space-y-1.5 pt-2">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Write a comment (Markdown supported)"
+            aria-label="Discussion comment for #{number}"
+            bind:value={commentBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-post-comment-btn"
+              disabled={busy || locked || !commentBody.trim()}
+              onclick={postComment}
+            >Comment…</button>
+          </div>
         </div>
       </div>
       {/if}
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "files")} aria-labelledby="{tabGroup}-tab-files" hidden={activeTab !== "files"}>
     {#if activeTab === "files"}
+      <!-- Outside the diff: threads are shown nowhere else, and are read on their own. -->
+      {#if threadsError}
+        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
+          <span>{threadsError}</span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+        </div>
+      {/if}
+      {#if threads?.truncated}
+        <div class="text-micro text-warn" data-testid="pr-threads-truncated">
+          Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
+        </div>
+      {/if}
+      {#if threads && openThreads.length > 0}
+        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="pr-open-threads-bar">
+          <span>{openThreads.length} open review {openThreads.length === 1 ? "thread" : "threads"}</span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-threads-add-task"
+            disabled={addingTask}
+            onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
+          >Add to tasks</button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-threads-send-to-agent"
+            disabled={handingOver || !threadsMessage}
+            onclick={() => void handOver(threadsMessage, "terminal")}
+          >Send to agent</button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={handingOver || !threadsMessage}
+            onclick={() => void handOver(threadsMessage, "mavi")}
+          >Send to Mavi</button>
+        </div>
+      {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -1685,46 +1758,24 @@
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
+        {#if threads && threads.threads.length > 0}
+          <div class="overflow-hidden rounded border border-border bg-background" data-testid="pr-threads-without-diff">
+            {#each threads.threads as thread (thread.id)}
+              <ReviewThreadCard
+                {thread}
+                showLocation
+                busy={busy || locked}
+                draftKey={prReplyDraftKey(repoPath, number, thread.id)}
+                onReply={replyToThread}
+                onResolve={resolveThread}
+                onSend={sendThreadToAgent}
+                sending={sendingThread}
+                {repoPath}
+              />
+            {/each}
+          </div>
+        {/if}
       {:else if diff || prFiles}
-        {#if threadsError}
-          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
-            <span>{threadsError}</span>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
-          </div>
-        {/if}
-        {#if threads?.truncated}
-          <div class="text-micro text-warn" data-testid="pr-threads-truncated">
-            Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
-          </div>
-        {/if}
-        {#if threads && openThreads.length > 0}
-          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="pr-open-threads-bar">
-            <span>{openThreads.length} open review {openThreads.length === 1 ? "thread" : "threads"}</span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="pr-threads-add-task"
-              disabled={addingTask}
-              onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
-            >Add to tasks</button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="pr-threads-send-to-agent"
-              disabled={handingOver || !threadsMessage}
-              onclick={() => void handOver(threadsMessage, "terminal")}
-            >Send to agent</button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={handingOver || !threadsMessage}
-              onclick={() => void handOver(threadsMessage, "mavi")}
-            >Send to Mavi</button>
-          </div>
-        {/if}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -1932,6 +1983,9 @@
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
           onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
+          onSendThread={sendThreadToAgent}
+          sendingThread={sendingThread}
+          threadsRepoPath={repoPath}
         />
       {/if}
     {/if}

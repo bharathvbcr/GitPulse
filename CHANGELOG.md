@@ -62,20 +62,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
   view, `#` and a number in the command palette, and the header chip open it
   under **Work → Remote**, merged and closed ones included.
-- **A pull request's Conversation tab** shows its comments, reviews and inline
-  threads, with resolved, outdated and hidden ones folded. It is read when the
-  tab is first opened, and says what was left out or couldn't be read.
 - `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
   asks, commit messages and pull request text are links to the pull request. A
   bare number is one only when the last read of that conversation's own
   repository lists it; an address is one whenever it names that repository.
 - **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
-  places one review thread in an agent's prompt. Neither sends anything by
+  on a review thread in the **Files** tab places it in an agent's prompt. Neither sends anything by
   itself, and GitHub text is marked as other people's words, never typed into a
   plain terminal.
-- A pull request's description is rendered as Markdown, and its header shows
-  state, checks, review and merge state as labelled chips.
-
+- A pull request's header shows state, checks, review and merge state as
+  labelled chips.
 - **Files move freely between the tree, the dock and Code.** Drag a file to a
   terminal to type its path, to a pane's edge to open it beside the terminal, or to
   the tab strip to open it as a tab. With the dock closed, a strip along its edge
@@ -308,7 +304,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Read and join a pull request's conversation.** A pull request's detail has a **Conversation** tab with its
   comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
   drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
-  it changed on GitHub.
+  it changed on GitHub. Comments GitHub hides stay folded with the reason, and a comment says how its author relates
+  to the repository and whether it was edited.
 - **Review every file of a large pull request.** When a pull request's diff is over 512 KiB, or GitHub refuses to
   send it whole, the **Files** tab lists its files 100 at a time and loads the lines GitHub left out of that list
   per file, on demand. The files past the cut used to be missing.
@@ -320,8 +317,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   New messages for later commits are kept, and stacked branches move only at the end.
   Moving stacked branches this way needs Git 2.38 or newer.
 - **Answer a pull request's review threads in the app.** The **Files** tab shows each review thread under the line it
-  is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. Each of these
-  asks first, because it is published on GitHub.
+  is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. One shown above the files
+  carries the end of the diff it was written on. Replying and resolving
+  ask first, because they are published on GitHub.
 
 ### Changed
 
