@@ -37,4 +37,13 @@ describe("a worktree row's title", () => {
     expect(worktreeRowTitle({ ...row, is_locked: true })).toMatch(/\nLocked$/);
     expect(worktreeRowTitle({ ...row, is_prunable: true, prunable_reason: "its folder is gone" })).toMatch(/\nCan be pruned: its folder is gone$/);
   });
+
+  it("breaks its lines instead of printing the escape", () => {
+    // Written as static attribute text, "\\n" reached the tooltip as two characters.
+    expect(worktreeRowTitle({ ...row, path: "/w", branch: "fix", scan_note: "partial" })).toBe("/w\nfix · 2 change(s)\npartial");
+  });
+
+  it("does not call an unscanned worktree unchanged", () => {
+    expect(worktreeRowTitle({ ...row, path: "/w", branch: null, dirty_files: null })).toBe("/w\ndetached · not scanned");
+  });
 });

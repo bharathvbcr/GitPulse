@@ -38,14 +38,17 @@ describe("pull-request timing contract", () => {
   it("requests only gh fields that were verified against `gh pr list --json`", () => {
     // A field gh does not know fails the WHOLE listing, which once degraded
     // the entire panel into an error.
-    // Scope to the pull-request listing: other gh calls have their own field
-    // sets, and matching the first one found tested the issue listing instead.
-    const listing = block(rust, "fn pr_list_leading_args");
-    const requested = /"number,title,[^"]*"/.exec(listing)?.[0] ?? "";
+    // The search and the MCP tool list through this one call; the panel's own
+    // pages come from the GraphQL query below.
+    expect(block(rust, "fn pr_list_leading_args")).toMatch(/"--json",\s*PR_LIST_JSON_FIELDS,/);
+    expect(rust.match(/PR_LIST_JSON_FIELDS,/g)).toHaveLength(1);
+    const requested = /const PR_LIST_JSON_FIELDS: &str =\s*"([^"]*)"/.exec(rust)?.[1] ?? "";
     expect(requested).toContain("createdAt");
     expect(requested).toContain("updatedAt");
     expect(requested).toContain("reviewDecision");
     expect(requested).toContain("reviews");
+    // Without it the author's own replies cannot be told from a review.
+    expect(requested.split(",")).toContain("author");
     // camelCase is gh's vocabulary; a snake_case name here would be rejected.
     expect(requested).not.toMatch(/created_at|review_decision/);
   });
@@ -54,7 +57,7 @@ describe("pull-request timing contract", () => {
     // The panel's rows come from this query, one page at a time. As with gh, a
     // field the schema does not know fails the WHOLE listing.
     const query = block(rust, "fn pr_list_graphql_query");
-    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid"]) {
+    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid", "additions", "deletions", "changedFiles"]) {
       expect(query).toContain(field);
     }
     expect(query).not.toMatch(/created_at|review_decision/);

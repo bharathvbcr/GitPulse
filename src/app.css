@@ -721,6 +721,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   align-items: start;
 }
 
+@utility gp-pr-ref {
+  /* `#12` inside running text. Quiet on purpose: a number in prose can also be
+     somebody else's, so it reads as text until it is pointed at. */
+  @apply cursor-pointer rounded-xs text-textPrimary underline decoration-dotted underline-offset-2 hover:text-accent focus-visible:outline-2 focus-visible:outline-accent;
+}
+
 @utility gp-prose {
   /* The one place a page keeps a measure: long running text (an explanation of
      several sentences) is unreadable at pane width. 72ch. Never a card, a

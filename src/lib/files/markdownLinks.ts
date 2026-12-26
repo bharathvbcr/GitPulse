@@ -17,8 +17,11 @@
  * and {@link prepareRenderedMarkdown} namespaces the ids before insertion.
  */
 
+import { tipPullRequestOf } from "../dom/tipText";
+import type { KnownPullRequests } from "../github/pullRequestRefs";
 import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "../terminal/links";
 import { describeError } from "../ui/copy/describeFailure";
+import { decoratePullRequests } from "./markdownPullRequests";
 
 /** Prefix every rendered id carries in the app's document. */
 export const MARKDOWN_ID_PREFIX = "gp-md-";
@@ -152,6 +155,11 @@ export interface MarkdownClickContext {
   openExternal: (url: string) => Promise<void>;
   /** `at` is set when the link named a line; `fragment` is then null. */
   openFile: (path: string, fragment: string | null, at?: { line: number; column: number | null }) => void;
+  /**
+   * Opens a pull request in the app, for a link the prepare step marked as
+   * one. Omitted, it opens in the browser like any other link.
+   */
+  openPullRequest?: (number: number, target: { repoPath: string; url: string }) => void;
   copy: (text: string) => Promise<boolean>;
   /** Says why a click did nothing — silence reads as a click that missed. */
   report: (message: string) => void;
@@ -292,6 +300,16 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
   const anchor = closest(event.target, "a[href]");
   if (!anchor) return;
   event.preventDefault();
+  // A modified or middle click asks for the browser, as it does in one.
+  const plain = !event.button && !event.metaKey && !event.ctrlKey;
+  const pullRequest = plain && context.openPullRequest ? tipPullRequestOf(anchor) : null;
+  if (pullRequest) {
+    context.openPullRequest?.(pullRequest.number, {
+      repoPath: pullRequest.repoPath,
+      url: anchor.getAttribute("href") ?? "",
+    });
+    return;
+  }
   const action = resolveMarkdownLink(anchor.getAttribute("href") ?? "", context.note);
   switch (action.kind) {
     case "fragment": {
@@ -375,13 +393,20 @@ function namespaceFootnotes(root: ParentNode): void {
  *  - gives each code block a copy button (the renderer emits plain `<pre>`);
  *  - replaces each picture that was neither embedded nor https with its alt
  *    text, so no path ever resolves against the app's own origin;
+ *  - links the pull requests its text names, when the caller says which
+ *    repository it speaks about (`markdownPullRequests.ts`);
  *  - titles each link with where it goes, since the status bar a browser
  *    would show does not exist here.
  *
  * The work happens in an inert `<template>`, where nothing loads or runs.
  * Idempotent: preparing prepared HTML changes nothing.
  */
-export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
+export function prepareRenderedMarkdown(
+  html: string,
+  note: MarkdownNote | null,
+  pullRequests: KnownPullRequests | null = null,
+  doc: Document = document,
+): string {
   if (!html) return "";
   const template = doc.createElement("template");
   template.innerHTML = html;
@@ -438,8 +463,10 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
     );
     picture.replaceWith(stand);
   }
+  decoratePullRequests(root, pullRequests);
   for (const anchor of root.querySelectorAll("a[href]")) {
-    if (anchor.hasAttribute("title")) continue;
+    // A pull request has its card, and a click on it does not leave the app.
+    if (anchor.hasAttribute("title") || anchor.hasAttribute("data-tip-pr")) continue;
     const action = resolveMarkdownLink(anchor.getAttribute("href") ?? "", note);
     const title =
       action.kind === "external"

@@ -16,6 +16,8 @@ import { toastStore } from "../src/lib/stores/toastStore";
 import BranchList from "../src/lib/components/BranchList.svelte";
 import WorktreesPanel from "../src/lib/components/WorktreesPanel.svelte";
 import { sidebarRowHeight } from "../src/lib/sidebar/metrics";
+import { notePullRequests } from "../src/lib/github/pullRequestReads";
+import { pullRequestFocusRequest, takePullRequestFocus } from "../src/lib/github/pullRequestFocus";
 import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import ToastContainer from "../src/lib/components/ToastContainer.svelte";
 import Tooltip from "../src/lib/components/Tooltip.svelte";
@@ -531,6 +533,48 @@ if(params.has("check")) {
     current = "main";branches = baseBranches;await repoStore.refresh();await settle();
     scroller.scrollTop = 0;await settle();
 
+    // --- pull requests on branch rows -----------------------------------
+    // The chip comes from the last read alone: no gh command is configured
+    // here, so one asked for by any of this fails "explicit fixtures" below.
+    const notePrs = prs => notePullRequests(REPO,{available:true,cli_present:true,host:"github.com",owner:"o",repo:"r",html_url:"",pull_requests:prs,workflow_runs:[],releases:[],issues:[],issues_truncated:false});
+    const prFixture = (number,head_ref,extra={}) => ({number,title:`Work on ${head_ref}`,state:"OPEN",head_ref,base_ref:"main",url:`https://github.com/o/r/pull/${number}`,is_draft:false,ci_status:"failure",created_at:"",updated_at:"",review_decision:"",first_review_at:"",...extra});
+    const prBranch = "feature/keyboard-navigation";
+    const prRow = () => branchRows().find(r => r.textContent.includes("keyboard-navigation"));
+    const prChip = row => row?.querySelector("[data-pr-chip]");
+    check("a repository nothing has read shows no pull request chip",document.querySelectorAll("[data-pr-chip]").length===0);
+    notePrs([prFixture(12345,prBranch),prFixture(7,"release/0.0.9",{is_cross_repository:true})]);await settle();
+    check("only the branch that is a pull request's head carries its chip, never a fork's namesake",
+      branchRows().filter(prChip).length===1 && prChip(prRow())?.dataset.prChip==="12345");
+    for (const layout of ["three-line","two-line","one-line"]) {
+      interfaceStore.setBranchRowLayout(layout);
+      // 264px is the narrowest the sidebar goes; the stage's padding comes out of it.
+      for (const width of [320,264]) {
+        sidebarWidth(width);await settle();
+        const row = prRow(), chip = prChip(row), box = chip.getBoundingClientRect(), edge = row.getBoundingClientRect();
+        check(`the chip keeps every ${layout} row at its declared height at ${width}px`,
+          branchRows().every(r => Math.round(r.getBoundingClientRect().height)===sidebarRowHeight("branch","spacious",layout) && r.scrollHeight <= r.clientHeight + 0.5));
+        const clip = chip.parentElement.getBoundingClientRect();
+        check(`the chip is whole inside its ${layout} row at ${width}px (${Math.round(box.left-edge.left)}..${Math.round(box.right-edge.left)} of ${Math.round(edge.width)}, ${box.height.toFixed(1)}px tall)`,
+          box.width > 0 && box.left >= clip.left - 0.5 && box.right <= clip.right + 0.5 && box.right <= edge.right + 0.5 && box.top >= edge.top && box.bottom <= edge.bottom);
+      }
+      const chip = prChip(prRow());
+      check(`a ${layout} row nests no button in its button`,document.querySelectorAll("button button").length===0);
+      if (layout==="one-line") check("the one-line chip is an icon alone, named for a screen reader",chip.tagName==="BUTTON" && !chip.textContent.includes("#") && chip.getAttribute("aria-label").includes("#12345"));
+      else check(`the ${layout} chip is the first thing on line two, and not a control`,chip.tagName==="SPAN" && lines(prRow())[1].firstElementChild===chip);
+    }
+    sidebarWidth(0);interfaceStore.setBranchRowLayout("three-line");await settle();
+    const prNameButton = [...prRow().querySelectorAll("button")].find(b => (b.title || b.dataset.tipText || "").startsWith(prBranch));
+    check("the row's own text names the pull request and its checks",/Pull request #12345, checks failing/.test(prNameButton?.title || prNameButton?.dataset.tipText || ""));
+    const prMenu = async () => {prNameButton.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:150,clientY:260}));await settle();};
+    await prMenu();await click("Copy pull request link");
+    check("the row's menu copies the pull request's address",copies.at(-1)==="https://github.com/o/r/pull/12345");
+    await prMenu();await click("Open pull request #12345");await waitFor(()=>get(pullRequestFocusRequest));
+    check("the row's menu opens that pull request in the app",get(pullRequestFocusRequest)?.number===12345 && get(repoStore).activeTab==="work" && get(repoStore).viewSections.work==="remote");
+    await waitFor(()=>!document.querySelector('[role="menu"][aria-label="Branch actions"]'));
+    takePullRequestFocus(REPO);
+    notePrs([]);await settle();
+    check("a merged pull request leaves the rows with the next read",document.querySelectorAll("[data-pr-chip]").length===0);
+
     // --- two-line worktree rows -----------------------------------------
     // Same defect, same sidebar, same fix — so the same harness. The
     // worktree row kept its single line long after branch rows gave theirs
@@ -574,6 +618,16 @@ if(params.has("check")) {
       return [...row.querySelectorAll("span,button")]
         .every(el => el.getBoundingClientRect().right <= edge);
     }));
+    // The pull request sits before the branch, which is what gives way.
+    notePrs([prFixture(12345,`claude/${LONG_WORKTREE}`)]);wtHost.style.width = "248px";await settle();
+    const wtChip = longRow.querySelector("[data-pr-chip]"), wtChipBox = wtChip?.getBoundingClientRect();
+    const wtStrip = wtChip?.parentElement.getBoundingClientRect();
+    check(`a worktree's pull request chip is a whole button at the minimum width (${wtChip ? `${Math.round(wtChipBox.right - wtStrip.left)} of ${Math.round(wtStrip.width)}px` : "missing"})`,
+      wtChip?.tagName==="BUTTON" && wtChipBox.right <= wtStrip.right - 14 + 0.5 && wtLines(longRow).length===2
+      && longRow.querySelectorAll("button button").length===0);
+    wtChip?.click();await settle();
+    check("clicking it opens that pull request",get(pullRequestFocusRequest)?.number===12345);
+    takePullRequestFocus(REPO);notePrs([]);wtHost.style.width = "304px";await settle();
     // The confirm asks for a second click on the button that armed it, so
     // that button must not move. It does not today and did not before —
     // the action cluster is right-anchored and the trash button is its last

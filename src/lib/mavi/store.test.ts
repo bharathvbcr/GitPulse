@@ -440,6 +440,23 @@ describe("maviStore", () => {
     expect(store.diffOrigin).toBeNull();
   });
 
+  it("hands a compose request over once, however often the page is shown again", async () => {
+    const store = await freshStore();
+    store.requestCompose("Discuss #12");
+    const taken = store.composeRequest!;
+    store.takeCompose(taken.id);
+    expect(store.composeRequest).toBeNull();
+    // The next one is told apart from the one taken, and an old answer does not end it.
+    store.requestCompose("Something else");
+    expect(store.composeRequest!.id).toBe(taken.id + 1);
+    store.takeCompose(taken.id);
+    expect(store.composeRequest?.message).toBe("Something else");
+    // The page keeps no memory of its own: that was lost whenever it unmounted.
+    const view = readFileSync(new URL("../components/mavi/MaviView.svelte", import.meta.url), "utf8");
+    expect(view).toMatch(/maviStore\.takeCompose\(request\.id\);\s*target\.compose\(request\);/);
+    expect(view).not.toContain("handledCompose");
+  });
+
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
     const store = await freshStore();
     const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });

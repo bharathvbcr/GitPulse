@@ -14,7 +14,7 @@
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import Info from "@lucide/svelte/icons/info";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore, type BranchInfo } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { isPromptOpen } from "../stores/modalStore";
@@ -37,6 +37,10 @@
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
+  import { isPullRequestNumberQuery, pullRequestItems, pullRequestNumberNote, pullRequestsNumbered, unlistedPullRequestItem, withPullRequests } from "../palette/pullRequests";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import { openPullRequest } from "../github/openPullRequest";
+  import { branchNames, pullRequestForBranch } from "../github/pullRequestMatch";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
   import { consumePaletteOpenSignal } from "../palette/openRequest";
 
@@ -148,6 +152,23 @@
     selectFile(filePath);
   }
 
+  let pullRequests = $derived(mode === "branches" || mode === "commits"
+    ? pullRequestItems($currentPullRequests.read, repoPath, pr => openPullRequest(pr.number, { repoPath, url: pr.url }))
+    : []);
+
+  const pullRequestScope = $derived({
+    defaultBranch: $repoStore.defaultBranch,
+    remote: $currentPullRequests.read?.remote,
+    branchNames: branchNames($repoStore.branches),
+  });
+
+  /** A branch says which pull request it is the head of, and is found by that title too. */
+  function branchDetail(branch: BranchInfo) {
+    const pr = pullRequestForBranch($currentPullRequests.byHead, branch, pullRequestScope);
+    const detail = branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`;
+    return pr ? { description: `#${pr.number} · ${detail}`, keywords: pr.title } : { description: detail };
+  }
+
   let allAvailableItems = $derived.by<PaletteItem[]>(() => {
     if (mode === "help") return helpCommands(changeMode);
     if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
@@ -157,7 +178,7 @@
       const root = workspaceRoot(hit.repo, searchResult.repos);
       return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
     });
-    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, description: branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`, category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
+    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, ...branchDetail(branch), category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
     if (mode === "commits") {
       if ($graphStore.visiblePath !== repoPath) return [];
       return $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommit, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } }));
@@ -169,13 +190,20 @@
   // results by the literal query or reorder them by local usage counts.
   let matchedItems = $derived(mode === "symbols" || mode === "workspace"
     ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
-    : rankItems(allAvailableItems, effectiveSearchText, history));
+    : mode === "branches"
+      ? withPullRequests(rankItems(allAvailableItems, effectiveSearchText, history), rankItems(pullRequests, effectiveSearchText, history), effectiveSearchText)
+      : mode === "commits"
+        ? [...pullRequestsNumbered(pullRequests, effectiveSearchText), ...rankItems(allAvailableItems, effectiveSearchText, history),
+          ...unlistedPullRequestItem($currentPullRequests.read, repoPath, effectiveSearchText, (number, url) => openPullRequest(number, { repoPath, url }))]
+        : rankItems(allAvailableItems, effectiveSearchText, history));
   let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));
   let filteredCommands = $derived(matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
   let activeCommand = $derived(filteredCommands[highlighted]);
   let requiresRepo = $derived(!["commands", "help", "repositories"].includes(mode));
   let unavailable = $derived(requiresRepo ? repoUnavailable($repoStore) : undefined);
   let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null));
+  let numberNote = $derived(mode === "commits" && repoPath && isPullRequestNumberQuery(effectiveSearchText)
+    ? pullRequestNumberNote($currentPullRequests.read) : null);
   let historyNote = $derived(mode === "commits" ?
     ($graphStore.visiblePath !== repoPath ? "History has not loaded for this repository. Open History to load commits." :
       $graphStore.error ? `History unavailable: ${$graphStore.error}` :
@@ -380,7 +408,7 @@
   {/if}
   {#if (searchNote || historyNote) && !(mode === "symbols" && searchResult.failed)}
     <div class="palette-notice" class:palette-warning={searchResult.failed} role="status">
-      <p>{searchNote ?? historyNote}</p>
+      <p>{searchNote ?? historyNote}{#if numberNote}{" "}{numberNote}{/if}</p>
       {#if isRemoteSearch}
         <button type="button" class="gp-btn" onclick={() => retrySignal += 1} disabled={searchResult.loading}>Try search again</button>
       {/if}

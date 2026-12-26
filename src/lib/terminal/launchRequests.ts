@@ -87,8 +87,8 @@ interface LaunchRequest {
    */
   reference?: string;
   referenceCheckout?: string;
-  /** The text holds what other people wrote (a CI log, review comments): only an agent's tab may take it. */
-  referenceOutside?: boolean;
+  /** `reference` holds text strangers wrote, so only an agent's tab may take it. */
+  referenceUntrusted?: true;
   /** Absent for a plain session; a literal CLI argument when present. */
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
@@ -331,16 +331,29 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * session `repoPath`'s terminal panel would send it to, unsubmitted. Resolves
      * once the panel has inserted it; rejects with the reason when no session
      * could take it, the panel never claimed it, or `signal` aborted. `checkout`
-     * is the checkout of the file the text is about. `outside` text was written
-     * by others, so a plain terminal, where it could run, is never given it.
+     * is the checkout of the file the text is about. `untrusted` marks text
+     * strangers wrote (a GitHub comment, a CI log): it goes to an agent's tab or nowhere,
+     * because in a plain shell a line of it could run.
      */
-    async requestReference(repoPath: string, reference: string, checkout: string, signal?: AbortSignal, options: { outside?: boolean } = {}): Promise<void> {
+    async requestReference(
+      repoPath: string,
+      reference: string,
+      checkout: string,
+      signal?: AbortSignal,
+      options?: { untrusted?: boolean },
+    ): Promise<void> {
       if (!reference.trim()) throw new Error("There is nothing to send.");
       if (new TextEncoder().encode(reference).length > AGENT_MESSAGE_MAX_BYTES) {
         throw new Error(`The text is longer than the ${AGENT_MESSAGE_MAX_BYTES} bytes that can be sent to an agent.`);
       }
       return enqueue(
-        { repoPath, launcher: "reference", reference, referenceCheckout: checkout, ...(options.outside ? { referenceOutside: true } : {}) },
+        {
+          repoPath,
+          launcher: "reference",
+          reference,
+          referenceCheckout: checkout,
+          ...(options?.untrusted ? { referenceUntrusted: true as const } : {}),
+        },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
       );
@@ -424,10 +437,14 @@ export function claimedFileOpen(
  * treats any other request as a session to open.
  */
 export function claimedReference(
-  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout" | "referenceOutside">,
-): { text: string; checkout: string; outside?: true } | null {
+  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout" | "referenceUntrusted">,
+): { text: string; checkout: string; untrusted?: true } | null {
   if (request.launcher !== "reference" || !request.reference) return null;
-  return { text: request.reference, checkout: request.referenceCheckout ?? "", ...(request.referenceOutside ? { outside: true } : {}) };
+  return {
+    text: request.reference,
+    checkout: request.referenceCheckout ?? "",
+    ...(request.referenceUntrusted ? { untrusted: true as const } : {}),
+  };
 }
 
 export const AGENT_KICKOFF_EVENT = "gitpulse-agent-kickoff";

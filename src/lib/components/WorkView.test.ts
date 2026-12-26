@@ -552,3 +552,20 @@ describe("WorkView repoStatusViewState guards", () => {
     expect(body).not.toContain('data-testid="work-status-stale"');
   });
 });
+
+describe("WorkView pull request rows", () => {
+  const list = source.slice(source.indexOf("{#each row.pullRequests as pr"), source.indexOf("{#if renderedRows.length < visibleRows.length}"));
+
+  it("open in the app, with the card on hover and the browser as the second way", () => {
+    expect(list).toContain("openPullRequest(pr.number, { repoPath: $currentRepoPath, url: pr.url })");
+    expect(list).toContain("data-tip-pr={pr.number}");
+    expect(list).toContain("data-tip-pr-repo={$currentRepoPath}");
+    expect(list).toContain("openGithub(pr.url)");
+  });
+
+  it("tone checks and review through the shared table", () => {
+    expect(list).toContain("data-tone={checks.tone}");
+    expect(list).toContain("data-tone={review.tone}");
+    expect(list).not.toContain("pr.review_decision");
+  });
+});

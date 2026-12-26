@@ -7,7 +7,7 @@
  * inside the untrusted frame. The message is typed or drafted, never sent.
  */
 import { composeMaviThread } from "../mavi/navigate";
-import { sendOutsideTextToAgent } from "../terminal/sendFromPage";
+import { sendUntrustedToAgentFromPage } from "../terminal/sendFromPage";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { checkFailureText, checkName, openReviewThreads, reviewThreadText } from "./failureText";
 import type { CheckRunLogsReport, PullRequestCheckRun, PullRequestReviewThread } from "./types";
@@ -65,7 +65,7 @@ export type AgentTarget = "terminal" | "mavi";
 /** Puts `text` in an agent's input line or a Mavi draft; true once it is there. A refusal has been reported. */
 export async function handToAgent(text: string, target: AgentTarget, checkout: string): Promise<boolean> {
   if (!text) return false;
-  if (target === "terminal") return sendOutsideTextToAgent(text, checkout);
+  if (target === "terminal") return sendUntrustedToAgentFromPage(text, checkout);
   composeMaviThread(text);
   return true;
 }

@@ -7031,6 +7031,7 @@ dependencies = [
  "objc2-user-notifications",
  "portable-pty",
  "proptest",
+ "pulldown-cmark",
  "rayon",
  "regex",
  "reqwest",

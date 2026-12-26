@@ -18,7 +18,7 @@
    * column opens by itself the first time a thread changes a file when enabled
    * in Mavi preferences, and from any file chip or turn footer.
    */
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -193,15 +193,15 @@
 
   // "New Mavi thread" from the palette, the dock, Explorer, or `&` handoff:
   // the new-thread form opens in the focused pane.
-  /** The last request taken; plain, so the effect never reads what it writes. */
-  let handledCompose = 0;
   $effect(() => {
     const request = maviStore.composeRequest;
-    if (!request || request.id === handledCompose) return;
+    if (!request) return;
     const target = paneRefs[maviStore.focusedPaneId];
     if (!target) return;
-    handledCompose = request.id;
-    target.compose(request);
+    untrack(() => {
+      maviStore.takeCompose(request.id);
+      target.compose(request);
+    });
   });
 
   function startFreshThread() {

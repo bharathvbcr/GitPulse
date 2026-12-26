@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { KnownPullRequests } from "../github/pullRequestRefs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   enableTaskCheckboxes,
@@ -24,6 +25,7 @@ const unescape = (text: string) =>
 
 class Node_ {
   parentNode: Element_ | null = null;
+  readonly nodeType: number = 3;
   constructor(readonly text = "") {}
   get parentElement(): Element_ | null {
     return this.parentNode?.tag ? this.parentNode : null;
@@ -39,9 +41,22 @@ class Node_ {
     siblings?.splice(siblings.indexOf(this), 1);
     this.parentNode = null;
   }
-  replaceWith(other: Node_) {
-    this.parentNode?.insertBefore(other, this);
+  /** Strings become text, as they do in a document. */
+  replaceWith(...others: (Node_ | string)[]) {
+    for (const other of others) {
+      this.parentNode?.insertBefore(typeof other === "string" ? new Node_(other) : other, this);
+    }
     this.remove();
+  }
+  private sibling(step: number): Node_ | null {
+    const siblings = this.parentNode?.children ?? [];
+    return siblings[siblings.indexOf(this) + step] ?? null;
+  }
+  get previousSibling() {
+    return this.sibling(-1);
+  }
+  get nextSibling() {
+    return this.sibling(1);
   }
 }
 
@@ -50,10 +65,17 @@ class Element_ extends Node_ {
   get childNodes() {
     return this.children;
   }
+  override readonly nodeType: number = 1;
   readonly attributes = new Map<string, string>();
   readonly ownerDocument = { createElement: (tag: string) => new Element_(tag) };
   constructor(readonly tag: string) {
     super();
+  }
+  get childNodes(): readonly Node_[] {
+    return this.children;
+  }
+  get localName() {
+    return this.tag;
   }
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null;
@@ -170,7 +192,8 @@ const fakeDocument = {
 } as unknown as Document;
 
 const note: MarkdownNote = { repoPath: "/work/repo", path: "docs/README.md" };
-const prepare = (html: string, at: MarkdownNote | null = note) => prepareRenderedMarkdown(html, at, fakeDocument);
+const prepare = (html: string, at: MarkdownNote | null = note, known: KnownPullRequests | null = null) =>
+  prepareRenderedMarkdown(html, at, known, fakeDocument);
 
 function context(container: Element_, over: Partial<MarkdownClickContext> = {}): MarkdownClickContext {
   return {
@@ -184,8 +207,8 @@ function context(container: Element_, over: Partial<MarkdownClickContext> = {}):
   };
 }
 
-function click(target: Element_) {
-  return { target, preventDefault: vi.fn() } as unknown as MouseEvent;
+function click(target: Element_, over: Partial<MouseEvent> = {}) {
+  return { target, preventDefault: vi.fn(), ...over } as unknown as MouseEvent;
 }
 
 afterEach(() => {
@@ -357,5 +380,131 @@ describe("copying a code block", () => {
     const at = context(page);
     handleMarkdownClick(click(button), at);
     expect(at.copy).not.toHaveBeenCalled();
+  });
+});
+
+describe("pull-request references in a rendered body", () => {
+  const PULL = "https://github.com/acme/app/pull";
+  const known: KnownPullRequests = {
+    repoPath: "/work/app",
+    host: "github.com",
+    owner: "acme",
+    repo: "app",
+    urls: new Map([
+      [12, `${PULL}/12`],
+      [7, `${PULL}/7`],
+    ]),
+  };
+  const body = (html: string, at: KnownPullRequests | null = known) => prepare(html, null, at);
+  const refs = (html: string, at?: KnownPullRequests | null) =>
+    parse(body(html, at)).querySelectorAll(".gp-pr-ref").map((link) => [link.textContent, link.getAttribute("href")]);
+
+  it("links a listed number, its slug form and a bare address, and keeps the words around them", () => {
+    const html = `<p>See #12, acme/app#7 and ${PULL}/40.</p>`;
+    expect(refs(html)).toEqual([
+      ["#12", `${PULL}/12`],
+      ["acme/app#7", `${PULL}/7`],
+      [`${PULL}/40`, `${PULL}/40`],
+    ]);
+    const page = parse(body(html));
+    expect(page.textContent).toBe(`See #12, acme/app#7 and ${PULL}/40.`);
+    const [first, , unlisted] = page.querySelectorAll(".gp-pr-ref");
+    expect([first.getAttribute("data-tip-pr"), first.getAttribute("data-tip-pr-repo")]).toEqual(["12", "/work/app"]);
+    // The card shows for a listed one; one the last read does not list says what it is.
+    expect(first.getAttribute("title")).toBeNull();
+    expect(unlisted.getAttribute("title")).toBe("Open pull request #40");
+  });
+
+  it("changes nothing without a repository, or for a number it does not list or another repository's", () => {
+    const html = "<p>#12 and #99 and other/thing#12</p>";
+    expect(body(html, null)).toBe(html);
+    expect(refs(html)).toEqual([["#12", `${PULL}/12`]]);
+    expect(refs("<p>#99, other/thing#12, https://github.com/other/app/pull/12</p>")).toEqual([]);
+  });
+
+  it("leaves quoted text, controls, math, headings' anchors and existing links' text alone", () => {
+    const html =
+      "<p><code>#12</code><kbd>#12</kbd><samp>#12</samp><button>#12</button></p>" +
+      '<h2 id="h">Plan <a class="anchor" href="#h">#12</a></h2>' +
+      '<span class="math math-inline">#12</span><math><mi>#12</mi></math>' +
+      "<details><summary>#12</summary></details>" +
+      '<a href="https://example.com/"><em>#12</em></a><pre><code>fix #12</code></pre>';
+    expect(refs(html)).toEqual([]);
+  });
+
+  it("does not take a number that runs on from the element beside it", () => {
+    expect(refs("<p><code>other/thing</code>#12</p>")).toEqual([]);
+    expect(refs("<p>#12<em>abc</em></p>")).toEqual([]);
+    expect(refs("<p><strong>Fixes</strong> #12</p>")).toHaveLength(1);
+    expect(refs("<ul><li>#12</li><li><em>#7</em></li></ul>")).toHaveLength(2);
+  });
+
+  it("marks a link that already goes to one, without restyling it or saying it leaves the app", () => {
+    const page = parse(
+      body(
+        `<p><a href="${PULL}/12">the fix</a><a href="${PULL}/40">merged</a>` +
+          `<a href="${PULL}/7" title="Mine">own</a><a href="https://github.com/other/app/pull/12">theirs</a></p>`,
+      ),
+    );
+    const links = page.querySelectorAll("a[href]");
+    expect(links.map((link) => link.getAttribute("data-tip-pr"))).toEqual(["12", "40", "7", null]);
+    expect(links.map((link) => link.getAttribute("title"))).toEqual([
+      null,
+      "Open pull request #40",
+      "Mine",
+      "Open https://github.com/other/app/pull/12 in your browser",
+    ]);
+    expect(page.querySelectorAll(".gp-pr-ref")).toHaveLength(0);
+    // One comment, or its files, is a place the app would not take the reader to.
+    const place = parse(body(`<p><a href="${PULL}/12#discussion_r9">thread</a><a href="${PULL}/12/files">files</a></p>`));
+    expect(place.querySelectorAll("[data-tip-pr]")).toHaveLength(0);
+  });
+
+  it("changes nothing the second time", () => {
+    const once = body(`<p>Fixes #12 (${PULL}/40). <a href="${PULL}/7">x</a></p><pre>#12</pre>`);
+    expect(once).toContain("gp-pr-ref");
+    expect(body(once)).toBe(once);
+  });
+
+  it("keeps hostile text as text, and never links to anything but https", () => {
+    const hostile = '<p>&lt;img src=x onerror=alert(1)&gt; #12 "&gt;&lt;script&gt;x&lt;/script&gt;</p>';
+    const page = parse(body(hostile));
+    expect(page.querySelectorAll("img")).toEqual([]);
+    expect(page.querySelectorAll("script")).toEqual([]);
+    expect(page.textContent).toBe('<img src=x onerror=alert(1)> #12 "><script>x</script>');
+    expect(page.querySelectorAll("a[href]")).toHaveLength(1);
+    expect(refs("<p>#12</p>", { ...known, urls: new Map([[12, "javascript:alert(1)"]]) })).toEqual([]);
+    expect(refs(`<p>https://github.com@evil.example/acme/app/pull/12 http://github.com/acme/app/pull/12</p>`)).toEqual([]);
+  });
+
+  it("stops after a bounded number of links in one document", () => {
+    expect(refs("<p>#12</p>".repeat(500))).toHaveLength(200);
+  });
+
+  it("opens in the app on a plain click, and in the browser on a modified or middle one", () => {
+    const page = parse(body("<p>#12</p>"));
+    const link = page.querySelector(".gp-pr-ref")!;
+    const openPullRequest = vi.fn();
+    const at = context(page, { note: null, openPullRequest });
+    const event = click(link, { button: 0 });
+    handleMarkdownClick(event, at);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(openPullRequest).toHaveBeenCalledExactlyOnceWith(12, { repoPath: "/work/app", url: `${PULL}/12` });
+    expect(at.openExternal).not.toHaveBeenCalled();
+    for (const over of [{ button: 1 }, { button: 0, metaKey: true }, { button: 0, ctrlKey: true }]) {
+      const other = click(link, over);
+      handleMarkdownClick(other, at);
+      expect(other.preventDefault).toHaveBeenCalledOnce();
+    }
+    expect(at.openExternal).toHaveBeenCalledTimes(3);
+    expect(at.openExternal).toHaveBeenLastCalledWith(`${PULL}/12`);
+    expect(openPullRequest).toHaveBeenCalledOnce();
+  });
+
+  it("opens in the browser where nobody offers to show it", () => {
+    const page = parse(body("<p>#12</p>"));
+    const at = context(page, { note: null });
+    handleMarkdownClick(click(page.querySelector(".gp-pr-ref")!), at);
+    expect(at.openExternal).toHaveBeenCalledWith(`${PULL}/12`);
   });
 });

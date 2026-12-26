@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 224 contracts over
- * 608 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 225 contracts over
+ * 613 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -249,6 +249,7 @@ export const CONTRACTS = Object.freeze([
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "FailedRunJob", "FailedRunJobsReport"] },
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch"] },
   { label: "github-review-requests", rustPath: rust("github", "inbox_sync.rs"), tsPath: ts("github", "types.ts"), structs: ["ReviewRequest", "ReviewRequestInbox"] },
+  { label: "github-pr-conversation", rustPath: rust("github", "pr_conversation.rs"), tsPath: ts("github", "types.ts"), structs: ["PrIssueComment", "PrReviewEntry", "PrThreadComment", "PrReviewThread", "PullRequestConversation"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },

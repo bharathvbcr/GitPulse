@@ -21,6 +21,7 @@
  * which turns "unknown" when the collision scan was partial).
  */
 import type { CollisionRisk } from "../insights/types";
+import { ciFact, pullRequestLine } from "../github/prPresentation";
 import type { PullRequestInfo } from "../github/types";
 import { formatAge } from "../storage/format";
 
@@ -84,34 +85,18 @@ export function stashGlance(stash: { entries: number; truncated: boolean; failed
   };
 }
 
-/** The open pull request whose head is this branch of this repository. */
-export function branchPullRequest(
-  prs: readonly PullRequestInfo[],
-  branch: string | null,
-): PullRequestInfo | null {
-  if (!branch) return null;
-  return prs.find((pr) => pr.head_ref === branch && !pr.is_cross_repository && pr.state.toUpperCase() !== "CLOSED" && pr.state.toUpperCase() !== "MERGED") ?? null;
-}
-
-const CI: Record<string, { tone: GlanceTone; words: string }> = {
-  success: { tone: "ok", words: "checks passed" },
-  failure: { tone: "danger", words: "checks failing" },
-  pending: { tone: "warn", words: "checks running" },
-  none: { tone: "neutral", words: "no checks" },
-};
-
 export function pullRequestGlance(
   pr: PullRequestInfo | null,
   readAt: number,
   now: number,
 ): Glance | null {
   if (!pr) return null;
-  const ci = CI[pr.ci_status.toLowerCase()] ?? { tone: "neutral" as const, words: "checks unknown" };
-  const draft = pr.is_draft ? "Draft pull request" : "Pull request";
+  const ci = ciFact(pr.ci_status);
   return {
     text: `#${pr.number}`,
-    label: `${draft} #${pr.number}, ${ci.words}, as of ${formatAge(readAt, now)}: ${pr.title}`,
-    tone: ci.tone,
+    label: `${pullRequestLine(pr)}, as of ${formatAge(readAt, now)}: ${pr.title}`,
+    // The strip's tones have no "unknown"; the label says it in words.
+    tone: ci.tone === "unknown" ? "neutral" : ci.tone,
   };
 }
 

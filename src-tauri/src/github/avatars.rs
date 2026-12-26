@@ -115,15 +115,22 @@ pub fn load_author_avatars(repo_path: &str, authors: Vec<AuthorAvatarQuery>) -> 
         return AuthorAvatarReport::unavailable(reason, Vec::new(), false);
     }
     let plan = plan_lookup(authors);
-    execute_plan(&plan, &remote.host, &|query| fetch_chunk(&remote, query))
+    execute_plan(&plan, &remote.host, &|query| {
+        graphql_body(&remote, query, AVATAR_CALL_TIMEOUT)
+    })
 }
 
 /// One GraphQL call. `Ok` is a response body worth parsing (gh exits non-zero
 /// when GraphQL reports errors yet still prints the body, whose message is the
 /// specific reason); `Err` is a failure with nothing to parse.
-fn fetch_chunk(remote: &GitHubRepoRef, query: &str) -> Result<String, String> {
-    let out = capture_gh_graphql(remote, query, AVATAR_CALL_TIMEOUT)
-        .map_err(|e| bounded_error(e.into_message()))?;
+/// Shared with the pull-request conversation read.
+pub(super) fn graphql_body(
+    remote: &GitHubRepoRef,
+    query: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let out =
+        capture_gh_graphql(remote, query, timeout).map_err(|e| bounded_error(e.into_message()))?;
     let stdout = out.stdout_text();
     if out.success {
         return Ok(stdout);
@@ -259,7 +266,7 @@ enum AliasOutcome {
 }
 
 /// Why GitHub's body is not an answer: its own message, else a fixed phrase.
-fn graphql_error_text(value: &Value) -> Option<String> {
+pub(super) fn graphql_error_text(value: &Value) -> Option<String> {
     let message = value
         .pointer("/errors/0/message")
         .and_then(Value::as_str)

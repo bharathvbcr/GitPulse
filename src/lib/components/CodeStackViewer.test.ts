@@ -242,3 +242,16 @@ describe("CodeStackViewer stack sync", () => {
     expect(send).toContain("harnessStore.recordVerdict(res.policy, repoPath)");
   });
 });
+
+describe("CodeStackViewer pull requests", () => {
+  const preview = source.slice(source.indexOf("async function openSubmitStackPreview"), source.indexOf("async function executeSubmitStack"));
+
+  it("says what the read missed, on the plan itself, for a resolved failure and a thrown one", () => {
+    expect(preview).toContain("submitReadNote = stackReadNote(ctx);");
+    expect(preview).toContain('submitReadNote = stackReadNote(null, describeError(error, "stack"));');
+    expect(source).toContain('data-testid="stack-submit-read-note"');
+    // Running the plan clears its own notices; the doubt about the plan stands.
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(run).not.toContain("submitReadNote");
+  });
+});

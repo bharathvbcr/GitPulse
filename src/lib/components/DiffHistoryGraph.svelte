@@ -67,6 +67,8 @@
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import { commitPullRequest } from "../github/commitPullRequest";
+  import { currentPullRequests } from "../github/currentPullRequests";
 
   let {
     rows,
@@ -718,6 +720,7 @@
       authorCommitCount={authorCountFor(authorCounts, cardRow)}
       {mainlineName}
       {hasMore}
+      pullRequest={commitPullRequest($currentPullRequests.read, cardRow.id, cardRow.summary)}
     >
       <div class="max-h-56 overflow-hidden px-3 pb-2.5 text-meta [overflow-wrap:anywhere]" data-card-details>
         {#if !cardInfo || cardInfo.body.state === "loading"}
@@ -726,7 +729,7 @@
           <p role="alert" class="text-warn">Couldn't read the message body. {cardInfo.body.error}</p>
         {:else if cardInfo.body.value.trim().length > 0}
           <div class="max-h-28 overflow-hidden text-textPrimary" data-card-body>
-            <MarkdownBody source={cardInfo.body.value} />
+            <MarkdownBody source={cardInfo.body.value} repoPath={$currentPullRequests.repoPath} />
           </div>
         {:else}
           <p class="text-textMuted">No message body.</p>
