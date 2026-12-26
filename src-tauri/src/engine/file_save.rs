@@ -56,6 +56,8 @@ mod tests {
     fn repo(content: &[u8]) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         crate::test_support::git_in(dir.path(), &["init", "-q"]);
+        // Windows cannot prove who owns a repository, so there an unapproved one is refused.
+        crate::test_support::trust_repo(dir.path());
         std::fs::write(dir.path().join("a.txt"), content).unwrap();
         let path = dir.path().to_str().unwrap().to_string();
         (dir, path)

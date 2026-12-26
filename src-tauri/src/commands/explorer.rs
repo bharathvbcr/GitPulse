@@ -125,6 +125,8 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         crate::test_support::git_in(&repo, &["init", "-q"]);
+        // Windows cannot prove who owns a repository, so there an unapproved one is refused.
+        crate::test_support::trust_repo(&repo);
         std::fs::write(repo.join("data.csv"), "a;b\n1;2\n").unwrap();
         std::fs::write(dir.path().join("secret.csv"), "x,y\n1,2\n").unwrap();
         let repo = repo.to_str().unwrap();
