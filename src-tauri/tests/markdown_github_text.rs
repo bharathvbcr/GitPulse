@@ -4,6 +4,9 @@
 //! Text written on GitHub: hidden comments and fold tags are taken out, code
 //! and everything else stay as written.
 
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
 use waylode_lib::markdown::{render, render_github};
 
 fn html(source: &str) -> String {

@@ -1639,8 +1639,10 @@ mod unix_client {
         #[test]
         fn a_stream_closed_here_can_be_opened_again() {
             let dir = tempfile::tempdir().unwrap();
+            // Descriptor 3 keeps the stream open: without it the last `cat` ends
+            // it from the far side, before the close below.
             let (child, _) = stream(&format!(
-                "echo '{TAKEN_OVER}' >&2; cat '{}'; exec cat >/dev/null",
+                "exec 3>&1; echo '{TAKEN_OVER}' >&2; cat '{}'; exec cat >/dev/null",
                 hello_file(dir.path())
             ));
             let client =

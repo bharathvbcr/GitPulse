@@ -322,6 +322,10 @@ site | src/mcp/worktree_seed_tests.rs | assert_build_runs_in | 0 | bounded-poll
 site | src/output.rs | a_panicking_writer_is_recorded_as_a_stopped_subsystem | 0 | bounded-poll
 site | src/output.rs | another_writer_finishing_cleanly_does_not_clear_a_stopped_writer | 0 | bounded-poll
 
+# src/palette/mod.rs
+site | src/palette/mod.rs | a_query_during_the_first_listing_takes_it_at_any_revision | 0 | race-widen
+site | src/palette/mod.rs | callers_at_once_list_once | 0 | race-widen
+
 # src/pools.rs
 site | src/pools.rs | the_blocking_pool_is_bounded | 1 | bounded-poll
 

@@ -4,6 +4,9 @@
 //! Markdown that is not a file: a commit message, a pull request, a comment.
 //! `---` and `+++` are separators there, never frontmatter.
 
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
 use waylode_lib::markdown::{render, RenderedMarkdown};
 
 fn page(source: &str) -> RenderedMarkdown {

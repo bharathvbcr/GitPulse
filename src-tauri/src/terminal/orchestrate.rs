@@ -8825,7 +8825,7 @@ pub(crate) mod tests {
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
             assert_eq!(
                 call.reply_deadline(),
                 Duration::from_secs(12) + NEW_SHELL_WAIT
@@ -8839,7 +8839,7 @@ pub(crate) mod tests {
                 "{spawned}"
             );
             assert!(!home.join("answer").exists(), "something was typed");
-            assert_command_not_written(&repo, "spawn", "echo ran > \"$HOME/ran\"");
+            assert_command_not_written(&repo, "spawn", "echo ran > ran.txt");
             let child = spawned["child_session_id"].as_str().unwrap();
             assert!(!state.orchestration.lock().sessions[child].ended);
             let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
@@ -8849,41 +8849,41 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shell_that_ends_before_its_prompt_is_not_said_to_be_open() {
-        with_start_up_file("exit 3\n", |home| {
+        with_start_up_file("exit 3\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
             let spawned = execute(&state, &ui, call).expect("the shell was started");
             assert_eq!(spawned["command_sent"], false, "{spawned}");
             let why = spawned["command_error"].as_str().unwrap_or_default();
             assert!(why.contains("the shell ended"), "{spawned}");
             assert!(!why.contains("left open"), "{spawned}");
-            assert!(!home.join("ran").exists());
+            assert!(!Path::new(&repo).join("ran.txt").exists());
         });
     }
 
     #[cfg(unix)]
     #[test]
     fn a_spawns_command_runs_once_a_slow_shell_is_at_its_prompt() {
-        with_start_up_file("sleep 2\n", |home| {
+        with_start_up_file("sleep 2\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
             let spawned = execute(&state, &ui, call).expect("spawned");
             assert_eq!(spawned["command_sent"], true, "{spawned}");
             assert!(spawned["command_error"].is_null(), "{spawned}");
             assert!(
-                crate::test_support::wait_until(Duration::from_secs(30), || home
-                    .join("ran")
-                    .exists()),
+                crate::test_support::wait_until(Duration::from_secs(30), || {
+                    Path::new(&repo).join("ran.txt").exists()
+                }),
                 "the command never ran"
             );
             let child = spawned["child_session_id"].as_str().unwrap();

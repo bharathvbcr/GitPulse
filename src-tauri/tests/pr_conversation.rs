@@ -4,6 +4,9 @@
 //! The conversation read's pure halves: what is asked of GitHub, and what is
 //! made of each answer. No `gh` and no network.
 
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
 use serde_json::{json, Value};
 use waylode_lib::github::pr_conversation::{
     load_pull_request_conversation, parse_pr_conversation, pr_conversation_query,
