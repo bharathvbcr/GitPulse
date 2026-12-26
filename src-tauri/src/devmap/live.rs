@@ -1321,6 +1321,29 @@ fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefr
     outcome
 }
 
+/// [`start_refresh`] for a retry nobody hears the answer of. It collects only a
+/// build that was shed. One that ran stays parked, even if it ended just now:
+/// the ask that collects it is how the app learns to read the index again.
+fn refresh_leaving_finished_builds(repo_path: &str) -> LiveRefreshOutcome {
+    {
+        let mut parked = lock_finished_builds();
+        let shed = parked
+            .entries
+            .get(repo_path)
+            .is_some_and(|outcome| outcome.decision == LiveRefreshDecision::SkipDeferred);
+        if let Some(outcome) = shed.then(|| parked.remove(repo_path)).flatten() {
+            return outcome;
+        }
+    }
+    live_refresh_uncollected(
+        repo_path,
+        false,
+        Instant::now(),
+        LiveBuildRun::Detached,
+        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+    )
+}
+
 /// How often [`ask_again_for_seeded`] looks.
 const SEEDED_RETRY_EVERY: Duration = Duration::from_secs(1);
 
@@ -1423,7 +1446,7 @@ impl SeededRetry {
                 Some(_) => return,
                 None => {}
             }
-            let outcome = start_refresh(repo, false);
+            let outcome = refresh_leaving_finished_builds(repo);
             if !seeded_undecided(&outcome) {
                 log_seeded_refresh(repo, &outcome);
                 return;
@@ -1750,6 +1773,18 @@ fn live_refresh_gated(
             live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
         return finished;
     }
+    live_refresh_uncollected(repo_path, repo_changed, now, run, edits_refresh)
+}
+
+/// [`live_refresh_gated`] past the collecting: an outcome that is parked for
+/// `repo_path` stays parked.
+fn live_refresh_uncollected(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // Held from the first question to the last answer: the probe and the build
     // are one operation per repository, so a concurrent caller is turned away
     // here rather than running a status child of its own and then, if it
@@ -3768,6 +3803,37 @@ exit 2
             1,
             "the next ask collects the finished probe instead of asking again"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_collects_a_shed_build_and_leaves_one_that_ran() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository("#!/bin/sh\nexit 2\n");
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":true,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+        let ended = |decision| LiveRefreshOutcome {
+            decision,
+            reason: Some("the build another ask started".into()),
+            ..skip_deferred_outcome(UNEXAMINED, String::new())
+        };
+
+        park_finished_build(&path, ended(LiveRefreshDecision::Started));
+        let asked = refresh_leaving_finished_builds(&path);
+        assert_eq!(asked.decision, LiveRefreshDecision::SkipFresh, "{asked:?}");
+        let collected = start_refresh(&path, false);
+        assert_eq!(collected.decision, LiveRefreshDecision::Started);
+
+        park_finished_build(&path, ended(LiveRefreshDecision::SkipDeferred));
+        let asked = refresh_leaving_finished_builds(&path);
+        assert_eq!(asked.decision, LiveRefreshDecision::SkipDeferred);
+        assert!(lock_finished_builds().remove(&path).is_none());
     }
 
     #[test]
