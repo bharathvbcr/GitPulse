@@ -24,6 +24,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_end_cursor: None,
+            prs_total_count: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
@@ -192,6 +194,22 @@ pub async fn cmd_github_pr_view(
     number: u64,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+}
+
+/// Fetches a single cursor-paginated page of pull requests by `state`,
+/// optional `cursor`, and bounded `page_size` (default 50, max 50). Read-only
+/// and ungated, like [`cmd_github_context`] and [`cmd_github_pr_view`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_page(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::PullRequestPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_pull_request_page(&repo_path, pr_state, cursor.as_deref(), page_size)
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -434,9 +452,25 @@ pub async fn cmd_lappi_pr_triage_batch(
     off_thread(move || crate::lappi::pr_triage::triage_pr_batch(&repo_path, &prs)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// One paginated page of a pull request's GraphQL conversation timeline
+/// (issue comments, reviews, and inline review comments). Read-only and
+/// lazily loaded when the reviewer opens the Conversation tab.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_timeline(
+    repo_path: String,
+    number: u64,
+    after: Option<String>,
+    page_size: Option<u32>,
+) -> Result<crate::github::PullRequestTimelinePage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_timeline(&repo_path, number, after.as_deref(), page_size)
+    })
+    .await
+}
+
+/// Creates, reviews, comments on, edits checklist items in, or merges a pull
+/// request through gh. Each is published on GitHub, so the frontend confirms
+/// first. The argv is built once, judged, and that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
@@ -445,11 +479,29 @@ pub async fn cmd_github_pr_action(
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let head = match action {
-            crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
-            _ => None,
+        let argv = match &action {
+            crate::github::PrAction::ToggleChecklistItem {
+                number,
+                item_index,
+                expected_checked,
+                expected_body,
+                ..
+            } => {
+                let current = crate::github::fetch_pr_body(&repo_path, &remote, *number)?;
+                let patched = crate::github::patch_checklist_item_body(
+                    &current,
+                    expected_body,
+                    *item_index,
+                    *expected_checked,
+                )?;
+                crate::github::pr_edit_body_argv(&remote, *number, &patched)?
+            }
+            crate::github::PrAction::Create { .. } => {
+                let head = GitReader::current_branch(&repo_path)?;
+                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+            }
+            _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let stdin = crate::github::pr_action_stdin(&action)?;
         let coordinator = crate::github::PrCoordinator::for_repo(&repo_path);
         match action {
@@ -483,7 +535,9 @@ pub async fn cmd_github_pr_action(
                     override_reason.as_deref(),
                 )?;
             }
-            crate::github::PrAction::Review { .. } => {}
+            crate::github::PrAction::Review { .. }
+            | crate::github::PrAction::Comment { .. }
+            | crate::github::PrAction::ToggleChecklistItem { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

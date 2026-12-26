@@ -686,7 +686,9 @@ fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> 
             delete_branch: *delete_branch,
             override_preflight: *override_preflight,
         }),
-        PrAction::Create { .. } => None,
+        PrAction::Create { .. }
+        | PrAction::Comment { .. }
+        | PrAction::ToggleChecklistItem { .. } => None,
     }
 }
 

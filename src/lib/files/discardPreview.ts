@@ -126,6 +126,35 @@ export function formatDiscardConfirm(
   };
 }
 
+/**
+ * The question before discarding a path that Git cannot stash: it says that
+ * there is no way back, and why.
+ */
+export function formatUnsavedDiscardConfirm(
+  path: string,
+  left: DiscardPlan["left"],
+  agent?: AgentEditInfo,
+): DiscardConfirmDialog {
+  const lines = [
+    `Discard all uncommitted changes to ${path}? This cannot be undone.`,
+    "",
+    "They can't be saved as a stash entry first:",
+    ...leftLines(left),
+  ];
+  if (agent?.working) {
+    lines.push(
+      "",
+      `Warning: the Mavi thread "${agent.title}" is editing it right now and may write to it again.`,
+    );
+  }
+  return {
+    title: "Discard changes",
+    message: lines.join("\n"),
+    confirmLabel: "Discard changes",
+    destructive: true,
+  };
+}
+
 /** What is said after a discard: how much, and where to get it back. */
 export function formatDiscarded(done: Discarded): string {
   const deleted = done.new_files > 0 ? `, deleting ${files(done.new_files, "new ")}` : "";

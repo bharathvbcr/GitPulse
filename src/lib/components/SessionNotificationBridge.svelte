@@ -21,7 +21,7 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
-  import { adoptDetachedSessions } from "../terminal/detachedSessions";
+  import { adoptDetachedSessions, bindDetachedSessions } from "../terminal/detachedSessions";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
@@ -100,6 +100,15 @@
             missed = "Session notification clicks cannot be delivered. Open the terminal directly.";
           }
         });
+      // Now, not with the first listing below: a popout that closes in between is not missed.
+      const unlisted = (error: unknown) => {
+        if (!disposed) {
+          say(`Terminal sessions from a window that closed couldn't be listed: ${describeError(error, "session-notifications")}`, 15000);
+        }
+      };
+      void bindDetachedSessions(listen, unlisted, { familyOf: (path) => repoStore.familyOf(path) })
+        .then((unlisten) => listeners.track(unlisten))
+        .catch(unlisted);
     });
     const cancelIdle = deferUntilMainReadyIdle(() => {
       if (disposed) return;

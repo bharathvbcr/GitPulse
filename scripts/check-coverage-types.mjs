@@ -17,7 +17,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 215 contracts over
- * 570 structs, spanning both wire surfaces: command returns and event payloads.
+ * 575 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -151,7 +151,7 @@ export const CONTRACTS = Object.freeze([
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
   { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
-  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff"] },
+  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the
   // thread's terminal children stopped, and the protected ones left running.
@@ -242,7 +242,7 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },

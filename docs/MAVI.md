@@ -15,7 +15,14 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **New thread**: choose where the agent runs (this repository, or an SSH host
   and a directory on it), what it may do (the same permission modes as agent
   terminals, least authority first; **Ask first** is the default), and the
-  first message.
+  first message. The agent pill chooses who runs the thread: Claude Code,
+  **Codex** (`codex app-server`), or a custom launcher set to ACP in
+  Settings. A Codex or ACP thread runs only in a local worktree and takes
+  text only (no attachments), and its mode is fixed when it starts. An ACP
+  launcher is not held to a Mavi mode: it asks through its own permission
+  requests, and resuming it starts a new agent rather than continuing the
+  conversation. A resumed Codex thread continues its conversation, with the
+  earlier turns shown only as this page kept them.
 - **The conversation**: your messages are boxed; the agent's prose is not.
   Runs of tool calls collapse into one row that says what they did
   ("Read 3 files · Edited 2 files · Ran 1 command"). Failed or denied calls
@@ -51,7 +58,11 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **Resume**: quitting Waylode ends every agent. A thread keeps the
   conversation id, and **Resume** continues the conversation with
   `--resume`, and shows the earlier turns read from Claude Code's transcript (see
-  below).
+  below). A stopped thread shows those turns, read-only, before you resume it.
+- **Find in the conversation**: the magnifier in the thread's header, or ⌘F
+  (Ctrl+F elsewhere) while the pane is in use. Enter and Shift+Enter step
+  through the matching rows; Esc closes it. It searches the loaded timeline:
+  a match inside a collapsed row marks that row.
 
 ## The live changes view
 
@@ -174,6 +185,17 @@ turns read "Earlier turn".
   locally. If the host cannot be read, the thread says why and starts at the
   resume.
 
+**Reading a stopped thread.** Opening a thread whose agent is not running, or
+sharing or summarizing one, reads the same transcript with the same bounds and
+redaction (`cmd_mavi_history`) and starts no agent. A thread on an SSH host is
+read over ssh, so opening it connects to that host. When there is nothing to
+show, the thread says why (saved for another directory, not saved, or not
+readable; the last is tried again the next time the thread is opened).
+
+A transcript shared into another thread, or given to the work summary, is cut
+at 24,000 characters. A longer one keeps its first message and its newest
+turns, and says that earlier turns were left out.
+
 ## How it works
 
 ```
@@ -288,9 +310,9 @@ CI runs no sshd.
 
 ## Not yet
 
-Choosing Codex or an ACP agent for a thread (the backends exist, but the new-thread
-form does not offer them), restoring files to a turn from the conversation,
-and a remote daemon that keeps the agent alive across disconnects.
+Codex or ACP threads on an SSH host, with attachments, or chosen from the
+`&` menu; restoring files to a turn from the conversation, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 

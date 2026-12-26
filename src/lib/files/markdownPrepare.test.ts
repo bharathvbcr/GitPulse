@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  enableTaskCheckboxes,
   findFragmentTarget,
   handleMarkdownClick,
   MARKDOWN_ID_PREFIX,
@@ -15,7 +16,7 @@ import {
  * The part of the DOM `prepareRenderedMarkdown` uses, for well-formed markup:
  * enough to parse what the renderer writes, change it and write it out again.
  */
-const VOID = new Set(["img", "br", "hr"]);
+const VOID = new Set(["img", "br", "hr", "input"]);
 const escapeText = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const escapeValue = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 const unescape = (text: string) =>
@@ -46,6 +47,9 @@ class Node_ {
 
 class Element_ extends Node_ {
   readonly children: Node_[] = [];
+  get childNodes() {
+    return this.children;
+  }
   readonly attributes = new Map<string, string>();
   readonly ownerDocument = { createElement: (tag: string) => new Element_(tag) };
   constructor(readonly tag: string) {
@@ -82,6 +86,9 @@ class Element_ extends Node_ {
       add: (name: string) => {
         if (!names().includes(name)) this.className = [...names(), name].join(" ");
       },
+      remove: (name: string) => {
+        this.className = names().filter((other) => other !== name).join(" ");
+      },
     };
   }
   override get textContent(): string {
@@ -105,7 +112,7 @@ class Element_ extends Node_ {
   matches(selector: string): boolean {
     const [, tag, rest] = /^([a-z][a-z0-9]*|)(.*)$/.exec(selector)!;
     if (tag && tag !== this.tag) return false;
-    return [...rest.matchAll(/\.([\w-]+)|\[([\w-]+)(?:\^="([^"]*)")?\]/g)].every(([, name, attribute, start]) =>
+    return [...rest.matchAll(/\.([\w-]+)|\[([\w-]+)(?:\^?="([^"]*)")?\]/g)].every(([, name, attribute, start]) =>
       name
         ? this.classList.contains(name)
         : this.hasAttribute(attribute) && this.getAttribute(attribute)!.startsWith(start ?? ""),
@@ -183,6 +190,27 @@ function click(target: Element_) {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("enableTaskCheckboxes", () => {
+  it("lets the boxes be clicked, reports which one, and puts them back", () => {
+    const page = parse(
+      '<ul><li><input disabled="" type="checkbox"/> Run tests</li><li><input disabled="" type="checkbox" checked=""/> Read it</li></ul>',
+    );
+    const [first, second] = page.querySelectorAll("input");
+    const undo = enableTaskCheckboxes(page as unknown as ParentNode);
+    expect(first.hasAttribute("disabled")).toBe(false);
+    expect(first.getAttribute("aria-label")).toBe("Run tests");
+
+    const onToggleCheckbox = vi.fn();
+    handleMarkdownClick(click(second), context(page, { onToggleCheckbox }));
+    expect(onToggleCheckbox).toHaveBeenCalledWith({ index: 1, checked: true, label: "Read it" });
+
+    undo();
+    expect(first.hasAttribute("disabled")).toBe(true);
+    handleMarkdownClick(click(second), context(page, { onToggleCheckbox }));
+    expect(onToggleCheckbox).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("prepareRenderedMarkdown", () => {

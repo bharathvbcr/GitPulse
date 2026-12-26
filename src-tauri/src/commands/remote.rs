@@ -139,11 +139,20 @@ pub async fn cmd_git_preflight() -> Result<crate::engine::git_cli::GitPreflight,
 /// Stops the hook-running git command (commit, merge, rebase, …) in flight
 /// in this repository, its hook included. Returns how many were stopped;
 /// zero when nothing was running, which the UI says rather than pretends.
+/// With `remote`, stops the fetches, pulls and pushes instead, and leaves a
+/// commit or merge that is running its hooks alone.
 #[tauri::command(async)]
-pub async fn cmd_cancel_git_hooks(repo_path: String) -> Result<usize, IpcError> {
+pub async fn cmd_cancel_git_hooks(
+    repo_path: String,
+    remote: Option<bool>,
+) -> Result<usize, IpcError> {
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
-        Ok(crate::engine::git_cli::cancel_hooked_git(&repo))
+        Ok(if remote.unwrap_or(false) {
+            crate::engine::git_cli::cancel_remote_git(&repo)
+        } else {
+            crate::engine::git_cli::cancel_hooked_git(&repo)
+        })
     })
     .await
 }

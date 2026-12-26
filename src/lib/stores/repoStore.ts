@@ -47,7 +47,7 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import { parseStashList, type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -169,6 +169,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { parsePopoutQuery } from "../windowing/popout";
 
 export type {
   MutationOutcome,
@@ -248,6 +249,7 @@ export function deriveRepoStatusViewState(
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
+  const persistWorkspace = deps.persistWorkspace ?? true;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
   };
@@ -399,7 +401,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function persist() {
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     if (persistTimer !== null || typeof setTimeout === "undefined") return;
     persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
   }
@@ -409,7 +411,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
@@ -777,6 +779,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return { ...outcome, surfaced: true };
   }
 
+  /** A person stopped the fetch, pull or push: a notice, never a fault. */
+  const remoteCancelled = (err: unknown) => ipcErrorKind(err) === "remote_cancelled";
+
+  function noteRemoteCancelled(what: string, outcome: MutationOutcome): MutationOutcome {
+    if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
+    toastStore.info(`${what} cancelled.`);
+    return { ...outcome, surfaced: true };
+  }
+
   function repoFacts(): RepoFacts[] {
     return collectRepoFacts(internal.workspace.tabs, internal.sessions);
   }
@@ -820,6 +831,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   function wipInputs(): RepoWipInput[] {
     return repoFacts().map(toWipInput);
+  }
+
+  /** The entry's place in the list as it is now, not as it was last hydrated. */
+  async function findStashEntry(path: string, oid: string): Promise<StashEntry | undefined> {
+    const list = parseStashList(await invokeFn<unknown>("cmd_stash_list", { repoPath: path }));
+    return list.entries.find((entry) => entry.oid === oid);
   }
 
   async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
@@ -940,6 +957,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    /** Takes selected lines out of the file, if its content is still `worktreeId`. Answers the undo token. */
+    discardSelectivePatch: async (filePatch: FilePatch, worktreeId: string, target?: MutationTarget | null) =>
+      runMutating<string>(
+        "discard-patch",
+        filePatch.new_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch, worktreeId }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    undoSelectiveDiscard: async (undoToken: string, target?: MutationTarget | null) =>
+      runMutating(
+        "undo-discard-patch",
+        "discarded lines",
+        (path) => invokeFn("cmd_undo_selective_discard", { repoPath: path, undoToken }),
+        { target, ...WORKTREE_ONLY },
+      ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
@@ -949,11 +981,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
-    /** What discarding the target checkout's unstaged changes would take. */
-    previewDiscard: async (newOnly: boolean, target: MutationTarget): Promise<DiscardPlan> => {
+    /** What discarding the target checkout's unstaged changes, or only `filePath`, would take. */
+    previewDiscard: async (
+      newOnly: boolean,
+      target: MutationTarget,
+      filePath?: string,
+    ): Promise<DiscardPlan> => {
       const session = resolveTarget(target);
       if (!session) throw new Error(REPOSITORY_CHANGED);
-      return invokeFn<DiscardPlan>("cmd_preview_discard", { repoPath: session.path, newOnly });
+      return invokeFn<DiscardPlan>("cmd_preview_discard", {
+        repoPath: session.path,
+        newOnly,
+        ...(filePath === undefined ? {} : { filePath }),
+      });
     },
     /**
      * Discards exactly the files of a preview, into one stash entry. The whole
@@ -969,6 +1009,40 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             files: shown.map(({ path, token }) => ({ path, token })),
           }),
         { target },
+      ),
+    /** Pops the stash entry a discard made, wherever it stands in the list by now. */
+    undoDiscard: async (stashOid: string, target: MutationTarget): Promise<MutationOutcome> => {
+      const session = resolveTarget(target);
+      if (!session) return { ok: false, error: REPOSITORY_CHANGED, refused: true, surfaced: false };
+      let entry: StashEntry | undefined;
+      try {
+        entry = await findStashEntry(session.path, stashOid);
+      } catch (err) {
+        return { ok: false, error: formatErrorRaw(err), surfaced: false };
+      }
+      if (!entry) {
+        return {
+          ok: false,
+          error: "The stash entry of this discard is no longer in the Stash list.",
+          surfaced: false,
+        };
+      }
+      const { index, oid, selector } = entry;
+      return runMutating(
+        "undo-discard",
+        selector,
+        (path) =>
+          invokeFn("cmd_stash_action", { repoPath: path, action: "pop", index, expectedOid: oid }),
+        { target },
+      );
+    },
+    /** Adds one rule to the checkout's `.gitignore`; the output is false when it was there. */
+    addToGitignore: async (pattern: string, target?: MutationTarget | null) =>
+      runMutating<boolean>(
+        "gitignore",
+        pattern,
+        (path) => invokeFn("cmd_add_to_gitignore", { repoPath: path, pattern }),
+        { target, ...WORKTREE_ONLY },
       ),
     restoreFileFromCommit: async (
       commitId: string,
@@ -1573,8 +1647,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
                 kind === "fetch"
                   ? invokeFn("cmd_fetch", { repoPath: path })
                   : invokeFn("cmd_pull", { repoPath: path }),
-              { target: mutationTarget, skipRefresh: true },
+              { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
+            if (!outcome.ok && remoteCancelled(outcome.cause)) {
+              return { skip: `${kind === "fetch" ? "Fetch" : "Pull"} cancelled.` };
+            }
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
           },
           runOptions,
@@ -1619,7 +1696,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
     fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
-      runMutating(
+      noteRemoteCancelled("Fetch", await runMutating(
         "fetch",
         remote ?? "origin",
         (path) =>
@@ -1628,20 +1705,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             remote,
             ...(options ? { options } : {}),
           }),
-        { target },
-      ),
+        { target, expected: remoteCancelled },
+      )),
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
     ) =>
-      runMutating(
+      noteRemoteCancelled("Pull", await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
-      ),
+        { target, expected: remoteCancelled },
+      )),
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1691,6 +1768,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) return 0;
       const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
         repoPath: session.path,
+      });
+      return typeof stopped === "number" ? stopped : 0;
+    },
+    /** Stops the fetch, pull or push in flight here; a commit's hooks keep running. */
+    cancelRemote: async (): Promise<number> => {
+      const session = activeSession();
+      if (!session) return 0;
+      const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
+        repoPath: session.path,
+        remote: true,
       });
       return typeof stopped === "number" ? stopped : 0;
     },
@@ -1757,8 +1844,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
-        );
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || (!allowSecrets && secretScanRefused(err)),
+          },
+        ).then((outcome) => noteRemoteCancelled("Push", outcome));
       return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
     },
     reportIssue: async (
@@ -1863,7 +1953,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   return store;
 }
 
-export const repoStore = createRepoStore();
+// A detached popout opens one repository; it reads the saved workspace but
+// never writes it back over the main window's.
+const isPopoutWindow =
+  typeof window !== "undefined" && parsePopoutQuery(window.location?.search ?? "") !== null;
+
+export const repoStore = createRepoStore({ persistWorkspace: !isPopoutWindow });
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;
 /** `repoStore.repoStatusViewState`, importable as a store of its own. */

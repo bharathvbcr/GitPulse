@@ -358,6 +358,42 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
     }
 }
 
+/// Refuses a live switch into bypass while the posture is Contained or
+/// Container. A start in bypass is already refused there
+/// ([`session::apply_local_isolation`]); without this a thread started in
+/// another mode could be moved into it afterwards.
+fn refuse_live_bypass(
+    mode: &str,
+    posture: crate::isolation::policy::IsolationPosture,
+) -> Result<(), String> {
+    if mode.trim() == "bypass" && posture != crate::isolation::policy::IsolationPosture::Native {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// A local agent's arguments without the switch that lets a live control
+/// request move it into bypass, when `isolated`: the refusal in
+/// [`refuse_live_bypass`] is Waylode's, this is the agent's own second wall,
+/// as for a remote agent.
+fn without_bypass_switch(mut args: Vec<String>, isolated: bool) -> Vec<String> {
+    if isolated {
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        let mut at = 0;
+        args.retain(|arg| {
+            at += 1;
+            at > end || arg != ALLOW_BYPASS_SWITCH
+        });
+    }
+    args
+}
+
 /// The agent's arguments for re-establishing a dropped ssh thread. The mode is
 /// the one the thread is in now, not the one it started in: a live
 /// `set_mode` may have tightened it (edit to inspect, say), and a transport
@@ -553,6 +589,7 @@ fn start_inner(
                     policy_override,
                 )
                 .map_err(CommandError::plain)?;
+                let isolated_args = without_bypass_switch(isolated_args, isolation_spec.is_some());
                 let (program, path) = match program_override.as_deref() {
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
@@ -810,6 +847,9 @@ fn start_inner(
     Ok(summary)
 }
 
+const REMOTE_ELSEWHERE: &str = "Claude Code saved this conversation for another directory on the host; it can only continue there.";
+const REMOTE_ABSENT: &str = "Claude Code saved no conversation with this id on the host.";
+
 /// A resumed conversation's earlier turns, from Claude Code's transcript.
 ///
 /// Refuses a local resume whose transcript was saved for another directory:
@@ -833,21 +873,27 @@ fn earlier_turns(
             let root = Path::new(root);
             let found = history::check(root, &id);
             match found.state {
-                history::MaviTranscriptState::Found => Ok(history::load(root, &id)
-                    .unwrap_or_else(|reason| history::unavailable(&reason))),
-                history::MaviTranscriptState::Elsewhere => Err(CommandError::plain(
-                    found.reason.unwrap_or_else(|| "This conversation belongs to another directory.".into()),
-                )),
+                history::MaviTranscriptState::Found => {
+                    Ok(history::load(root, &id)
+                        .unwrap_or_else(|reason| history::unavailable(&reason)))
+                }
+                history::MaviTranscriptState::Elsewhere => {
+                    Err(CommandError::plain(found.reason.unwrap_or_else(|| {
+                        "This conversation belongs to another directory.".into()
+                    })))
+                }
                 _ => Ok(history::unavailable(
-                    found.reason.as_deref().unwrap_or("The transcript could not be found."),
+                    found
+                        .reason
+                        .as_deref()
+                        .unwrap_or("The transcript could not be found."),
                 )),
             }
         }
         MaviTarget::Ssh { host, dir } => match history::load_remote(host, dir, &id) {
             Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
-            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
-                "Claude Code saved this conversation for another directory on the host; it can only continue there.",
-            )),
+            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(REMOTE_ELSEWHERE)),
+            Ok(history::RemoteLoad::Absent) => Ok(history::unavailable(REMOTE_ABSENT)),
             Err(reason) => Ok(history::unavailable(&reason)),
         },
     }
@@ -971,6 +1017,12 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
+        // Read only for bypass, so a policy that cannot be read never stops a
+        // thread from being moved to a tighter mode.
+        if trimmed == "bypass" {
+            let policy = crate::isolation::effective::effective_isolation_policy()?;
+            refuse_live_bypass(&trimmed, policy.posture)?;
+        }
         let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
             &trimmed,
             acknowledged.unwrap_or(false),
@@ -1076,7 +1128,7 @@ pub async fn cmd_mavi_file_diff(
                         "Couldn't read that file's diff from the host.",
                     ));
                 }
-                let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+                let patch = crate::ledger::redact::vendor_text(&String::from_utf8_lossy(&bytes));
                 Ok(MaviFileDiff { patch, truncated })
             }
         }
@@ -1088,6 +1140,143 @@ pub async fn cmd_mavi_file_diff(
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
     worktree::relative_text(&root.to_string_lossy(), path).unwrap_or_else(|| path.to_owned())
+}
+
+/// Which saved transcript to read, and where.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// Whether a stopped thread's transcript could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviHistoryStatus {
+    Found,
+    /// Saved for another directory: a resume would refuse it, so viewing does.
+    Elsewhere,
+    Absent,
+    /// It could not be looked for or read; `reason` says why.
+    Unavailable,
+}
+
+/// A stopped thread's earlier turns, as timeline lines.
+#[derive(Debug, Clone, Serialize)]
+pub struct MaviHistory {
+    pub status: MaviHistoryStatus,
+    pub lines: Vec<String>,
+    pub turns: u32,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+impl MaviHistory {
+    fn found(history: history::History) -> Self {
+        let mut lines = history.lines;
+        // The marker says Mavi takes over from here; nothing does while the
+        // thread is only being read.
+        if lines
+            .last()
+            .is_some_and(|line| line.contains("\"type\":\"mavi_history_end\""))
+        {
+            lines.pop();
+        }
+        Self {
+            status: MaviHistoryStatus::Found,
+            lines,
+            turns: history.turns,
+            truncated: history.truncated,
+            reason: None,
+        }
+    }
+
+    fn without_lines(status: MaviHistoryStatus, reason: Option<String>) -> Self {
+        Self {
+            status,
+            lines: Vec::new(),
+            turns: 0,
+            truncated: false,
+            reason,
+        }
+    }
+}
+
+fn load_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
+    let id = request.conversation_id.trim().to_ascii_lowercase();
+    if !ssh::is_uuid(&id) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    match (&request.repo_path, &request.host) {
+        (Some(repo_path), None) => {
+            let root = worktree_root(repo_path)?;
+            // The spelling the agent ran in, which its transcript is filed under.
+            let root = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            let root = Path::new(&root);
+            let found = history::check(root, &id);
+            let status = match found.state {
+                history::MaviTranscriptState::Found => {
+                    return Ok(history::load(root, &id).map_or_else(
+                        |reason| {
+                            MaviHistory::without_lines(MaviHistoryStatus::Unavailable, Some(reason))
+                        },
+                        MaviHistory::found,
+                    ))
+                }
+                history::MaviTranscriptState::Elsewhere => MaviHistoryStatus::Elsewhere,
+                history::MaviTranscriptState::Absent => MaviHistoryStatus::Absent,
+                history::MaviTranscriptState::Unknown => MaviHistoryStatus::Unavailable,
+            };
+            Ok(MaviHistory::without_lines(status, found.reason))
+        }
+        (None, Some(host)) => {
+            let dir = request.dir.as_deref().unwrap_or("~").trim();
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            Ok(match history::load_remote(host, dir, &id) {
+                Ok(history::RemoteLoad::Loaded(history)) => MaviHistory::found(history),
+                Ok(history::RemoteLoad::Elsewhere) => MaviHistory::without_lines(
+                    MaviHistoryStatus::Elsewhere,
+                    Some(REMOTE_ELSEWHERE.into()),
+                ),
+                Ok(history::RemoteLoad::Absent) => MaviHistory::without_lines(
+                    MaviHistoryStatus::Absent,
+                    Some(REMOTE_ABSENT.into()),
+                ),
+                Err(reason) => {
+                    MaviHistory::without_lines(MaviHistoryStatus::Unavailable, Some(reason))
+                }
+            })
+        }
+        _ => Err(CommandError::plain(
+            "Choose this computer or an ssh host, not both.",
+        )),
+    }
+}
+
+/// A stopped thread's earlier turns, read from Claude Code's saved transcript
+/// without starting an agent.
+///
+/// Not gated on repository trust, as [`cmd_mavi_conversation_check`] is not:
+/// it runs nothing in the repository (no agent, no git) and reads only Claude
+/// Code's own files, each line redacted as a live one is.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
+    off_thread(move || load_history(request)).await
 }
 
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
@@ -1355,6 +1544,53 @@ mod tests {
     }
 
     #[test]
+    fn a_local_thread_cannot_be_switched_into_bypass_under_an_isolated_posture() {
+        use crate::isolation::policy::IsolationPosture;
+        assert_eq!(
+            refuse_live_bypass("bypass", IsolationPosture::Native),
+            Ok(())
+        );
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            for mode in ["bypass", " bypass "] {
+                let err = refuse_live_bypass(mode, posture).expect_err(mode);
+                assert!(
+                    err.contains("bypass") && err.contains(posture.as_str()),
+                    "{err}"
+                );
+            }
+            // Every other mode stays reachable, tighter ones above all.
+            for mode in [
+                "inspect",
+                "ask",
+                "plan",
+                "edit",
+                "preapproved",
+                "auto_review",
+            ] {
+                assert_eq!(refuse_live_bypass(mode, posture), Ok(()), "{mode}");
+            }
+        }
+        // An isolated local agent is not given the switch into bypass either;
+        // a prompt that happens to spell the flag is left alone.
+        let args = claude_args(&request("ask", false)).unwrap();
+        assert!(args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(without_bypass_switch(args.clone(), false), args);
+        let isolated = without_bypass_switch(args.clone(), true);
+        assert!(!isolated.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(isolated.len(), args.len() - 1);
+        assert!(isolated.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
+        let prompt = vec![
+            ALLOW_BYPASS_SWITCH.to_owned(),
+            "--".to_owned(),
+            ALLOW_BYPASS_SWITCH.to_owned(),
+        ];
+        assert_eq!(
+            without_bypass_switch(prompt, true),
+            ["--", ALLOW_BYPASS_SWITCH]
+        );
+    }
+
+    #[test]
     fn resume_ids_and_models_are_validated() {
         let mut r = request("edit", false);
         r.resume = Some("0D235A3D-03CF-44A9-AD04-EFFB59321456".into());
@@ -1433,5 +1669,73 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    fn history_request(value: serde_json::Value) -> Result<MaviHistory, CommandError> {
+        load_history(serde_json::from_value(value).expect("a HistoryRequest"))
+    }
+
+    #[test]
+    fn a_history_request_is_validated_before_anything_is_read() {
+        let id = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        for (request, want) in [
+            (
+                serde_json::json!({"conversationId": "../etc/passwd", "repoPath": "/repo"}),
+                "UUID",
+            ),
+            (serde_json::json!({"conversationId": id}), "not both"),
+            (
+                serde_json::json!({"conversationId": id, "repoPath": "/repo", "host": "devbox"}),
+                "not both",
+            ),
+            (
+                serde_json::json!({"conversationId": id, "host": "-oProxyCommand=evil"}),
+                "host name",
+            ),
+            (
+                serde_json::json!({"conversationId": id, "host": "devbox", "dir": "relative"}),
+                "remote directory",
+            ),
+        ] {
+            let error = history_request(request.clone()).expect_err("refused");
+            let error = format!("{error:?}");
+            assert!(error.contains(want), "{request}: {error}");
+        }
+        assert!(serde_json::from_value::<HistoryRequest>(
+            serde_json::json!({"conversationId": id, "path": "/etc/passwd"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_stopped_thread_without_a_transcript_reads_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let history = history_request(serde_json::json!({
+            "conversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "repoPath": dir.path(),
+        }))
+        .expect("an answer, not an error");
+        assert_eq!(history.status, MaviHistoryStatus::Absent);
+        assert!(history.lines.is_empty() && history.reason.is_some());
+    }
+
+    #[test]
+    fn a_read_only_history_does_not_say_mavi_continues_from_it() {
+        let prompt = serde_json::json!({"type": "user", "message": {"role": "user", "content": "mavi_history_end"}});
+        let read = history::convert(&prompt.to_string(), true);
+        assert!(read
+            .lines
+            .last()
+            .unwrap()
+            .contains("\"type\":\"mavi_history_end\""));
+        let kept = read.lines.len() - 1;
+        let history = MaviHistory::found(read);
+        assert_eq!(history.lines.len(), kept);
+        assert!(history
+            .lines
+            .iter()
+            .any(|line| line.contains("\"type\":\"mavi_user\"")));
+        assert!(history.truncated && history.turns == 1);
     }
 }

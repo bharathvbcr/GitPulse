@@ -1711,18 +1711,109 @@ pub fn report() -> GovernorReport {
 }
 
 fn governed_report() -> GovernorReport {
+    own_report().unwrap_or_else(GovernorReport::ungoverned)
+}
+
+/// What this process's own governor says, or `None` when it has none.
+fn own_report() -> Option<GovernorReport> {
     let now = Instant::now();
     #[cfg(test)]
     if let Some(report) = ask_injected(Governor::report) {
-        return report;
+        return Some(report);
     }
-    match APP_GOVERNOR.get() {
-        Some(governor) => governor
+    APP_GOVERNOR.get().map(|governor| {
+        governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report(now),
-        None => GovernorReport::ungoverned(),
+            .report(now)
+    })
+}
+
+/// The report beside a snapshot this process read: its own governor's, or, in
+/// a process that has none (the MCP server), the verdict the app published in
+/// that snapshot. It only tells: [`admit`] and [`shed`] do not read it, so a
+/// process with no governor still refuses and sheds nothing.
+pub(super) fn report_beside(sensor: &SensorReport, snapshot: Option<&Snapshot>) -> GovernorReport {
+    GovernorReport {
+        advisory: latest_advisory(),
+        ..own_report()
+            .or_else(|| published_report(sensor, snapshot?))
+            .unwrap_or_else(GovernorReport::ungoverned)
     }
+}
+
+/// The report `snapshot`'s published verdict makes, on the terms the command
+/// gate reads it (`hooks::load_gate`). `None` when there is no verdict to act
+/// on: the sensor is stale-old or dead, measurement is switched off, the record
+/// carries none, or it is the clear verdict of a platform nothing governs.
+fn published_report(sensor: &SensorReport, snapshot: &Snapshot) -> Option<GovernorReport> {
+    if !sensor.state.governs() || !snapshot.enabled {
+        return None;
+    }
+    let published = snapshot.verdict.value()?;
+    let clear = published.tier == Tier::Clear && published.admit;
+    if clear && snapshot.platform != Platform::Governed {
+        return None;
+    }
+    let mut warnings = Vec::new();
+    if sensor.state == SensorState::StaleRecent {
+        warnings.push(format!(
+            "stale {}s: repeating the last published verdict",
+            sensor.age_ms.unwrap_or(0) / 1000
+        ));
+    }
+    let what = published
+        .binding
+        .map_or("the host is under load", Binding::cause_phrase);
+    let (reason, message) = if !published.admit {
+        (
+            Reason::Pressure,
+            format!("{what}: agent launches are refused until it clears"),
+        )
+    } else {
+        match published.tier {
+            Tier::Severe => (
+                Reason::LaunchGateOff,
+                format!("{what}: background and reactive work is shed, launches are admitted"),
+            ),
+            Tier::Elevated => (
+                Reason::Elevated,
+                format!("{what}: background work is shed, launches are admitted"),
+            ),
+            // The app publishes clear for an unreadable level too: unknown is
+            // not healthy.
+            Tier::Clear if sensor.level.is_none() => {
+                let why = "memory pressure is unreadable, so nothing is shed or refused";
+                warnings.push(why.to_string());
+                (Reason::SensorUnavailable, why.to_string())
+            }
+            Tier::Clear => (
+                Reason::Healthy,
+                format!("memory pressure {}", level_words(sensor.level)),
+            ),
+        }
+    };
+    Some(GovernorReport {
+        verdict: GovernorVerdict {
+            admit: published.admit,
+            shed: Shed {
+                background: published.shed_background,
+                reactive: published.shed_reactive,
+                cause: (published.shed_background || published.shed_reactive)
+                    .then_some(published.binding)
+                    .flatten(),
+            },
+            reason,
+            tier: published.tier,
+            binding: published.binding,
+            sensor: sensor.state,
+            age_ms: sensor.age_ms,
+            message,
+            warnings,
+        },
+        largest_foreign: snapshot.largest_foreign.value(),
+        ..GovernorReport::ungoverned()
+    })
 }
 
 /// Which of the spawn gate's classes to refuse right now. The gate asks this

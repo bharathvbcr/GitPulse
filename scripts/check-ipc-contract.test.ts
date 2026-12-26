@@ -472,7 +472,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
     // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
-    expect(found.size).toBe(552);
+    // 553 with cmd_add_to_gitignore (one rule for the checkout's .gitignore).
+    // 555 with cmd_discard_selective_patch and cmd_undo_selective_discard.
+    // 556 with cmd_open_popout_window.
+    // 557 with cmd_mavi_history (a stopped Mavi thread's saved transcript, read
+    // without starting an agent).
+    // 558 with cmd_github_pr_page (one page of open, closed or merged pull requests).
+    // 559 with cmd_github_pr_timeline, a pull request's conversation.
+    expect(found.size).toBe(559);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

@@ -669,6 +669,59 @@ describe("agent settings deep-links", () => {
   });
 });
 
+describe("detached popout windows are not the main window", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { script } = scriptAndTemplate(source);
+  const mainSource = readFileSync(join(here, "main.ts"), "utf8");
+
+  it("leaves the quit request, the exit guard, the native menu and main-ready to main", () => {
+    // The quit request reaches every window; a popout that answered it would
+    // settle a quit the main window never saw.
+    expect(script).toMatch(
+      /const exitListenReady = isPopoutMode\s*\?\s*Promise\.resolve\(\)\s*:\s*listen<void>\("gitpulse-exit-requested"/,
+    );
+    const menuSync = script.indexOf("createMenuSync(");
+    expect(menuSync).toBeGreaterThan(-1);
+    expect(script.slice(script.lastIndexOf("if (", menuSync), menuSync)).toContain(
+      "if (isTauri() && !isPopoutMode)",
+    );
+    const mainReady = script.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    expect(mainReady).toBeGreaterThan(-1);
+    expect(script.slice(script.lastIndexOf("if (isTauri()", mainReady), mainReady)).toContain(
+      "if (isTauri() && !isPopoutMode)",
+    );
+    expect(script).toContain("takePendingOpen: isPopoutMode ? async () => null : takePendingOpen");
+  });
+
+  it("does not hear browse, kickoff or child-spawn requests in a popout", () => {
+    expect(mainSource).toContain("parsePopoutQuery(window.location.search) !== null");
+    const gate = mainSource.indexOf("if (isTauri() && !stage1Bench && !isPopoutMode)");
+    expect(gate).toBeGreaterThan(-1);
+    for (const install of ["installBrowseRequests()", "installAgentKickoffRequests()", "installChildSpawnListener()"]) {
+      expect(mainSource.indexOf(install), install).toBeGreaterThan(gate);
+    }
+  });
+
+  it("grants a popout none of the main-only lifecycle and menu commands", () => {
+    const popout = JSON.parse(
+      readFileSync(join(here, "..", "src-tauri", "capabilities", "popout.json"), "utf8"),
+    ) as { permissions: string[] };
+    for (const permission of [
+      "allow-cmd-exit-app",
+      "allow-cmd-exit-request-answer",
+      "allow-cmd-set-exit-guard-ready",
+      "allow-cmd-main-hibernate",
+      "allow-cmd-main-ready",
+      "allow-cmd-webview-idle-hint",
+      "allow-cmd-set-menu-state",
+      "allow-cmd-set-recent-menu",
+      "allow-cmd-take-pending-open",
+    ]) {
+      expect(popout.permissions, permission).not.toContain(permission);
+    }
+  });
+});
+
 describe("startup chunk warming", () => {
   it("warms the Code and History views with the shared loaders, through the same idle schedule", () => {
     // The loader identities LazyView mounts with, so the warmed import is the one it reuses.

@@ -137,6 +137,15 @@ export function findFragmentTarget(container: ParentNode, id: string): Element |
   return null;
 }
 
+export interface MarkdownCheckboxToggleEvent {
+  /** 0-based index of the task checkbox in document order. */
+  index: number;
+  /** Whether the checkbox was checked before this click. */
+  checked: boolean;
+  /** Trimmed single-line label of the task item, for confirmation prompts. */
+  label: string;
+}
+
 export interface MarkdownClickContext {
   container: ParentNode;
   note: MarkdownNote | null;
@@ -146,6 +155,8 @@ export interface MarkdownClickContext {
   copy: (text: string) => Promise<boolean>;
   /** Says why a click did nothing — silence reads as a click that missed. */
   report: (message: string) => void;
+  /** Optional opt-in handler for interactive GFM task checkboxes. */
+  onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
 }
 
 /** Duck-typed so it also runs where `Element` is not a global (unit tests). */
@@ -156,6 +167,48 @@ function closest(target: EventTarget | null, selector: string): Element | null {
 
 /** Withheld pictures: the renderer leaves `src="#"` and the address as data. */
 const WITHHELD_IMAGE = "img[data-withheld-src]";
+const INTERACTIVE_CHECKBOX = 'input[type="checkbox"][data-task-index]';
+const TASK_CHECKBOX_CLASS = "gp-md-task-checkbox";
+
+function taskItemLabel(checkbox: Element): string {
+  const item = checkbox.closest?.("li");
+  if (!item) return "";
+  const parts: string[] = [];
+  for (const child of Array.from(item.childNodes ?? [])) {
+    const node = child as { nodeType?: number; tagName?: string; textContent?: string | null };
+    if (node.nodeType === 1) {
+      const tag = (node.tagName ?? "").toUpperCase();
+      if (tag === "UL" || tag === "OL" || tag === "INPUT") continue;
+    }
+    const text = node.textContent ?? "";
+    if (text) parts.push(text);
+  }
+  const singleLine = parts.join(" ").replace(/\s+/g, " ").trim();
+  return singleLine.length > 120 ? `${singleLine.slice(0, 117)}…` : singleLine;
+}
+
+/**
+ * Lets the reader click the task checkboxes under `root`, which every other
+ * Markdown surface shows disabled. Each is numbered in document order, the
+ * index {@link handleMarkdownClick} reports. Returns what undoes it.
+ */
+export function enableTaskCheckboxes(root: ParentNode): () => void {
+  const boxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
+  boxes.forEach((box, index) => {
+    box.removeAttribute("disabled");
+    box.classList.add(TASK_CHECKBOX_CLASS);
+    box.setAttribute("data-task-index", String(index));
+    box.setAttribute("data-task-checked", String(box.hasAttribute("checked")));
+    box.setAttribute("aria-label", taskItemLabel(box) || `Checklist item ${index + 1}`);
+  });
+  return () => {
+    for (const box of boxes) {
+      box.setAttribute("disabled", "");
+      box.classList.remove(TASK_CHECKBOX_CLASS);
+      for (const name of ["data-task-index", "data-task-checked", "aria-label"]) box.removeAttribute(name);
+    }
+  };
+}
 
 /**
  * Repository Markdown is untrusted, and a remote picture is a request the
@@ -207,6 +260,23 @@ export function handleMarkdownKeydown(event: KeyboardEvent): void {
  * {@link resolveMarkdownLink}.
  */
 export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickContext): void {
+  if (context.onToggleCheckbox) {
+    const checkbox = closest(event.target, INTERACTIVE_CHECKBOX);
+    if (checkbox) {
+      event.preventDefault();
+      const rawIndex = checkbox.getAttribute("data-task-index");
+      const index = rawIndex === null ? Number.NaN : Number.parseInt(rawIndex, 10);
+      if (Number.isInteger(index) && index >= 0) {
+        const checked = checkbox.getAttribute("data-task-checked") === "true";
+        context.onToggleCheckbox({
+          index,
+          checked,
+          label: taskItemLabel(checkbox),
+        });
+      }
+      return;
+    }
+  }
   const withheld = closest(event.target, WITHHELD_IMAGE);
   if (withheld) {
     event.preventDefault();

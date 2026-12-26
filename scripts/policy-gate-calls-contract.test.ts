@@ -107,6 +107,8 @@ const LIST: Record<string, Row[]> = {
   "commands/staging.rs": [
     ["cmd_stage_selective_patch", "guard", 1, "own", "git apply --cached."],
     ["cmd_unstage_selective_patch", "guard", 1, "own", "git apply --cached."],
+    ["cmd_discard_selective_patch", "guard", 1, "own", "git apply."],
+    ["cmd_undo_selective_discard", "guard", 1, "own", "git apply -R."],
     ["cmd_commit", "guard", 1, "own", "git commit."],
     ["cmd_quick_commit", "guard", 2, "own", "git add --all, then git commit."],
   ],

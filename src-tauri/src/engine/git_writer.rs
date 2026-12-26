@@ -17,13 +17,16 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::engine::remote_error::explain as explain_remote_failure;
 use crate::engine::stash::PushError;
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
-use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
+use crate::leak_scan::staged::{
+    guard_commit_with_message as guard_staged_secrets, guard_tag_message,
+};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -1319,6 +1322,13 @@ impl ResetMode {
     }
 }
 
+/// Which way [`GitWriter::apply_patch_to_worktree`] applies its patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDirection {
+    Forward,
+    Reverse,
+}
+
 /// Where [`GitWriter::set_identity`] writes `user.name` / `user.email`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2574,7 +2584,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard_staged_secrets(&repo, &[], secrets)?;
+            // An empty message leaves git to reuse one that is already in
+            // history; the push gate reads it there.
+            let written = Some(effective_message.as_str()).filter(|m| !m.is_empty());
+            guard_staged_secrets(&repo, &[], written, secrets)?;
             let output = Self::commit_inner(
                 &repo,
                 &effective_message,
@@ -2727,7 +2740,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Resolve merge conflicts before committing.".into());
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], secrets)?;
+        guard_staged_secrets(repo, &[], Some(message), secrets)?;
         Self::commit_inner(repo, message, false, no_verify, None, None)
     }
 
@@ -2785,8 +2798,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // reads exactly these paths: the same `:(literal)` strings the commit
             // is handed, so the two cannot match different files. Programmatic
             // callers have no person to override a refusal.
-            guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
             let effective_message = apply_provenance_trailers(&repo, message, session);
+            guard_staged_secrets(
+                &repo,
+                &paths,
+                Some(&effective_message),
+                SecretPolicy::Enforce,
+            )?;
             let output = git_with_stdin(
                 &repo,
                 &[
@@ -3080,6 +3098,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "--recount",
             "-",
         ]
+    }
+
+    /// The line that discarding selected lines, and undoing it, judge and
+    /// [`Self::apply_patch_to_worktree`] runs. `apply.whitespace=fix` would
+    /// rewrite the lines that come back, hence `--whitespace=nowarn`.
+    pub fn apply_patch_to_worktree_argv(direction: PatchDirection) -> Vec<&'static str> {
+        let mut argv = vec![
+            "git",
+            "apply",
+            "--unidiff-zero",
+            "--recount",
+            "--whitespace=nowarn",
+        ];
+        if direction == PatchDirection::Reverse {
+            argv.push("-R");
+        }
+        argv.push("-");
+        argv
     }
 
     /// Validates a GPG/SSH signing key identifier passed to `git tag -u <keyid>`.
@@ -3818,6 +3854,65 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Applies a patch of one file to the working tree if the file's content is
+    /// still the one `shown` names, as the diff's `index` line or
+    /// `git hash-object` gives it. The content is read under the same lock,
+    /// right before git runs; another program writing the file in that moment
+    /// is not caught. Returns the id of the content it left, or `None` when
+    /// that could not be read.
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        path: &str,
+        patch_content: &str,
+        shown: &str,
+        direction: PatchDirection,
+    ) -> Result<Option<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let on_disk = sandbox_join(&repo, path)?;
+        if !std::fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("Nothing was changed: {path} is not an ordinary file now.").into());
+        }
+        let now = crate::engine::restore_loss::content_id(&repo, path, false)?;
+        if !crate::diff::index_entry::names_blob(shown, &now) {
+            return Err(format!(
+                "Nothing was changed: {path} is no longer as it was. Open its diff again."
+            )
+            .into());
+        }
+        // Git writes the whole file again, through its filters and line endings.
+        if crate::engine::stash::file_comes_back(&repo, path) != Some(true) {
+            return Err(format!(
+                "Nothing was changed: Git would write other parts of {path} differently too \
+                 (its line endings or its Git filter)."
+            )
+            .into());
+        }
+        let argv = Self::apply_patch_to_worktree_argv(direction);
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(crate::engine::restore_loss::content_id(&repo, path, false).ok())
+    }
+
+    /// Writes the patch of a discard to the object store, where it outlives the
+    /// lines until Git prunes it, and returns its id.
+    pub fn store_discard_patch(repo_path: &str, patch: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let raw = git_with_stdin(&repo, &["hash-object", "-w", "--stdin"], patch.as_bytes())?;
+        let oid = String::from_utf8_lossy(&raw).trim().to_string();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
+    /// Reads back a patch that [`Self::store_discard_patch`] wrote.
+    pub fn read_discard_patch(repo_path: &str, oid: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(oid)?;
+        git_text(&repo, &["cat-file", "blob", oid])
+    }
+
     /// Discovers local `refs/heads/*` branches (excluding `original_branch`)
     /// whose tip commit falls in `onto_commit..original_head`, sorted
     /// deterministically by branch name.
@@ -4222,7 +4317,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             {
                 skipped("the app is busy; deferred to the next interval")
             }
-            Err(error) => Err(error),
+            // Whoever stopped it was waiting for the repository, not for this.
+            Err(error) if error.kind() == IpcErrorKind::RemoteCancelled => {
+                skipped("the fetch was cancelled")
+            }
+            Err(error) => Err(explain_remote_failure(error)),
         }
     }
 
@@ -4283,7 +4382,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let argv = Self::fetch_argv(remote, options);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-        git_text_network(&repo, &args)
+        git_text_network(&repo, &args).map_err(explain_remote_failure)
     }
 
     pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
@@ -4681,7 +4780,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             });
             Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
         }
-        git_text_network(&repo, &args)
+        git_text_network(&repo, &args).map_err(explain_remote_failure)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -5004,6 +5103,77 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// The file operation [`Self::add_to_gitignore`] will perform.
+    pub fn gitignore_file_op(repo_path: &str) -> Result<&'static str, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        Ok(
+            if std::fs::symlink_metadata(repo.join(".gitignore")).is_ok() {
+                "modify"
+            } else {
+                "create"
+            },
+        )
+    }
+
+    /// Adds `pattern` as the last line of the `.gitignore` at the root of the
+    /// checkout, making the file if there is none. Every other byte stays, and
+    /// the file's own line ending is used. `false` when the line is there
+    /// already, and nothing was written.
+    ///
+    /// The pattern is one ignore rule as Git reads it: a comment, a rule that
+    /// un-ignores and anything longer than one line are refused.
+    pub fn add_to_gitignore(repo_path: &str, pattern: &str) -> Result<bool, CommandError> {
+        if pattern.chars().any(char::is_control) {
+            return Err("An ignore rule is one line of plain text".into());
+        }
+        if pattern.trim_matches(['/', ' ']).is_empty() || pattern.starts_with(['#', '!']) {
+            return Err(format!("Not a rule that ignores a file: {pattern:?}").into());
+        }
+        if pattern.len() > 4096 {
+            return Err("The ignore rule is longer than 4096 bytes".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dest = crate::engine::git_cli::sandbox_join_write_entry(&repo, ".gitignore")?;
+        // Git does not follow a linked `.gitignore`.
+        if std::fs::symlink_metadata(&dest).is_ok_and(|meta| !meta.is_file()) {
+            return Err(".gitignore is not an ordinary file, so nothing was added to it".into());
+        }
+        let mut present = false;
+        let written =
+            crate::diff::write_regular_expecting(&dest, crate::diff::Expect::Any, |existing| {
+                let mut bytes = existing.unwrap_or_default().to_vec();
+                present = bytes
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes());
+                if present {
+                    return Err("already there".to_string());
+                }
+                let ending: &[u8] = if bytes.windows(2).any(|two| two == b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                    bytes.extend_from_slice(ending);
+                }
+                bytes.extend_from_slice(pattern.as_bytes());
+                bytes.extend_from_slice(ending);
+                Ok(bytes)
+            });
+        if present {
+            return Ok(false);
+        }
+        written.map(|_| true).map_err(|failure| {
+            crate::engine::git_cli::FileWriteError::from_failure(failure, ".gitignore", None)
+                .to_string()
+                .into()
+        })
+    }
+
     /// Arguments after `git` for a push. The command gate judges this exact
     /// argv; [`Self::push_planned`] executes it, so a missing upstream cannot
     /// be judged as a bare `git push` and then run as `git push -u …`.
@@ -5102,7 +5272,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_text_network(&repo, &refs)
+        git_text_network(&repo, &refs).map_err(explain_remote_failure)
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -5127,7 +5297,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
-        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
     }
 
     /// Git's arguments (no program) for the merge step of `mode`. Shared by
@@ -5555,12 +5725,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
         sign: bool,
         signing_key: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::create_tag_with_policy(
+            repo_path,
+            tag_name,
+            commit_id,
+            message,
+            sign,
+            signing_key,
+            SecretPolicy::Enforce,
+        )
+    }
+
+    /// [`Self::create_tag`] with the policy of the secret scan of its message
+    /// named: a tag's message is pushed with the tag.
+    pub fn create_tag_with_policy(
+        repo_path: &str,
+        tag_name: &str,
+        commit_id: Option<&str>,
+        message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
+        secrets: SecretPolicy,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::create_tag_argv(tag_name, commit_id, message, sign, signing_key)?;
+        if let Some(message) = message {
+            guard_tag_message(tag_name, message, secrets)?;
+        }
         // An annotated or signed tag records the configured identity as its tagger.
         if message.is_some() || sign || signing_key.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;
@@ -10517,6 +10712,60 @@ mod tests {
     }
 
     #[test]
+    fn a_gitignore_rule_is_added_once_and_every_other_byte_stays() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let file = dir.path().join(".gitignore");
+        let add = |pattern: &str| GitWriter::add_to_gitignore(root, pattern);
+
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "create");
+        assert!(add("/a [1].txt").unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"/a [1].txt\n");
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "modify");
+        assert!(!add("/a [1].txt").unwrap());
+
+        // No newline at the end, CRLF, and a byte that is not UTF-8.
+        std::fs::write(&file, b"# \xff\r\n*.log\r\n/dist/").unwrap();
+        assert!(!add("*.log").unwrap());
+        assert!(!add("/dist/").unwrap());
+        assert!(add("*.tmp").unwrap());
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"# \xff\r\n*.log\r\n/dist/\r\n*.tmp\r\n"
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_ignore_rule_is_refused() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let long = "a".repeat(4097);
+        for pattern in [
+            "", "  ", "/", "# note", "!keep", "a\nb", "a\rb", "a\0b", &long,
+        ] {
+            assert!(
+                GitWriter::add_to_gitignore(root, pattern).is_err(),
+                "{pattern:?}"
+            );
+        }
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_gitignore_is_left_as_it_is() {
+        let dir = init_repo_with_commit();
+        std::fs::write(dir.path().join("rules"), "*.log\n").unwrap();
+        std::os::unix::fs::symlink("rules", dir.path().join(".gitignore")).unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert!(GitWriter::add_to_gitignore(root, "*.tmp").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rules")).unwrap(),
+            "*.log\n"
+        );
+    }
+
+    #[test]
     fn restore_file_from_commit_restores_modified_file_without_touching_index() {
         let dir = init_repo_with_commit();
         let root = dir.path().to_str().unwrap();
@@ -14345,6 +14594,88 @@ mod tests {
         assert_ne!(
             git_text(local.path(), &["rev-parse", "origin/main"]).unwrap(),
             before
+        );
+    }
+
+    /// Points `origin` at an upload-pack that marks its start and then says
+    /// nothing, as a dropped VPN link does. Returns the marker.
+    #[cfg(unix)]
+    fn stall_origin(local: &tempfile::TempDir) -> std::path::PathBuf {
+        let marker = local.path().join(".git/upload-pack-started");
+        let script = local.path().join(".git/stalled-upload-pack");
+        crate::test_support::write_git_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntouch {}\nsleep 30\n",
+                crate::test_support::sh_quote(&marker)
+            ),
+            true,
+        );
+        git_ok(
+            local.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                script.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(local.path());
+        marker
+    }
+
+    /// Waits for `marker`, checks the hook cancel does not reach a fetch, then
+    /// cancels it.
+    #[cfg(unix)]
+    fn cancel_fetch_once_started(
+        local: &tempfile::TempDir,
+        marker: std::path::PathBuf,
+    ) -> std::thread::JoinHandle<(usize, usize)> {
+        let canonical = local.path().canonicalize().unwrap();
+        std::thread::spawn(move || {
+            assert!(
+                crate::test_support::wait_until(std::time::Duration::from_secs(20), || {
+                    marker.exists()
+                }),
+                "fetch never started"
+            );
+            (
+                crate::engine::git_cli::cancel_hooked_git(&canonical),
+                crate::engine::git_cli::cancel_remote_git(&canonical),
+            )
+        })
+    }
+
+    /// A fetch stuck on the network holds the repository. The person can stop
+    /// it, and the repository is free straight away.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_fetch_is_cancelled_and_frees_the_repository() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let started = std::time::Instant::now();
+        let err = GitWriter::fetch(&repo_path(&local), Some("origin")).unwrap_err();
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert!(
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(20)),
+            "{err:?}"
+        );
+        let lock = repo_mutation_lock(&local.path().canonicalize().unwrap());
+        assert!(lock.try_lock().is_ok(), "the repository is still held");
+    }
+
+    /// Stopping the unattended fetch is not a failure to report.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_auto_fetch_is_skipped_not_failed() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let outcome = GitWriter::auto_fetch(&repo_path(&local));
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert!(
+            matches!(outcome, Ok(AutoFetchOutcome::Skipped { .. })),
+            "{outcome:?}"
         );
     }
 

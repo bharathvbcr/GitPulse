@@ -31,6 +31,7 @@ export const IPC_ERROR_KINDS = [
   "preflight_blocked",
   "graph_session_evicted",
   "restore_would_overwrite",
+  "remote_cancelled",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];
@@ -150,6 +151,7 @@ type Given = [args?: InvokeArgs, options?: IpcOptions];
  */
 export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
   cmd_github_context: 60_000,
+  cmd_github_pr_page: 60_000,
   cmd_github_runs: 30_000,
   cmd_github_workflows: 30_000,
   cmd_devmap_status: 30_000,

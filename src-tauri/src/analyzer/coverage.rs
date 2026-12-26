@@ -23,7 +23,7 @@ use crate::engine::process::capture_command;
 use crate::fs_entry::BoundedRead;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -149,6 +149,9 @@ pub enum CoverageFormat {
     Jacoco,
     Clover,
     SimpleCov,
+    LlvmJson,
+    DartJson,
+    ExCoveralls,
     CoveragePyDb,
 }
 
@@ -162,6 +165,9 @@ impl CoverageFormat {
             Self::Jacoco => "jacoco",
             Self::Clover => "clover",
             Self::SimpleCov => "simplecov",
+            Self::LlvmJson => "llvm_json",
+            Self::DartJson => "dart_json",
+            Self::ExCoveralls => "excoveralls",
             Self::CoveragePyDb => "coverage_py_db",
         }
     }
@@ -609,6 +615,7 @@ impl CoverageScanner {
                 &families,
                 &detected.cargo_dirs,
                 &detected.jvm_dirs,
+                &detected.package_swift_dirs,
                 &mut c,
             ) {
                 // A probed directory dropped an artifact-shaped entry beyond
@@ -661,6 +668,13 @@ impl CoverageScanner {
                 };
                 fingerprint.push((cand.rel.clone(), meta.len(), mtime, probe));
             }
+        }
+
+        // What a cut search left unseen is in no artifact's entry, so the cut is
+        // part of the fingerprint: a stored complete report must not answer for
+        // a partial scan, nor the other way round.
+        if truncated && !fingerprint.is_empty() {
+            fingerprint.push((String::new(), 0, 0, 0));
         }
 
         let key = CacheKey {
@@ -1107,7 +1121,22 @@ fn specs_for(family: &str) -> &'static [(&'static str, CoverageFormat)] {
             ("coverage/lcov.info", CoverageFormat::Lcov),
             ("lcov.info", CoverageFormat::Lcov),
         ],
+        "beam" => &[
+            ("cover/excoveralls.json", CoverageFormat::ExCoveralls),
+            ("cover/lcov.info", CoverageFormat::Lcov),
+        ],
         _ => &[],
+    }
+}
+
+/// The format a family's own test command writes at a path that is not fixed,
+/// so [`specs_for`] cannot list it: SwiftPM names the file after the package
+/// and Dart after each test file.
+fn discovered_format_for(family: &str) -> Option<CoverageFormat> {
+    match family {
+        "swift" => Some(CoverageFormat::LlvmJson),
+        "dart" => Some(CoverageFormat::DartJson),
+        _ => None,
     }
 }
 
@@ -1137,7 +1166,7 @@ fn extra_dirs_for(family: &str) -> &'static [&'static str] {
         "dotnet" => &["TestResults", "coverage"],
         "php" => &["coverage", "build/logs"],
         "ruby" => &["coverage"],
-        "dart" => &["coverage"],
+        "dart" => &["coverage", DART_REPORT_DIR],
         _ => &[],
     }
 }
@@ -2542,12 +2571,9 @@ fn swift_coverage_plan(
             "Install the Swift toolchain, then rescan.",
         ));
     }
-    // `swift test --enable-code-coverage` writes an LLVM JSON export and a
-    // profdata file under `.build/`; no `CoverageFormat` parses either, so a
-    // Run button here could only ever end in "no report found". Say what to
-    // export instead of offering a command whose output cannot be read.
-    LanguageCoveragePlan::unavailable(
-        "Waylode cannot read the LLVM JSON that `swift test --enable-code-coverage` writes. Export lcov.info (for example with `llvm-cov export --format=lcov`) or cobertura.xml into coverage/, then rescan.",
+    LanguageCoveragePlan::ready(
+        generate,
+        "Swift test coverage usually finishes in a few minutes.",
     )
 }
 
@@ -2669,11 +2695,9 @@ fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> Langu
             "Install the Dart SDK, then rescan.",
         ));
     }
-    // `dart test --coverage=coverage` writes per-test VM JSON under
-    // `coverage/test/`, which no `CoverageFormat` parses. Same reasoning as
-    // Swift: name the export step rather than plan a run that cannot report.
-    LanguageCoveragePlan::unavailable(
-        "Waylode cannot read the VM JSON that `dart test --coverage=coverage` writes. Convert it to coverage/lcov.info (for example with `format_coverage --lcov` from package:coverage), then rescan.",
+    LanguageCoveragePlan::ready(
+        vec!["dart test --coverage=coverage".into()],
+        "Dart test coverage usually finishes in about a minute.",
     )
 }
 
@@ -2819,12 +2843,12 @@ fn fill_suggested_commands(
             "php" => php.clone(),
             "ruby" => ruby.clone(),
             "dart" => dart.clone(),
-            // `beam` is detected (Elixir/Erlang sources seed it) but GitPulse
-            // parses none of the formats the BEAM tooling emits, so there is
-            // no artifact for a generate command to produce. Say that rather
-            // than leaving a row the user cannot act on or explain.
+            // `beam` reports are read, but no Mix or rebar3 command is on the
+            // terminal allowlist, so there is nothing to offer as a Run
+            // button. Name the export step rather than leaving a row the user
+            // cannot act on or explain.
             "beam" => LanguageCoveragePlan::unavailable(
-                "Waylode cannot parse Elixir/Erlang coverage output, so no generator is planned.",
+                "Waylode does not run Elixir/Erlang coverage. Run `mix coveralls.json` or `mix coveralls.lcov` from ExCoveralls, which write into cover/, then rescan.",
             ),
             // Fail closed: an unrecognized family has had no readiness check
             // at all, and must not claim one.
@@ -2952,6 +2976,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 formats.insert(fmt.as_str().to_string());
                 paths.push((*path).to_string());
             }
+            formats.extend(discovered_format_for(family).map(|fmt| fmt.as_str().to_string()));
             CoverageFamilyStatus {
                 family: family.to_string(),
                 languages: Vec::new(),
@@ -3134,9 +3159,65 @@ fn nested_rust_dirs() -> &'static [&'static str] {
     ]
 }
 
+/// `dart test --coverage=coverage` mirrors the test tree below `coverage/`
+/// (`coverage/test/widgets/button_test.dart.vm.json`), so this directory is
+/// probed [`DART_REPORT_DEPTH`] levels down. `coverage/` itself is not: it also
+/// holds generated HTML trees.
+const DART_REPORT_DIR: &str = "coverage/test";
+const DART_REPORT_DEPTH: usize = 4;
+
+/// Cap on directories visited below one probed root, so a mirrored test tree
+/// cannot turn a scan into an unbounded walk. Hitting it marks the scan capped.
+const MAX_RECURSIVE_DIRS: usize = 64;
+
+/// Cap on Swift packages, and on build triples within one package, probed for
+/// their own reports. Hitting it marks the scan capped.
+const MAX_SWIFT_PROBES: usize = 64;
+
+/// The directories `swift test --enable-code-coverage` exports into for the
+/// package at `package_dir`: `.build/<triple>/<configuration>/codecov`.
+///
+/// Built from the known layout instead of walked: the configuration directory
+/// also holds one build directory per target, enough to exhaust any bounded
+/// walk before it reaches `codecov`. The second value is true when the triple
+/// bound was hit.
+fn swift_codecov_dirs(repo: &Path, package_dir: &str) -> (Vec<String>, bool) {
+    let build = join_rel(package_dir, ".build");
+    let Ok(joined) = sandbox_join(repo, &build) else {
+        return (Vec::new(), false);
+    };
+    let Ok(entries) = std::fs::read_dir(joined) else {
+        return (Vec::new(), false);
+    };
+    // `.build/debug` is a symlink to the triple's own directory: following it
+    // would list the same report twice, so only real directories count.
+    let mut triples: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    triples.sort();
+    let mut dirs = Vec::new();
+    let mut capped = false;
+    for triple in triples {
+        for configuration in ["debug", "release"] {
+            let dir = format!("{build}/{triple}/{configuration}/codecov");
+            if !repo.join(&dir).is_dir() {
+                continue;
+            }
+            if dirs.len() >= MAX_SWIFT_PROBES {
+                capped = true;
+                break;
+            }
+            dirs.push(dir);
+        }
+    }
+    (dirs, capped)
+}
+
 /// Returns true when any probed directory held an artifact-shaped filename
-/// beyond its MAX_DIR_ENTRIES window (so a real artifact may have been
-/// dropped unseen).
+/// beyond its MAX_DIR_ENTRIES window, or a nested probe hit its bound (so a
+/// real artifact may have been dropped unseen).
 ///
 /// Contract (audit M2): junk beyond the window must NOT raise the flag.
 /// Flagging every over-64 probe dir marked nearly every Python repo (large
@@ -3149,37 +3230,57 @@ fn extend_directory_candidates(
     families: &BTreeMap<String, CoverageFamilyStatus>,
     cargo_dirs: &[String],
     jvm_dirs: &[String],
+    package_swift_dirs: &[String],
     out: &mut Vec<Candidate>,
 ) -> bool {
     let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
     let mut was_truncated = false;
-    let mut scan_dir =
-        |dir: &str, family: &str, seen: &mut BTreeSet<String>, out: &mut Vec<Candidate>| {
-            let Ok(joined) = sandbox_join(repo, dir) else {
-                return;
+    let mut scan_dir = |root: &str,
+                        max_depth: usize,
+                        family: &str,
+                        seen: &mut BTreeSet<String>,
+                        out: &mut Vec<Candidate>| {
+        let mut pending = VecDeque::from([(root.trim_end_matches('/').to_string(), 0usize)]);
+        let mut queued = 1usize;
+        while let Some((dir, depth)) = pending.pop_front() {
+            let Ok(joined) = sandbox_join(repo, &dir) else {
+                continue;
             };
             let Ok(entries) = std::fs::read_dir(&joined) else {
-                return;
+                continue;
             };
             for (idx, entry) in entries.filter_map(|e| e.ok()).enumerate() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
+                // Symlinks are not directories here, so a nested probe never
+                // follows one out of the repository or into a cycle.
+                let nested = max_depth > 0 && entry.file_type().is_ok_and(|kind| kind.is_dir());
                 if idx >= MAX_DIR_ENTRIES {
                     // Beyond the window we no longer collect candidates (the
                     // window bounds the probe), but an artifact-shaped name
-                    // here is precisely the "dropped unseen" case the flag
-                    // exists for. Junk (.html pages and friends) is noise,
-                    // not signal.
-                    if format_from_filename(&name).is_some() {
+                    // here, or a directory that would have been probed, is
+                    // precisely the "dropped unseen" case the flag exists
+                    // for. Junk (.html pages and friends) is noise, not
+                    // signal.
+                    if nested || format_for_family(&name, family, &dir).is_some() {
                         was_truncated = true;
                         break;
                     }
                     continue;
                 }
-                let Some(format) = format_from_filename(&name) else {
+                if nested {
+                    if depth >= max_depth || queued >= MAX_RECURSIVE_DIRS {
+                        was_truncated = true;
+                    } else {
+                        queued += 1;
+                        pending.push_back((format!("{dir}/{name}"), depth + 1));
+                    }
+                    continue;
+                }
+                let Some(format) = format_for_family(&name, family, &dir) else {
                     continue;
                 };
-                let rel = format!("{}/{}", dir.trim_end_matches('/'), name);
+                let rel = format!("{dir}/{name}");
                 if !seen.insert(rel.clone()) {
                     continue;
                 }
@@ -3189,10 +3290,16 @@ fn extend_directory_candidates(
                     family: family.to_string(),
                 });
             }
-        };
+        }
+    };
     for family in families.keys() {
         for dir in extra_dirs_for(family) {
-            scan_dir(dir, family, &mut seen, out);
+            let max_depth = if *dir == DART_REPORT_DIR {
+                DART_REPORT_DEPTH
+            } else {
+                0
+            };
+            scan_dir(dir, max_depth, family, &mut seen, out);
         }
     }
     for dir in cargo_dirs {
@@ -3200,17 +3307,43 @@ fn extend_directory_candidates(
             continue; // root extras already cover the repo root
         }
         for tail in nested_rust_dirs() {
-            scan_dir(&format!("{dir}/{tail}"), "rust", &mut seen, out);
+            scan_dir(&format!("{dir}/{tail}"), 0, "rust", &mut seen, out);
         }
     }
     if families.contains_key("jvm") {
         for dir in jvm_dirs {
             for tail in nested_jvm_dirs() {
-                scan_dir(&format!("{dir}/{tail}"), "jvm", &mut seen, out);
+                scan_dir(&format!("{dir}/{tail}"), 0, "jvm", &mut seen, out);
             }
         }
     }
-    was_truncated
+    let mut swift_capped = false;
+    if families.contains_key("swift") {
+        swift_capped = package_swift_dirs.len() > MAX_SWIFT_PROBES;
+        for package_dir in package_swift_dirs.iter().take(MAX_SWIFT_PROBES) {
+            let (dirs, capped) = swift_codecov_dirs(repo, package_dir);
+            swift_capped |= capped;
+            for dir in dirs {
+                scan_dir(&dir, 0, "swift", &mut seen, out);
+            }
+        }
+    }
+    was_truncated || swift_capped
+}
+
+/// [`format_from_filename`] plus the names only one family's tooling writes,
+/// recognized only where that family's reports are looked for: Dart's
+/// `<test file>.vm.json`, and SwiftPM's export, which is named after the
+/// package and identified by its `codecov` directory.
+fn format_for_family(name: &str, family: &str, dir: &str) -> Option<CoverageFormat> {
+    let lower = name.to_ascii_lowercase();
+    match family {
+        "dart" if lower.ends_with(".dart.vm.json") => Some(CoverageFormat::DartJson),
+        "swift" if lower.ends_with(".json") && dir.ends_with("/codecov") => {
+            Some(CoverageFormat::LlvmJson)
+        }
+        _ => format_from_filename(name),
+    }
 }
 
 fn format_from_filename(name: &str) -> Option<CoverageFormat> {
@@ -3311,9 +3444,11 @@ fn parse_artifact(
         CoverageFormat::Lcov => Ok(parse_lcov(text, repo, budget)),
         CoverageFormat::Cobertura => Ok(parse_cobertura(text, repo, budget)),
         CoverageFormat::GoCover => Ok(parse_go_cover(text, repo, budget, go_expansion_capped)),
-        CoverageFormat::Istanbul | CoverageFormat::SimpleCov => {
-            parse_json_coverage(text, repo, budget)
-        }
+        CoverageFormat::Istanbul
+        | CoverageFormat::SimpleCov
+        | CoverageFormat::LlvmJson
+        | CoverageFormat::DartJson
+        | CoverageFormat::ExCoveralls => parse_json_coverage(text, repo, budget),
         CoverageFormat::Jacoco => Ok(parse_jacoco(text, repo, budget)),
         CoverageFormat::Clover => Ok(parse_clover(text, repo, budget)),
         CoverageFormat::CoveragePyDb => Err("binary coverage.py database".into()),
@@ -3513,10 +3648,12 @@ fn parse_go_cover(
     out
 }
 
-/// JSON coverage is two unrelated shapes behind one file name: Istanbul's
-/// per-file statement maps, and SimpleCov's `{"coverage": {file: {"lines":
-/// [...]}}}` (the JSON formatter) or `{suite: {"coverage": ...}}` (the
-/// `.resultset.json`). The content, not the file name, says which.
+/// JSON coverage is several unrelated shapes behind similar file names:
+/// Istanbul's per-file statement maps, SimpleCov's `{"coverage": {file:
+/// {"lines": [...]}}}` (the JSON formatter) or `{suite: {"coverage": ...}}`
+/// (the `.resultset.json`), LLVM's `data[].files[].segments`, the Dart VM's
+/// `coverage[].hits`, and ExCoveralls' `source_files[].coverage`. The content,
+/// not the file name, says which.
 fn parse_json_coverage(
     text: &str,
     repo: &Path,
@@ -3524,10 +3661,260 @@ fn parse_json_coverage(
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("llvm.coverage.json.export") {
+        return Ok(parse_llvm_json(&value, repo, budget));
+    }
+    if value.get("type").and_then(|t| t.as_str()) == Some("CodeCoverage") {
+        return Ok(parse_dart_json(&value, repo, budget));
+    }
+    if value.get("source_files").is_some_and(|f| f.is_array()) {
+        return Ok(parse_excoveralls_json(&value, repo, budget));
+    }
     match simplecov_suites(&value) {
         Some(suites) => Ok(parse_simplecov(&suites, repo, budget)),
         None => parse_istanbul_value(&value, repo, budget),
     }
+}
+
+/// Items of the array at `key`, or none.
+fn json_items<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+}
+
+/// One `[line, column, count, hasCount, isRegionEntry, isGapRegion]` entry of
+/// an LLVM coverage export. Older exports omit `isGapRegion` and write the
+/// flags as 0 or 1.
+struct LlvmSegment {
+    line: usize,
+    count: u64,
+    has_count: bool,
+    starts_region: bool,
+    gap: bool,
+}
+
+impl LlvmSegment {
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let fields = value.as_array()?;
+        let flag = |index: usize| {
+            let field = fields.get(index)?;
+            field.as_bool().or_else(|| field.as_u64().map(|n| n != 0))
+        };
+        Some(Self {
+            line: usize::try_from(fields.first()?.as_u64()?).ok()?,
+            count: fields.get(2)?.as_u64()?,
+            has_count: flag(3)?,
+            starts_region: flag(4)?,
+            gap: flag(5).unwrap_or(false),
+        })
+    }
+}
+
+/// Lines one LLVM export may expand to. Two short segments can describe
+/// millions of lines, and an export can repeat them for one file, which the
+/// entry budget (it counts distinct lines) never sees.
+const MAX_LLVM_EXPANDED_LINES: usize = 1_000_000;
+
+/// Line hits from LLVM segments, by the rule `llvm-cov` itself uses for its
+/// lcov and text output (`LineCoverageStats`): a line counts the segment still
+/// open when it starts and every region that begins on it, and takes the
+/// largest count. A segment that merely resumes an outer region after a nested
+/// one closes does not make that closing line hit.
+fn llvm_line_hits(segments: &[LlvmSegment], allowance: &mut usize) -> (HitMap, bool) {
+    let mut lines = BTreeMap::new();
+    let mut open: Option<&LlvmSegment> = None;
+    let mut rest = segments;
+    while let Some(first) = rest.first() {
+        let line = first.line;
+        let same = rest.iter().take_while(|s| s.line == line).count();
+        let (on_line, later) = rest.split_at(same);
+        let regions = on_line.iter().filter(|s| s.has_count && s.starts_region);
+        let skipped = !first.has_count && first.starts_region;
+        let wrapped = open.filter(|s| s.has_count);
+        if regions.clone().next().is_some() || (wrapped.is_some() && !skipped) {
+            let hits = regions
+                .filter(|s| !s.gap)
+                .chain(wrapped)
+                .map(|s| s.count)
+                .max()
+                .unwrap_or(0);
+            record_hit_unbudgeted(&mut lines, line, hits);
+        }
+        open = on_line.last();
+        rest = later;
+        let (Some(segment), Some(next)) = (open.filter(|s| s.has_count), rest.first()) else {
+            continue;
+        };
+        let start = line.saturating_add(1);
+        let span = next.line.min(MAX_LINE_NO + 1).saturating_sub(start);
+        let kept = span.min(*allowance);
+        *allowance -= kept;
+        for ln in start..start.saturating_add(kept) {
+            record_hit_unbudgeted(&mut lines, ln, segment.count);
+        }
+        if kept < span {
+            return (lines, true);
+        }
+    }
+    (lines, false)
+}
+
+/// LLVM's `llvm-cov export` JSON, which `swift test --enable-code-coverage`
+/// writes.
+fn parse_llvm_json(
+    value: &serde_json::Value,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> HashMap<String, BTreeMap<usize, u64>> {
+    let mut out = HashMap::new();
+    let mut allowance = MAX_LLVM_EXPANDED_LINES;
+    for file in json_items(value, "data").flat_map(|export| json_items(export, "files")) {
+        let Some(reported) = file.get("filename").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        // SwiftPM instruments dependencies too, and checks them out inside the
+        // package: their sources are neither this repository's code nor files
+        // the report failed to match.
+        let inside = reported
+            .strip_prefix(&*repo.to_string_lossy())
+            .unwrap_or(reported);
+        if inside.replace('\\', "/").contains("/.build/") {
+            continue;
+        }
+        let Some(path) = relativize_or_suffix(repo, reported) else {
+            continue;
+        };
+        let segments: Vec<LlvmSegment> = json_items(file, "segments")
+            .filter_map(LlvmSegment::from_json)
+            .collect();
+        let (record, capped) = llvm_line_hits(&segments, &mut allowance);
+        if capped {
+            budget.mark_dropped();
+        }
+        merge_file(&mut out, path, record, budget);
+    }
+    out
+}
+
+/// Longest `pubspec.yaml` read for its package name.
+const MAX_PUBSPEC_BYTES: u64 = 256 * 1024;
+
+/// The Dart package that wrote the report being parsed: its directory and the
+/// `name` its own `package:` URIs carry. The nearest `pubspec.yaml` at or above
+/// the report's directory decides.
+fn reporting_dart_package(repo: &Path) -> Option<(String, String)> {
+    let mut dir = RESOLUTION.with(|r| r.borrow().module_dir.clone());
+    loop {
+        if let Ok(path) = sandbox_join_canonical(repo, &join_rel(&dir, "pubspec.yaml")) {
+            if let Ok(bytes) = read_capped(&path, MAX_PUBSPEC_BYTES) {
+                let text = String::from_utf8_lossy(&bytes);
+                let name = text.lines().find_map(|line| line.strip_prefix("name:"))?;
+                let name = name.split('#').next()?.trim().trim_matches(['"', '\'']);
+                return Some((dir, name.to_string()));
+            }
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = rel_parent_dir(&dir);
+    }
+}
+
+/// Maps a Dart VM script URI to a repository file. `package:` names a file
+/// under that package's `lib/`, so only the reporting package's own URIs can
+/// name this repository's sources: a dependency's `package:other/src/util.dart`
+/// must not land on `lib/src/util.dart` here. Dependencies and SDK libraries
+/// are not files the report failed to match, so they are not counted as such.
+fn resolve_dart_source(
+    repo: &Path,
+    package: Option<&(String, String)>,
+    uri: &str,
+) -> Option<String> {
+    if let Some(rest) = uri.strip_prefix("package:") {
+        let (name, file) = rest.split_once('/')?;
+        let (dir, own) = package?;
+        if name != own {
+            return None;
+        }
+        return relativize_or_suffix(repo, &join_rel(dir, &format!("lib/{file}")));
+    }
+    if uri.starts_with("dart:") || uri.starts_with("org-dartlang-") {
+        return None;
+    }
+    match uri.strip_prefix("file://") {
+        Some(path) => {
+            let path = percent_decode_uri_path(path);
+            // `file:///C:/x` carries a slash the Windows path does not.
+            let drive = path
+                .strip_prefix('/')
+                .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
+            relativize_or_suffix(repo, drive.unwrap_or(&path))
+        }
+        None => relativize_or_suffix(repo, uri),
+    }
+}
+
+/// Dart VM coverage JSON, which `dart test --coverage=<dir>` writes per test
+/// file. `hits` alternates line number and hit count.
+fn parse_dart_json(
+    value: &serde_json::Value,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> HashMap<String, BTreeMap<usize, u64>> {
+    let mut out = HashMap::new();
+    let package = reporting_dart_package(repo);
+    for script in json_items(value, "coverage") {
+        let Some(uri) = script.get("source").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(path) = resolve_dart_source(repo, package.as_ref(), uri) else {
+            continue;
+        };
+        let Some(hits) = script.get("hits").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut record = BTreeMap::new();
+        for [line, count] in hits.as_chunks::<2>().0 {
+            if let (Some(line), Some(count)) = (line.as_u64(), count.as_u64()) {
+                let line = usize::try_from(line).unwrap_or(usize::MAX);
+                record_hit_unbudgeted(&mut record, line, count);
+            }
+        }
+        merge_file(&mut out, path, record, budget);
+    }
+    out
+}
+
+/// ExCoveralls JSON, which `mix coveralls.json` writes: `coverage[i]` is line
+/// `i + 1`, and `null` is a line that is not code.
+fn parse_excoveralls_json(
+    value: &serde_json::Value,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> HashMap<String, BTreeMap<usize, u64>> {
+    let mut out = HashMap::new();
+    for file in json_items(value, "source_files") {
+        let Some(name) = file.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(path) = relativize_or_suffix(repo, name) else {
+            continue;
+        };
+        let mut record = BTreeMap::new();
+        for (index, hits) in json_items(file, "coverage").enumerate() {
+            if let Some(hits) = hits.as_u64() {
+                record_hit_unbudgeted(&mut record, index + 1, hits);
+            }
+        }
+        merge_file(&mut out, path, record, budget);
+    }
+    out
 }
 
 /// The `coverage` objects of a SimpleCov document, or `None` when this is not
@@ -6080,24 +6467,17 @@ src/main.go:4.1,4.8 1 0
         let plan = swift_coverage_plan(Path::new("."), &[], true);
         assert!(plan.generate.is_empty());
         assert!(plan.tool_detail.contains("Package.swift"));
-        // A manifest and a toolchain are still not enough: the command's
-        // output is LLVM JSON, which no parser here reads, so the plan must
-        // name the export step instead of offering a run that cannot report.
-        for dirs in [vec![String::new()], vec!["ios".to_string()]] {
-            let gated = swift_coverage_plan(Path::new("."), &dirs, true);
-            assert!(
-                gated.generate.is_empty(),
-                "swift must not plan a command whose output is unparseable: {:?}",
-                gated.generate
-            );
-            assert!(!gated.tool_ready);
-            assert!(
-                gated.tool_detail.contains("lcov.info")
-                    && gated.tool_detail.contains("cobertura.xml"),
-                "expected export instructions, got: {}",
-                gated.tool_detail
-            );
-        }
+        let ready = swift_coverage_plan(Path::new("."), &[String::new()], true);
+        assert_eq!(
+            ready.generate,
+            vec!["swift test --enable-code-coverage".to_string()]
+        );
+        assert!(ready.tool_ready);
+        let nested = swift_coverage_plan(Path::new("."), &["ios".to_string()], true);
+        assert_eq!(
+            nested.generate,
+            vec!["swift test --package-path ios --enable-code-coverage".to_string()]
+        );
         let vendored = swift_coverage_plan(
             Path::new("."),
             &["src-tauri/framework/tauri/mobile/ios-api".to_string()],
@@ -6161,39 +6541,31 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "swift")
             .expect("swift");
-        // Whether or not the host has Swift, nothing is planned: either the
-        // runtime is missing, or its JSON output is one Waylode cannot read.
-        // Both must say so and name Swift.
-        assert!(
-            swift.suggested_commands.is_empty(),
-            "swift must not plan a command whose output is unparseable: {:?}",
-            swift.suggested_commands
-        );
-        assert!(!swift.tool_ready);
-        assert!(
-            swift.tool_detail.to_ascii_lowercase().contains("swift"),
-            "the Swift dead end must be named: {:?}",
-            swift.tool_detail
-        );
+        let expected = "swift test --package-path ios --enable-code-coverage".to_string();
+        if swift.suggested_commands.is_empty() {
+            assert!(!swift.tool_ready);
+            assert!(
+                swift.tool_detail.to_ascii_lowercase().contains("swift"),
+                "missing Swift runtime must be named: {:?}",
+                swift.tool_detail
+            );
+        } else {
+            assert_eq!(swift.suggested_commands, vec![expected]);
+            assert_argv_safe(&swift.suggested_commands);
+        }
     }
 
     #[test]
-    fn dart_plan_is_gated_on_a_parseable_report() {
+    fn dart_plan_requires_a_pubspec() {
         let missing = dart_coverage_plan(Path::new("."), false, true);
         assert!(missing.generate.is_empty());
         assert!(missing.tool_detail.contains("pubspec.yaml"));
-        let gated = dart_coverage_plan(Path::new("."), true, true);
-        assert!(
-            gated.generate.is_empty(),
-            "dart must not plan a command whose output is unparseable: {:?}",
-            gated.generate
+        let ready = dart_coverage_plan(Path::new("."), true, true);
+        assert_eq!(
+            ready.generate,
+            vec!["dart test --coverage=coverage".to_string()]
         );
-        assert!(!gated.tool_ready);
-        assert!(
-            gated.tool_detail.contains("coverage/lcov.info"),
-            "expected export instructions, got: {}",
-            gated.tool_detail
-        );
+        assert!(ready.tool_ready);
     }
 
     /// The frontend runs `suggested_commands` in the mode published here, so
@@ -8222,8 +8594,8 @@ src/main.go:4.1,4.8 1 0
             );
         }
 
-        /// Elixir/Erlang: GitPulse parses none of the formats the BEAM tooling
-        /// emits, so the contract here is the dead-end half.
+        /// Elixir/Erlang: reports are read but no Mix command is allowed to
+        /// run, so the contract here is the dead-end half.
         #[test]
         fn beam_dead_end_is_explained() {
             let repo = git_repo();
@@ -9048,5 +9420,348 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+}
+
+/// The native output of the Swift, Dart and Elixir test commands.
+#[cfg(test)]
+mod native_report_tests {
+    use super::*;
+    use crate::test_support::{git_repo, write};
+    use serde_json::json;
+
+    fn scan(repo: &Path) -> CoverageReport {
+        CoverageScanner::scan(repo.to_str().expect("utf-8")).expect("scan")
+    }
+
+    fn found(report: &CoverageReport, family: &str) -> bool {
+        report
+            .families
+            .iter()
+            .any(|status| status.family == family && status.found)
+    }
+
+    fn parse(
+        format: CoverageFormat,
+        value: &serde_json::Value,
+        repo: &Path,
+        module: &str,
+        budget: &mut EntryBudget,
+    ) -> FileHitMaps {
+        parse_artifact(format, &value.to_string(), repo, module, budget, &mut false).expect("parse")
+    }
+
+    fn llvm(files: serde_json::Value) -> serde_json::Value {
+        json!({
+            "type": "llvm.coverage.json.export",
+            "version": "2.0.1",
+            "data": [{ "files": files }],
+        })
+    }
+
+    const CALC_SWIFT: &str = "public func add(_ a: Int, _ b: Int) -> Int {\n    return a + b\n}\n\npublic func unused() -> Int {\n    return 0\n}\n";
+
+    fn calc_segments() -> serde_json::Value {
+        json!([
+            [1, 45, 3, true, true, false],
+            [3, 2, 0, false, false, false],
+            [5, 29, 0, true, true, false],
+            [7, 2, 0, false, false, false]
+        ])
+    }
+
+    #[test]
+    fn swift_test_output_is_found_and_parsed() {
+        let repo = git_repo();
+        let root = repo.path().canonicalize().expect("canonical");
+        write(repo.path(), "Package.swift", "// swift-tools-version:5.9\n");
+        write(repo.path(), "Sources/App/Calc.swift", CALC_SWIFT);
+        // More target directories than any probe window, next to the report.
+        for i in 0..MAX_DIR_ENTRIES * 2 {
+            std::fs::create_dir_all(root.join(format!(
+                ".build/arm64-apple-macosx/debug/Target{i:03}.build"
+            )))
+            .expect("mkdir");
+        }
+        // A checked-out dependency is instrumented too; it is not this
+        // repository's code.
+        write(repo.path(), ".build/checkouts/Dep/Sources/Dep.swift", "a\n");
+        let export = llvm(json!([
+            {
+                "filename": root.join("Sources/App/Calc.swift"),
+                "segments": calc_segments(),
+            },
+            {
+                "filename": root.join(".build/checkouts/Dep/Sources/Dep.swift"),
+                "segments": [[1, 1, 1, true, true, false], [1, 2, 0, false, false, false]],
+            }
+        ]));
+        write(
+            repo.path(),
+            ".build/arm64-apple-macosx/debug/codecov/App.json",
+            &export.to_string(),
+        );
+
+        let report = scan(repo.path());
+        assert!(found(&report, "swift"), "{report:?}");
+        assert!(!report.truncated, "{report:?}");
+        assert_eq!(report.files.len(), 1, "{:?}", report.files);
+        assert_eq!(report.overall.lines_found, 6);
+        assert_eq!(report.overall.lines_hit, 3);
+        assert_eq!(report.artifacts.len(), 1, "{:?}", report.artifacts);
+        assert_eq!(report.artifacts[0].format, "llvm_json");
+        assert_eq!(report.artifacts[0].unresolved_files, 0);
+    }
+
+    #[test]
+    fn a_nested_swift_package_is_probed_in_its_own_build_directory() {
+        let repo = git_repo();
+        let root = repo.path().canonicalize().expect("canonical");
+        write(
+            repo.path(),
+            "ios/Package.swift",
+            "// swift-tools-version:5.9\n",
+        );
+        write(repo.path(), "ios/Sources/App/Calc.swift", CALC_SWIFT);
+        let export = llvm(json!([{
+            "filename": root.join("ios/Sources/App/Calc.swift"),
+            "segments": calc_segments(),
+        }]));
+        write(
+            repo.path(),
+            "ios/.build/x86_64-unknown-linux-gnu/debug/codecov/App.json",
+            &export.to_string(),
+        );
+        assert!(found(&scan(repo.path()), "swift"));
+    }
+
+    /// `.build/debug` links to the triple's directory. Following it would list
+    /// one report twice.
+    #[cfg(unix)]
+    #[test]
+    fn the_swift_configuration_symlink_is_not_a_second_report() {
+        let repo = git_repo();
+        write(repo.path(), ".build/triple/debug/codecov/App.json", "{}");
+        std::os::unix::fs::symlink("triple/debug", repo.path().join(".build/debug"))
+            .expect("symlink");
+        std::os::unix::fs::symlink("triple", repo.path().join(".build/alias")).expect("symlink");
+        assert_eq!(
+            swift_codecov_dirs(repo.path(), ""),
+            (vec![".build/triple/debug/codecov".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn llvm_lines_follow_the_llvm_cov_rule() {
+        let hits = |segments: serde_json::Value| {
+            let segments: Vec<LlvmSegment> = segments
+                .as_array()
+                .expect("array")
+                .iter()
+                .filter_map(LlvmSegment::from_json)
+                .collect();
+            let (lines, capped) = llvm_line_hits(&segments, &mut MAX_LLVM_EXPANDED_LINES.clone());
+            assert!(!capped);
+            lines.into_iter().collect::<Vec<_>>()
+        };
+        // An `if` body that never ran, inside a function that ran 3 times. The
+        // outer region resumes at the closing brace on line 4; that does not
+        // make line 4 hit.
+        assert_eq!(
+            hits(json!([
+                [1, 10, 3, true, true, false],
+                [2, 10, 0, true, true, false],
+                [4, 6, 3, true, false, false],
+                [5, 2, 0, false, false, false]
+            ])),
+            vec![(1, 3), (2, 3), (3, 0), (4, 0), (5, 3)]
+        );
+        // A region with no counter (skipped code) is not a measured line.
+        assert_eq!(
+            hits(json!([
+                [1, 1, 2, true, true, false],
+                [2, 1, 0, false, true, false],
+                [4, 1, 2, true, false, false],
+                [4, 9, 0, false, false, false]
+            ])),
+            vec![(1, 2)]
+        );
+        // Older exports: numeric flags and no gap field.
+        assert_eq!(
+            hits(json!([[1, 1, 7, 1, 1], [1, 9, 0, 0, 0]])),
+            vec![(1, 7)]
+        );
+    }
+
+    #[test]
+    fn hostile_llvm_segments_are_bounded_and_say_so() {
+        let repo = git_repo();
+        write(repo.path(), "Sources/A.swift", "a\n");
+        let max = u64::MAX;
+        let file = json!({
+            "filename": "Sources/A.swift",
+            "segments": [
+                [1, 1, 1, true, true, false],
+                [MAX_LINE_NO, 1, 1, true, true, false],
+                [max, 1, 1, true, true, false],
+                [max, 1, 1, true, true, false],
+                [3, 1, 1, true, true, false],
+                [1], "x", null, [-1, 0, 0, true, true]
+            ],
+        });
+        let mut budget = EntryBudget::new(usize::MAX);
+        let export = llvm(json!([file, file, file]));
+        parse(
+            CoverageFormat::LlvmJson,
+            &export,
+            repo.path(),
+            "",
+            &mut budget,
+        );
+        assert!(
+            budget.dropped(),
+            "a cut expansion must mark the scan partial"
+        );
+    }
+
+    #[test]
+    fn dart_test_output_is_found_and_parsed() {
+        let repo = git_repo();
+        write(repo.path(), "pubspec.yaml", "name: demo # the package\n");
+        write(repo.path(), "lib/calc.dart", "a\nb\nc\nd\ne\n");
+        // Same path below lib/ as a dependency's file.
+        write(repo.path(), "lib/src/util.dart", "a\nb\n");
+        let vm = json!({
+            "type": "CodeCoverage",
+            "coverage": [
+                {"source": "package:demo/calc.dart", "hits": [1, 2, 2, 2, 4, 0, 5, 0]},
+                {"source": "package:path/src/util.dart", "hits": [1, 9]},
+                {"source": "dart:core", "hits": [1, 9]}
+            ]
+        });
+        write(
+            repo.path(),
+            "coverage/test/widgets/calc_test.dart.vm.json",
+            &vm.to_string(),
+        );
+        let report = scan(repo.path());
+        assert!(found(&report, "dart"), "{report:?}");
+        assert_eq!(report.files.len(), 1, "{:?}", report.files);
+        assert_eq!(report.files[0].path, "lib/calc.dart");
+        assert_eq!(report.overall.lines_found, 4);
+        assert_eq!(report.overall.lines_hit, 2);
+        assert_eq!(report.artifacts[0].format, "dart_json");
+        assert_eq!(report.artifacts[0].unresolved_files, 0);
+    }
+
+    #[test]
+    fn dart_file_uris_are_decoded() {
+        let repo = git_repo();
+        write(repo.path(), "bin/my tool.dart", "a\n");
+        let root = repo.path().canonicalize().expect("canonical");
+        let uri = format!("file://{}/bin/my%20tool.dart", root.display());
+        let vm = json!({"type": "CodeCoverage", "coverage": [
+            {"source": uri, "hits": [1, 1, 2]},
+            {"source": "file://\u{e9}:/x.dart", "hits": [1, 1]}
+        ]});
+        let mut budget = EntryBudget::new(usize::MAX);
+        let map = parse(CoverageFormat::DartJson, &vm, &root, "", &mut budget);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["bin/my tool.dart"], BTreeMap::from([(1, 1)]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_dart_probe_is_bounded_and_does_not_follow_symlinks() {
+        let repo = git_repo();
+        let outside = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(outside.path().join("x_test.dart.vm.json"), "{}").expect("write");
+        write(repo.path(), "pubspec.yaml", "name: demo\n");
+        write(repo.path(), "lib/a.dart", "a\n");
+        write(
+            repo.path(),
+            "coverage/test/1/2/3/4/ok_test.dart.vm.json",
+            "{}",
+        );
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("coverage/test/out"))
+            .expect("symlink");
+        let report = scan(repo.path());
+        let paths: Vec<&str> = report.artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, ["coverage/test/1/2/3/4/ok_test.dart.vm.json"]);
+        assert!(!report.truncated);
+
+        write(
+            repo.path(),
+            "coverage/test/1/2/3/4/5/deep_test.dart.vm.json",
+            "{}",
+        );
+        let report = scan(repo.path());
+        assert_eq!(report.artifacts.len(), 1, "{:?}", report.artifacts);
+        assert!(report.truncated, "a level left unprobed is a partial scan");
+        std::fs::remove_dir_all(repo.path().join("coverage/test/1/2/3/4/5")).expect("rm");
+
+        for i in 0..MAX_DIR_ENTRIES + 6 {
+            std::fs::create_dir_all(repo.path().join(format!("coverage/test/dir{i:03}")))
+                .expect("mkdir");
+        }
+        assert!(
+            scan(repo.path()).truncated,
+            "unprobed directories must mark the scan partial"
+        );
+    }
+
+    #[test]
+    fn excoveralls_output_is_found_and_parsed() {
+        let repo = git_repo();
+        write(repo.path(), "mix.exs", "defmodule App.MixProject do\nend\n");
+        write(repo.path(), "lib/app.ex", "a\nb\nc\nd\n");
+        let json = json!({"source_files": [
+            {"name": "lib/app.ex", "source": "", "coverage": [null, 4, 0, null]}
+        ]});
+        write(repo.path(), "cover/excoveralls.json", &json.to_string());
+        let report = scan(repo.path());
+        assert!(found(&report, "beam"), "{report:?}");
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 1);
+        assert_eq!(report.artifacts[0].format, "excoveralls");
+    }
+
+    #[test]
+    fn native_parsers_debit_the_entry_budget_and_drop_unmatched_files() {
+        let repo = git_repo();
+        write(repo.path(), "pubspec.yaml", "name: demo\n");
+        for path in ["src/a.swift", "lib/a.dart", "lib/a.ex"] {
+            write(repo.path(), path, "a\nb\nc\nd\ne\n");
+        }
+        let cases = [
+            (
+                CoverageFormat::LlvmJson,
+                llvm(json!([
+                    {"filename": "src/a.swift", "segments": [[1, 1, 1, true, true, false], [5, 2, 0, false, false, false]]},
+                    {"filename": "/nonexistent/outside.swift", "segments": [[1, 1, 1, true, true, false]]}
+                ])),
+            ),
+            (
+                CoverageFormat::DartJson,
+                json!({"type": "CodeCoverage", "coverage": [
+                    {"source": "package:demo/a.dart", "hits": [1, 1, 2, 1, 3, 1, 4, 1]},
+                    {"source": "file:///nonexistent/ghost.dart", "hits": [1, 1]}
+                ]}),
+            ),
+            (
+                CoverageFormat::ExCoveralls,
+                json!({"source_files": [
+                    {"name": "lib/a.ex", "coverage": [1, 1, 1, 1]},
+                    {"name": "lib/missing.ex", "coverage": [1, 1]}
+                ]}),
+            ),
+        ];
+        for (format, value) in cases {
+            let mut budget = EntryBudget::new(2);
+            let map = parse(format, &value, repo.path(), "", &mut budget);
+            assert!(budget.dropped(), "{format:?} must debit the entry budget");
+            assert_eq!(map.len(), 1, "{format:?} must drop the unmatched file");
+            assert_eq!(take_unresolved_count(), 1, "{format:?}");
+        }
     }
 }

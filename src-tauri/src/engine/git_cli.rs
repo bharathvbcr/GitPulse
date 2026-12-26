@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod hooks;
 pub use hooks::{
-    cancel as cancel_hooked_git, is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
+    cancel as cancel_hooked_git, cancel_remote as cancel_remote_git,
+    is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
 };
 
 mod preflight;
@@ -690,7 +691,7 @@ impl FileWriteError {
         }
     }
 
-    fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
+    pub(crate) fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
         match failure {
             WriteFailure::AlreadyExists => Self::AlreadyExists {
                 message: format!("'{path}' already exists"),
@@ -2151,10 +2152,12 @@ fn git_run_inner(
     let mut attempts = 0;
     const MAX_LOCK_RETRIES: usize = 3;
     // A command that runs hooks can be cancelled from the UI while it lives,
-    // and its timeout or cancel names the hooks instead of blaming git.
+    // and its timeout or cancel names the hooks instead of blaming git. So can
+    // a fetch, which runs none but can wait on the network just as long.
+    let runs_hooks = hooks::hooks_run_by(sub).is_some();
     let hooked = repo
-        .filter(|_| hooks::hooks_run_by(sub).is_some())
-        .map(|repo| (repo, hooks::HookedRun::enter(repo)));
+        .filter(|_| hooks::is_cancellable(sub))
+        .map(|repo| (repo, hooks::HookedRun::enter(repo, sub)));
 
     // A deadline keeps the bytes git already printed. Callers that need the
     // whole stream (`git_timeout`, `git_text_shared`) still turn that prefix
@@ -2162,8 +2165,8 @@ fn git_run_inner(
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
     // The request this thread serves, when its caller can cancel it (see
     // [`read_cancel`]). A command that runs hooks is a write and has its own
-    // cancel, so it never takes this one.
-    let cancel = read_cancel::current().filter(|_| hooked.is_none());
+    // cancel, so it never takes this one. A fetch heeds both.
+    let cancel = read_cancel::current().filter(|_| repo.is_none() || !runs_hooks);
     loop {
         // A cancelled request starts nothing more: a reader that falls back to
         // a second command when the first fails must not spawn it for a caller
@@ -2185,9 +2188,13 @@ fn git_run_inner(
         // its own request.
         let ran = if shared && stdin_bytes.is_none() && hooked.is_none() {
             run_read_shared(cmd, &label, remaining, stdout_cap)
-        } else if let Some(cancel) = &cancel {
+        } else if let Some((_, run)) = &hooked {
             let mut cmd = cmd;
-            let mut observer = read_cancel::OwnCancel(cancel);
+            let mut observer = HookObserver {
+                run,
+                read: cancel.as_ref(),
+                sub,
+            };
             run_observed(
                 &mut cmd,
                 &label,
@@ -2196,9 +2203,9 @@ fn git_run_inner(
                 stdout_cap,
                 &mut observer,
             )
-        } else if let Some((_, run)) = &hooked {
+        } else if let Some(cancel) = &cancel {
             let mut cmd = cmd;
-            let mut observer = HookObserver(run);
+            let mut observer = read_cancel::OwnCancel(cancel);
             run_observed(
                 &mut cmd,
                 &label,
@@ -2214,14 +2221,17 @@ fn git_run_inner(
         // the same cancellation as one cancelled while it ran
         // (`ProcessObserver::cancellation`), not a refusal with a label of its own.
         let mut out = ran?;
-        if let Some((repo, _)) = &hooked {
+        if let Some((repo, _)) = hooked.as_ref().filter(|(_, run)| run.cancelled()) {
             if out.cancelled {
-                return Err(hooks::cancelled_message(repo, sub).into());
+                return Err(hooks::cancelled_error(repo, sub));
             }
+        }
+        if let Some((repo, _)) = hooked.as_ref().filter(|_| runs_hooks) {
             if let Some(Incomplete::Deadline { message, .. }) = &mut out.incomplete {
                 *message = hooks::timeout_message(repo, sub, message);
             }
-        } else if out.cancelled {
+        }
+        if out.cancelled {
             // Stopped because nobody waits for it. Not a result: the output
             // is a partial stream, and an error is what keeps every caller
             // from parsing, keeping or sharing it as one.
@@ -2257,11 +2267,24 @@ fn git_run_inner(
 
 /// [`hooks::HookedRun`] borrowed as the observer of one attempt; the run
 /// itself outlives the lock-retry loop so a cancel between attempts holds.
-struct HookObserver<'a>(&'a hooks::HookedRun);
+/// `read` is the request a fetch serves, when that can be cancelled as well.
+struct HookObserver<'a> {
+    run: &'a hooks::HookedRun,
+    read: Option<&'a read_cancel::ReadCancel>,
+    sub: &'a str,
+}
 
 impl ProcessObserver for HookObserver<'_> {
     fn cancelled(&self) -> bool {
-        self.0.cancelled()
+        self.run.cancelled() || self.read.is_some_and(read_cancel::ReadCancel::is_cancelled)
+    }
+
+    fn cancellation(&self) -> Option<CommandError> {
+        if self.run.cancelled() {
+            hooks::cancelled_before_start(self.sub)
+        } else {
+            Some(read_cancel::cancelled())
+        }
     }
 }
 

@@ -47,8 +47,7 @@ const _: () = assert!(STREAM_BUDGET_BYTES < MAX_DRAINED_OUTPUT_BYTES as u64);
 /// no colour codes, no nested submodule diff (`diff.submodule=diff` would add
 /// sections no listing entry names), renames detected the same way in both
 /// listings.
-const DIFF_OPTIONS: [&str; 6] = [
-    "--cached",
+const DIFF_OPTIONS: [&str; 5] = [
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
@@ -68,10 +67,11 @@ pub struct StagedScan {
     pub duration_ms: u64,
 }
 
-fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
+fn diff_args<'a>(what: &'a str, extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     let mut args = vec!["diff"];
     args.extend_from_slice(&DIFF_OPTIONS);
     args.extend_from_slice(extra);
+    args.push(what);
     if !pathspec.is_empty() {
         args.push("--");
         args.extend(pathspec.iter().map(String::as_str));
@@ -79,17 +79,38 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     args
 }
 
+/// Scan a commit or tag message line by line, reported under `label`.
+pub(super) fn scan_message(label: &str, message: &[u8], tally: &mut Tally) {
+    for (index, line) in message.split(|b| *b == b'\n').enumerate() {
+        let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        tally.scan_line(label, line_no, line);
+    }
+}
+
 /// Scan what the next commit would add, limited to `pathspec` when it is not
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
 pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_diff(repo, "--cached", pathspec)
+}
+
+/// Scan what one `git diff` adds. `what` is the argument that says which:
+/// `--cached`, or a revision range.
+pub(super) fn scan_diff(
+    repo: &Path,
+    what: &str,
+    pathspec: &[String],
+) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
-    let raw = git(repo, &diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
-        .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
+    let raw = git(
+        repo,
+        &diff_args(what, &["--raw", "-z", "--no-abbrev"], pathspec),
+    )
+    .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
     let entries = parse_raw(&raw).ok_or_else(|| {
         ScanFailure("the staged-change listing was not in the expected form".into())
     })?;
-    let patch = git(repo, &diff_args(&["-p", "-U0"], pathspec))
+    let patch = git(repo, &diff_args(what, &["-p", "-U0"], pathspec))
         .map_err(|_| ScanFailure("git could not produce the staged diff".into()))?;
     let sections = parse_patch(&patch).map_err(|e| ScanFailure(e.describe().into()))?;
     // Both listings come from one diff queue; `pair_sections` is the one place
@@ -285,9 +306,15 @@ pub enum Policy {
 /// Rows named in the refusal's text; the detail carries the full lists.
 const NAMED_IN_MESSAGE: usize = 5;
 
-/// The commit gate. `Ok` means the staged changes were scanned and are clean,
-/// or a person overrode the gate.
-pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<(), CommandError> {
+/// The commit gate. `Ok` means the staged changes, and `message` when the
+/// commit is given one, were scanned and are clean, or a person overrode the
+/// gate.
+pub fn guard_commit_with_message(
+    repo: &Path,
+    pathspec: &[String],
+    message: Option<&str>,
+    policy: Policy,
+) -> Result<(), CommandError> {
     if policy == Policy::HumanOverride {
         log::warn!(
             target: "leak_scan",
@@ -295,7 +322,13 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         );
         return Ok(());
     }
-    match scan_staged(repo, pathspec) {
+    let scan = scan_staged(repo, pathspec).map(|mut scan| {
+        if let Some(message) = message {
+            scan_message("commit message", message.as_bytes(), &mut scan.tally);
+        }
+        scan
+    });
+    match scan {
         Ok(scan) if scan.tally.is_clean() => {
             log::info!(
                 target: "leak_scan",
@@ -312,21 +345,50 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
     }
 }
 
+/// The annotated tag gate. `Ok` means `message` was scanned and is clean, or a
+/// person overrode the gate.
+pub fn guard_tag_message(
+    tag_name: &str,
+    message: &str,
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        log::warn!(
+            target: "leak_scan",
+            "tag creation proceeds past the secret scan on a person's explicit override"
+        );
+        return Ok(());
+    }
+    let mut tally = Tally::default();
+    scan_message(&format!("tag:{tag_name}"), message.as_bytes(), &mut tally);
+    note_scan_completed();
+    if tally.is_clean() {
+        Ok(())
+    } else {
+        Err(refusal(Gate::Tag, Some(&tally), None))
+    }
+}
+
 /// A path as it may appear in a refusal: file names are text an agent wrote,
 /// so they pass the same redaction as everything else that is displayed.
 fn shown(path: &str) -> String {
-    dc_redact::redact_secrets(path)
+    crate::ledger::redact::full_text(path)
 }
 
 /// Which git write a refusal stops. The scan and its report are the same for
-/// both; what was stopped, and what fixing it takes, are not.
+/// all; what was stopped, and what fixing it takes, are not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
-    /// A commit of the staged changes ([`guard_commit`]).
+    /// A commit of the staged changes ([`guard_commit_with_message`]).
     Commit,
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// The creation of an annotated tag ([`guard_tag_message`]).
+    Tag,
+    /// Landing a branch on a target in the object database
+    /// ([`super::range::guard_land`]).
+    Land,
 }
 
 impl Gate {
@@ -336,15 +398,29 @@ impl Gate {
                 name: "commit",
                 stopped: "Commit blocked by the secret scan. Nothing was committed.",
                 unread: "The staged changes could not be scanned",
-                remedy: "A credential committed to history stays there after the file is fixed: remove it from the staged changes.",
+                remedy: "A credential committed to history stays there after the file is fixed: remove it from the staged changes or the commit message.",
                 inputs: "staged file",
             },
             Self::Push => GateWording {
                 name: "push",
                 stopped: "Push blocked by the secret scan. Nothing was pushed.",
                 unread: "The commits this push would send could not be scanned",
-                remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
+                remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing. A tag message is replaced by deleting the tag and creating it again.",
                 inputs: "input the push would send",
+            },
+            Self::Tag => GateWording {
+                name: "tag",
+                stopped: "Tag blocked by the secret scan. Nothing was tagged.",
+                unread: "The tag message could not be scanned",
+                remedy: "An annotated tag's message is pushed with the tag: remove the credential from the message.",
+                inputs: "tag message",
+            },
+            Self::Land => GateWording {
+                name: "land",
+                stopped: "Landing blocked by the secret scan. Nothing was merged.",
+                unread: "What this branch would land could not be scanned",
+                remedy: "Landing would put each of these in the target's history. Rewrite the commits that added it, or delete it on the branch and land a squash. If none of them is a real credential, a person can merge the branch in a checkout.",
+                inputs: "input the branch would land",
             },
         }
     }

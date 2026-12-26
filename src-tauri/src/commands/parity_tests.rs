@@ -365,6 +365,17 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
 
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        repo.clone(),
+        one_line_patch(),
+        TWO_LINES.into(),
+    ));
+    let token = result.expect("discard a selected line").output;
+    seen.assert_run_as_judged("discard selective patch", 1);
+    let (result, seen) = fx.observe(cmd_undo_selective_discard(repo.clone(), token));
+    result.expect("undo the discard");
+    seen.assert_run_as_judged("undo selective discard", 1);
+
     // Run orphan creation on a clean fixture so switching to an unborn HEAD
     // does not disturb earlier steps.
     let orphan_fx = Fixture::new(ALLOW);
@@ -528,6 +539,14 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+        TWO_LINES.into(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("discard selective patch");
 
     assert!(
         git_out(fx.path(), &["diff", "--cached", "--name-only"])

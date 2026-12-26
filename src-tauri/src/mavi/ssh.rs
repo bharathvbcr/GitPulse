@@ -1404,9 +1404,9 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
                 (format!("{dir}/new.txt"), "??".to_string())
             ]
         );
-        assert_eq!(
-            resume.err().as_deref(),
-            Some("Claude Code saved no conversation with this id on the host.")
+        assert!(
+            matches!(resume, Ok(super::super::history::RemoteLoad::Absent)),
+            "{resume:?}"
         );
     }
 }

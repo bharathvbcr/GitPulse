@@ -249,5 +249,33 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "comment": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Post Pull Request Comment",
+        message: [
+          `Post a comment on ${subject}?`,
+          `Comment text:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Comment",
+        destructive: false,
+      };
+    }
+    case "toggle_checklist_item": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.expected_checked ? "Uncheck" : "Check off";
+      const item = action.item_label.trim() ? `"${action.item_label.trim()}"` : `checklist item #${action.item_index + 1}`;
+      return {
+        title: "Update Pull Request Checklist",
+        message: [
+          `${verb} ${item} in ${subject}?`,
+          "Waylode re-fetches the pull request description first and refuses to save if it changed on GitHub.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.expected_checked ? "Uncheck Item" : "Check Off Item",
+        destructive: false,
+      };
+    }
   }
 }

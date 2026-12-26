@@ -31,6 +31,7 @@
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
+  import { findMatchingRows, stepMatchIndex } from "../../mavi/find";
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
@@ -51,12 +52,18 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
+  import type { MaviHistoryStatus, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
     root,
     working,
+    readOnly = false,
+    historyStatus = null,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -77,6 +84,10 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    /** No agent is running: an empty thread says why instead of inviting a message. */
+    readOnly?: boolean;
+    /** How reading the saved transcript went, for a stopped thread. */
+    historyStatus?: { status: MaviHistoryStatus; reason: string | null } | null;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -98,10 +109,81 @@
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
+  let findInputEl: HTMLInputElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let activeMatchIdx = $state(0);
 
   let rows = $derived(toRows(thread.items, root));
+  /** Hidden thinking is not on screen, so a match in it could not be shown. */
+  let searchable = $derived(showThinking ? rows : rows.filter((row) => row.kind !== "item" || row.item.kind !== "thinking"));
+  let findResult = $derived(
+    findOpen && findQuery.trim()
+      ? findMatchingRows(searchable, findQuery, root)
+      : { rowKeys: [] as readonly string[], totalMatches: 0, countsByKey: new Map<string, number>() },
+  );
+  let matchedKeys = $derived(new Set(findResult.rowKeys));
+  /** The match being shown, kept inside a list that may have shrunk since; -1 when nothing matches. */
+  let activeMatch = $derived(Math.min(activeMatchIdx, findResult.rowKeys.length - 1));
+  let activeMatchKey = $derived(findResult.rowKeys[activeMatch] ?? null);
+  let emptyReadOnlyNotice = $derived.by(() => {
+    if (historyStatus?.reason) return historyStatus.reason;
+    return historyStatus?.status === "found" ? "The saved transcript has nothing to show." : "This thread has no saved conversation.";
+  });
+
+  export function openFind() {
+    findOpen = true;
+    void tick().then(() => {
+      findInputEl?.focus();
+      findInputEl?.select();
+    });
+  }
+
+  function closeFind() {
+    findOpen = false;
+    findQuery = "";
+    activeMatchIdx = 0;
+  }
+
+  function scrollToRowKey(key: string | null) {
+    if (!key || !scroller) return;
+    let target: HTMLElement | null = null;
+    for (const el of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
+      if (el.dataset.rowKey === key) {
+        target = el;
+        break;
+      }
+    }
+    if (!target) return;
+    // Going to a match is the reader leaving the latest line: new output must not pull them back.
+    initialSettlingUntil = 0;
+    pin = reduceUserIntent(pin, { kind: "key", key: "PageUp" }, performance.now());
+    clearJumpTimer();
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
+  function stepFind(delta: 1 | -1) {
+    showMatch(stepMatchIndex(activeMatch, findResult.rowKeys.length, delta));
+  }
+
+  function showMatch(index: number) {
+    activeMatchIdx = Math.max(0, index);
+    void tick().then(() => scrollToRowKey(activeMatchKey));
+  }
+
+  function onFindKeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeFind();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      stepFind(event.shiftKey ? -1 : 1);
+    }
+  }
+
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -295,6 +377,69 @@
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
 
 <div class="mavi-timeline-wrap relative flex-1 min-h-0">
+  {#if findOpen}
+    <div
+      class="mavi-find-bar gp-card shadow-float flex items-center gap-1.5"
+      style:z-index={LAYERS.STICKY}
+      role="search"
+      aria-label="Find in conversation"
+      data-testid="mavi-find-bar"
+    >
+      <Search size={12} class="text-textMuted shrink-0" aria-hidden="true" />
+      <input
+        bind:this={findInputEl}
+        bind:value={findQuery}
+        type="search"
+        class="mavi-find-input text-xs text-textPrimary bg-transparent outline-none min-w-0 flex-1"
+        placeholder="Find in conversation…"
+        aria-label="Find in conversation"
+        data-testid="mavi-find-input"
+        oninput={() => showMatch(0)}
+        onkeydown={onFindKeydown}
+      />
+      {#if findQuery.trim()}
+        <span class="text-micro text-textMuted tabular-nums shrink-0" aria-live="polite" data-testid="mavi-find-count">
+          {#if findResult.rowKeys.length > 0}
+            {activeMatch + 1} / {findResult.rowKeys.length} ({findResult.totalMatches})
+          {:else}
+            No matches
+          {/if}
+        </span>
+      {/if}
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        aria-label="Previous match"
+        title="Previous match (Shift+Enter)"
+        disabled={findResult.rowKeys.length === 0}
+        data-testid="mavi-find-prev"
+        onclick={() => stepFind(-1)}
+      >
+        <ChevronUp size={13} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        aria-label="Next match"
+        title="Next match (Enter)"
+        disabled={findResult.rowKeys.length === 0}
+        data-testid="mavi-find-next"
+        onclick={() => stepFind(1)}
+      >
+        <ChevronDown size={13} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        aria-label="Close find"
+        title="Close find (Esc)"
+        data-testid="mavi-find-close"
+        onclick={closeFind}
+      >
+        <X size={13} aria-hidden="true" />
+      </button>
+    </div>
+  {/if}
   <!-- Justified: the wheel, touch, pointer and key listeners only observe the
        reader's intent to scroll up or cancel an active jump; they handle nothing themselves. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -314,9 +459,24 @@
   >
     <div class="mavi-lane" bind:this={lane}>
       {#if rows.length === 0}
-        <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
+        {#if readOnly}
+          <div class="mavi-row gp-notice text-center" data-tone="info" role="status" data-testid="mavi-empty-readonly">
+            <span class="inline-flex items-center justify-center gap-1.5">
+              <Info size={12} class="shrink-0" aria-hidden="true" />
+              <span>{emptyReadOnlyNotice}</span>
+            </span>
+          </div>
+        {:else}
+          <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
+        {/if}
       {/if}
       {#each rows as row (row.key)}
+        <div
+          class="mavi-row-shell"
+          data-row-key={row.key}
+          class:mavi-row-match={matchedKeys.has(row.key)}
+          class:mavi-row-match-active={activeMatchKey === row.key}
+        >
         {#if row.kind === "tools"}
           <div class="mavi-row">
             <MaviToolGroup
@@ -461,6 +621,7 @@
             {/if}
           </div>
         {/if}
+        </div>
       {/each}
       {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
         <div class="mavi-row">
@@ -583,5 +744,30 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-find-bar {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+    width: min(22rem, calc(100% - 32px));
+    padding: 4px 6px 4px 10px;
+    border-radius: var(--gp-r-md);
+  }
+  .mavi-find-input::-webkit-search-cancel-button {
+    display: none;
+  }
+  .mavi-row-shell {
+    border-radius: var(--gp-r-md);
+    transition: background-color var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-row-match {
+    background: rgb(var(--c-accent) / 0.08);
+    box-shadow: 0 0 0 4px rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-row-match-active {
+    background: rgb(var(--c-accent) / 0.16);
+    box-shadow: 0 0 0 4px rgb(var(--c-accent) / 0.16);
+    outline: 1px solid rgb(var(--c-accent) / 0.65);
+    outline-offset: 4px;
   }
 </style>

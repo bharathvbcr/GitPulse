@@ -3567,6 +3567,33 @@ describe("repoStore post-mutation selection refetch", () => {
     expect(get(store).selectedDiff).toContain("diff a.ts");
   });
 
+  it("refetches the open file diff after a selective discard and after its undo", async () => {
+    const diffPaths: string[] = [];
+    const policy = { status: "allowed", checked: true };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async () => ({ policy, output: "t:1" }) as never,
+      cmd_undo_selective_discard: async () => ({ policy, output: null }) as never,
+      cmd_get_file_diff: async (_cmd, args) => {
+        diffPaths.push(String(args?.filePath));
+        return { text: `diff read ${diffPaths.length}`, truncated: false } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/refetch-discard-patch");
+    await store.selectFileDiff("a.ts");
+    expect(diffPaths).toEqual(["a.ts"]);
+
+    await store.discardSelectivePatch(patch, "814f4a4");
+    await flushMicro();
+    expect(diffPaths).toEqual(["a.ts", "a.ts"]);
+    expect(get(store).selectedDiff).toContain("diff read 2");
+
+    await store.undoSelectiveDiscard("t:1");
+    await flushMicro();
+    expect(diffPaths).toEqual(["a.ts", "a.ts", "a.ts"]);
+    expect(get(store).selectedDiff).toContain("diff read 3");
+  });
+
   it("does not refetch a diff after discard when no file selection is open", async () => {
     let diffCalls = 0;
     const invoke = makeInvoke({
@@ -5239,6 +5266,7 @@ describe("repoStore mutation targets", () => {
         calls.push({ cmd: "cmd_preview_clean_untracked", repoPath: String(args?.repoPath) });
         return ["u1.txt", "u2.txt"] as never;
       },
+      cmd_add_to_gitignore: track("cmd_add_to_gitignore"),
       cmd_restore_file_from_commit: track("cmd_restore_file_from_commit"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
@@ -5257,6 +5285,54 @@ describe("repoStore mutation targets", () => {
     await store.openRepo("/r/b");
     return { a, b: store.captureTarget()! };
   }
+
+  it("undoDiscard pops the discard's own entry wherever it stands, in the repository it was made in", async () => {
+    const actions: unknown[] = [];
+    const { store } = recording({
+      cmd_stash_list: async () =>
+        ({
+          entries: ["aaaa1111", "bbbb2222"].map((oid, index) => ({
+            index,
+            oid,
+            selector: `stash@{${index}}`,
+            subject: "",
+            message: "",
+            branch: null,
+            timestamp: 0,
+          })),
+          truncated: false,
+        }) as never,
+      cmd_stash_action: async (_cmd, args) => {
+        actions.push(args);
+        return "" as never;
+      },
+    });
+    const { a } = await openAB(store);
+    expect((await store.undoDiscard("bbbb2222", a)).ok).toBe(true);
+    expect(actions).toEqual([{ repoPath: "/r/a", action: "pop", index: 1, expectedOid: "bbbb2222" }]);
+
+    const gone = await store.undoDiscard("cccc3333", a);
+    expect(gone.ok).toBe(false);
+    expect(gone.error).toContain("no longer in the Stash list");
+    expect(actions).toHaveLength(1);
+  });
+
+  it("previewDiscard names a path only when one was asked about", async () => {
+    const asked: unknown[] = [];
+    const { store } = recording({
+      cmd_preview_discard: async (_cmd, args) => {
+        asked.push(args);
+        return { checkout: "/r/a", files: [], left: [] } as never;
+      },
+    });
+    const { a } = await openAB(store);
+    await store.previewDiscard(false, a);
+    await store.previewDiscard(false, a, "f.txt");
+    expect(asked).toEqual([
+      { repoPath: "/r/a", newOnly: false },
+      { repoPath: "/r/a", newOnly: false, filePath: "f.txt" },
+    ]);
+  });
 
   it("captureTarget names the active tab and is null with none open", async () => {
     const { store } = recording();
@@ -5316,6 +5392,7 @@ describe("repoStore mutation targets", () => {
       (s: Mutating, t: never) => s.discardChangesBatch([{ path: "f1", kind: "new", token: "1" }], t),
       "cmd_discard_changes_batch",
     ],
+    ["addToGitignore", (s: Mutating, t: never) => s.addToGitignore("/f", t), "cmd_add_to_gitignore"],
     [
       "restoreFileFromCommit",
       (s: Mutating, t: never) => s.restoreFileFromCommit("a".repeat(40), "f", false, t),
@@ -5363,6 +5440,33 @@ describe("repoStore mutation targets", () => {
     expect(ipcCalls).toEqual([
       { cmd: "cmd_preview_discard", args: { repoPath: "/r/a", newOnly: true } },
       { cmd: "cmd_discard_changes_batch", args: { repoPath: "/r/a", files: [{ path: "a b.txt", token: "1" }] } },
+    ]);
+  });
+
+  it("discardSelectivePatch sends the shown content id and answers a token that undoes it in the captured checkout", async () => {
+    const ipcCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const policy = { status: "allowed", checked: true };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy, output: "t:1" } as never;
+      },
+      cmd_undo_selective_discard: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy, output: null } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/a");
+    const target = store.captureTarget()!;
+    const filePatch = { old_path: "f", new_path: "f", hunks: [] };
+    const outcome = await store.discardSelectivePatch(filePatch, "814f4a4", target);
+    expect(outcome.output).toBe("t:1");
+    await store.openRepo("/r/b");
+    expect((await store.undoSelectiveDiscard("t:1", target)).ok).toBe(true);
+    expect(ipcCalls).toEqual([
+      { cmd: "cmd_discard_selective_patch", args: { repoPath: "/r/a", filePatch, worktreeId: "814f4a4" } },
+      { cmd: "cmd_undo_selective_discard", args: { repoPath: "/r/a", undoToken: "t:1" } },
     ]);
   });
 
@@ -6286,6 +6390,77 @@ describe("a push the secret scan refused", () => {
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+  });
+});
+
+describe("a fetch, pull or push the person stopped", () => {
+  afterEach(() => toastStore.clear());
+
+  it.each([
+    ["Fetch", "cmd_fetch", (s: ReturnType<typeof makeStore>["store"]) => s.fetch()],
+    ["Pull", "cmd_pull", (s: ReturnType<typeof makeStore>["store"]) => s.pull()],
+    ["Push", "cmd_push", (s: ReturnType<typeof makeStore>["store"]) => s.push()],
+  ])("says %s cancelled, and files no error", async (what, cmd, act) => {
+    const { store } = makeStore(
+      makeInvoke({
+        [cmd]: async () => {
+          throw new IpcError("remote_cancelled", "git was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    expect(await act(store)).toMatchObject({ ok: false, surfaced: true });
+    expect(get(store).error).toBeNull();
+    expect(get(toastStore).map((t) => [t.kind, t.message])).toEqual([["info", `${what} cancelled.`]]);
+  });
+
+  it.each([
+    ["fetch", "cmd_fetch", "Fetch cancelled."],
+    ["pull", "cmd_pull", "Pull cancelled."],
+  ] as const)("a stopped %s in a sweep is skipped, and files no error", async (kind, cmd, reason) => {
+    const { store } = makeStore(
+      makeInvoke({
+        [cmd]: async () => {
+          throw new IpcError("remote_cancelled", "git was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const report = await store.runAcrossOpenRepos(kind);
+    expect(report).toMatchObject({ succeeded: 0, failed: 0, skipped: 1 });
+    expect(report.results[0]).toMatchObject({ status: "skipped", reason });
+    expect(get(store).error).toBeNull();
+  });
+
+  it("still files any other failure as an error", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: async () => {
+          throw new IpcError("unclassified", "git fetch was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    expect((await store.fetch()).ok).toBe(false);
+    expect(get(store).error).toBe("git fetch was cancelled.");
+    expect(get(toastStore)).toEqual([]);
+  });
+
+  it("asks for remote commands only, so a commit's hook keeps running", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_cancel_git_hooks: async (_cmd, args) => {
+          calls.push(args);
+          return 1 as never;
+        },
+      }),
+    );
+    expect(await store.cancelRemote()).toBe(0);
+    await store.openRepo("/r/a");
+    expect(await store.cancelRemote()).toBe(1);
+    await store.cancelHooks();
+    expect(calls).toEqual([{ repoPath: "/r/a", remote: true }, { repoPath: "/r/a" }]);
   });
 });
 

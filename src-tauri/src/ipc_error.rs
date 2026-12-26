@@ -104,12 +104,16 @@ pub enum IpcErrorKind {
     /// changes it would overwrite. Nothing was written; the frontend asks a
     /// person before it sends the restore again with `force`.
     RestoreWouldOverwrite,
+    /// A person stopped a fetch, pull or push from the UI
+    /// (`git_cli::hooks::cancel_remote`). The frontend says it was cancelled
+    /// instead of showing a fault.
+    RemoteCancelled,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -124,6 +128,7 @@ impl IpcErrorKind {
         Self::PreflightBlocked,
         Self::GraphSessionEvicted,
         Self::RestoreWouldOverwrite,
+        Self::RemoteCancelled,
     ];
 }
 

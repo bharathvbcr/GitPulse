@@ -246,6 +246,7 @@ pub(crate) fn prepare_with_message(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
+    crate::leak_scan::range::guard_land(repo, branch_sha, target_sha, squash).map_err(refused)?;
     let fast_forward = is_ancestor(repo, target_sha, branch_sha)?;
     // A squash always records a commit, and a non-fast-forward records a merge
     // commit. Both need an identity before any object is written, matching the

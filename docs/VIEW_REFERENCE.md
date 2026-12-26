@@ -107,7 +107,7 @@ sections once; their content now lives with the subject it acts on — see
 ### 1.2 Remote & Local CI
 
 - **Two Columns, Not One Ragged Grid**: Pull requests and issues take the wide column because they are what a reader acts on; workflows, the runs they produce, and releases sit together in a CI rail. The five listings used to share one grid whose rows are as tall as their tallest cell, so twenty pull requests left a screen of white space beside a three-line releases card — and Workflows sat a row away from its own runs.
-- **PR Management**: List repository PRs with one-click checkout, and a **New pull request** action that opens GitHub's compare form for the current branch onto the default branch.
+- **PR Management**: List open, closed or merged PRs fifty at a time (**Load 50 more** fetches the next page), open any PR by typing its number (`#74`) in the filter box, check one out with one click, and start one with a **New pull request** action that opens GitHub's compare form for the current branch onto the default branch.
 - **The Queue's Counts Are The Way Into It**: `All / Awaiting review / Failing / Drafts` chips carry their own counts and filter the list, plus a search across number, title and both refs. Chip and list share one predicate. "Failing" means a red verdict only — a run still going and a repository whose checks never start are neither passing nor failing, and neither is folded into the other.
 - **Issue List**: Open issues the context already fetched, with `issues_error` shown as a failure rather than an empty list, each carrying when it was last updated, and searchable by number, title, author or label.
 - **Actions Dispatch**: View workflow runs and manually trigger `workflow_dispatch` events. Runs carry their age and can be narrowed to the checked-out branch; a run whose timestamp `gh` did not supply carries no age label rather than one dated to the epoch.
@@ -288,7 +288,7 @@ Needs you, Working, Failed, Ready for review, Done, Idle, Not running), the
 conversation (tool runs collapsed by verb, permission requests answered in
 place against the change they propose, a queue while a turn runs), and a
 Changes column showing what a turn or the whole thread changed, including
-paths changed outside the agent's edit tools. ⌥⌘4 on macOS, Ctrl+Shift+4
+paths changed outside the agent's edit tools. ⌘F finds in the conversation. ⌥⌘4 on macOS, Ctrl+Shift+4
 elsewhere. Full write-up: [Mavi](MAVI.md).
 
 ## 2. Code (`code`)
@@ -425,7 +425,7 @@ the commit you had just selected.
 - **A Frame That Survives Empty**: The rail, the toolbars and the file stepper stay put through an empty diff, an image diff and a pending fetch. Each of those used to replace the entire pane, so a clean merge or a `.png` left no way to reach the next file.
 - **Precision Word Wrap & Normal-Flow Reflow**: Toggleable word-wrapping that gracefully disables row virtualization (`virtualize={false}`) up to `WRAP_MAX_LINES`, allowing long lines to reflow naturally without clipping or row overlap.
 - **Intra-Line Word Highlighting**: Pinpoints exact character and token changes within modified lines.
-- **Selective Patch Staging**: Stage or unstage individual hunks or selected line ranges, from either layout. Only the action that applies to this side of the index is offered, and a selection is cleared when the diff text changes underneath it — indices into a replaced patch would stage lines nobody picked.
+- **Selective Patch Staging**: Stage or unstage individual hunks or selected line ranges, from either layout. Only the action that applies to this side of the index is offered, and a selection is cleared when the diff text changes underneath it — indices into a replaced patch would stage lines nobody picked. In a changed file that is not new or deleted, unstaged hunks and lines can also be discarded, with **Undo** for 30 seconds; both refuse once the file is no longer as it was.
 - **Honest Map**: The minimap projects the list actually on screen (unified lines or split rows), marks each file boundary, shows the viewport band, and centres what you click instead of scrolling past it.
 - **Diff Symbol Groups**: Unified-diff hunks can be grouped under the declared symbols in that file, providing semantic organization for changes across complex files.
 - **Symbol-Level Collision Notes**: Overlapping file paths in collision scans leverage DevMap symbol spans to identify whether active worktrees touch the exact same symbol or merely share a file. Missing or stale indexes degrade safely to file-level notices.

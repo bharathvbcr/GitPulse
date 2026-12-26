@@ -8,7 +8,10 @@
 use super::super::staged::Policy;
 use super::super::tests::{aws_key_id, github_pat};
 use super::super::{scans_completed, SkipReason};
-use super::{guard_push_within, resolve_push, scan_range, PushRefs, RangeLimits};
+use super::{
+    guard_land, guard_land_within, guard_push_within, lands_clean, resolve_push, scan_range,
+    PushRefs, RangeLimits,
+};
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
 use crate::procguard::LockedSpawn;
@@ -690,4 +693,145 @@ fn a_merge_conflict_note_with_no_change_pairs_and_scans_clean() {
     let scan = scan_range(pair.work.path(), &range, RangeLimits::DEFAULT).expect("scans");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
     assert_eq!(scan.commits_scanned, 2, "the topic commit and the merge");
+}
+
+#[test]
+fn a_secret_in_a_pushed_commit_message_is_refused() {
+    let pair = Pair::new();
+    let remote_before = pair.remote_main();
+    let token = github_pat();
+    let bad = pair.commit(
+        "clean.txt",
+        "nothing here\n",
+        &format!("chore: tidy\n\nworks with {token}"),
+    );
+    pair.commit("clean.txt", "still nothing\n", "docs");
+    let err = GitWriter::push(&pair.path(), None, None, false)
+        .expect_err("the message is part of what the push sends");
+    assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(err
+        .message()
+        .contains(&format!("{}:commit-message:3", short(&bad))));
+    assert!(!err.message().contains(&token[..10]));
+    assert_eq!(pair.remote_main(), remote_before);
+
+    // A message the remote already has is not this push's to refuse.
+    git_in(pair.work.path(), &["push", "-q", "origin", "HEAD:main"]);
+    let tip = pair.commit("clean.txt", "more\n", "after");
+    GitWriter::push(&pair.path(), None, None, false).expect("only the new commit is read");
+    assert_eq!(pair.remote_main(), tip);
+}
+
+#[test]
+fn commit_messages_past_the_time_limit_are_skips() {
+    let pair = Pair::new();
+    for n in 0..3 {
+        pair.commit("count.txt", &format!("{n}\n"), &format!("c{n}"));
+    }
+    let repo = pair.work.path();
+    let range = resolve_push(repo, None, PushRefs::Branch(None)).expect("resolves");
+    let (commits, _) = super::commits_in(repo, &range, 10).expect("lists");
+    let mut tally = super::Tally::default();
+    super::scan_commit_messages(repo, &commits, std::time::Instant::now(), &mut tally)
+        .expect("a bound is a skip, not a failure");
+    assert_eq!(tally.skipped_total, 3, "{tally:?}");
+    assert_eq!(tally.skipped[0].reason, SkipReason::TimeLimit);
+    assert_eq!(tally.lines_scanned, 0);
+}
+
+#[test]
+fn a_secret_in_a_pushed_tag_message_is_refused() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let token = github_pat();
+    let guard = |refs| guard_push_within(repo, Some("origin"), refs, ENFORCE, RangeLimits::DEFAULT);
+    let refused = |refs, at: &str| {
+        let err = guard(refs).expect_err("the tag message is part of what the push sends");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(err.message().contains(at));
+        assert!(!err.message().contains(&token[..10]));
+    };
+    git_in(repo, &["tag", "light"]);
+    git_in(repo, &["tag", "-a", "clean", "-m", "release\n\nall good"]);
+    for tag in ["light", "clean"] {
+        guard(PushRefs::Tag(tag)).expect("nothing to find");
+    }
+
+    let message = format!("release\n\nkey {token}");
+    git_in(repo, &["tag", "-a", "leaky", "-m", &message]);
+    refused(PushRefs::Tag("leaky"), "tag:leaky:3");
+    // The same tag, sent by a push that names it as a revision.
+    refused(PushRefs::Branch(Some("leaky")), "tag:leaky:3");
+    // And by one that sends every tag.
+    git_in(repo, &["config", "push.default", "matching"]);
+    refused(PushRefs::Branch(None), "tag:leaky:3");
+}
+
+#[test]
+fn a_tag_of_a_tag_is_read_through_to_the_inner_message() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let message = format!("key {}", github_pat());
+    git_in(repo, &["tag", "-a", "inner", "-m", &message]);
+    git_in(repo, &["tag", "-a", "outer", "-m", "outer", "inner"]);
+    let outer = out(repo, &["rev-parse", "outer"]);
+    let mut tally = super::Tally::default();
+    super::scan_tag_messages(repo, &[("refs/tags/outer".into(), outer)], &mut tally)
+        .expect("scans");
+    assert_eq!(tally.hits_total, 1);
+    assert_eq!(tally.hits[0].path, "tag:outer");
+}
+
+#[test]
+fn a_missing_tag_object_fails_closed() {
+    let pair = Pair::new();
+    let absent = "1".repeat(40);
+    super::scan_tag_messages(
+        pair.work.path(),
+        &[("refs/tags/gone".into(), absent)],
+        &mut super::Tally::default(),
+    )
+    .expect_err("a tag that cannot be read is not clean");
+}
+
+#[test]
+fn a_landing_is_refused_for_a_finding_and_not_for_what_was_not_read() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    let secret = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let gone = pair.commit("k.env", "AWS=\n", "key deleted");
+
+    for (source, squash) in [(&secret, false), (&secret, true), (&gone, false)] {
+        let err = guard_land(repo, source, &onto, squash).expect_err("the branch adds a key");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(!err.message().contains(&aws_key_id()));
+    }
+    guard_land(repo, &gone, &onto, true).expect("a squash lands the net change only");
+    guard_land(repo, &gone, &secret, false).expect("the target already has the key");
+
+    let newest_only = RangeLimits {
+        commits: 1,
+        ..RangeLimits::LAND
+    };
+    guard_land_within(repo, &gone, &onto, false, newest_only)
+        .expect("a bound that is reached does not refuse a landing");
+    guard_land(repo, &"0".repeat(40), &onto, false)
+        .expect("a scan that fails does not refuse a landing");
+}
+
+#[test]
+fn a_batch_is_clean_only_when_every_source_was_read_and_none_has_a_finding() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    let secret = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let gone = pair.commit("k.env", "AWS=\n", "key deleted");
+    let first = pair.commit("a.txt", "a\n", "a");
+    let second = pair.commit("b.txt", "b\n", "b");
+    let absent = "0".repeat(40);
+
+    assert!(lands_clean(repo, &[&first, &second], &gone));
+    assert!(!lands_clean(repo, &[&second, &secret], &onto));
+    assert!(!lands_clean(repo, &[&first, &absent], &gone));
 }

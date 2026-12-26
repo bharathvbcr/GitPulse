@@ -78,10 +78,63 @@ pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
     {
         vec![PathBuf::from("/etc/waylode")]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        crate::win_private::sys::program_data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("Waylode").join("managed"))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Vec::new()
     }
+}
+
+/// The [`managed_enterprise_dirs`] to read `file` from. Windows lets every user
+/// create folders in `ProgramData`, so a `file` there that is not an
+/// administrator's says nothing about the machine: it is passed over, or any
+/// user could refuse the policy for everyone. Only the file's own owner counts.
+/// An administrator's file in a folder others can write to is still refused,
+/// so a folder made ready beforehand does not hide a policy.
+pub(crate) fn managed_dirs_for(file: &str) -> Vec<PathBuf> {
+    let mut dirs = managed_enterprise_dirs();
+    dirs.retain(|dir| {
+        let path = dir.join(file);
+        let passed_over = is_a_users_file(&path);
+        if passed_over && first_mention(&path) {
+            log::warn!(
+                target: "enterprise_policy",
+                "ignoring '{}': it does not belong to an administrator",
+                path.display()
+            );
+        }
+        !passed_over
+    });
+    dirs
+}
+
+/// Whether `path` is named here for the first time. The managed files are asked
+/// about on every settings read, so each ignored one is logged once.
+fn first_mention(path: &Path) -> bool {
+    static MENTIONED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    MENTIONED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn is_a_users_file(path: &Path) -> bool {
+    crate::win_private::sys::is_a_users_file(path)
+}
+
+/// The managed directories elsewhere are root's: a user's file in one means
+/// that something is wrong, and it is refused.
+#[cfg(not(windows))]
+fn is_a_users_file(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -95,7 +148,12 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     Ok(meta.uid() == 0 && (meta.mode() & 0o022) == 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+    crate::win_private::sys::is_admin_owned_non_writable(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn is_admin_owned_non_writable(_path: &Path) -> Result<bool, String> {
     Ok(false)
 }
@@ -218,7 +276,7 @@ pub(crate) fn read_and_verify_floor_in_dir(
 pub(crate) fn load_active_verified_floor(
     user_config_dir: Option<&Path>,
 ) -> Result<Option<VerifiedFloor>, String> {
-    load_active_verified_floor_in_dirs(&managed_enterprise_dirs(), user_config_dir)
+    load_active_verified_floor_in_dirs(&managed_dirs_for(ENTERPRISE_FLOOR_FILE), user_config_dir)
 }
 
 /// Core of [`load_active_verified_floor`] with the managed directories given
@@ -243,7 +301,7 @@ fn load_active_verified_floor_in_dirs(
 pub fn effective_isolation_policy_from_dir(
     config_dir: Option<&Path>,
 ) -> Result<EnforcedIsolationPolicy, String> {
-    effective_isolation_policy_in_dirs(&managed_enterprise_dirs(), config_dir)
+    effective_isolation_policy_in_dirs(&managed_dirs_for(ENTERPRISE_FLOOR_FILE), config_dir)
 }
 
 /// Core of [`effective_isolation_policy_from_dir`] with the managed enterprise
@@ -297,6 +355,18 @@ pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One ignored managed file does not hide the warning about another.
+    #[test]
+    fn each_ignored_file_is_mentioned_once() {
+        let dir = Path::new("each_ignored_file_is_mentioned_once");
+        let floor = dir.join(ENTERPRISE_FLOOR_FILE);
+        let policy = dir.join("policy.json");
+        assert!(first_mention(&policy));
+        assert!(!first_mention(&policy));
+        assert!(first_mention(&floor));
+        assert!(!first_mention(&floor));
+    }
 
     /// The managed directories are an argument of the core: a floor bundle in
     /// one given is read (and fails closed when it does not verify), and the

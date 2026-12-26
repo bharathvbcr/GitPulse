@@ -98,7 +98,7 @@ pub(crate) enum Signal {
 const MAX_CONTROL_ERROR_CHARS: usize = 500;
 
 fn sanitize_control_error(raw: &str) -> Option<String> {
-    let redacted = dc_redact::redact_secrets(raw);
+    let redacted = crate::ledger::redact::full_text(raw);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return None;
@@ -268,7 +268,7 @@ pub(crate) fn from_process(line: String) -> Option<String> {
                 .iter()
                 .any(|spelling| line.contains(spelling)) =>
         {
-            let text: String = dc_redact::redact_secrets(&line)
+            let text: String = crate::ledger::redact::full_text(&line)
                 .chars()
                 .take(2000)
                 .collect();
@@ -1356,7 +1356,7 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
             json!({"mavi_input_hidden": why, "bytes": bytes}),
         );
     }
-    dc_redact::redact_secrets(&copy.to_string())
+    crate::ledger::redact::vendor_text(&copy.to_string())
 }
 
 /// Classifies, slims and redacts one line. Credential shapes are redacted with
@@ -1367,10 +1367,11 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
 pub(crate) fn prepare(line: String) -> Prepared {
     let (signal, value) = classify(&line);
     let Some(mut value) = value else {
-        // Plain text (a banner, a hook's output) is redacted like the rest.
+        // Plain text (a banner, a hook's output) is a log line, not JSON that
+        // the contextual rules could break, so it gets them too.
         return Prepared {
             signal,
-            text: capped(dc_redact::redact_secrets(&line)),
+            text: capped(crate::ledger::redact::full_text(&line)),
             keep: true,
             value: None,
             raw: None,
@@ -1399,7 +1400,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
             raw,
         };
     }
-    let redacted = dc_redact::redact_secrets(&text);
+    let redacted = crate::ledger::redact::vendor_text(&text);
     let (text, value) = if redacted == text {
         (text, value)
     } else {
@@ -1640,6 +1641,18 @@ mod tests {
         let out = prepare(line);
         assert!(!out.text.contains(&token), "{}", out.text);
         assert!(out.value.is_some());
+    }
+
+    #[test]
+    fn a_log_line_gets_the_contextual_rules_and_code_in_the_timeline_does_not() {
+        let out = prepare("hook: Authorization: Bearer shorttok".into());
+        assert!(!out.text.contains("shorttok"));
+        let error = sanitize_control_error("401 for Authorization: Bearer shorttok").unwrap();
+        assert!(!error.contains("shorttok"));
+        let code = "let token = parse(input);";
+        let line = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":code}]}}).to_string();
+        let out = prepare(line);
+        assert!(out.text.contains(code));
     }
 
     #[test]

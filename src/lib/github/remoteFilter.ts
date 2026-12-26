@@ -15,9 +15,24 @@
  */
 
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
-import type { PullRequestInfo, WorkflowRunInfo } from "./types";
-import { isAwaitingFirstReview } from "./prVelocity";
+import type { PrState, PullRequestInfo, WorkflowRunInfo } from "./types";
+import { isAwaitingFirstReview, parseTimestamp } from "./prVelocity";
 import { triageRiskRank } from "../stores/lappiStore";
+
+/** Remote pull request states supported by the state selector. */
+export const PR_STATES: readonly PrState[] = ["open", "closed", "merged"] as const;
+
+export const PR_STATE_LABELS: Readonly<Record<PrState, string>> = {
+  open: "Open",
+  closed: "Closed",
+  merged: "Merged",
+};
+
+export const PR_STATE_HEADINGS: Readonly<Record<PrState, string>> = {
+  open: "Open pull requests",
+  closed: "Closed pull requests",
+  merged: "Merged pull requests",
+};
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -113,6 +128,63 @@ export function sortPullRequestsByRisk(
     .map((pr, index) => ({ pr, index, rank: triageRiskRank(getRisk(pr)) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((entry) => entry.pr);
+}
+
+/**
+ * Parses a direct PR number lookup (`74` or `#74`) from the filter input.
+ * Returns null for non-numeric text, zero, negative numbers, or unsafe integers.
+ */
+export function parseDirectPrNumber(query: string): number | null {
+  const match = /^#?(\d+)$/.exec(query.trim());
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
+/**
+ * Appends a newly fetched page of pull requests onto the already-loaded slice,
+ * deduplicating by `pr.number` while preserving order.
+ */
+export function mergePullRequestPages(
+  existing: readonly PullRequestInfo[],
+  incoming: readonly PullRequestInfo[],
+): PullRequestInfo[] {
+  const seen = new Set<number>();
+  const merged: PullRequestInfo[] = [];
+  for (const pr of existing) {
+    if (seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    merged.push(pr);
+  }
+  for (const pr of incoming) {
+    if (seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    merged.push(pr);
+  }
+  return merged;
+}
+
+/**
+ * Puts a newer read of the first page over a slice that spans several pages.
+ *
+ * Listings are newest first, so whatever was opened after the last row of the
+ * fresh page belongs on that page: a loaded row that is not there has been
+ * merged or closed, and goes. Older rows are past the page, so the fresh read
+ * says nothing about them and they stay. A row with no readable creation time
+ * cannot be placed, and stays too.
+ */
+export function refreshFirstPage(
+  loaded: readonly PullRequestInfo[],
+  firstPage: readonly PullRequestInfo[],
+): PullRequestInfo[] {
+  const last = firstPage[firstPage.length - 1];
+  const edge = last ? parseTimestamp(last.created_at) : null;
+  const older = loaded.filter((pr) => {
+    const created = parseTimestamp(pr.created_at);
+    return edge === null || created === null || created <= edge;
+  });
+  return mergePullRequestPages(firstPage, older);
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */

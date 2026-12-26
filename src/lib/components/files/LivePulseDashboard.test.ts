@@ -116,11 +116,11 @@ describe("LivePulseDashboard", () => {
   });
 
   it("discards against the repository it asked about, and keeps every index outcome", () => {
+    // discardFlow.test.ts drives the target held across the question and the outcome.
     const discard = functionBody(source, "discardFile");
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
-    expect(discard).toContain("repoStore.discardChanges(path, target)");
-    expect(discard).toContain("reportFailure(");
+    expect(discard).toContain("await runFileDiscard({");
+    expect(discard).toContain("store: repoStore,");
+    expect(discard).not.toContain("discardChanges(");
     for (const [fn, call] of [
       ["stageAll", "repoStore.stageAll()"],
       ["unstageAll", "repoStore.unstageAll()"],

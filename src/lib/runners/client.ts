@@ -127,6 +127,7 @@ export interface CloudVmView {
   size: string | null;
   hourly_cost_cents: number;
   hourly_cost_usd: string;
+  reserved_cents: number;
   idle_destroy_after_s: number;
   live_sessions: number;
   not_brought_back: number;
@@ -138,6 +139,7 @@ export interface ProvisionBudgetView {
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
+  period_ym: string;
   vms: CloudVmView[];
 }
 
@@ -148,6 +150,9 @@ export interface TeardownOutcome {
   detail: string;
 }
 
+/** Maximum VM lifetimes the panel offers, in hours. */
+export const VM_LIFETIME_HOURS = [2, 4, 8, 12, 24] as const;
+
 export interface ProvisionRequest {
   alias: string;
   label: string;
@@ -156,6 +161,7 @@ export interface ProvisionRequest {
   region: string;
   idle_destroy_after_s: number;
   estimated_hourly_cents: number;
+  max_lifetime_s?: number | null;
 }
 
 export interface CloudVmsConfigInput {
@@ -199,15 +205,59 @@ export interface CloudVmsConfigView {
   oci_runtime?: string;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+/** The plain public-key types a host CA may be, as `hostkey.rs` `CA_KEY_TYPES` lists them. */
+const CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(kind: string | undefined): boolean {
+  return Boolean(kind && (kind.startsWith("ssh-") || kind.startsWith("ecdsa-")) && !kind.includes("-cert-"));
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an out-of-band pinned SSH host key (`<type> <base64>` or the
+ * `<host> <type> <base64>` form `ssh-keyscan` prints) or a host certificate
+ * authority line (`@cert-authority <host> <type> <base64>`), rejecting
+ * empty/control input. Mirrors `hostkey.rs` (`parse_pasted_key`,
+ * `parse_host_ca`), which has the final say.
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (parts[0] === "@cert-authority") {
+    if (key.length > 2048 || parts.length < 4) return false;
+    const [, pattern, kind, b64] = parts;
+    if (!pattern || /[,!*?|]/.test(pattern)) return false;
+    return Boolean(kind && CA_KEY_TYPES.has(kind)) && isBase64Token(b64);
+  }
+  if (isPlainHostKeyType(parts[0])) return isBase64Token(parts[1]);
+  return isPlainHostKeyType(parts[1]) && isBase64Token(parts[2]);
+}
+
+/**
+ * Splits the Runners panel host-key field into `addRunner`'s `hostPublicKey`
+ * and `hostCaLine` arguments: an `@cert-authority` line is a host CA, anything
+ * else a host key.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
 }
 
 export function formatCentsUsd(cents: number): string {

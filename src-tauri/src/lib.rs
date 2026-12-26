@@ -608,6 +608,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
+            // Before any terminal is reconnected or agent hook runs: a hook in
+            // another process treats a person's mailbox message as theirs only
+            // when this broker verifies the app issued it.
+            #[cfg(unix)]
+            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
+                log::warn!(target: "alerts", "the approval broker did not start; messages sent to agents will be delivered as unverified: {error}");
+            }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is
@@ -770,6 +777,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
+            // Also off the setup path: it runs the user's shell profile.
+            #[cfg(unix)]
+            engine::process::start_login_shell_path_probe();
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(e) = desktop::install_menu(app.handle()) {
@@ -950,6 +960,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
+            mavi::cmd_mavi_history,
             mavi::cmd_mavi_file_diff,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
@@ -1004,6 +1015,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_unstage_file,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
+            cmd_discard_selective_patch,
+            cmd_undo_selective_discard,
             cmd_commit,
             cmd_quick_commit,
             cmd_checkout_branch,
@@ -1117,6 +1130,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_discard_changes,
             cmd_preview_discard,
             cmd_discard_changes_batch,
+            cmd_add_to_gitignore,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
@@ -1127,6 +1141,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_checkout_pr,
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
+            cmd_github_pr_page,
             cmd_github_pr_diff,
             cmd_github_pr_check_annotations,
             cmd_github_pr_check_logs,
@@ -1136,6 +1151,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_cluster,
             cmd_github_pr_plan_dry_run,
             cmd_github_pr_execute_plan,
+            cmd_github_pr_timeline,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,
@@ -1264,6 +1280,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             desktop::popover::cmd_get_status_state,
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,
+            desktop::popout::cmd_open_popout_window,
             cmd_resolve_git_root,
             cmd_open_worktree_path,
             cmd_reveal_worktree_path,
@@ -1508,6 +1525,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     reaper.stop();
                 }
                 let _ = devmap::serve::clear_mcp_client_pool();
+                #[cfg(unix)]
+                alerts::approval_broker::shutdown_desktop_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No campaign starts another agent from here on.
                 campaigns::shared_campaign_runner().shut_down();

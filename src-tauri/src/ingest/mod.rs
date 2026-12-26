@@ -571,6 +571,16 @@ fn transcript_draft(
             "cache_read": usage.cache_read,
             "cache_creation": usage.cache_creation,
         });
+        // What the response is priced by, beyond the four counts.
+        if let Some(model) = &call.model {
+            detail["model"] = model.clone().into();
+        }
+        if usage.cache_creation_1h > 0 {
+            detail["usage"]["cache_creation_1h"] = usage.cache_creation_1h.into();
+        }
+        if usage.web_search_requests > 0 {
+            detail["usage"]["web_search_requests"] = usage.web_search_requests.into();
+        }
     } else if let Some(word) = call.result.word() {
         // What the result said, in words the column cannot say: the column has
         // no "unknown", so a call whose result was never read is `ok` there
@@ -2418,6 +2428,51 @@ mod tests {
             serde_json::json!({ "input": 3, "output": 40, "cache_read": 100, "cache_creation": 7 })
         );
         assert_eq!(out.recorded, 2);
+    }
+
+    #[test]
+    fn a_usage_row_records_the_model_and_what_else_the_response_is_priced_by() {
+        let draft = |model: Option<&str>, cache_creation_1h, web_search_requests| {
+            let call = transcript::ToolCall {
+                session_id: "S1".into(),
+                ts_utc: T0.into(),
+                tool: transcript::USAGE_TOOL.into(),
+                message_id: Some("m1".into()),
+                model: model.map(str::to_string),
+                usage: Some(transcript::TokenUsage {
+                    input: 8,
+                    output: 706,
+                    cache_read: 134_014,
+                    cache_creation: 24_259,
+                    cache_creation_1h,
+                    web_search_requests,
+                }),
+                ..transcript::ToolCall::default()
+            };
+            let row = ledger::TranscriptRow {
+                file_key: "claude:1".into(),
+                offset: 0,
+                ordinal: 0,
+                digest: 42,
+            };
+            let history = ledger::bindings::BindingHistory::default();
+            let draft = transcript_draft(&call, "claude", "/repo", "/repo", &history, row);
+            serde_json::from_str::<serde_json::Value>(draft.detail_json.as_deref().unwrap())
+                .unwrap()
+        };
+        let detail = draft(Some("claude-opus-5-5"), 24_000, 2);
+        assert_eq!(detail["model"], "claude-opus-5-5");
+        assert_eq!(
+            detail["usage"],
+            serde_json::json!({
+                "input": 8, "output": 706, "cache_read": 134_014, "cache_creation": 24_259,
+                "cache_creation_1h": 24_000, "web_search_requests": 2,
+            })
+        );
+        // A response that said none of it leaves the keys out.
+        let bare = draft(None, 0, 0);
+        assert!(bare.get("model").is_none());
+        assert_eq!(bare["usage"].as_object().unwrap().len(), 4);
     }
 
     #[test]

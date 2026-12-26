@@ -19,6 +19,7 @@
    */
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { ipcErrorKind } from "../ipc/invoke";
   import { toastStore } from "../stores/toastStore";
   import type { DiffPayload } from "../stores/repoStore";
   import LazyView from "./LazyView.svelte";
@@ -472,7 +473,8 @@
     busy = key;
     try {
       const outcome = await action();
-      if (!outcome.ok) {
+      // The store has already said that a fetch or pull was cancelled.
+      if (!outcome.ok && ipcErrorKind(outcome.cause) !== "remote_cancelled") {
         const message = outcome.error ?? "The action couldn't be completed.";
         toastStore.error(
           isStaleStackError(outcome.cause)

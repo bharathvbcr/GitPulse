@@ -8,8 +8,10 @@
 
 use super::{
     forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage,
+    ForgeRepoRef,
 };
+use crate::github::{PrState, PR_PAGE_MAX_SIZE};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -91,6 +93,31 @@ impl BitbucketProvider {
         let body = self.get_json(repo, &format!("pullrequests/{pr_id}/diffstat?pagelen=100"))?;
         parse_bitbucket_diffstat(&body)
     }
+
+    pub(crate) fn pull_requests_suffix(
+        state: PrState,
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<(String, u32), CommandError> {
+        let bb_state = match state {
+            PrState::Open => "OPEN",
+            PrState::Closed => "DECLINED",
+            PrState::Merged => "MERGED",
+        };
+        let page: u32 = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            None => 1,
+            Some(raw) => raw
+                .parse::<u32>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| CommandError::from("Invalid Bitbucket page cursor"))?,
+        };
+        let pagelen = page_size.clamp(1, PR_PAGE_MAX_SIZE);
+        Ok((
+            format!("pullrequests?state={bb_state}&pagelen={pagelen}&page={page}"),
+            page,
+        ))
+    }
 }
 
 impl ForgeProvider for BitbucketProvider {
@@ -101,9 +128,13 @@ impl ForgeProvider for BitbucketProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "pullrequests?state=OPEN&pagelen=30")?;
-        parse_bitbucket_prs(&body)
+        state: PrState,
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<ForgePullRequestPage, CommandError> {
+        let (suffix, current_page) = Self::pull_requests_suffix(state, cursor, page_size)?;
+        let body = self.get_json(repo, &suffix)?;
+        parse_bitbucket_pr_page(&body, current_page)
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -149,6 +180,12 @@ impl ForgeProvider for BitbucketProvider {
 struct BbPage<T> {
     #[serde(default = "Vec::new")]
     values: Vec<T>,
+    #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    page: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,11 +337,40 @@ struct BbCommentRaw {
     links: Option<BbLinks>,
 }
 
+pub fn parse_bitbucket_pr_page(
+    bytes: &[u8],
+    current_page: u32,
+) -> Result<ForgePullRequestPage, CommandError> {
+    let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+    let has_next_page = page
+        .next
+        .as_deref()
+        .is_some_and(|next_url| !next_url.trim().is_empty());
+    let next_cursor = if has_next_page {
+        let base_page = page.page.unwrap_or(current_page);
+        Some(base_page.saturating_add(1).to_string())
+    } else {
+        None
+    };
+    let total_count = page.size;
+    let items = map_bitbucket_prs(page.values);
+    Ok(ForgePullRequestPage {
+        items,
+        has_next_page,
+        next_cursor,
+        total_count,
+    })
+}
+
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
-    Ok(page
-        .values
+    Ok(map_bitbucket_prs(page.values))
+}
+
+fn map_bitbucket_prs(values: Vec<BbPrRaw>) -> Vec<ForgePullRequest> {
+    values
         .into_iter()
         .map(|pr| {
             let author = pr
@@ -343,7 +409,7 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                 author,
             }
         })
-        .collect())
+        .collect()
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
@@ -516,5 +582,38 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn builds_bitbucket_pr_pagination_suffix_and_parses_next_and_size() {
+        let (suffix, page_num) =
+            BitbucketProvider::pull_requests_suffix(PrState::Open, None, 50).unwrap();
+        assert_eq!(suffix, "pullrequests?state=OPEN&pagelen=50&page=1");
+        assert_eq!(page_num, 1);
+
+        let (suffix, page_num) =
+            BitbucketProvider::pull_requests_suffix(PrState::Closed, Some("2"), 999).unwrap();
+        assert_eq!(suffix, "pullrequests?state=DECLINED&pagelen=50&page=2");
+        assert_eq!(page_num, 2);
+
+        let (suffix, page_num) =
+            BitbucketProvider::pull_requests_suffix(PrState::Merged, Some("3"), 25).unwrap();
+        assert_eq!(suffix, "pullrequests?state=MERGED&pagelen=25&page=3");
+        assert_eq!(page_num, 3);
+
+        assert!(BitbucketProvider::pull_requests_suffix(PrState::Open, Some("0"), 50).is_err());
+
+        let page = parse_bitbucket_pr_page(
+            br#"{"values":[],"size":64,"page":1,"next":"https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2"}"#,
+            1,
+        )
+        .unwrap();
+        assert!(page.has_next_page);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        assert_eq!(page.total_count, Some(64));
+
+        let last = parse_bitbucket_pr_page(br#"{"values":[],"size":64,"page":2}"#, 2).unwrap();
+        assert!(!last.has_next_page);
+        assert_eq!(last.next_cursor, None);
     }
 }

@@ -72,6 +72,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   would overwrite, so that undoing it brings them back, and refuses, naming the file,
   where it would overwrite an ignored file with other content or a file over the size
   limit.
+- **Discard selected hunks or lines, with Undo.** The Diff view offers it for
+  unstaged changes of a changed file, beside staging. It refuses when the file is no
+  longer the one the diff shows, and Undo refuses once the file has changed again;
+  it then names the Git object that still holds the lines. Undo is offered for 30
+  seconds and not after a restart.
 - **Campaigns run agents.** Under Tasks > Campaigns & Races, a campaign is a
   list of up to 8 steps that run one after the other, each with Claude Code or
   Codex in its own worktree, ending with a verifier. Only you can start one, after
@@ -156,6 +161,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
   `channel-manifests.yml`, which called a script that was never in this repository.
+- **Read and join a pull request's conversation.** A pull request's detail has a **Conversation** tab with its
+  comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
+  drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
+  it changed on GitHub.
 
 ### Changed
 
@@ -549,6 +558,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   repository, worktrees beside git's own files work as before.
 
 ### Security
+
+- **Landing a branch scans it for credentials.** The land queue and lane merges
+  that Waylode builds without a checkout run no commit hook, and nothing scanned
+  what they added. A branch whose commits hold a credential is now refused, with
+  the file and line, and the other branches in the batch still land. A squash is
+  judged on its net change, so a key that was added and deleted again does not
+  stop it. If a finding is not a real credential, merge the branch in a checkout.
 
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not

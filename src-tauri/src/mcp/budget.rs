@@ -405,6 +405,14 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
                     .filter(|member| matches!(member, Value::Array(items) if has_row_ids(items)))
                     .count();
                 for (key, item) in members {
+                    // Of several pages in one object each cursor carries the name of
+                    // its list. Those are opaque, so none of them can follow a cut.
+                    if matches!(item, Value::Array(items) if items.len() >= state.min_len)
+                        && members.contains_key(&format!("{key}_next_cursor"))
+                    {
+                        state.left_alone = true;
+                        continue;
+                    }
                     if let (Value::Array(items), Some(cursor)) = (item, cursor) {
                         if items.len() >= state.min_len
                             && !(state.floor >= 1
@@ -933,6 +941,24 @@ mod tests {
             "next_cursor": "opaque", "tasks": rows(3, 100), "other": rows(60, 2000),
         });
         assert!(fit(true, one_object, 30_000).is_err());
+    }
+
+    #[test]
+    fn a_page_with_a_cursor_of_its_own_name_is_not_cut() {
+        let board = json!({
+            "tasks": rows(3, 100), "tasks_truncated": false, "tasks_next_cursor": null,
+            "runs": rows(40, 2000), "runs_truncated": true, "runs_next_cursor": "opaque",
+        });
+        let message = match fit(true, json!({ "board": board }), 20_000) {
+            Ok(_) => panic!("the cursor would skip the rows that were cut"),
+            Err(message) => message,
+        };
+        assert!(message.contains("smaller `limit`"), "{message}");
+        // A list beside it is still cut, and both pages stay whole.
+        let payload = json!({ "board": board, "evidence": rows(60, 2000) });
+        let structured = fit(true, payload, 150_000).unwrap().structured.unwrap();
+        assert_eq!(structured["board"], board);
+        assert!(structured["evidence"].as_array().unwrap().len() < 60);
     }
 
     #[test]

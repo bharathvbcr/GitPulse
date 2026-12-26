@@ -34,6 +34,14 @@ describe("RunnersPanel", () => {
     expect(body).not.toContain("Cloud VMs (BYOK AWS)");
   });
 
+  it("still demands a pin, and sends an @cert-authority line as the host CA rather than the host key", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain("@cert-authority");
+    expect(source).toContain("if (!isValidHostPublicKeyFormat(newHostKey))");
+    expect(source).toContain("routeAddRunnerHostKey(newHostKey)");
+    expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
+  });
+
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
     expect(source).toContain("RUNNER_PERMISSION_MODES");
     expect(source).not.toContain('"bypass"');
@@ -58,6 +66,19 @@ describe("RunnersPanel", () => {
     // `<input type="number">` binds a number, or null once cleared: never call string methods on it.
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
+  });
+
+  it("shows the month's reservation and offers a maximum lifetime for each VM", () => {
+    // `hourly_cost_usd` already ends in "/hr".
+    expect(source).not.toContain("{vm.hourly_cost_usd}/hr");
+    expect(source).toContain("{budget.period_ym}");
+    expect(source).toContain("{formatCentsUsd(vm.reserved_cents)} reserved");
+    expect(source).toContain("max_lifetime_s: vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) * 3600 : null,");
+    // The config form has no lifetime field; saving it must not drop the configured one.
+    expect(source).toContain("max_lifetime_s: cloudConfig?.max_lifetime_s ?? null,");
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain('data-testid="vm-max-lifetime-select"');
+    expect(body).toContain("Launch reserves all 24h against the monthly cap");
   });
 
   it("hands a started or reconnected session's terminal to its host to show in a tab", () => {

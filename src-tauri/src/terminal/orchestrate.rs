@@ -3635,6 +3635,123 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
     gate_lines_with(cwd, text, crate::hooks::gate_child_command)
 }
 
+/// The ledger action of a command an agent had this app run in a child shell.
+///
+/// Not `session.command`: that one means a transcript import wrote the row
+/// (`ingest::transcript::ACTIONS`), and the import's watermark and the reflog
+/// attribution both read it as such.
+const CHILD_COMMAND_ACTION: &str = "session.child_command";
+
+/// How a child command came out, as its ledger row keeps it.
+enum ChildCommandEnd {
+    /// The gate refused it, for this reason; no byte reached the child.
+    Blocked(String),
+    /// The write did not complete, for this reason.
+    NotWritten(String),
+    /// It was written and nobody waited for it.
+    Written,
+    /// It was written and waited for. `None` where no exit code was seen.
+    Waited {
+        exit_code: Option<i32>,
+        timed_out: bool,
+    },
+}
+
+struct ChildCommand {
+    /// The checkout the child works in.
+    repository: String,
+    /// `None` when the command was refused before there was a child.
+    child_session_id: Option<String>,
+    parent_session_id: String,
+    operation: &'static str,
+    command: String,
+    gate_checked: bool,
+    gate_notice: Option<String>,
+}
+
+impl ChildCommand {
+    /// Records the command on a thread of its own, as `session.spawn` is: the
+    /// caller never waits on Git or on the ledger, and a row that could not be
+    /// written is counted there and refuses nothing.
+    fn record(self, end: ChildCommandEnd) {
+        let work = move || {
+            let _ = crate::ledger::record(self.draft(end));
+        };
+        if let Err(error) = crate::supervisor::spawn_one_of_many(
+            "child-command-ledger",
+            "child command ledger record",
+            work,
+        ) {
+            log::warn!(target: "terminal", "{CHILD_COMMAND_ACTION} was not recorded: {error}");
+        }
+    }
+
+    fn draft(self, end: ChildCommandEnd) -> crate::ledger::Draft {
+        use crate::ledger::{bindings, ActorKind, Outcome};
+        let address = bindings::repository_address(&self.repository).ok();
+        let repo_path = address
+            .as_ref()
+            .map_or_else(|| self.repository.clone(), |a| a.anchor.clone());
+        let worktree_path = address
+            .as_ref()
+            .and_then(|a| (a.worktree != a.anchor).then(|| a.worktree.clone()));
+        let task_id =
+            address.and_then(|a| bindings::resolve(&a.anchor, &a.worktree).ok().flatten());
+
+        // The ledger has no outcome for "unknown". As on an imported row, a
+        // command whose end was not seen is `ok`; `result` says it was not.
+        let (outcome, result, why, exit_code) = match end {
+            ChildCommandEnd::Blocked(why) => (Outcome::Blocked, "blocked", Some(why), None),
+            ChildCommandEnd::NotWritten(why) => (Outcome::Failed, "not_written", Some(why), None),
+            ChildCommandEnd::Written => (Outcome::Ok, "unobserved", None, None),
+            ChildCommandEnd::Waited {
+                exit_code: Some(code),
+                ..
+            } => match code {
+                0 => (Outcome::Ok, "ok", None, Some(0)),
+                _ => (Outcome::Failed, "error", None, Some(code)),
+            },
+            ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out: true,
+            } => (Outcome::Ok, "timed_out", None, None),
+            ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out: false,
+            } => (Outcome::Ok, "unobserved", None, None),
+        };
+        let mut detail = json!({
+            "source": "orchestrate",
+            "operation": self.operation,
+            "parent_session_id": self.parent_session_id,
+            "result": result,
+            "gate_checked": self.gate_checked,
+        });
+        if let Some(notice) = self.gate_notice {
+            detail["gate_notice"] = scrub_session_tokens(&notice).into();
+        }
+        if let Some(why) = why {
+            detail["reason"] = scrub_session_tokens(&why).into();
+        }
+        if let Some(code) = exit_code {
+            detail["exit_code"] = code.into();
+        }
+        crate::ledger::Draft {
+            repo_path,
+            worktree_path,
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some(self.parent_session_id),
+            session_id: self.child_session_id,
+            task_id,
+            action: CHILD_COMMAND_ACTION.to_string(),
+            object: Some(scrub_session_tokens(&self.command)),
+            outcome: Some(outcome),
+            detail_json: Some(detail.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
 /// [`gate_lines`] with the judge of one command named.
 fn gate_lines_with(
     cwd: &str,
@@ -4839,7 +4956,22 @@ fn spawn_child_internal(
         if let Some(cmd) = params.command {
             validate_child_input_bytes(&cmd)?;
             refuse_shell_text(&cmd, false)?;
-            let (checked, notice) = gate_lines(&resolved_cwd_str, &cmd)?;
+            let (checked, notice) = match gate_lines(&resolved_cwd_str, &cmd) {
+                Ok(gated) => gated,
+                Err(why) => {
+                    ChildCommand {
+                        repository: spawn_repo_str,
+                        child_session_id: None,
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "spawn",
+                        command: cmd,
+                        gate_checked: true,
+                        gate_notice: None,
+                    }
+                    .record(ChildCommandEnd::Blocked(why.clone()));
+                    return Err(why);
+                }
+            };
             (None, None, Some(cmd), checked, notice)
         } else {
             (None, None, None, false, None)
@@ -4969,7 +5101,7 @@ fn spawn_child_internal(
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
-            repo_path: spawn_repo_str,
+            repo_path: spawn_repo_str.clone(),
             start_dir,
         },
         pty_rows,
@@ -5032,16 +5164,30 @@ fn spawn_child_internal(
     let _ = detach_session(state, &spawned.id);
 
     if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
+        let mut line = cmd.clone();
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        write_input_with_origin(
+        let written = write_input_with_origin(
             state,
             &spawned.id,
             enter_endings(line, cfg!(windows)).as_bytes(),
             InputOrigin::Orchestrator,
-        )?;
+        );
+        ChildCommand {
+            repository: spawn_repo_str,
+            child_session_id: Some(spawned.id.clone()),
+            parent_session_id: caller.parent_key().to_owned(),
+            operation: "spawn",
+            command: cmd,
+            gate_checked,
+            gate_notice: gate_notice.clone(),
+        }
+        .record(match &written {
+            Ok(()) => ChildCommandEnd::Written,
+            Err(why) => ChildCommandEnd::NotWritten(why.clone()),
+        });
+        written?;
     }
 
     #[cfg(test)]
@@ -6116,9 +6262,24 @@ pub(crate) fn execute_with_shell_reads(
                 (res.child_session_id, true, res.cwd)
             };
 
+            let mut audit = ChildCommand {
+                repository: state
+                    .orchestration
+                    .lock()
+                    .sessions
+                    .get(&target_id)
+                    .map_or_else(|| canonical_repo.clone(), |rec| rec.repo_path.clone()),
+                child_session_id: Some(target_id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                operation: "exec",
+                command: command.clone(),
+                gate_checked: true,
+                gate_notice: None,
+            };
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
                 Ok(gated) => gated,
                 Err(err) => {
+                    audit.record(ChildCommandEnd::Blocked(err.clone()));
                     if spawned_new {
                         let _ = close_child_internal(
                             state,
@@ -6186,13 +6347,19 @@ pub(crate) fn execute_with_shell_reads(
                     .map_err(|(why, _)| why)
                 }
             };
-            if let Ok(lane) = state.input_lane(&target_id) {
-                lane.run_blocking("terminal_orchestrate_exec", run_write)?;
+            let written = if let Ok(lane) = state.input_lane(&target_id) {
+                lane.run_blocking("terminal_orchestrate_exec", run_write)
             } else {
-                run_write()?;
+                run_write()
+            };
+            audit.gate_checked = gate_checked;
+            audit.gate_notice = gate_notice.clone();
+            if let Err(why) = written {
+                audit.record(ChildCommandEnd::NotWritten(why.clone()));
+                return Err(why);
             }
 
-            let wait = wait_child_internal(
+            let waited = wait_child_internal(
                 state,
                 caller.parent_key(),
                 &target_id,
@@ -6203,12 +6370,31 @@ pub(crate) fn execute_with_shell_reads(
                 Some(baseline_seq),
                 Some(&exec_tag),
                 false,
-            )?;
+            );
 
             let eff_max = max_lines.unwrap_or(DEFAULT_READ_LINES);
             let _ = state
                 .orchestration
                 .sync_screen(&target_id, SCREEN_SYNC_BUDGET);
+            // Before anything below can fail, and with this command's own exit
+            // code only: the last one seen may be an earlier command's.
+            let own_exit_code = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(&target_id)
+                .and_then(|rec| {
+                    rec.blocks
+                        .as_ref()
+                        .and_then(|blocks| blocks.find_by_tag(&exec_tag))
+                        .and_then(|block| block.exit_code)
+                        .or(rec.exit_code)
+                });
+            audit.record(ChildCommandEnd::Waited {
+                exit_code: own_exit_code,
+                timed_out: waited.as_ref().is_ok_and(|wait| wait.timed_out),
+            });
+            let wait = waited?;
             let (text, lines_returned, total_lines, truncated, cmd_exit_code, active_cwd, ended) = {
                 let inner = state.orchestration.lock();
                 let rec =
@@ -9264,6 +9450,209 @@ pub(crate) mod tests {
         // A carriage return is an Enter.
         assert!(gate_lines(&repo, "echo a\rpkill -t ttys000 sleep").is_err());
         assert_eq!(gate_lines(&repo, " \n"), Ok((false, None)));
+    }
+
+    /// The child-command rows of `repo`, once there are `count` of them: they
+    /// are written beside the call and not before it returns.
+    #[cfg(unix)]
+    fn child_command_rows(repo: &str, count: usize) -> Vec<crate::ledger::LedgerEvent> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rows: Vec<_> = crate::ledger::tail(repo, 0, 1_000)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.action == CHILD_COMMAND_ACTION)
+                .collect();
+            if rows.len() >= count || Instant::now() >= deadline {
+                assert_eq!(rows.len(), count, "{rows:?}");
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_commands_and_their_refusals_are_in_the_ledger_as_the_agents() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91200-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let spawn = |command: &str| {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Spawn {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    launcher: Some("shell".into()),
+                    cwd: None,
+                    command: Some(command.into()),
+                    prompt: None,
+                    title: None,
+                    split: Some(false),
+                    rows: Some(24),
+                    cols: Some(80),
+                    agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
+                    force: None,
+                },
+            )
+        };
+        let refused = "pkill -t ttys000 sleep";
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz1234");
+        let session_token = format!("{SESSION_TOKEN_PREFIX}{}", "a1".repeat(32));
+
+        spawn(refused).expect_err("the gate refuses it");
+        let child = spawn(&format!("echo {secret} {session_token}")).expect("spawn child shell")
+            ["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+        let exec = |command: &str| {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Exec {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    child_session_id: Some(child.clone()),
+                    cwd: None,
+                    command: command.into(),
+                    timeout_ms: Some(10_000),
+                    pattern: None,
+                    keep_open: Some(true),
+                    split: None,
+                    title: None,
+                    max_lines: None,
+                },
+            )
+        };
+        exec(refused).expect_err("the gate refuses it");
+        exec("true").expect("exec that succeeds");
+        exec("(exit 7)").expect("exec that fails");
+
+        let rows = child_command_rows(&repo, 5);
+        let detail = |row: &crate::ledger::LedgerEvent| -> Value {
+            serde_json::from_str(row.detail_json.as_deref().expect("detail")).expect("json")
+        };
+        for row in &rows {
+            assert_eq!(row.actor_kind, "agent", "{row:?}");
+            assert_eq!(row.actor_id.as_deref(), Some(parent), "{row:?}");
+            assert_eq!(detail(row)["parent_session_id"], parent, "{row:?}");
+        }
+        // Each is written on a thread of its own, so not in a known order.
+        let found = |operation: &str, result: &str| {
+            let mut matching = rows.iter().filter(|row| {
+                let detail = detail(row);
+                detail["operation"] == operation && detail["result"] == result
+            });
+            let row = matching.next().unwrap_or_else(|| {
+                panic!("no {operation} row with result {result}: {rows:?}");
+            });
+            assert!(matching.next().is_none(), "{rows:?}");
+            row
+        };
+
+        let row = found("spawn", "blocked");
+        assert_eq!(row.outcome, "blocked");
+        assert_eq!(row.object.as_deref(), Some(refused));
+        assert_eq!(row.session_id, None, "no child was started");
+        assert!(detail(row)["reason"].is_string(), "{row:?}");
+
+        let row = found("spawn", "unobserved");
+        assert_eq!(row.outcome, "ok");
+        assert_eq!(row.session_id.as_deref(), Some(child.as_str()));
+        let object = row.object.as_deref().expect("the command");
+        assert!(object.starts_with("echo "), "{object}");
+        assert!(
+            !object.contains(secret) && !object.contains(&session_token),
+            "{object}"
+        );
+
+        for (result, outcome, command, code) in [
+            ("blocked", "blocked", refused, None),
+            ("ok", "ok", "true", Some(0)),
+            ("error", "failed", "(exit 7)", Some(7)),
+        ] {
+            let row = found("exec", result);
+            assert_eq!(row.outcome, outcome);
+            assert_eq!(row.object.as_deref(), Some(command));
+            assert_eq!(row.session_id.as_deref(), Some(child.as_str()));
+            assert_eq!(detail(row)["exit_code"].as_i64(), code, "{row:?}");
+        }
+
+        // The child's own row names who opened it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let opened = loop {
+            let row = crate::ledger::tail(&repo, 0, 1_000)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|row| {
+                    row.action == "session.spawn"
+                        && row.session_id.as_deref() == Some(child.as_str())
+                });
+            if let Some(row) = row {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "no session.spawn row");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(opened.actor_kind, "agent");
+        assert_eq!(detail(&opened)["parent_session_id"], parent);
+        assert_eq!(detail(&opened)["launcher"], "shell");
+
+        let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
+    }
+
+    /// A row under an action the transcript import owns would be read as
+    /// imported: by its watermark, and by the reflog attribution.
+    #[test]
+    fn a_child_command_is_not_recorded_as_a_transcript_row() {
+        assert!(!crate::ingest::transcript::ACTIONS.contains(&CHILD_COMMAND_ACTION));
+    }
+
+    #[test]
+    fn a_child_command_whose_end_was_not_seen_does_not_claim_to_have_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = |end| {
+            ChildCommand {
+                repository: dir.path().to_string_lossy().into_owned(),
+                child_session_id: None,
+                parent_session_id: "term-1-1".into(),
+                operation: "exec",
+                command: "npm run dev".into(),
+                gate_checked: true,
+                gate_notice: None,
+            }
+            .draft(end)
+        };
+        for (timed_out, result) in [(true, "timed_out"), (false, "unobserved")] {
+            let row = draft(ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out,
+            });
+            assert_eq!(row.outcome, Some(crate::ledger::Outcome::Ok));
+            let detail: Value = serde_json::from_str(row.detail_json.as_deref().unwrap()).unwrap();
+            assert_eq!(detail["result"], result);
+            assert!(detail.get("exit_code").is_none(), "{detail}");
+        }
+        let row = draft(ChildCommandEnd::NotWritten("human_typing_active".into()));
+        assert_eq!(row.outcome, Some(crate::ledger::Outcome::Failed));
     }
 
     /// With a harness that does not answer, each line and the list as a whole

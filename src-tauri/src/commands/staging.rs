@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::diff::IndexEntry;
-use crate::engine::discard;
-use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
+use crate::engine::git_writer::{CommitSessionContext, PatchDirection, SecretPolicy};
+use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -103,6 +103,45 @@ pub async fn cmd_unstage_selective_patch(
         let shown = IndexEntry::shown_by(&file_patch, false, &index_id);
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
         GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
+    })
+    .await
+}
+
+/// Takes the selected hunks or lines out of the working-tree file, if its
+/// content is still `worktree_id`, the one the diff shows. The output is the token that undoes it.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+    worktree_id: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let file_path = discard_lines::target(&file_patch)?;
+        let file_policy = guard_file(&repo_path, file_path, "modify")?;
+        let argv = GitWriter::apply_patch_to_worktree_argv(PatchDirection::Forward);
+        let policy = strictest_verdict(file_policy, guard(&repo_path, &argv)?);
+        let output = discard_lines::discard(&repo_path, &file_patch, &worktree_id)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Puts the lines of one selective discard back, if the file is still as that
+/// discard left it.
+#[tauri::command(async)]
+pub async fn cmd_undo_selective_discard(
+    repo_path: String,
+    undo_token: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let entry = discard_lines::find(&repo_path, &undo_token)?;
+        let file_policy = guard_file(&repo_path, entry.path(), "modify")?;
+        let argv = GitWriter::apply_patch_to_worktree_argv(PatchDirection::Reverse);
+        let policy = strictest_verdict(file_policy, guard(&repo_path, &argv)?);
+        discard_lines::undo(&repo_path, &entry)?;
+        Ok(Guarded { policy, output: () })
     })
     .await
 }
@@ -237,15 +276,20 @@ pub async fn cmd_discard_changes(
 }
 
 /// Lists what discarding this checkout's unstaged changes would take, for the
-/// person to confirm. With `new_only`, only the files that are not in Git.
+/// person to confirm. With `new_only`, only the files that are not in Git. With
+/// `file_path`, only that path, and why when Git cannot save it first.
 #[tauri::command(async)]
 pub async fn cmd_preview_discard(
     repo_path: String,
     new_only: bool,
+    file_path: Option<String>,
 ) -> Result<discard::DiscardPlan, IpcError> {
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
-        discard::plan(&repo_path, new_only)
+        match file_path {
+            Some(path) => discard::plan_path(&repo_path, &path),
+            None => discard::plan(&repo_path, new_only),
+        }
     })
     .await
 }
@@ -269,6 +313,22 @@ pub async fn cmd_discard_changes_batch(
             .into_iter()
             .reduce(strictest_verdict)
             .ok_or("No files were evaluated")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Adds one rule to the `.gitignore` at the root of the checkout. The output is
+/// false when the rule was already there and nothing was written.
+#[tauri::command(async)]
+pub async fn cmd_add_to_gitignore(
+    repo_path: String,
+    pattern: String,
+) -> Result<Guarded<bool>, IpcError> {
+    off_thread(move || {
+        let op = GitWriter::gitignore_file_op(&repo_path)?;
+        let policy = guard_file(&repo_path, ".gitignore", op)?;
+        let output = GitWriter::add_to_gitignore(&repo_path, &pattern)?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -43,12 +43,14 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_delete_branch", ["delete_branch_argv"], "delete_branch_confirmed", ["delete_branch_argv"]],
   ["cmd_rename_branch", ["rename_branch_argv"], "rename_branch", ["rename_branch_argv"]],
   ["cmd_force_move_branch", ["force_move_branch_argv"], "force_move_branch", ["force_move_branch_argv"]],
-  ["cmd_create_tag", ["create_tag_argv"], "create_tag", ["create_tag_argv"]],
+  ["cmd_create_tag", ["create_tag_argv"], "create_tag_with_policy", ["create_tag_argv"]],
   ["cmd_delete_tag", ["delete_tag_argv"], "delete_tag", ["delete_tag_argv"]],
   ["cmd_commit_graph_write", ["commit_graph_write_argv"], "commit_graph_write_checked", ["commit_graph_write_argv"]],
   ["cmd_publish_release",["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
   ["cmd_stage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
   ["cmd_unstage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
+  ["cmd_discard_selective_patch", ["apply_patch_to_worktree_argv"], "apply_patch_to_worktree", ["apply_patch_to_worktree_argv"]],
+  ["cmd_undo_selective_discard", ["apply_patch_to_worktree_argv"], "apply_patch_to_worktree", ["apply_patch_to_worktree_argv"]],
   ["cmd_launch_mergetool", ["launch_mergetool_argv"], "launch_mergetool", ["launch_mergetool_argv"]],
 ];
 

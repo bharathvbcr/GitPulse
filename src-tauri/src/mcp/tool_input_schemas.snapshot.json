@@ -3808,11 +3808,35 @@
         "minLength": 1,
         "type": "string"
       },
+      "runs_cursor": {
+        "description": "runs_next_cursor from a previous page (at most 180 characters)",
+        "maxLength": 180,
+        "minLength": 1,
+        "type": "string"
+      },
+      "runs_limit": {
+        "description": "Maximum board runs to return, newest first (default 20, max 200)",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
+      },
       "task_id": {
         "description": "Optional task id to filter evidence, gaps, and runs (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "tasks_cursor": {
+        "description": "tasks_next_cursor from a previous page (at most 180 characters)",
+        "maxLength": 180,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tasks_limit": {
+        "description": "Maximum board tasks to return (default 50, max 200)",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
       }
     },
     "required": [

@@ -57,8 +57,8 @@ export interface SessionHooks {
    */
   slow?(message: string | null): void;
   /**
-   * Output was skipped for this view (`terminal-loss`). What it had painted
-   * may end mid escape sequence; the view must leave that sequence before
+   * Output was skipped for this view, or is about to be replayed into it
+   * (`terminal-loss`). What it had painted may end mid escape sequence; the view must leave that sequence before
    * the next chunk, or the emulator can swallow what follows.
    */
   skipped?(): void;
@@ -452,6 +452,16 @@ export function createSessionLifecycle(options: {
         hooks.skipped?.();
         hooks.warning(message);
       },
+      // Ahead of the replay: what the lost connection cut short must not
+      // swallow the start of it. Not after it, which is live output again.
+      onScreenReset() {
+        if (id !== sessionId || disposed) return;
+        hooks.skipped?.();
+      },
+      onStatus(message) {
+        if (id !== sessionId || disposed) return;
+        hooks.warning(message);
+      },
       onExit(event) {
         if (id !== sessionId) return;
         attemptEnded = true;
@@ -615,6 +625,10 @@ export function createSessionLifecycle(options: {
       void resizeLatest();
     },
     fail,
+    /** A notice in the status row that leaves keyboard input open. */
+    warn(message: string) {
+      if (!disposed) hooks.warning(message);
+    },
     retitle(nextTitle: string | undefined) {
       currentTitle = nextTitle;
       slot?.retitle(nextTitle);

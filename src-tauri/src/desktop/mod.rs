@@ -19,6 +19,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -54,6 +55,7 @@ pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
 pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const SESSIONS_DETACHED_EVENT: &str = "gitpulse-terminal-sessions-detached";
 
 #[derive(Default)]
 pub struct DesktopState {
@@ -200,10 +202,53 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    if matches!(event, WindowEvent::Destroyed) && window.label() != "main" {
+        detach_window(window.app_handle(), window.label(), "closed");
+    }
     if let WindowEvent::CloseRequested { api, .. } = event {
         if request_window_close(window) {
             api.prevent_close();
         }
+    }
+}
+
+/// A window other than the main one closed or is reloading. Its terminal
+/// sessions keep running, but nothing shows them: they are let go, or no view
+/// could take them over, and the main window is told to list them.
+pub fn detach_window<R: Runtime>(app: &AppHandle<R>, label: &str, why: &str) {
+    let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+        return;
+    };
+    let detached = crate::terminal::detach_window_sessions(&sessions, label);
+    if !detached.is_empty() {
+        log::info!(target: "terminal", "window {label} {why}; {} terminal session(s) detached and still running", detached.len());
+        tell_main_of_detached(app, detached);
+    }
+}
+
+/// Detaches a session just handed to a view in window `label` if that window
+/// has closed meanwhile: while the terminal was still starting, the close found
+/// nothing the host could detach.
+pub fn detach_if_window_gone<R: Runtime>(app: &AppHandle<R>, label: &str, session: &str) {
+    if label == "main" || app.get_webview_window(label).is_some() {
+        return;
+    }
+    let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+        return;
+    };
+    match crate::terminal::detach_session(&sessions, session) {
+        Ok(true) => tell_main_of_detached(app, vec![session.to_owned()]),
+        // It has already ended.
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!(target: "terminal", "a terminal whose window closed as it started could not be detached: {error}");
+        }
+    }
+}
+
+fn tell_main_of_detached<R: Runtime>(app: &AppHandle<R>, sessions: Vec<String>) {
+    if let Err(error) = deliver_to_main(app, SESSIONS_DETACHED_EVENT, sessions, false) {
+        log::warn!(target: "terminal", "the main window could not be told of detached sessions: {error}");
     }
 }
 
@@ -328,9 +373,11 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+        return;
+    }
+    if webview.label() != "main" {
+        detach_window(webview.app_handle(), webview.label(), "reloaded");
         return;
     }
     if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {

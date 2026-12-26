@@ -23,6 +23,9 @@ const host = vi.hoisted(() => {
     status: null as null | ((summary: unknown) => void),
     live: [] as unknown[],
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
+    histories: new Map<string, { status: string; lines: string[]; turns: number; truncated: boolean; reason: string | null }>(),
+    historyCalls: [] as unknown[],
+    historyDeferred: null as null | (() => Promise<{ status: string; lines: string[]; turns: number; truncated: boolean; reason: string | null }>),
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
@@ -58,6 +61,19 @@ vi.mock("./client", () => ({
       entries: host.replays.get(id)?.entries ?? [],
       summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
     })),
+    history: vi.fn(async (request: { conversationId: string; repoPath?: string; host?: string; dir?: string }) => {
+      host.historyCalls.push(request);
+      if (host.historyDeferred) return host.historyDeferred();
+      return (
+        host.histories.get(request.conversationId) ?? {
+          status: "absent",
+          lines: [],
+          turns: 0,
+          truncated: false,
+          reason: "Claude Code saved no conversation with this id.",
+        }
+      );
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -138,6 +154,9 @@ beforeEach(() => {
   host.status = null;
   host.live = [];
   host.replays.clear();
+  host.histories.clear();
+  host.historyCalls = [];
+  host.historyDeferred = null;
   host.nextId = 0;
   host.started = [];
   host.sent = [];
@@ -676,6 +695,52 @@ describe("maviStore", () => {
   });
 });
 
+describe("maviStore Codex and ACP threads", () => {
+  const local = { kind: "local", repoPath: "/repo" } as const;
+  const conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+
+  it("starts Claude Code without naming a backend", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "claude", launcherId: "stray", mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).not.toHaveProperty("backend");
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).not.toHaveProperty("backend");
+  });
+
+  it("starts a Codex thread and resumes its conversation, keeping what the page showed", async () => {
+    const store = await freshStore();
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "run codex", turn: 1 }) }] });
+    const key = await store.create({ target: local, backend: "codex", launcherId: "stray", mode: "edit", model: "gpt-5", firstMessage: "run codex" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", mode: "edit", model: "gpt-5" });
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).toMatchObject({ backend: "codex" });
+    host.status!(summary("s1", { backend: "codex", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", resume: conversation, model: "gpt-5" });
+    // The host replays no Codex transcript, so the page's copy is not thrown away.
+    expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user", "notice"]);
+    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Started a new agent for this thread." });
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "codex", conversationId: conversation });
+  });
+
+  it("starts an ACP thread with its launcher and resumes it as a new agent", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "acp", launcherId: "opencode", mode: "ask", firstMessage: "run acp" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "acp", launcherId: "opencode" });
+    expect(store.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s1", { backend: "acp", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    expect(host.started.at(-1)).not.toHaveProperty("resume");
+  });
+});
+
 describe("maviStore panes and shared context", () => {
   const local = { kind: "local" as const, repoPath: "/repo" };
 
@@ -948,6 +1013,100 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("loads stopped local and SSH threads read-only without starting an agent, deduplicates loads, shares, and resumes cleanly", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const localConv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    const sshConv = "1e346b4e-14d0-45ba-be15-f00c60432567";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "stopped-local",
+          sessionId: null,
+          title: "Stopped local",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: localConv,
+          createdAt: 1,
+          lastActivityAt: 10,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "stopped-ssh",
+          sessionId: null,
+          title: "Stopped SSH",
+          target: { kind: "ssh", host: "devbox", dir: "~/app" },
+          mode: "ask",
+          model: null,
+          conversationId: sshConv,
+          createdAt: 1,
+          lastActivityAt: 9,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.histories.set(localConv, {
+      status: "found",
+      turns: 1,
+      truncated: false,
+      reason: null,
+      lines: [
+        line({ type: "mavi_user", text: "Investigate timeout", turn: 1 }),
+        line({ type: "assistant", message: { id: "a1", content: [{ type: "text", text: "Root cause is missing keepalive." }] } }),
+      ],
+    });
+    host.histories.set(sshConv, {
+      status: "found",
+      turns: 1,
+      truncated: false,
+      reason: null,
+      lines: [line({ type: "mavi_user", text: "Profile remote build", turn: 1 })],
+    });
+
+    const store = await freshStore();
+    expect(host.started).toHaveLength(0);
+
+    // Deduplicates concurrent opens on the same stopped thread.
+    let release!: () => void;
+    host.historyDeferred = () =>
+      new Promise((resolve) => {
+        release = () => resolve(host.histories.get(localConv)!);
+      });
+    const p1 = store.open("stopped-local");
+    const p2 = store.open("stopped-local");
+    release();
+    await Promise.all([p1, p2]);
+    host.historyDeferred = null;
+
+    expect(host.historyCalls).toEqual([{ conversationId: localConv, repoPath: "/repo" }]);
+    expect(host.started).toHaveLength(0);
+    expect(store.record("stopped-local")?.sessionId).toBeNull();
+    expect(store.historyStatus["stopped-local"]).toEqual({ status: "found", reason: null });
+    expect(store.timelines["stopped-local"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+
+    // Sharing the stopped SSH thread hydrates it read-only and attaches its transcript.
+    const activeKey = await store.create({ target: local, mode: "ask", firstMessage: "Active thread" });
+    const shared = await store.shareContext("stopped-ssh", activeKey, "transcript");
+    expect(shared.ok).toBe(true);
+    expect(host.historyCalls.at(-1)).toEqual({ conversationId: sshConv, host: "devbox", dir: "~/app" });
+    expect(store.sharedContext[activeKey]![0]!.text).toContain("User: Profile remote build");
+
+    // Resuming the read-only hydrated local thread rebuilds cleanly from live replay without duplicating turns.
+    host.replays.set("s2", {
+      entries: [
+        { seq: 1, line: line({ type: "mavi_user", text: "Investigate timeout", turn: 1 }) },
+        { seq: 2, line: line({ type: "assistant", message: { id: "a1", content: [{ type: "text", text: "Root cause is missing keepalive." }] } }) },
+      ],
+    });
+    await store.resume("stopped-local");
+    expect(store.record("stopped-local")?.sessionId).toBe("s2");
+    expect(store.historyStatus["stopped-local"]).toBeUndefined();
+    expect(store.timelines["stopped-local"]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  });
 });
 
 describe("panes and the shell facade", () => {
@@ -992,5 +1151,83 @@ describe("panes and the shell facade", () => {
     expect(again.records).toHaveLength(1);
     expect(maviSummary.summaries()).toEqual([]);
     expect(maviSummary.liveThreads()).toEqual([]);
+  });
+
+  const stopped = (key: string, conversationId: string | null) => ({
+    key,
+    sessionId: null,
+    title: "Stopped",
+    target: { kind: "local", root: "/repo" },
+    mode: "ask",
+    model: null,
+    conversationId,
+    createdAt: 1,
+    lastActivityAt: 1,
+    seenAt: 1,
+    movedToTerminalAt: null,
+  });
+  const conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+  const transcript = (text: string) => ({
+    status: "found",
+    turns: 1,
+    truncated: false,
+    reason: null,
+    lines: [line({ type: "mavi_user", text, turn: 1 })],
+  });
+
+  it("says why a transcript could not be read, and reads it again the next time", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([stopped("old", conversation), stopped("never", null)]));
+    host.historyDeferred = () => Promise.reject(new Error("The host could not be reached."));
+    const store = await freshStore();
+    await store.open("old");
+    expect(store.historyStatus.old).toEqual({ status: "unavailable", reason: "The host could not be reached." });
+    expect(store.timelines.old!.items).toEqual([]);
+    const refused = await store.shareContext("old", "never", "transcript");
+    expect(refused).toEqual({ ok: false, reason: "“Stopped” has nothing to share: The host could not be reached." });
+
+    host.historyDeferred = null;
+    host.histories.set(conversation, transcript("Read at last"));
+    await store.open("old");
+    expect(store.historyStatus.old).toEqual({ status: "found", reason: null });
+    expect(store.timelines.old!.items).toHaveLength(1);
+    const asked = host.historyCalls.length;
+    await store.open("old");
+    expect(host.historyCalls).toHaveLength(asked);
+
+    // A thread whose agent never saved a conversation has nothing to look for.
+    await store.open("never");
+    expect(host.historyCalls).toHaveLength(asked);
+    expect(store.timelines.never!.items).toEqual([]);
+  });
+
+  it.each(["codex", "acp"] as const)("never looks for a Claude Code transcript of a stopped %s thread", async (backend) => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([{ ...stopped("old", conversation), backend }]));
+    const store = await freshStore();
+    await store.open("old");
+    expect(host.historyCalls).toEqual([]);
+    expect(store.timelines.old!.items).toEqual([]);
+    expect(store.historyStatus.old).toEqual({
+      status: "absent",
+      reason: "Saved transcripts can be read only for Claude Code threads.",
+    });
+  });
+
+  it.each(["resume", "adopt"] as const)("a transcript still on its way never replaces the session %s starts", async (how) => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([stopped("old", conversation)]));
+    let release!: () => void;
+    host.historyDeferred = () => new Promise((resolve) => (release = () => resolve(transcript("From the file"))));
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "From the session", turn: 1 }) }] });
+    const store = await freshStore();
+    const opening = store.open("old");
+    await vi.waitFor(() => expect(host.historyCalls).toHaveLength(1));
+    if (how === "resume") await store.resume("old");
+    else await store.adopt({ root: "/repo", conversationId: conversation, mode: "ask" });
+    release();
+    await opening;
+    expect(store.historyStatus.old).toBeUndefined();
+    expect(store.timelines.old!.items).toMatchObject([{ kind: "user", text: "From the session" }]);
   });
 });

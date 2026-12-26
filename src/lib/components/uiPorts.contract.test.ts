@@ -35,6 +35,18 @@ describe("Mavi approval shortcuts", () => {
   });
 });
 
+describe("Mavi find chord", () => {
+  it("is taken only for the focused pane in use, before the app's window handler", () => {
+    const pane = read("mavi/MaviPane.svelte");
+    const handler = between(pane, "function onFindChord(", "onMount(");
+    for (const guard of ["event.defaultPrevented", "!focused", "!reachesReader(paneEl)", "!inPane && target !== document.body"]) {
+      expect(handler).toContain(guard);
+    }
+    expect(handler).toContain("event.preventDefault();");
+    expect(pane).toContain('document.addEventListener("keydown", onFindChord)');
+  });
+});
+
 describe("split broadcast input", () => {
   it("does not copy one pane's terminal replies or binary reports into the others", () => {
     const panel = read("TerminalPanel.svelte");
