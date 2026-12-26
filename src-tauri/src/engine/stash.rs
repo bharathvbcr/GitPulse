@@ -1131,9 +1131,7 @@ pub(crate) fn stash_create_with_gate(
         .into());
     }
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     let create = HostCommand::git(["stash", "create"]);
     let allowed = create.args().judged_in(&repo, gate)?;
     allowed.run(|repo, _| stash_create_in(repo))
@@ -1167,9 +1165,7 @@ pub(crate) fn apply_oid_with_gate(
         ));
     }
     let lock = worktree_mutation_lock(&worktree);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
     let clean = HostCommand::git(["clean", "-fd"]);
@@ -1351,13 +1347,9 @@ where
     validate_oid(expected_oid)?;
     // Canonical lock order: per-worktree lock before common-directory lock.
     let wt_lock = worktree_mutation_lock(&repo);
-    let _wt_guard = wt_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _wt_guard = wt_lock.lock()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // Re-read the stack under the lock. Anything the caller believed about it
     // is a claim from before it took the lock.

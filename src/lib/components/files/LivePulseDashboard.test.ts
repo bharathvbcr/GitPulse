@@ -20,6 +20,14 @@ describe("LivePulseDashboard", () => {
     expect(source).toContain("totalDeletions");
   });
 
+  it("counts a partly staged file on both sides, so Stage all stays offered for it", () => {
+    // fileStatus.test.ts drives the scopes over an MM file.
+    expect(source).toContain('stagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "staged")))');
+    expect(source).toContain('unstagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "unstaged")))');
+    expect(source).toContain("{#if unstagedFiles.length > 0 || untrackedFiles.length > 0}");
+    expect(source).toContain("{statusBadgeLabel(kind, true)}");
+  });
+
   it("provides quick stage, unstage, and discard actions", () => {
     expect(source).toContain("stageAll");
     expect(source).toContain("unstageAll");
@@ -77,6 +85,19 @@ describe("LivePulseDashboard", () => {
 
   it("does not constrain the Active Changes list to a fixed small height window", () => {
     expect(source).not.toContain("max-h-64");
+  });
+
+  it("builds only the cards in view once a bulk edit makes the list long", () => {
+    const list = source.slice(source.indexOf("Working tree clean"), source.indexOf("<!-- Active File Inspector -->"));
+    expect(list).toContain("{:else if statuses.length > WINDOW_ABOVE}");
+    expect(list).toContain("items={statuses}");
+    expect(list).toContain("rowHeight={CHANGE_ROW_HEIGHT}");
+    // Both layouts keep a card with its file: a focused Stage button must not
+    // be handed the next file when its own leaves the list.
+    expect(list).toContain("key={(_, i) => statusKeys[i]}");
+    expect(list).toContain("{#each statuses as s, i (statusKeys[i])}");
+    expect(source).toContain("uniqueRowKeys(statuses.map((s) => s.path))");
+    expect(list.match(/\{@render changeCard\(s\)\}/g)).toHaveLength(2);
   });
 
 

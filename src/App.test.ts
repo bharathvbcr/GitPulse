@@ -736,6 +736,22 @@ describe("startup chunk warming", () => {
   });
 });
 
+describe("files changed on disk", () => {
+  it("reach the open documents from watcher events and from the status poll", () => {
+    const { script } = scriptAndTemplate(source);
+    const at = script.indexOf("const fileDerivedTargets = {");
+    expect(at).toBeGreaterThan(-1);
+    const targets = script.slice(at, script.indexOf("};", at));
+    expect(targets).toMatch(/openDocuments: \(repo: string, touched: RepoChange \| null\) =>\s+void refreshHeldDocuments\(repo, touched\)/);
+    expect(script.match(/\.\.\.fileDerivedTargets/g)).toHaveLength(2);
+  });
+
+  it("tell the repository store what changed, so an edit costs a status read", () => {
+    const { script } = scriptAndTemplate(source);
+    expect(script).toContain("repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),");
+  });
+});
+
 describe("coverage report writes", () => {
   it("reach the coverage metric only, and only for an approved repository", () => {
     const { script } = scriptAndTemplate(source);

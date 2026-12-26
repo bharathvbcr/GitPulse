@@ -619,6 +619,22 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
+    case "mavi_policy": {
+      const requestId = str(line.request_id);
+      const outcome = line.outcome;
+      if (outcome !== "passed" && outcome !== "noted" && outcome !== "refused") break;
+      const text = str(line.text) ?? "";
+      for (const item of state.items) {
+        if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open") {
+          item.approval.policy = { outcome, text };
+        }
+      }
+      // The denial that follows closes the card, so the reason is said here.
+      if (outcome === "refused") {
+        push(state, { kind: "notice", id: `policy:${uid(state)}`, turn: state.turn, tone: "warn", text: `Waylode denied this request. ${text}` });
+      }
+      break;
+    }
     case "mavi_mode": {
       const mode = str(line.mode);
       if (!mode) break;

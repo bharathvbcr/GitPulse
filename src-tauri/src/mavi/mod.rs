@@ -29,6 +29,7 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+mod approval_gate;
 pub mod codex;
 pub mod history;
 pub mod session;
@@ -472,6 +473,24 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
     Ok(args)
 }
 
+/// A local agent's arguments with Waylode's command gate, run from `hook`, as
+/// a terminal's agent gets it. Unchanged without one: the thread still starts,
+/// and [`crate::workbench::claude_hook::for_launch`] has logged that it is not
+/// gated. Applied before the isolation's settings, which are merged into this
+/// `--settings`: Claude Code reads only one.
+fn with_command_gate(args: Vec<String>, hook: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(hook) = hook else {
+        return Ok(args);
+    };
+    let hooks = crate::workbench::claude_hook::command_gate_hooks(hook)?;
+    let mut out = vec![
+        "--settings".to_owned(),
+        serde_json::json!({ "hooks": hooks }).to_string(),
+    ];
+    out.extend(args);
+    Ok(out)
+}
+
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
 fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -518,6 +537,14 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     ] {
         command.env_remove(name);
     }
+    command
+}
+
+/// The command that runs a local agent: [`command_for`], with its builds taking
+/// the build leases a terminal agent's take.
+fn local_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for(program, path);
+    crate::sysload::lease::apply_agent_launch_env(&mut command);
     command
 }
 
@@ -581,6 +608,8 @@ fn start_inner(
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
             let cmd = if let Some(args) = claude_command_args.clone() {
+                let hook = crate::workbench::claude_hook::for_launch("claude");
+                let args = with_command_gate(args, hook.binary())?;
                 let (isolated_args, isolation_spec) = session::apply_local_isolation(
                     "claude",
                     request.mode.trim(),
@@ -594,7 +623,7 @@ fn start_inner(
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
                 };
-                let mut command = command_for(&program, path);
+                let mut command = local_command(&program, path);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -713,16 +742,22 @@ fn start_inner(
             keys,
         }
     };
-    let id = format!(
-        "mavi-{}-{}",
-        session::now_ms(),
-        state.counter.fetch_add(1, Ordering::Relaxed)
-    );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    // The same gate a terminal agent's PTY waits at, once the start is known to
+    // be allowed otherwise. An agent on an ssh host does not load this machine.
+    if let MaviTarget::Local { root } = &target {
+        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root)
+            .map_err(|refused| CommandError::plain(refused.message()))?;
+    }
+    let id = format!(
+        "mavi-{}-{}",
+        session::now_ms(),
+        state.counter.fetch_add(1, Ordering::Relaxed)
+    );
 
     let session = match request.backend {
         MaviBackend::Claude => {
@@ -1479,6 +1514,30 @@ mod tests {
                 && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_local_agents_builds_take_leases_and_a_remote_ones_do_not() {
+        let serial = crate::test_support::env::env_serial();
+        let (_home, _env, bin) = crate::test_support::lease_links(&serial);
+        let local = local_command("claude", Some("/usr/bin:/bin".into()));
+        assert_eq!(
+            crate::test_support::command_path(&local).unwrap(),
+            [bin.clone(), "/usr/bin".into(), "/bin".into()]
+        );
+        assert!(local
+            .get_envs()
+            .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV
+                && value == Some(bin.as_os_str())));
+
+        let remote = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        assert!(!crate::test_support::command_path(&remote)
+            .unwrap()
+            .contains(&bin));
+        assert!(!remote
+            .get_envs()
+            .any(|(name, _)| name == crate::hooks::lease_env::BIN_ENV));
+    }
+
     #[test]
     fn mavi_ssh_refuses_unattended_modes() {
         let emit: session::Emit = Arc::new(|_, _| {});
@@ -1585,6 +1644,171 @@ mod tests {
             without_bypass_switch(prompt, true),
             ["--", ALLOW_BYPASS_SWITCH]
         );
+    }
+
+    /// The one `--settings` object in `args`.
+    #[cfg(unix)]
+    fn settings_in(args: &[String]) -> serde_json::Value {
+        let at: Vec<usize> = (0..args.len())
+            .filter(|&i| args[i] == "--settings")
+            .collect();
+        assert_eq!(at.len(), 1, "{args:?}");
+        serde_json::from_str(&args[at[0] + 1]).expect("settings JSON")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_agent_carries_the_command_gate_beside_the_isolation_settings() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        let hook = Path::new("/opt/waylode/waylode-hook");
+        for (mode, acknowledged) in [("ask", false), ("preapproved", false), ("bypass", true)] {
+            let plain = claude_args(&request(mode, acknowledged)).unwrap();
+            // No hook binary: the thread starts as it did.
+            assert_eq!(with_command_gate(plain.clone(), None).unwrap(), plain);
+            let gated = with_command_gate(plain.clone(), Some(hook)).unwrap();
+            assert_eq!(gated[2..], plain[..], "{mode}");
+            let hooks = settings_in(&gated)["hooks"].clone();
+            assert_eq!(hooks["PreToolUse"][0]["matcher"], "^Bash$");
+        }
+
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", base.join("config").to_str().unwrap());
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::test_support::git_in(&root, &["init", "-q"]);
+        crate::test_support::trust_repo(&root);
+        let gated =
+            with_command_gate(claude_args(&request("ask", false)).unwrap(), Some(hook)).unwrap();
+        let contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let (args, _) =
+            session::apply_local_isolation("claude", "ask", &root, gated, Some(&contained))
+                .unwrap();
+        let settings = settings_in(&args);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "^Bash$");
+        assert!(settings.get("sandbox").is_some(), "{settings}");
+    }
+
+    /// What the started process is really given.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_local_agent_is_given_the_command_gate() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let script = |name: &str, body: String| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hook = script("waylode-hook", "#!/bin/sh\n".to_owned());
+        let given = root.join("given");
+        let program = script(
+            "claude",
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\n",
+                given.display()
+            ),
+        );
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap())
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+        crate::test_support::trust_repo(&repo);
+        let mut req = request("preapproved", false);
+        req.repo_path = Some(repo.to_string_lossy().into_owned());
+        let state = MaviState::default();
+        let summary = state
+            .start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+            .expect("start");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(20),
+            || given.exists()
+        ));
+        state.stop_session(&summary.id);
+        let args: Vec<String> = std::fs::read_to_string(&given)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        let settings = settings_in(&args);
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.contains(&*hook.to_string_lossy()), "{command}");
+        assert!(command.ends_with("command-gate"), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_local_thread_is_refused_under_the_pressure_that_refuses_a_terminal() {
+        use crate::sysload::{GovernorInput, Level};
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+        let ran = root.join("ran");
+        let program = root.join("agent");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = MaviState::default();
+        let start = |backend: MaviBackend| {
+            let mut req = request("ask", false);
+            req.repo_path = Some(repo.to_string_lossy().into_owned());
+            req.backend = backend;
+            state.start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+        };
+
+        let pressed =
+            crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+        for backend in [MaviBackend::Claude, MaviBackend::Codex] {
+            let refusal = start(backend).unwrap_err();
+            assert!(
+                refusal
+                    .message()
+                    .contains("Agent launch refused (agent_spawn)"),
+                "{refusal:?}"
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+        assert!(!ran.exists(), "a refused agent ran");
+        drop(pressed);
+
+        // Refused, not spent: the same thread starts once the pressure clears.
+        let _calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let summary = start(MaviBackend::Claude).expect("start");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(20),
+            || ran.exists()
+        ));
+        state.stop_session(&summary.id);
     }
 
     #[test]

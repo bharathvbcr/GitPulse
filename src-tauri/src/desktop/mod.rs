@@ -829,11 +829,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
-        wb.request(
-            "runs.stop_managed",
-            &serde_json::json!({ "id": run_id }).to_string(),
-        )
-        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        crate::workbench::managed_run::stop_in_repository(&wb, repo, run_id)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         return Ok(serde_json::json!({
             "ok": true,
             "run_id": run_id,
@@ -938,12 +935,14 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 .collect();
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let run_id_clone = run_id.clone();
+            let requesting_repo = repo.clone();
             let _ = crate::supervisor::spawn_one_of_many(
                 "agent-deliver-managed",
                 "agent-deliver",
                 move || {
                     let res = crate::workbench::managed_run::deliver_peer_follow_up(
                         &wb,
+                        &requesting_repo,
                         &run_id_clone,
                         &req_id,
                         &formatted,
@@ -1206,6 +1205,7 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .unwrap_or(repo)
                 .to_string();
             let launch_id = run_id.clone();
+            let requesting_repo = repo.to_owned();
             let kickoff_prompt = prompt
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1234,7 +1234,11 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                     if let Some(note) = kickoff_prompt {
                         let req_id = format!("kickoff_ctx_{launch_id}");
                         let _ = crate::workbench::managed_run::deliver_peer_follow_up(
-                            &wb, &launch_id, &req_id, &note,
+                            &wb,
+                            &requesting_repo,
+                            &launch_id,
+                            &req_id,
+                            &note,
                         );
                     }
                 },

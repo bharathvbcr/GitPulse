@@ -3321,6 +3321,122 @@ fn child_command_answer(
         .filter(|s| !s.is_empty()))
 }
 
+/// What Waylode's checks say of something a person is being asked to allow, for
+/// an agent that runs none of these hooks itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalVerdict {
+    /// Judged, with nothing to say against it.
+    Passed,
+    /// Left to the person: a warning, a question, or a check that did not run.
+    Noted(String),
+    /// Refused, and why.
+    Refused(String),
+}
+
+impl ApprovalVerdict {
+    fn of(output: HookOutput) -> Self {
+        let (decision, reason) = output
+            .hook_specific_output
+            .map_or((None, None), |specific| {
+                (
+                    specific.permission_decision,
+                    specific.permission_decision_reason,
+                )
+            });
+        let mut said: Vec<String> = Vec::new();
+        for text in [reason, output.system_message].into_iter().flatten() {
+            // The hooks speak of a call that goes ahead, or that Waylode was
+            // about to make. This one waits.
+            let text = text
+                .trim()
+                .replace("ran UNGATED", "was not checked")
+                .replace("so GitPulse did not run it", "so it is left to you");
+            if !text.is_empty() && !said.contains(&text) {
+                said.push(text);
+            }
+        }
+        let said = said.join("\n");
+        match decision {
+            Some(PermissionDecision::Deny) => Self::Refused(said),
+            _ if said.is_empty() => Self::Passed,
+            _ => Self::Noted(said),
+        }
+    }
+}
+
+/// [`run_command_gate`]'s judgement of a command that waits for a person's
+/// answer. It takes no snapshot and applies no host-load refusal: both belong
+/// to a command that is about to run, and this one may be denied, or allowed
+/// minutes from now.
+pub(crate) fn judge_command_for_approval(cwd: &str, command: &str) -> ApprovalVerdict {
+    judge_command_for_approval_with(cwd, command, |job| {
+        gate_wait(command, within_budget_typed(BUDGET, job))
+    })
+}
+
+/// [`judge_command_for_approval`] with the harness's runner injected, for the
+/// same reason [`command_gate_with`] takes one.
+fn judge_command_for_approval_with(
+    cwd: &str,
+    command: &str,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+) -> ApprovalVerdict {
+    let input = HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Bash".to_string(),
+        command: command.to_string(),
+        ..Default::default()
+    };
+    let guard = signal_guard::run(&input);
+    if signal_guard::refuses(&guard) {
+        return ApprovalVerdict::of(guard);
+    }
+    let report = report_guard(command);
+    if signal_guard::refuses(&report) {
+        return ApprovalVerdict::of(report);
+    }
+    if let Some(reason) = ref_guard::check_bash_command(command, 0) {
+        return ApprovalVerdict::Refused(reason);
+    }
+    // A failed gate is worded here: the hook's words say both that the command
+    // was held back and that it ran.
+    let mut failed: Option<String> = None;
+    let gate = command_gate_decided(&input, |job| {
+        let judged = run(job);
+        failed = judged
+            .as_ref()
+            .filter(|judged| judged.verdict.gate_failed())
+            .map(|judged| judged.verdict.detail.clone());
+        judged
+    });
+    if let Some(why) = failed {
+        let note = HookOutput::notice(format!(
+            "Manvi could not check this command: {}",
+            or_unknown(&why)
+        ));
+        return ApprovalVerdict::of(signal_guard::combine(guard, note));
+    }
+    ApprovalVerdict::of(signal_guard::combine(guard, gate))
+}
+
+/// [`run_collision_guard`]'s judgement of a write that waits for a person's
+/// answer. With no session named it records no claim. Judged as a `Write`: a
+/// request can be for a file that does not exist yet, which an `Edit` never is.
+pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
+    ApprovalVerdict::of(run_collision_guard(&write_for_approval(cwd, file)))
+}
+
+fn write_for_approval(cwd: &str, file: &Path) -> HookInput {
+    HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Write".to_string(),
+        file_path: file.to_string_lossy().into_owned(),
+        ..Default::default()
+    }
+}
+
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
 /// [`command_gate_with`] takes one.
 fn command_gate_call(
@@ -10281,6 +10397,100 @@ done
             "{rendered}"
         );
         assert!(rendered.contains("scope.unplanned"), "{rendered}");
+    }
+
+    /// A Codex or ACP request is refused what a Claude session's hook refuses,
+    /// and a check that did not run is said without claiming the command ran.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_awaiting_an_answer_is_judged_as_the_hook_judges() {
+        let judge = |cwd: &str, command: &str| {
+            judge_command_for_approval_with(cwd, command, |job| Some(job()))
+        };
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        {
+            let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+            let ApprovalVerdict::Refused(why) = judge(&repo, "echo x > docs/elsewhere.md") else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            assert!(matches!(
+                judge(&repo, "kill -- -1"),
+                ApprovalVerdict::Refused(_)
+            ));
+        }
+        {
+            let _binary = install_manvi(dir.path(), "allowing-manvi", FAKE_ALLOWING_MANVI, &serial);
+            assert_eq!(judge(&repo, "cargo test"), ApprovalVerdict::Passed);
+        }
+        let _none = crate::harness::sidecar::bind_no_binary(&serial);
+        // No task is bound here, so nothing is refused for want of a harness.
+        let (_unbound, repo, _) = scoped_hook_fixture(false);
+        let ApprovalVerdict::Noted(note) = judge(&repo, "cargo test") else {
+            panic!("an absent harness is said, and is not a refusal");
+        };
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("UNGATED"), "{note}");
+    }
+
+    /// A new file is judged as one: planned as `create`, it would be refused as
+    /// a `modify`.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_awaiting_an_answer_says_whether_the_file_is_new() {
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+        for (file, op) in [("docs/elsewhere.md", "create"), ("seed.txt", "modify")] {
+            let file = Path::new(&repo).join(file);
+            let input = write_for_approval(&repo, &file);
+            let output = collision_guard_with(&input, BUDGET, |job| Some(job()));
+            let ApprovalVerdict::Refused(why) = ApprovalVerdict::of(output) else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            let sent = std::fs::read_to_string(&requests).unwrap();
+            let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+            assert_eq!(last["params"]["op"], op, "{last}");
+        }
+    }
+
+    /// The gate's failure is worded for an action Waylode was about to take.
+    #[test]
+    fn a_write_the_harness_could_not_judge_is_said_to_be_the_persons() {
+        let why = crate::harness::sidecar::HarnessError::Unavailable("busy".to_string());
+        let judged = ScopedVerdict {
+            verdict: crate::harness::policy::PolicyVerdict::unchecked("src/x.rs", &why),
+            bound: true,
+            unscoped: None,
+        };
+        let ApprovalVerdict::Noted(note) = ApprovalVerdict::of(write_scope_decision(&judged))
+        else {
+            panic!("a check that did not run is not a refusal");
+        };
+        assert!(note.contains("left to you"), "{note}");
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("did not run it"), "{note}");
+    }
+
+    /// A harness that is there and does not answer leaves the request to the
+    /// person, as it leaves a Claude session's command to run.
+    #[test]
+    fn a_check_that_failed_leaves_the_request_to_the_person() {
+        let command = "cargo test";
+        let verdict = judge_command_for_approval_with("/nowhere", command, |_job| {
+            gate_wait(
+                command,
+                Err(BudgetMiss::SpawnFailed("no thread".to_string())),
+            )
+        });
+        assert_eq!(
+            verdict,
+            ApprovalVerdict::Noted(
+                "Manvi could not check this command: the check did not run".to_string()
+            )
+        );
     }
 
     #[cfg(unix)]

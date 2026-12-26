@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { HydrationFacet } from "./hydration";
 import { createHydrateFlight } from "./hydrateFlight";
 
 /**
@@ -56,6 +57,8 @@ export function createSessionBook(
    * one (`hydrateFlight.ts`).
    */
   const hydrates = createHydrateFlight({ now });
+  /** Per tab: everything asked of the snapshot not started yet, and the epoch that asked. */
+  const owedFacets = new Map<string, { generation: number; facet: HydrationFacet }>();
   /** Per tab: when its last full snapshot landed, so an activation can tell a fresh one from a stale one. */
   const hydratedAt = new Map<string, number>();
   /**
@@ -80,6 +83,7 @@ export function createSessionBook(
     statsInflight,
     mutationEchoUntil,
     hydrates,
+    owedFacets,
     hydratedAt,
     fullHydrated,
     statsDrained,
@@ -91,6 +95,7 @@ export function createSessionBook(
       statusPollApplied.delete(id);
       statsInflight.delete(id);
       hydrates.forget(id);
+      owedFacets.delete(id);
       hydratedAt.delete(id);
       fullHydrated.delete(id);
       statsDrained.delete(id);
@@ -120,6 +125,7 @@ export function createSessionBook(
         statsInflight.size +
         mutationEchoUntil.size +
         hydrates.busy().length +
+        owedFacets.size +
         hydratedAt.size +
         fullHydrated.size +
         statsDrained.size

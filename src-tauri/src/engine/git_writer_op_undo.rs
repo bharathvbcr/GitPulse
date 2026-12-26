@@ -308,9 +308,7 @@ impl GitWriter {
     ) -> Result<OpUndoOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock()?;
 
         if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
             return Err(format!(

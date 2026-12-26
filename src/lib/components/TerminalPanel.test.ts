@@ -532,6 +532,10 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // short dock scrolls instead of crushing a split's grids to no rows; a
     // split pane's own min-height is never zeroed again.
     expect(source).toContain("minimumSplitHeight(splitRoot, activeId, zoomedPaneId)");
+    // The boxes are held to that minimum at the area's real height, so an uneven sash never makes the canvas taller.
+    expect(source).toContain("computeSplitLayout(splitRoot, activeId, zoomedPaneId, paneAreaHeight)");
+    expect(source).toContain("if (height > 0) paneAreaHeight = height;");
+    expect(source).toContain("adjacentPane(splitRoot, activeId, dir, paneAreaHeight)");
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
     expect(source).not.toContain('.terminal-pane { min-height: 0; }');
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");

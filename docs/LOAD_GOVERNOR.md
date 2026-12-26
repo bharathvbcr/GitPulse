@@ -458,8 +458,10 @@ the same way by cards 3 and 4. The two callers are thin:
 
 - **1b, `sysload::admit`.** Called before an agent launch's checkout probes
   (`terminal_launch::prepare_in`), before its capacity check and worktree
-  build (`ensure_room`), and before an agent CLI's PTY opens
-  (`terminal::spawn_session_inner`; the user's own shell is never gated).
+  build (`ensure_room`), before an agent CLI's PTY opens
+  (`terminal::spawn_session_inner`; the user's own shell is never gated), and
+  before a local agent outside a terminal starts (`mavi::start_inner`: Mavi
+  threads and best-of-N candidates; a thread on an ssh host is not gated).
   `tests/governor_sites.rs` pins those places by function name.
 - **1c, `sysload::shed`.** Read by the spawn gate (`process::gate::acquire_until`)
   and nowhere else. A shed spawn is refused at once with the existing
@@ -752,6 +754,13 @@ never leases `cargo run`, `clean`, `fmt`, `metadata`, `tree` or `help`,
 through too), a call that only asks for `--help` or `-h` before any `--`, `go
 run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE_LEASE_HELD`, `CARGO_SLOT_HELD`), a `mac_heavy` job
 (`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
+
+**Who is routed through it.** Every agent the app starts on this computer: an
+agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
+or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
+the Manvi that runs the workbench's work, with the settings in force when it
+starts; the one that only judges commands builds nothing. A plain shell tab is
+a person's own, and a thread on an ssh host builds on that host.
 
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links

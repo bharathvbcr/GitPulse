@@ -56,6 +56,22 @@ describe("MaviApproval keyboard triage", () => {
     expect(body).toContain(denyKeys);
   });
 
+  it("says what the host's checks found, and nothing before they answer", () => {
+    const body = (policy?: { outcome: "passed" | "noted" | "refused"; text: string }) =>
+      render(MaviApproval, {
+        props: {
+          tool: { ...sampleTool, approval: { ...sampleTool.approval!, policy } },
+          root: "/repo",
+          onAnswer: async () => {},
+        },
+      }).body;
+    expect(body()).not.toContain("data-policy");
+    expect(body({ outcome: "passed", text: "" })).toContain("checks did not refuse this");
+    const noted = body({ outcome: "noted", text: "It was not checked." });
+    expect(noted).toContain("It was not checked.");
+    expect(noted).not.toContain("checks did not refuse this");
+  });
+
   it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
     const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
     expect(source).toContain("const mod = event.metaKey || event.ctrlKey;");

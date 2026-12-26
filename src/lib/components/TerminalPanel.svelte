@@ -95,6 +95,7 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import { broadcastRecipients } from "../terminal/broadcastPanes";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -636,6 +637,8 @@
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  /** The height the dock gives the pane area, 0 until measured; a hidden dock keeps the last one. */
+  let paneAreaHeight = $state(0);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
@@ -894,7 +897,7 @@
     });
   });
   const splitIds = $derived(splitRoot ? visibleIds : null);
-  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
+  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId, paneAreaHeight));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
   /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
   const broadcastEligible = $derived(
@@ -906,6 +909,20 @@
       : [],
   );
   const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  /**
+   * The targets that wait for an answer right now, skipped until they have one.
+   * Both sources are asked: an agent's own "working" status must not hide a
+   * permission prompt its hooks announced.
+   */
+  const broadcastWaiting = $derived.by(() => {
+    const activity = $sessionActivity;
+    return new Set(broadcastTargets.filter((id) => {
+      if (tabStatuses[id] === "exited") return false;
+      if (tabAgentStatuses[id]?.state === "blocked") return true;
+      const backendId = backendSessionIdByTabId[id];
+      return Boolean(backendId) && activityToAgentStatus(activity.get(backendId))?.state === "blocked";
+    }));
+  });
 
   // Broadcast turns off once fewer than two panes could receive it. The effect
   // never reads `broadcastInput` (it writes it, so a tracked read would make it
@@ -920,8 +937,7 @@
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }
@@ -2073,6 +2089,8 @@
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
+  /** The tab selected by focus moving into its pane, until its reveal has run. */
+  let focusArrivalId: string | null = null;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -3262,8 +3280,9 @@
     tabState = activateTab(tabState, id);
   }
 
-  function selectTab(id: string, keepStripFocus = false) {
+  function selectTab(id: string, keepStripFocus = false, byFocus = false) {
     focusTabStrip = keepStripFocus;
+    focusArrivalId = byFocus ? id : null;
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -3732,10 +3751,20 @@
   });
   $effect(() => {
     const canvas = panesContainerEl;
-    if (!canvas || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    if (!canvas) return;
+    const area = canvas.parentElement;
+    const measureArea = () => {
+      const height = area?.clientHeight ?? 0;
+      if (height > 0) paneAreaHeight = height;
+    };
+    measureArea();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      measureArea();
+      scheduleSplitGridReport();
+    });
     observer.observe(canvas);
-    if (canvas.parentElement) observer.observe(canvas.parentElement);
+    if (area) observer.observe(area);
     return () => observer.disconnect();
   });
 
@@ -4402,7 +4431,7 @@
       ) {
         if (zoomedPaneId) zoomedPaneId = null;
         const dir = splitAction.slice("focus-".length) as "left" | "right" | "up" | "down";
-        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir) : null;
+        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir, paneAreaHeight) : null;
         if (neighbor) selectTab(neighbor);
       }
       return true;
@@ -4492,11 +4521,13 @@
     void tick().then(() => {
       paneRevealPending = false;
       if (!visible || mode !== "shell" || activeId !== id) {
+        if (focusArrivalId === id) focusArrivalId = null;
         settleExplorerFocus();
         return;
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
       revealTab(id);
+      focusArrivalId = null;
       if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
@@ -7597,7 +7628,15 @@
         >
           <span class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length - broadcastWaiting.size} panes in this split group</span>
+            {#if broadcastWaiting.size > 0}
+              <span
+                class="gp-chip shrink-0 tabular-nums"
+                data-tone="warn"
+                data-testid="terminal-broadcast-waiting"
+                title="A pane that waits for your answer gets no broadcast input, and what you type in it stays there."
+              >{broadcastWaiting.size} waiting for an answer, skipped</span>
+            {/if}
           </span>
           <button
             type="button"
@@ -8033,7 +8072,7 @@
             class:hidden={!isVisiblePane && !warming.has(tab.id)}
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
+            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id, false, true); }}
             onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
             ondragover={(event) => {
               if (draggedTabId) {
@@ -8446,6 +8485,7 @@
               onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+              arrivedByFocus={() => focusArrivalId === tab.id}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}

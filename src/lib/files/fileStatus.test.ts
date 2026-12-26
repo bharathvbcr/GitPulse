@@ -51,6 +51,16 @@ describe("classifyFileChange", () => {
     expect(classifyFileChange(status({ path: "u.ts", status_code: " M" }))).toBe("unstaged");
     expect(classifyFileChange(null)).toBe("clean");
   });
+
+  it("tells a partly staged file from a fully staged one", () => {
+    for (const code of ["MM", "AM", "MD", "RM"]) {
+      expect(classifyFileChange(status({ path: "p.ts", is_staged: true, status_code: code }))).toBe("partial");
+    }
+    for (const code of ["M ", "A ", "D ", "R "]) {
+      expect(classifyFileChange(status({ path: "s.ts", is_staged: true, status_code: code }))).toBe("staged");
+    }
+    expect(classifyFileChange(status({ path: "c.ts", is_staged: true, is_conflicted: true, status_code: "AU" }))).toBe("conflict");
+  });
 });
 
 describe("statusMatchesScope", () => {
@@ -135,18 +145,21 @@ describe("statusBadgeClass and statusBadgeLabel", () => {
   it("returns distinct styling and labels for each file change kind", () => {
     expect(statusBadgeClass("conflict")).toBe("bg-danger/15 text-danger");
     expect(statusBadgeClass("staged")).toBe("bg-ok/15 text-ok");
+    expect(statusBadgeClass("partial")).toBe("bg-warn/15 text-warn");
     expect(statusBadgeClass("untracked")).toBe("bg-info/15 text-info");
     expect(statusBadgeClass("unstaged")).toBe("bg-warn/15 text-warn");
     expect(statusBadgeClass("clean")).toBe("");
 
     expect(statusBadgeLabel("conflict")).toBe("!C");
     expect(statusBadgeLabel("staged")).toBe("S");
+    expect(statusBadgeLabel("partial")).toBe("S·M");
     expect(statusBadgeLabel("untracked")).toBe("U");
     expect(statusBadgeLabel("unstaged")).toBe("M");
     expect(statusBadgeLabel("clean")).toBe("");
 
     expect(statusBadgeLabel("conflict", true)).toBe("Conflict");
     expect(statusBadgeLabel("staged", true)).toBe("Staged");
+    expect(statusBadgeLabel("partial", true)).toBe("Staged, more edits");
     expect(statusBadgeLabel("untracked", true)).toBe("Untracked");
     expect(statusBadgeLabel("unstaged", true)).toBe("Modified");
   });

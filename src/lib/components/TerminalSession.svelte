@@ -355,8 +355,9 @@
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere } from "../keyboard/terminalFocus";
+  import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -553,6 +554,7 @@
     onInsertInNewShell,
     onAgentStatus,
     onPtyInput,
+    arrivedByFocus,
     initialCommand,
     insertCommand,
     broadcasting = false,
@@ -647,6 +649,8 @@
     onRevealDirectory?: (dirPath: string) => void;
     /** Optional broadcast hook fired when the user types into this PTY. */
     onPtyInput?: (data: string, binary: boolean) => void;
+    /** Whether this tab is being shown because focus moved into its pane: showing it then leaves focus there. */
+    arrivedByFocus?: () => boolean;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -1757,9 +1761,10 @@
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (!isTerminalReplyOnly(data)) firstCommand.typed();
+      // Before the ask below is marked answered: an answer typed here is not broadcast.
+      onPtyInput?.(data, false);
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
@@ -3114,7 +3119,7 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    typeRaw(data, binary);
+    typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
     return true;
   }
 
@@ -3177,6 +3182,9 @@
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
     if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+    // Focus the reader put on one of this pane's controls, or on a text field in it, stays there.
+    // Asked untracked: an effect calls this, and following the panel's tab here would take focus again on every new title.
+    else if (untrack(() => arrivedByFocus?.()) || isTypingBesideTerminal(document.activeElement, container?.closest("[data-pane-id]"))) return;
     else if (findOpen) findInput?.focus();
     else term?.focus();
   }

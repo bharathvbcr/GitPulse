@@ -92,6 +92,13 @@ function structFields(source: string, name: string): string[] {
   return [...body.matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1]);
 }
 
+/** The doc comments and attributes on the lines right above a Rust struct. */
+function structAttrs(source: string, name: string): string {
+  const match = new RegExp(`((?:^(?:#\\[.*\\]|///.*)\\n)+)(?:pub(?:\\(crate\\))? )?struct ${name} \\{`, "m").exec(source);
+  expect(match, `struct ${name} not found`).not.toBeNull();
+  return match![1];
+}
+
 /** Keys of the `json!({ ... })` literal plus every `params["key"] =` assignment in a function. */
 function paramKeys(fn: string): string[] {
   const literal = /json!\(\{([^}]*)\}\)/.exec(fn);
@@ -275,6 +282,23 @@ describe("the ops GitPulse names are served", () => {
     expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations", "git_hooks_path"]));
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
+
+    // What it reads of the answer.
+    const prepared = [...block(managedRs, /\nstruct Prepared \{/).matchAll(/^    (\w+):/gm)].map((m) => m[1]);
+    expect(prepared).toEqual(expect.arrayContaining(["protocol_version", "id", "owner_id", "session_id", "process_id", "phase"]));
+    expect(undeclared(prepared, "ManagedPrepared")).toEqual([]);
+  });
+
+  it("an answer of Manvi's with a field added later still decodes", () => {
+    const managedRs = read("src-tauri", "src", "workbench", "managed_run.rs");
+    const hostedRs = read("src-tauri", "src", "harness", "hosted.rs");
+    expect(structAttrs(managedRs, "Prepared")).not.toContain("deny_unknown_fields");
+    expect(structAttrs(hostedRs, "ServeStatus")).not.toContain("deny_unknown_fields");
+    expect(structAttrs(hostedRs, "ServeJob")).not.toContain("deny_unknown_fields");
+    expect(withoutTestItems(protocolRs)).not.toContain("deny_unknown_fields");
+    // What the page sends stays strict, which also shows that the attribute is found.
+    expect(structAttrs(managedRs, "Identity")).toContain("deny_unknown_fields");
+    expect(structAttrs(managedRs, "LaunchInput")).toContain("deny_unknown_fields");
   });
 
   it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {

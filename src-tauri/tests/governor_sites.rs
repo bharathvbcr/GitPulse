@@ -95,6 +95,9 @@ fn admit_is_asked_only_where_a_launch_starts() {
     assert_eq!(
         sites,
         [
+            // A local Mavi thread or best-of-N candidate, whichever agent runs
+            // it, before its process is started.
+            "src/mavi/mod.rs:start_inner",
             // The PTY of an agent CLI: the app's side of every spawn, whichever
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).

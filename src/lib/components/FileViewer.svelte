@@ -127,6 +127,7 @@
   /** Id of the editor region the open-file tabs control. */
   const EDITOR_PANE_ID = "gitpulse-editor-pane";
   let tabStrip: HTMLDivElement | undefined = $state();
+  let explorerToggle: HTMLButtonElement | undefined = $state();
   let livePulseToggle: HTMLButtonElement | undefined = $state();
   let pathStrip: HTMLElement | undefined = $state();
 
@@ -333,14 +334,28 @@
     repoStore.selectFilePath(tabState.active);
   }
 
-  async function closeTab(path: string, event?: MouseEvent) {
-    event?.stopPropagation();
+  async function closeTab(path: string) {
     const repo = hydratedRepo;
     if (!repo) return;
+    const heldFocus = tabStrip?.contains(document.activeElement) ?? false;
     if (!(await closeTabsAfterConfirm([path]))) return;
     syncSelectedFilePath();
     persistTabs(repo, true);
     if (!tabState.active) prevLoadKey = "";
+    if (heldFocus) await refocusTabStrip();
+  }
+
+  /**
+   * The focused tab went with its file: focus the tab that is open now, or the
+   * Explorer toggle when none is. Focus the user has since put elsewhere stays.
+   */
+  async function refocusTabStrip() {
+    await tick();
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && !tabStrip?.contains(focused)) return;
+    const index = tabState.tabs.findIndex((tab) => tab.path === tabState.active);
+    if (index >= 0) focusTabAt(tabStrip, index);
+    else explorerToggle?.focus();
   }
 
   async function closeAllTabs() {
@@ -907,13 +922,16 @@
 
     Tabs are one tab stop, not one per file: `tabindex` roves to the active tab
     and Left/Right/Home/End move between them, which is what `role="tab"`
-    already promised a keyboard user.
+    already promised a keyboard user. Delete closes the focused one; the hover X
+    is the pointer's way and sits beside the tab, because a tab's content is
+    announced as text and a button inside it is never reached.
   -->
   <!-- The Code page's own bar sits on the page's ground, like the window's
        header rows: no band fill and no edge line under it. -->
   <div class="flex items-center px-1.5 shrink-0 h-9 gap-1.5" data-file-view-bar>
     <button
       type="button"
+      bind:this={explorerToggle}
       onclick={() => toggleSidePane("explorer")}
       aria-label="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer"
       aria-pressed={paneLayout.explorerVisible}
@@ -948,46 +966,59 @@
           {@const tabDirty = isTabDirty(tab.path)}
           {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
           <div
-            role="tab"
-            data-editor-tab={tab.path}
-            tabindex={isActive ? 0 : -1}
-            aria-selected={isActive}
-            aria-controls={EDITOR_PANE_ID}
-            onclick={() => activateTab(tab.path)}
-            ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
+            role="presentation"
+            onauxclick={(e) => {
+              if (e.button === 1) {
                 e.preventDefault();
-                activateTab(tab.path);
+                void closeTab(tab.path);
               }
             }}
-            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
+            class="pr-2 flex items-stretch gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group {isActive
               ? 'bg-background text-textPrimary font-semibold shadow-card'
               : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
-            title={tabDirty
-              ? `${tab.path} — Unsaved changes`
-              : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path}
           >
-            <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
-            <span class="truncate">{tab.name}</span>
-            {#if tabDirty}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
-                title="Unsaved changes"
-                aria-label="Unsaved changes"
-              ></span>
-            {:else if tabKind !== "clean"}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
-                title={statusBadgeLabel(tabKind, true)}
-                aria-label={statusBadgeLabel(tabKind, true)}
-              ></span>
-            {/if}
+            <button
+              type="button"
+              role="tab"
+              data-editor-tab={tab.path}
+              tabindex={isActive ? 0 : -1}
+              aria-selected={isActive}
+              aria-controls={EDITOR_PANE_ID}
+              aria-keyshortcuts="Delete"
+              onclick={() => activateTab(tab.path)}
+              ondblclick={() => pinFile(tab.path)}
+              onkeydown={(e) => {
+                if (e.key === "Delete" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+                  e.preventDefault();
+                  void closeTab(tab.path);
+                }
+              }}
+              class="pl-2 min-w-0 flex items-center gap-1.5 rounded-lg cursor-pointer"
+              title={tabDirty
+                ? `${tab.path} — Unsaved changes`
+                : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path}
+            >
+              <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
+              <span class="truncate">{tab.name}</span>
+              {#if tabDirty}
+                <span
+                  class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
+                  title="Unsaved changes"
+                  aria-label="Unsaved changes"
+                ></span>
+              {:else if tabKind !== "clean"}
+                <span
+                  class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
+                  title={statusBadgeLabel(tabKind, true)}
+                  aria-label={statusBadgeLabel(tabKind, true)}
+                ></span>
+              {/if}
+            </button>
             <button
               type="button"
               tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
+              onclick={() => void closeTab(tab.path)}
+              class="self-center opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
               aria-label={`Close ${tab.name}`}
               title="Close tab"
             >

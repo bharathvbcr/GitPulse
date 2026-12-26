@@ -234,6 +234,45 @@ fn a_launched_session_is_pointed_at_the_links_only_when_they_exist_and_leases_ar
 
 #[cfg(unix)]
 #[test]
+fn an_agent_outside_a_terminal_is_pointed_at_the_links_by_the_terminals_rule() {
+    let serial = crate::test_support::env::env_serial();
+    let (home, _env, bin) = crate::test_support::lease_links(&serial);
+    let path = crate::test_support::command_path;
+    let mut own = std::process::Command::new("agent");
+    own.env("PATH", "/own/bin:/bin");
+    apply_agent_launch_env(&mut own);
+    assert_eq!(
+        path(&own).unwrap(),
+        [bin.clone(), "/own/bin".into(), "/bin".into()]
+    );
+    // One that sets no PATH keeps the one it would inherit, behind the links.
+    let mut inherits = std::process::Command::new("agent");
+    apply_agent_launch_env(&mut inherits);
+    let mut expected = vec![bin.clone()];
+    expected.extend(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()).filter(|entry| *entry != bin),
+    );
+    assert_eq!(path(&inherits).unwrap(), expected);
+
+    // Leases off: PATH as it was, and a stale marker taken away.
+    std::fs::write(
+        home.path().join("tools.json"),
+        r#"{"version":1,"host_load_leases":{"mode":"off"}}"#,
+    )
+    .unwrap();
+    crate::tool_config::invalidate_cache();
+    let mut off = std::process::Command::new("agent");
+    off.env("PATH", "/own/bin")
+        .env(crate::hooks::lease_env::BIN_ENV, "/stale");
+    apply_agent_launch_env(&mut off);
+    assert_eq!(path(&off).unwrap(), [PathBuf::from("/own/bin")]);
+    assert!(off
+        .get_envs()
+        .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV && value.is_none()));
+}
+
+#[cfg(unix)]
+#[test]
 fn the_links_are_made_repaired_by_rename_and_refused_without_a_hook_to_point_at() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path();

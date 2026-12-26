@@ -240,9 +240,7 @@ where
     within_limits(shown.iter().map(|file| file.path.as_str()))?;
 
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     GitWriter::refuse_if_parked(&repo, "discard")?;
 
     let Look {

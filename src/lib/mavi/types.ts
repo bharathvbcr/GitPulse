@@ -219,6 +219,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** What Waylode's own checks said (Codex and ACP threads); absent until they answer. */
+    policy?: { outcome: "passed" | "noted" | "refused"; text: string };
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;

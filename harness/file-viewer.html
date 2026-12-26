@@ -892,7 +892,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
     // Closing the Code page's tab while the split shows the file: the draft is
     // the split's now, so nothing is asked and nothing is lost.
-    splitTab().querySelector('button[aria-label^="Close"]').click();
+    host.querySelector('button[aria-label="Close split.ts"]').click();
     await settle();
     check("closing the Code tab asks nothing while a split shows the file", () => get(promptState) === null && !splitTab());
     if (get(promptState)) completePrompt(false);
@@ -1056,6 +1056,92 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await unmount(rasterApp);
     rasterHost.remove();
     await tick();
+  }
+
+  // --- Live pulse after a bulk edit: only the cards in view are built --------
+  {
+    const saved = statuses;
+    const paths = Array.from({ length: 2000 }, (_, i) => `src/generated/a-rather-long-directory-name/file-${i}.ts`);
+    const card = () => host.querySelector("[data-live-pulse-card]");
+    await until(() => Boolean(card()), "Live pulse is on screen");
+    const stages = () => card().querySelectorAll('button[aria-label="Stage"]').length;
+
+    statuses = paths.slice(0, 12).map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    await until(() => stages() === 12, "a short list is shown whole");
+    check("a short list of changes scrolls with the column", () => !card().querySelector("[data-active-changes-windowed]"));
+
+    statuses = paths.map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    const box = () => card().querySelector("[data-active-changes-windowed]");
+    await until(() => Boolean(box()) && stages() > 0, "the long list is windowed");
+    check("2,000 changed files build a screenful of cards", () => stages() < 40);
+    check("the header still counts them all", () => card().textContent.includes("Active changes (2000)"));
+    const cards = () => [...box().querySelectorAll('button[aria-label="Stage"]')].map(el => el.closest(".h-full"));
+    check("and a card fits its row with the gap under it", () => {
+      const [first, second] = cards().map(el => el.getBoundingClientRect());
+      return cards().every(el => el.scrollHeight <= el.clientHeight) && Math.round(second.top - first.bottom) === 6;
+    });
+    const scroller = box().querySelector(".gp-scroll");
+    scroller.scrollTop = scroller.scrollHeight;
+    await until(() => box().textContent.includes("file-1999.ts"), "the last file is reachable");
+    check("scrolling reaches the last file, still a screenful of cards", () => stages() < 40);
+
+    statuses = saved;
+    await repoStore.refresh(root);
+    await tick();
+  }
+
+  // --- Closing one file tab: Delete, the middle button, the X beside it --------
+  {
+    const other = "src/other.ts";
+    listing = [file, other];
+    (await import("../src/lib/files/repoListing.ts")).invalidateRepoListing(root);
+    repoStore.selectFilePath(file); await tick();
+    await until(() => Boolean(host.querySelector('[role="tab"]')), "a file tab is open");
+    const tabs = () => [...host.querySelectorAll('[role="tablist"] [role="tab"]')];
+    const tabOf = path => host.querySelector(`[data-editor-tab="${path}"]`);
+    const openTab = () => host.querySelector('[role="tab"][aria-selected="true"]');
+    const pressDelete = tab => { tab.focus(); tab.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true })); };
+    check("a file tab is a button with no control inside it", () =>
+      tabs().every(tab => tab.tagName === "BUTTON" && !tab.querySelector("button, a[href], input")));
+    check("and the strip is still one tab stop", () => tabs().filter(tab => tab.tabIndex === 0).length === 1);
+    openTab().dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await tick();
+    const reopen = async () => { repoStore.selectFilePath(other); await until(() => Boolean(tabOf(other)), "the second tab is open"); };
+
+    await reopen();
+    pressDelete(tabOf(other));
+    await until(() => !tabOf(other), "Delete closes the focused tab");
+    await tick();
+    check("Delete closes the focused tab and focuses the one now open", () =>
+      tabs().length > 0 && document.activeElement === openTab());
+
+    await reopen();
+    const search = host.querySelector("input");
+    search.focus();
+    tabOf(other).dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+    await until(() => !tabOf(other), "the middle button closes the tab");
+    await tick();
+    check("the middle button closes a tab and leaves focus where it was", () => document.activeElement === search);
+
+    await reopen();
+    host.querySelector('button[aria-label="Close other.ts"]').click();
+    await until(() => !tabOf(other), "the X closes the tab");
+    check("the X beside a tab closes that tab", () => !tabOf(other) && tabs().length > 0);
+
+    for (let left = tabs().length; left > 0; left -= 1) {
+      pressDelete(openTab());
+      await wait(40);
+      if (get(promptState)) { completePrompt(true); await tick(); }
+      await until(() => tabs().length < left, "the tab closed");
+    }
+    await tick();
+    check("closing the last tab focuses the Explorer toggle", () =>
+      document.activeElement === host.querySelector('[data-file-view-bar] button[aria-label$=" Explorer"]'));
+
+    listing = [file];
+    repoStore.selectFilePath(file);
+    await until(() => tabs().length === 1, "the file is open again");
   }
 
   check("No unexpected commands", () => unexpected.length === 0);
