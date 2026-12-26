@@ -536,6 +536,15 @@ fn a_folder_that_takes_anothers_place_is_judged_anew() {
     std::fs::rename(disk.at("tools"), disk.at("old")).unwrap();
     std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
     let found = find(&disk.at("project"), &dirs);
+    if cfg!(windows) {
+        // A folder is known by its name there, so nothing of the one that was the root
+        // is left, as on the other systems once `BOUNDARY_AGE` is over.
+        assert_found(&found, &tools, &dirs);
+    } else {
+        assert_found(&found, &outside, std::slice::from_ref(&outside));
+    }
+    // Asked from where it is now, it is inside on every system.
+    let found = find(&disk.at("tools"), &dirs);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
 }
 
