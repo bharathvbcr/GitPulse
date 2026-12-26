@@ -2134,7 +2134,8 @@ impl Session {
     }
 
     /// [`Session::answer_asked`] for the request now open under `request_id`.
-    #[cfg(test)]
+    /// Only tests for Unix answer one.
+    #[cfg(all(test, unix))]
     pub(crate) fn answer(
         &self,
         request_id: &str,
@@ -5287,7 +5288,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
     #[test]
     fn a_host_that_never_answers_does_not_hold_up_a_quit() {
         let dir = tempfile::tempdir().unwrap();
-        let (program, calls) = stand_in_ssh(dir.path(), "exec sleep 8");
+        let (program, calls) = stand_in_ssh(dir.path(), "exec sleep 60");
         let state = super::super::MaviState::default();
         let (session, _seen) = working_ssh_thread(dir.path(), "read hold", &program, "devbox");
         state
@@ -5299,7 +5300,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         let answered = begin_host_ends(&state, Duration::from_millis(500));
         answered();
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(4)),
             "{:?}",
             started.elapsed()
         );
