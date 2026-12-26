@@ -348,6 +348,7 @@ fn main() {
 
     check_contextual_events(&app);
     check_status_menu(&app);
+    check_background_launch_reveal();
 
     if failures.is_empty() {
         println!("\nnative_menu_main_thread: all checks passed");
@@ -468,6 +469,42 @@ fn check_contextual_events(app: &tauri::App<tauri::test::MockRuntime>) {
     app.unlisten(listener);
     set_menu_state(app.handle(), MenuState::default()).unwrap();
     println!("ok   contextual commands preserve repository identity and enforce availability");
+}
+
+/// A `--background` launch that could not read the tray hint builds "main"
+/// hidden and waits for the renderer's first state. With the status icon off
+/// there is no tray to bring the window back, so `set_menu_state` must show it.
+/// It lives here because `install_menu` needs the main thread on macOS.
+fn check_background_launch_reveal() {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    use waylode_lib::desktop::hibernate::MainWindowLifecycle;
+    let app = mock_app();
+    install_menu(app.handle()).unwrap();
+    let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+        .visible(false)
+        .build()
+        .unwrap();
+    let desktop = app.state::<DesktopState>();
+
+    // The default state leaves the tray as it is, and "Ready" redraws it
+    // (`needs_apply_differs_for_the_background_launch_states` in
+    // `desktop/tray.rs`). The status icon is off in both.
+    let unchanged = MenuState::default();
+    let mut changed = MenuState::default();
+    changed.tray_summary.text = "Ready".into();
+    for (name, next) in [("unchanged", unchanged), ("changed", changed)] {
+        assert!(!next.show_status_icon);
+        desktop
+            .hibernation
+            .set_lifecycle(MainWindowLifecycle::Hidden);
+        set_menu_state(app.handle(), next).unwrap();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            MainWindowLifecycle::Visible,
+            "the {name} state must show the hidden main window"
+        );
+    }
+    println!("ok   a hidden main window is shown when the status icon is off");
 }
 
 fn check_status_menu(app: &tauri::App<tauri::test::MockRuntime>) {

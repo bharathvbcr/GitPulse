@@ -913,6 +913,20 @@ mod tests {
         assert!(!tray_tooltip(&calm).contains("Memory"));
     }
 
+    /// The two states `check_background_launch_reveal` in
+    /// `tests/native_menu_main_thread.rs` sends: one leaves the tray alone, one
+    /// redraws it, and the status icon is off in both.
+    #[test]
+    fn needs_apply_differs_for_the_background_launch_states() {
+        let unchanged = MenuState::default();
+        assert!(!unchanged.show_status_icon);
+        assert!(!needs_apply(&MenuState::default(), &unchanged));
+        let mut changed = MenuState::default();
+        changed.tray_summary.text = "Ready".into();
+        assert!(!changed.show_status_icon);
+        assert!(needs_apply(&unchanged, &changed));
+    }
+
     #[test]
     fn glyph_variant_shows_agents_waiting_on_a_clean_repository() {
         let mut state = MenuState::default();

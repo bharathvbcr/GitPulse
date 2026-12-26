@@ -2496,55 +2496,6 @@ mod tests {
     }
 
     #[test]
-    fn set_menu_state_reveals_hidden_main_when_status_icon_stays_false() {
-        use tauri::{WebviewUrl, WebviewWindowBuilder};
-        let serial = crate::test_support::env::env_serial();
-        let home = tempfile::tempdir().unwrap();
-        let _env = crate::test_support::env::bind_env(&serial)
-            .set("HOME", home.path())
-            .set("XDG_CONFIG_HOME", home.path().join(".config"));
-
-        let app = tauri::test::mock_builder()
-            .manage(DesktopState::default())
-            .build(crate::context())
-            .unwrap();
-        install_menu(app.handle()).unwrap();
-        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
-            .visible(false)
-            .build()
-            .unwrap();
-
-        let desktop = app.state::<DesktopState>();
-        desktop
-            .hibernation
-            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
-
-        // Unchanged MenuState::default() has show_status_icon == false and makes
-        // tray::needs_apply return false; set_menu_state must still reveal main.
-        let unchanged = MenuState::default();
-        assert!(!tray::needs_apply(&menu_state(app.handle()), &unchanged));
-        set_menu_state(app.handle(), unchanged).unwrap();
-        assert_eq!(
-            desktop.hibernation.lifecycle(),
-            hibernate::MainWindowLifecycle::Visible
-        );
-
-        // The same holds when tray::needs_apply is true with show_status_icon
-        // still false and no tray installed.
-        desktop
-            .hibernation
-            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
-        let mut changed = MenuState::default();
-        changed.tray_summary.text = "Ready".into();
-        assert!(tray::needs_apply(&menu_state(app.handle()), &changed));
-        set_menu_state(app.handle(), changed).unwrap();
-        assert_eq!(
-            desktop.hibernation.lifecycle(),
-            hibernate::MainWindowLifecycle::Visible
-        );
-    }
-
-    #[test]
     fn repository_count_churn_does_not_change_switcher_identity() {
         use state::{repository_switcher_key, MenuRepository};
         let a = MenuRepository {

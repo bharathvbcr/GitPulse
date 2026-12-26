@@ -600,7 +600,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
@@ -913,7 +913,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
@@ -1272,7 +1272,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
