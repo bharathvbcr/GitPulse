@@ -2756,8 +2756,23 @@ fn protected_target_by(repo_path: &str, file_path: &str, judge: Judge) -> Option
 /// [`protected_target_by`] for one word whose braces, if any, are literal.
 fn protected_word_by(repo_path: &str, trimmed: &str, judge: Judge) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
-    let raw_path = Path::new(&normalized_raw);
+    // Git Bash on Windows spells a drive as `/c`. Read as it is written it names
+    // another place, which is judged as well.
+    match shell_dir(&normalized_raw, cfg!(windows)) {
+        std::borrow::Cow::Owned(meant) => protected_path_by(repo_path, &meant, judge)
+            .or_else(|| protected_path_by(repo_path, &normalized_raw, judge)),
+        std::borrow::Cow::Borrowed(written) => protected_path_by(repo_path, written, judge),
+    }
+}
+
+/// [`protected_word_by`] for a path with forward slashes only.
+fn protected_path_by(repo_path: &str, written: &str, judge: Judge) -> Option<&'static str> {
     let repo = Path::new(repo_path);
+    // On Windows a path can start at the root of the repository's drive without
+    // naming the drive. It is no path below the repository.
+    let rooted = Path::new(written);
+    let on_drive = (rooted.has_root() && !rooted.is_absolute()).then(|| repo.join(rooted));
+    let raw_path = on_drive.as_deref().unwrap_or(rooted);
 
     let joined = if raw_path.is_absolute() {
         raw_path.to_path_buf()
@@ -5974,6 +5989,36 @@ mod security_hardening_tests {
             is_protected_agent_write_path(root_str, "/h/.codex/worktrees/a/src/main.rs").is_none()
         );
         assert!(is_protected_agent_write_path(root_str, "/h/.codex/config.toml").is_some());
+        // However Windows and the shells there spell it.
+        #[cfg(windows)]
+        {
+            for below in [
+                r"C:\Users\x\.codex",
+                "C:/Users/x/.codex",
+                r"\Users\x\.codex",
+                "/Users/x/.codex",
+                "/c/Users/x/.codex",
+                "/cygdrive/c/Users/x/.codex",
+            ] {
+                let judged =
+                    |rest: &str| is_protected_agent_write_path(root_str, &format!("{below}{rest}"));
+                for free in ["/worktrees/a/src/main.rs", r"\worktrees\a\src\main.rs"] {
+                    assert!(judged(free).is_none(), "{below}{free}");
+                }
+                assert!(judged("/config.toml").is_some(), "{below}");
+            }
+            // The repository's own files.
+            let (drive, path) = root_str.split_once(':').unwrap();
+            for root in [path.to_owned(), format!("/{drive}{path}")] {
+                for file in [".mcp.json", ".codex/agents/a.md"] {
+                    let path = format!("{root}/{file}");
+                    assert!(
+                        is_protected_agent_write_path(root_str, &path).is_some(),
+                        "{path}"
+                    );
+                }
+            }
+        }
 
         // Bash command write guard (including redirections, tee, cp, and bash -c).
         for cmd in [
