@@ -146,6 +146,21 @@ fn advertised(read_only: bool) -> Vec<Value> {
     tools
 }
 
+/// Delegation by agents starts off, and a tool its family refuses is never asked
+/// about trust: on for as long as the two returned values are kept.
+fn delegation_on() -> (
+    crate::test_support::env::EnvBinding<'static>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().expect("settings dir");
+    let file = dir.path().join("tools.json");
+    std::fs::write(&file, r#"{"version":1,"mcp":{"delegation":true}}"#).expect("write tools.json");
+    let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &file)
+        .invalidating(crate::tool_config::invalidate_cache);
+    (env, dir)
+}
+
 /// The task board lives in a profile database the tests must not share. The
 /// board is created: on a machine with no board the task reads answer before
 /// they are asked about the repository (`open_task_profile_readonly` is `None`),
@@ -176,6 +191,7 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
 
 #[test]
 fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independent() {
+    let _delegation = delegation_on();
     let _profile = board_profile();
     let hostile = hostile();
     let inert = inert();
@@ -217,6 +233,7 @@ fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independen
 /// not a hand-kept one: a new write tool is swept the day it is registered.
 #[test]
 fn every_write_tool_is_refused_for_an_inert_repository() {
+    let _delegation = delegation_on();
     let _profile = board_profile();
     let inert = inert();
     let mut admitted = Vec::new();

@@ -38,7 +38,7 @@ fn stored(path: &Path) -> Value {
 }
 
 /// A `tools.json` in which every value of [`sample`] is a change.
-const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true}}"#;
+const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true},"mcp":{"delegation":true}}"#;
 
 /// A valid value for each setting that differs from the one in [`OWN`].
 fn sample(path: &str) -> Value {
@@ -47,6 +47,7 @@ fn sample(path: &str) -> Value {
         "shared_checkout_guard" | "cross_worktree_claim_guard" => json!("enforce"),
         "land_queue.post_land_restack" => json!("off"),
         "lappi.record_caller_data" => json!(false),
+        // This family starts off, and a change to it here is turning it on.
         on if on.starts_with("mcp.") && on != "mcp.awake" => json!(false),
         _ => json!(true),
     }
@@ -163,16 +164,25 @@ fn a_refused_claim_guard_stores_neither() {
 fn a_lock_that_would_do_nothing_is_reported() {
     let locks = ActiveLocks::from_outcome(&policy(json!({
         "features": { "disabled": ["surface:fleet", "surface:fleets"] },
-        "mcp": { "devmap": true },
+        "mcp": { "devmap": true, "delegation": true },
         "lappi": { "record_caller_data": true },
     })));
-    assert_eq!(locks.problems.len(), 3, "{:?}", locks.problems);
-    for named in ["surface:fleets", "mcp.devmap", "lappi.record_caller_data"] {
+    assert_eq!(locks.problems.len(), 4, "{:?}", locks.problems);
+    for named in [
+        "surface:fleets",
+        "mcp.devmap",
+        "mcp.delegation",
+        "lappi.record_caller_data",
+    ] {
         assert!(locks.problems.iter().any(|p| p.contains(named)), "{named}");
     }
     // The ids that do exist are still locked.
     assert!(locks.is_locked("features.disabled"));
     assert!(!locks.is_locked("mcp.devmap"));
+    // An administrator may hold delegation off, never on, and not by text.
+    assert!(!locks.is_locked("mcp.delegation"));
+    let as_text = ActiveLocks::from_outcome(&policy(json!({"mcp": {"delegation": "false"}})));
+    assert!(!as_text.is_locked("mcp.delegation"));
 }
 
 #[test]

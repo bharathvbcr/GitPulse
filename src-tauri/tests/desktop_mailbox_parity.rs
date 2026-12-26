@@ -201,9 +201,15 @@ fn a_mavi_threads_server_reaches_the_app_as_that_thread() {
         seen_sink.lock().unwrap().push(call);
         Ok(json!({ "delegations": [], "results_not_shown": [], "not_listed": 0, "note": "n" }))
     }));
+    // Delegation by agents starts off.
+    let settings = tempfile::tempdir().expect("settings dir");
+    let tools_json = settings.path().join("tools.json");
+    std::fs::write(&tools_json, r#"{"version":1,"mcp":{"delegation":true}}"#).unwrap();
     let ask = |env: &[(&str, &str)]| {
+        let mut env = env.to_vec();
+        env.push(("WAYLODE_TOOL_CONFIG", tools_json.to_str().unwrap()));
         tool_outcome(call_mcp_tool_raw_with(
-            env,
+            &env,
             "waylode_thread_status",
             json!({ "repo_path": repo }),
         ))

@@ -62,6 +62,7 @@ belong to an administrator is ignored, so a user cannot refuse the policy for ev
 | --- | --- |
 | `mcp.devmap` | `false` only: `WAYLODE_MCP_NO_DEVMAP` can hide these tools even when the setting is on |
 | `mcp.tasks`, `mcp.terminal`, `mcp.worktrees`, `mcp.insights`, `mcp.browser`, `mcp.awake` | `true` or `false`: whether agents get that family of MCP tools |
+| `mcp.delegation` | `false` only: an administrator may keep agents from starting threads, not turn it on for the person |
 | `features.disabled` | Feature ids to turn off. The person can turn off more, not fewer. An id this version does not have is reported |
 | `review_gate.default_on` | `true` or `false`. Repository overrides do not apply while it is locked |
 | `browser.local_only` | `true` limits Browser sessions to this machine's addresses |

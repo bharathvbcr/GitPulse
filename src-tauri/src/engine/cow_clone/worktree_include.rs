@@ -83,7 +83,7 @@ pub(super) fn copy_included(
     report: &mut CacheReport,
     skipped: &mut Vec<String>,
 ) {
-    match plan(anchor, worktree) {
+    match plan(anchor, worktree, selection.without_agent_settings) {
         Ok(None) => {}
         Ok(Some(paths)) if paths.is_empty() => {}
         Ok(Some(paths)) => {
@@ -101,7 +101,11 @@ pub(super) fn copy_included(
 
 /// The anchor-relative paths to copy, `None` when there is no
 /// `.worktreeinclude`. Copies nothing.
-fn plan(anchor: &Path, worktree: &Path) -> Result<Option<Vec<String>>, String> {
+fn plan(
+    anchor: &Path,
+    worktree: &Path,
+    without_agent_settings: bool,
+) -> Result<Option<Vec<String>>, String> {
     let include = anchor.join(WORKTREE_INCLUDE_FILE);
     let meta = match include.symlink_metadata() {
         Ok(meta) => meta,
@@ -136,6 +140,7 @@ fn plan(anchor: &Path, worktree: &Path) -> Result<Option<Vec<String>>, String> {
     let listed: Vec<String> = listed
         .into_iter()
         .filter(|path| safe_relative(path) && !owned_by_cache_copy(path))
+        .filter(|path| !without_agent_settings || !crate::harness::is_agent_settings_path(path))
         .collect();
     if listed.is_empty() {
         return Ok(Some(Vec::new()));

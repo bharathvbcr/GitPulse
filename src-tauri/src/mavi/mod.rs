@@ -496,10 +496,14 @@ impl StartRequest {
     }
 
     /// What this thread's agent is told up front. Only a local thread with an
-    /// identity can delegate, and a delegated one cannot.
+    /// identity can delegate, and a delegated one cannot; none is told unless
+    /// the person switched delegation by agents on.
     fn guidance(&self) -> String {
         wire::guidance(
-            self.host.is_none() && self.parent_key.is_none() && owner_key_for(self).is_some(),
+            self.host.is_none()
+                && self.parent_key.is_none()
+                && owner_key_for(self).is_some()
+                && crate::tool_config::agents_may_delegate(),
         )
     }
 }
@@ -704,6 +708,15 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
         args.push("--effort".into());
         args.push(effort.to_owned());
     }
+    // Whatever it starts in: a running thread can be switched into Plan only,
+    // and nothing can add the setting then.
+    merge_claude_settings(
+        &mut args,
+        vec![(
+            crate::workbench::terminal_command::PLAN_CLASSIFIER_SETTING,
+            serde_json::Value::Bool(false),
+        )],
+    )?;
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
@@ -748,12 +761,11 @@ fn with_command_gate(args: Vec<String>, hook: Option<&Path>) -> Result<Vec<Strin
     let Some(hook) = hook else {
         return Ok(args);
     };
-    let hooks = claude_hook::command_gate_hooks(hook)?;
-    let mut out = vec![
-        "--settings".to_owned(),
-        serde_json::json!({ "hooks": hooks }).to_string(),
-    ];
-    out.extend(args);
+    let mut out = args;
+    merge_claude_settings(
+        &mut out,
+        vec![("hooks", claude_hook::command_gate_hooks(hook)?)],
+    )?;
     Ok(out)
 }
 
@@ -957,6 +969,14 @@ fn start_inner(
     } else {
         None
     };
+    // Read once, so that what is applied to this thread is what is recorded:
+    // what it delegates to may not be isolated less. Unreadable, the step that
+    // applies it says why, and nothing is recorded.
+    let policy = match policy_override {
+        Some(policy) => Some(policy.clone()),
+        None => crate::isolation::effective::effective_isolation_policy().ok(),
+    };
+    let posture = policy.as_ref().map(|policy| policy.posture);
     // Marks every agent this thread starts on a host.
     let remote_owner = ssh::new_uuid()?;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
@@ -985,7 +1005,7 @@ fn start_inner(
                     request.mode.trim(),
                     Path::new(&root_text),
                     args,
-                    policy_override,
+                    policy.as_ref(),
                 )
                 .map_err(CommandError::plain)?;
                 let isolated_args = without_bypass_switch(
@@ -1239,7 +1259,7 @@ fn start_inner(
                 &mode,
                 Path::new(root),
                 cfg.args,
-                policy_override,
+                policy.as_ref(),
             )
             .map_err(CommandError::plain)?;
             session::require_provider_sandbox(isolation_spec.as_ref())
@@ -1247,6 +1267,9 @@ fn start_inner(
             cfg.program = PathBuf::from(program);
             cfg.args = isolated_args;
             cfg.approval_policy = approval_policy;
+            // In `auto_review` the person chose the agent's own classifier; every
+            // other mode that asks, asks a person.
+            cfg.person_reviews = mode != "auto_review";
             cfg.sandbox_mode = sandbox_mode;
             cfg.developer_instructions = Some(request.guidance());
             cfg.env_remove = inherited_identity().map(str::to_owned).collect();
@@ -1297,7 +1320,7 @@ fn start_inner(
                     owner,
                 );
             }
-            session::apply_acp_isolation(&mut cfg, &mode, policy_override)
+            session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
                 .map_err(CommandError::plain)?;
             // After isolation, which sets the list. A name set above stays.
             cfg.env_remove
@@ -1315,6 +1338,7 @@ fn start_inner(
             )?
         }
     };
+    session.set_posture(posture);
     if unchecked_commands {
         session.set_commands_unchecked();
     }
@@ -1424,17 +1448,34 @@ pub async fn cmd_mavi_send(
 ) -> Result<u64, IpcError> {
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
-    off_thread(move || {
-        let session = state.get(&id)?;
-        // Results of delegated threads wait while the person sends.
-        let sending = state
-            .delegates
-            .person_sends(session.ties.thread_key.as_deref());
-        let sent = session.send_with_attachments(&text, &attachments)?;
-        sending.accepted();
-        Ok(sent)
-    })
-    .await
+    off_thread(move || person_sends_turn(&state, &id, &text, &attachments)).await
+}
+
+/// The person sends a turn to session `id`.
+fn person_sends_turn(
+    state: &MaviState,
+    id: &str,
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+) -> Result<u64, CommandError> {
+    let session = state.get(id)?;
+    let thread = session.ties.thread_key.as_deref();
+    // Results of delegated threads wait while the person sends.
+    let sending = state.delegates.person_sends(thread);
+    // It goes with what the person sends and is never a turn by itself. A slash
+    // command takes what follows it as its own.
+    let held = state.delegates.held_note(thread).filter(|(note, _)| {
+        (!text.trim().is_empty() || !attachments.is_empty())
+            && !text.trim_start().starts_with('/')
+            && text.len() + note.len() + 2 <= wire::MAX_TEXT_BYTES
+    });
+    let aside = held.as_ref().map(|(note, _)| note.as_str());
+    let sent = session.send_with_aside(text, attachments, aside)?;
+    sending.accepted();
+    if let Some((_, told)) = held {
+        state.delegates.told(&told);
+    }
+    Ok(sent)
 }
 
 /// Opens the native multi-file picker and inspects the selected files/folders.
@@ -1916,6 +1957,27 @@ mod tests {
         }
     }
 
+    /// Every Claude Code thread can be switched into Plan only while it runs.
+    #[test]
+    fn every_claude_thread_starts_with_the_plan_classifier_off() {
+        let mut remote = request("edit", false);
+        remote.host = Some("devbox".into());
+        for start in [
+            request("inspect", false),
+            request("ask", false),
+            request("auto_review", false),
+            remote,
+        ] {
+            let args = claude_args(&start).unwrap();
+            let at: Vec<usize> = (0..args.len())
+                .filter(|&i| args[i] == "--settings")
+                .collect();
+            assert_eq!(at.len(), 1, "{args:?}");
+            let settings: serde_json::Value = serde_json::from_str(&args[at[0] + 1]).unwrap();
+            assert_eq!(settings["useAutoModeDuringPlan"], false, "{args:?}");
+        }
+    }
+
     #[test]
     fn a_local_chat_gets_the_collision_guard_and_a_remote_one_or_a_race_does_not() {
         let hook = HookInjection::Inject("/opt/Waylode App/waylode-hook".into());
@@ -1927,6 +1989,8 @@ mod tests {
                 .position(|arg| arg == "--settings")
                 .map(|at| args[at + 1].clone())
         };
+        // Only the Plan only setting, which every local or remote chat carries.
+        let unguarded = r#"{"useAutoModeDuringPlan":false}"#;
         let (args, notice) = guarded(&request("edit", false), &hook);
         let passed = settings(&args).expect("a local chat has settings");
         assert!(passed.contains("collision-guard"), "{passed}");
@@ -1951,13 +2015,13 @@ mod tests {
         candidate.one_of_many = true;
         for other in [remote, candidate] {
             let (args, notice) = guarded(&other, &hook);
-            assert_eq!(settings(&args), None);
+            assert_eq!(settings(&args).as_deref(), Some(unguarded));
             assert_eq!(notice, None);
         }
 
         let missing = HookInjection::BinaryMissing("waylode-hook is not at /x".into());
         let (args, notice) = guarded(&request("edit", false), &missing);
-        assert_eq!(settings(&args), None);
+        assert_eq!(settings(&args).as_deref(), Some(unguarded));
         assert!(notice.unwrap().contains("waylode-hook is not at /x"));
     }
 
@@ -2238,6 +2302,17 @@ mod tests {
     /// The delegation tools are named only to a thread they work for.
     #[test]
     fn only_a_local_thread_with_an_identity_is_told_it_can_delegate() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &file)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let switch = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            crate::tool_config::invalidate_cache();
+        };
+        switch(r#"{"version":1,"mcp":{"delegation":true}}"#);
         let told = |request: &StartRequest| {
             let args = claude_args(request).unwrap();
             args.iter().any(|a| a.contains("waylode_thread_delegate"))
@@ -2246,6 +2321,11 @@ mod tests {
         assert!(!told(&req), "a campaign's or a race's thread");
         req.thread_key = Some("0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into());
         assert!(told(&req));
+        for off in [r#"{"version":1}"#, "{ not json"] {
+            switch(off);
+            assert!(!told(&req), "{off}");
+        }
+        switch(r#"{"version":1,"mcp":{"delegation":true}}"#);
         req.host = Some("devbox".into());
         assert!(!told(&req));
         req.host = None;

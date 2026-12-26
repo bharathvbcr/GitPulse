@@ -157,6 +157,12 @@ pub static LOCKABLE: &[Lockable] = &[
     field!("mcp.insights", "MCP insights tools", is_bool, mcp.insights),
     field!("mcp.browser", "MCP browser tools", is_bool, mcp.browser),
     field!("mcp.awake", "MCP Keep Awake tool", is_bool, mcp.awake),
+    field!(
+        "mcp.delegation",
+        "Agents starting other threads",
+        is_off,
+        mcp.delegation
+    ),
     // A floor, not an exact list: the person can turn more features off.
     Lockable {
         path: FEATURES,

@@ -278,6 +278,12 @@ impl Bench {
             std::fs::write(file, script).unwrap();
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Delegation by agents starts off.
+        std::fs::write(
+            root.join("tools.json"),
+            r#"{"version":1,"mcp":{"delegation":true}}"#,
+        )
+        .unwrap();
         crate::tool_config::set_custom_launchers(vec![serde_json::from_value(json!({
             "id": "mine", "label": "Mine", "binary": program, "mode": "acp",
         }))
@@ -345,10 +351,7 @@ impl Bench {
 
     /// `cmd_mavi_send`.
     fn person_sends(&self, session: &str, text: &str) {
-        let key = self.state.summary(session).unwrap().thread_key;
-        let sending = self.state.delegates.person_sends(key.as_deref());
-        self.state.send_prompt(session, text).unwrap();
-        sending.accepted();
+        super::super::person_sends_turn(&self.state, session, text, &[]).unwrap();
     }
 
     /// `cmd_mavi_set_mode`.
@@ -458,6 +461,15 @@ impl Bench {
             .collect()
     }
 
+    /// The person's switch for delegation by agents.
+    fn delegation(&self, on: bool) {
+        crate::tool_config::update(|config| {
+            config.mcp.delegation = on;
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn release(&self) {
         std::fs::write(self.root.join("release"), "").unwrap();
     }
@@ -507,7 +519,7 @@ fn a_child_never_gets_more_than_its_parent_may() {
     let bench = Bench::new();
     for (mode, why) in [
         ("edit", "cannot do more than its parent"),
-        ("preapproved", "cannot do more than its parent"),
+        ("auto_review", "cannot do more than its parent"),
         ("bypass", "never runs in bypass"),
     ] {
         let refused = bench.ask("Look", json!({"mode": mode})).unwrap_err();
@@ -523,6 +535,377 @@ fn a_child_never_gets_more_than_its_parent_may() {
         "{args}"
     );
     assert!(!args.contains("--allowedTools"), "{args}");
+}
+
+/// `preapproved` refuses what the settings do not already allow, so nothing
+/// that edits unasked, lets a classifier decide or asks is within it.
+#[test]
+fn a_preapproved_only_parent_starts_no_child_that_may_do_more() {
+    let bench = Bench::with(quick(), "preapproved");
+    for mode in ["edit", "auto_review", "ask", "inspect"] {
+        let refused = bench.ask("Look", json!({"mode": mode})).unwrap_err();
+        assert!(
+            refused.contains("cannot do more than its parent"),
+            "{mode}: {refused}"
+        );
+    }
+    assert!(lock(&bench.state.delegates.inner).entries.is_empty());
+    let d = bench.ask("HOLDIT", json!({})).unwrap();
+    assert_eq!(d.mode, "preapproved");
+    assert_eq!(bench.working(&d.id).mode, "preapproved");
+}
+
+#[test]
+fn lowering_a_parent_from_auto_to_preapproved_lowers_its_running_children() {
+    let bench = Bench::with(quick(), "auto_review");
+    let id = bench.delegate("HOLDIT");
+    let session = bench.working(&id).session_id.unwrap();
+    assert_eq!(bench.mode(&session), "auto_review");
+    bench.person_sets(&bench.parent, "preapproved");
+    assert_eq!(bench.mode(&session), "preapproved");
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
+}
+
+fn of(backend: DelegateBackend, task: &str) -> DelegateRequest {
+    DelegateRequest {
+        backend,
+        launcher_id: (backend == DelegateBackend::Acp).then(|| "mine".to_owned()),
+        ..request(task)
+    }
+}
+
+/// An agent starts only its own. Another one is the person's to choose, or
+/// anyone's under a parent in bypass.
+#[test]
+fn an_agent_starts_no_child_of_another_agent_unless_the_parent_is_in_bypass() {
+    let others = [
+        json!({"backend": "codex"}),
+        json!({"backend": "codex", "mode": "inspect"}),
+        json!({"backend": "acp", "launcher_id": "mine"}),
+    ];
+    for mode in ["edit", "auto_review"] {
+        let bench = Bench::with(quick(), mode);
+        for other in &others[..1] {
+            let refused = bench.ask("Look", other.clone()).unwrap_err();
+            assert!(refused.contains("only its own agent"), "{refused}");
+            assert!(refused.contains("delegation form"), "{refused}");
+        }
+        for other in &others[1..] {
+            assert!(bench.ask("Look", other.clone()).is_err(), "{other}");
+        }
+        assert!(lock(&bench.state.delegates.inner).entries.is_empty());
+    }
+
+    let bench = Bench::with(quick(), "bypass");
+    for other in [&others[0], &others[2]] {
+        let d = bench.ask("HOLDIT", other.clone()).unwrap();
+        assert_eq!(d.mode, "auto_review", "{other}");
+    }
+}
+
+/// What the person starts is theirs: the parent's agent may not send it more,
+/// running or finished, and lowering the parent leaves it as they chose it.
+#[test]
+fn a_child_of_another_agent_that_the_person_started_takes_nothing_from_the_parent() {
+    let bench = Bench::with(quick(), "edit");
+    let d = delegate(
+        &bench.host,
+        &Asker::Person,
+        of(DelegateBackend::Codex, "HOLDIT"),
+    )
+    .unwrap();
+    assert_eq!(d.mode, "edit");
+    let d = bench.working(&d.id);
+    let send = json!({"op": "message", "delegation_id": d.id, "message": "From its parent"});
+    let refused = bench.call(send.clone()).unwrap_err();
+    assert!(refused.contains("another agent"), "{refused}");
+    bench.person_sets(&bench.parent, "inspect");
+    assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "edit");
+    assert_eq!(bench.now(&d.id).status, DelegationStatus::Working);
+    stop(&bench.host, &Asker::Person, &d.id).unwrap();
+    bench.settled(&d.id);
+    let refused = bench.call(send).unwrap_err();
+    assert!(refused.contains("another agent"), "{refused}");
+}
+
+#[test]
+fn no_child_starts_under_weaker_isolation_than_its_parent_started_with() {
+    let bench = Bench::with(quick(), "edit");
+    bench
+        .state
+        .get(&bench.parent)
+        .unwrap()
+        .set_posture(Some(IsolationPosture::Contained));
+    let refused = bench.ask("Look", json!({})).unwrap_err();
+    assert!(refused.contains("monotonic isolation"), "{refused}");
+    let refused = delegate(
+        &bench.host,
+        &Asker::Person,
+        of(DelegateBackend::Codex, "Look"),
+    )
+    .unwrap_err();
+    assert!(
+        refused.into_message().contains("monotonic isolation"),
+        "the person's too"
+    );
+    assert!(lock(&bench.state.delegates.inner).entries.is_empty());
+}
+
+/// The last check of a start, on the level the child did start under.
+#[test]
+fn a_child_that_started_under_a_weaker_or_unknown_level_is_refused() {
+    let bench = Bench::with(quick(), "edit");
+    let id = bench.delegate("HOLDIT");
+    let session = bench.working(&id).session_id.unwrap();
+    let check = || started_within_posture(&bench.host, &bench.parent, &session);
+    assert_eq!(check(), Ok(()));
+    let child = bench.state.get(&session).unwrap();
+    child.set_posture(None);
+    let refused = check().unwrap_err();
+    assert!(refused.contains("is not known"), "{refused}");
+    child.set_posture(Some(IsolationPosture::Native));
+    bench
+        .state
+        .get(&bench.parent)
+        .unwrap()
+        .set_posture(Some(IsolationPosture::Contained));
+    let refused = check().unwrap_err();
+    assert!(refused.contains("monotonic isolation"), "{refused}");
+}
+
+/// Switched off, the app itself refuses the agent's requests, whoever sent them
+/// over its socket; the person still delegates, and nothing wakes the parent.
+#[test]
+fn with_delegation_off_only_the_person_delegates_and_no_result_starts_a_turn() {
+    let bench = Bench::with(quick(), "edit");
+    bench.delegation(false);
+    for call in [
+        json!({"op": "delegate", "request": {"task": "x", "backend": "claude"}}),
+        json!({"op": "status"}),
+        json!({"op": "message", "delegation_id": "dlg-1", "message": "x"}),
+        json!({"op": "stop", "delegation_id": "dlg-1"}),
+    ] {
+        let refused = bench.call(call).unwrap_err();
+        assert!(
+            refused.contains(r#""mcp": {"delegation": true}"#),
+            "{refused}"
+        );
+    }
+    assert!(lock(&bench.state.delegates.inner).entries.is_empty());
+    let d = delegate(&bench.host, &Asker::Person, request("Look")).unwrap();
+    bench.settled(&d.id);
+    bench.until(&d.id, |d| d.delivery == DelegationDelivery::Held);
+    assert!(bench.wakes().is_empty());
+
+    bench.delegation(true);
+    let d = bench.settled(&bench.delegate("Look"));
+    bench.until(&d.id, |d| d.delivery == DelegationDelivery::Delivered);
+}
+
+/// What the person writes to a thread an agent started still starts it again.
+#[test]
+fn with_delegation_off_the_person_still_continues_what_an_agent_started() {
+    let bench = Bench::with(quick(), "edit");
+    let id = bench.delegate("Look");
+    bench.until(&id, |d| d.delivery == DelegationDelivery::Delivered);
+    bench.delegation(false);
+    message(&bench.host, &Asker::Person, &id, "More", false).unwrap();
+    let d = bench.settled(&id);
+    assert_eq!(d.status, DelegationStatus::Completed, "{:?}", d.error);
+}
+
+/// A thread the person started has finished, and the parent's agent wrote to it
+/// while delegation was on. Switched off before it starts again, nothing is
+/// launched and its result stands.
+#[test]
+fn an_agents_message_to_a_finished_thread_does_not_restart_it_or_cost_its_result() {
+    let bench = Bench::with(quick(), "edit");
+    let id = delegate(&bench.host, &Asker::Person, request("Look"))
+        .unwrap()
+        .id;
+    let done = bench.settled(&id);
+    // Titles of their own: the fake parent acts on words in what it is sent.
+    let running: Vec<String> = (0..MAX_RUNNING)
+        .map(|n| {
+            let title = json!({"title": format!("Slow {n}")});
+            bench.ask("HOLDIT", title).unwrap().id
+        })
+        .collect();
+    for other in &running {
+        bench.working(other);
+    }
+    bench
+        .call(json!({"op": "message", "delegation_id": id, "message": "From its parent"}))
+        .unwrap();
+    bench.delegation(false);
+    stop(&bench.host, &Asker::Person, &running[0]).unwrap();
+    let d = bench.settled(&id);
+    assert_eq!(d.status, DelegationStatus::Completed);
+    assert_eq!(d.result, done.result);
+    assert_eq!(d.error.as_deref(), Some(AGENT_MESSAGE_DROPPED));
+    // Its sender is told, with the person's next turn.
+    let free = || {
+        let phase = bench.state.summary(&bench.parent).unwrap().phase;
+        matches!(phase, MaviPhase::Idle | MaviPhase::Ready)
+    };
+    assert!(wait_until(LIMIT, free));
+    bench.person_sends(&bench.parent, "Carry on");
+    assert!(wait_until(LIMIT, || bench
+        .said(&bench.repo)
+        .iter()
+        .any(|line| line.contains("was not sent and will not be"))));
+}
+
+/// Waiting behind a running turn when delegation is switched off: the turn's
+/// result is kept, and the message is not sent.
+#[test]
+fn a_message_waiting_at_the_end_of_a_turn_does_not_cost_the_result() {
+    let bench = Bench::new();
+    let id = bench.delegate("HOLDIT");
+    bench.working(&id);
+    bench
+        .call(json!({"op": "message", "delegation_id": id, "message": "From its parent"}))
+        .unwrap();
+    bench.delegation(false);
+    bench.release();
+    let d = bench.settled(&id);
+    assert_eq!(d.status, DelegationStatus::Completed);
+    assert!(d.result.is_some());
+}
+
+/// The parent's agent was told its result would arrive; it is told that it is
+/// held, once, with the person's next turn and not by one of its own.
+#[test]
+fn a_parent_learns_with_the_persons_next_turn_that_a_result_is_held() {
+    let bench = Bench::with(quick(), "edit");
+    // A title of its own: the fake parent acts on words in what it is sent.
+    let id = bench.ask("HOLDIT", json!({"title": "Slow"})).unwrap().id;
+    bench.working(&id);
+    bench.delegation(false);
+    bench.release();
+    bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
+    bench.pause();
+    let told = || {
+        bench
+            .said(&bench.repo)
+            .iter()
+            .filter(|line| line.contains("is held and will not arrive"))
+            .count()
+    };
+    assert_eq!(told(), 0);
+    // The note is no message of the person's: it starts no turn alone.
+    assert!(super::super::person_sends_turn(&bench.state, &bench.parent, "  ", &[]).is_err());
+    assert_eq!(told(), 0);
+    bench.person_sends(&bench.parent, "Carry on");
+    assert!(wait_until(LIMIT, || told() == 1));
+    let idle = || bench.state.summary(&bench.parent).unwrap().phase == MaviPhase::Idle;
+    assert!(wait_until(LIMIT, idle));
+    bench.person_sends(&bench.parent, "And again");
+    assert!(wait_until(LIMIT, idle));
+    assert_eq!(told(), 1);
+    // Sent more, and held again: said again.
+    message(&bench.host, &Asker::Person, &id, "More", false).unwrap();
+    bench.settled(&id);
+    bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
+    bench.person_sends(&bench.parent, "Once more");
+    assert!(wait_until(LIMIT, || told() == 2));
+}
+
+/// A result the parent has not had, then more written while the next turn ends,
+/// and that restart stopped before it begins: both results are still there.
+#[test]
+fn stopping_a_restart_queued_from_a_turns_end_keeps_that_turns_result() {
+    let bench = Bench::new();
+    bench.delegation(false);
+    let mut wanted = request("Look");
+    wanted.files = Some(vec!["a.txt".into()]);
+    let id = delegate(&bench.host, &Asker::Person, wanted).unwrap().id;
+    bench.settled(&id);
+    bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
+    message(&bench.host, &Asker::Person, &id, "HOLDIT", false).unwrap();
+    bench.working(&id);
+    let busy = |job: Option<Job>| {
+        lock(&bench.state.delegates.inner)
+            .find(&id)
+            .is_some_and(|e| e.busy == job)
+    };
+    assert!(wait_until(LIMIT, || busy(None)));
+    // The turn's end waits to let go of its files, so this arrives during it.
+    let theirs = lock(&bench.council.claims);
+    bench.release();
+    assert!(wait_until(LIMIT, || busy(Some(Job::Finish))));
+    message(&bench.host, &Asker::Person, &id, "And this", false).unwrap();
+    // No place for it, so it stays queued.
+    for n in 0..super::super::MAX_LIVE {
+        if bench.state.available_slots() <= KEEP_FREE {
+            break;
+        }
+        let key = format!("00000000-0000-4000-8000-{n:012}");
+        bench.open(&bench.repo, &key, "ask");
+    }
+    drop(theirs);
+    bench.until(&id, |d| d.status == DelegationStatus::Queued);
+    bench.pause();
+    assert_eq!(bench.now(&id).status, DelegationStatus::Queued);
+    stop(&bench.host, &Asker::Person, &id).unwrap();
+    let result = bench.settled(&id).result.unwrap();
+    assert!(result.contains("[Its result after that:]"), "{result}");
+    assert!(result.contains("Released."), "{result}");
+}
+
+/// Sent by the parent's agent while it was on, and still waiting after.
+#[test]
+fn an_agents_waiting_message_is_not_sent_after_delegation_is_switched_off() {
+    let bench = Bench::new();
+    let id = bench.delegate("HOLDIT");
+    bench.working(&id);
+    bench
+        .call(json!({"op": "message", "delegation_id": id, "message": "From its parent"}))
+        .unwrap();
+    bench.delegation(false);
+    bench.release();
+    let d = bench.settled(&id);
+    let said = bench.said(Path::new(d.worktree.as_ref().unwrap()));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(d.error.as_deref(), Some(AGENT_MESSAGE_DROPPED));
+}
+
+/// Accepted while it was on, and still waiting when the person switched it off.
+#[test]
+fn what_an_agent_asked_for_does_not_start_after_delegation_is_switched_off() {
+    let bench = Bench::with(quick(), "edit");
+    let running: Vec<String> = (0..MAX_RUNNING).map(|_| bench.delegate("HOLDIT")).collect();
+    for id in &running {
+        bench.working(id);
+    }
+    let waits = bench.delegate("HOLDIT");
+    bench.delegation(false);
+    stop(&bench.host, &Asker::Person, &running[0]).unwrap();
+    let d = bench.settled(&waits);
+    assert_eq!(d.status, DelegationStatus::Failed);
+    assert!(d.error.unwrap().contains("delegation"));
+    assert_eq!(d.session_id, None);
+}
+
+/// The form offers what [`delegate`] would accept from the person.
+#[test]
+fn the_form_offers_what_the_person_may_start() {
+    let bench = Bench::with(quick(), "ask");
+    let offered = options(&bench.host, PARENT, false).unwrap();
+    let modes = |backend| {
+        offered
+            .iter()
+            .find(|option| option.backend == backend)
+            .unwrap()
+            .modes
+            .join(" ")
+    };
+    assert_eq!(modes(DelegateBackend::Claude), "inspect ask preapproved");
+    assert_eq!(
+        modes(DelegateBackend::Codex),
+        "inspect ask edit auto_review preapproved"
+    );
+    assert_eq!(modes(DelegateBackend::Acp), "edit auto_review preapproved");
 }
 
 #[test]
@@ -617,14 +1000,14 @@ fn lowering_the_parent_lowers_its_running_children() {
         .map(|id| bench.working(id).session_id.unwrap())
         .collect();
     // On purpose, past what the parent may.
-    bench.person_sets(&sessions[1], "preapproved");
+    bench.person_sets(&sessions[1], "auto_review");
     bench.person_sets(&bench.parent, "ask");
     let modes = || sessions.iter().map(|s| bench.mode(s)).collect::<Vec<_>>();
-    assert_eq!(modes(), ["ask", "preapproved", "inspect"]);
+    assert_eq!(modes(), ["ask", "auto_review", "inspect"]);
     bench.until(&ids[0], |d| d.mode == "ask");
     // Letting the parent do more lets nobody else do more.
     bench.person_sets(&bench.parent, "edit");
-    assert_eq!(modes(), ["ask", "preapproved", "inspect"]);
+    assert_eq!(modes(), ["ask", "auto_review", "inspect"]);
     for id in &ids {
         assert_eq!(bench.now(id).status, DelegationStatus::Working);
     }
@@ -632,11 +1015,12 @@ fn lowering_the_parent_lowers_its_running_children() {
 
 #[test]
 fn a_running_child_that_cannot_be_lowered_is_stopped_and_says_why() {
-    let bench = Bench::with(quick(), "edit");
+    let bench = Bench::with(quick(), "bypass");
     let id = bench.ask("Look", json!({"backend": "codex"})).unwrap().id;
     let d = bench.working(&id);
-    assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "edit");
-    bench.person_sets(&bench.parent, "ask");
+    assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "auto_review");
+    // Plan only may have no child of another agent.
+    bench.person_sets(&bench.parent, "inspect");
     let d = bench.settled(&id);
     assert_eq!(d.status, DelegationStatus::Stopped);
     assert_eq!(d.error.as_deref(), Some(PARENT_LOWERED));
@@ -677,7 +1061,7 @@ fn a_parent_that_plans_lowers_nobody_and_a_waiting_message_is_dropped_truthfully
 #[test]
 fn resuming_the_parent_in_a_lower_mode_lowers_its_running_children() {
     let bench = Bench::with(quick(), "edit");
-    let ids: Vec<String> = [json!({}), json!({}), json!({"backend": "codex"})]
+    let ids: Vec<String> = [json!({}), json!({})]
         .into_iter()
         .map(|more| bench.ask("HOLDIT", more).unwrap().id)
         .collect();
@@ -685,7 +1069,7 @@ fn resuming_the_parent_in_a_lower_mode_lowers_its_running_children() {
         .iter()
         .map(|id| bench.working(id).session_id.unwrap())
         .collect();
-    bench.person_sets(&sessions[1], "preapproved");
+    bench.person_sets(&sessions[1], "auto_review");
     // What its agent was in last is not what its threads were held to.
     bench.person_sends(&bench.parent, "PLANIT");
     assert!(wait_until(LIMIT, || bench.mode(&bench.parent) == "inspect"));
@@ -693,17 +1077,77 @@ fn resuming_the_parent_in_a_lower_mode_lowers_its_running_children() {
     parent.stop();
     assert!(wait_until(LIMIT, || parent.has_exited()));
     let modes = || sessions.iter().map(|s| bench.mode(s)).collect::<Vec<_>>();
-    assert_eq!(modes(), ["edit", "preapproved", "edit"]);
+    assert_eq!(modes(), ["edit", "auto_review"]);
 
-    bench.open(&bench.repo, PARENT, "ask");
-    bench.until(&ids[0], |d| d.mode == "ask");
+    bench.open(&bench.repo, PARENT, "preapproved");
+    bench.until(&ids[0], |d| d.mode == "preapproved");
     assert_eq!(bench.now(&ids[0]).status, DelegationStatus::Working);
-    let stopped = bench.settled(&ids[2]);
+    // The person had let it do more than its parent before.
+    assert_eq!(modes()[1], "auto_review");
+    assert_eq!(bench.now(&ids[1]).status, DelegationStatus::Working);
+}
+
+/// A child of another agent was the parent's to have only while it was in
+/// bypass, and cannot be lowered while it runs.
+#[test]
+fn resuming_a_bypass_parent_lower_stops_its_child_of_another_agent() {
+    let bench = Bench::with(quick(), "bypass");
+    let id = bench.ask("HOLDIT", json!({"backend": "codex"})).unwrap().id;
+    bench.working(&id);
+    let parent = bench.state.get(&bench.parent).unwrap();
+    parent.stop();
+    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.open(&bench.repo, PARENT, "edit");
+    let stopped = bench.settled(&id);
     assert_eq!(stopped.status, DelegationStatus::Stopped);
     assert_eq!(stopped.error.as_deref(), Some(PARENT_LOWERED));
-    // The person had let it do more than its parent before.
-    assert_eq!(modes()[1], "preapproved");
-    assert_eq!(bench.now(&ids[1]).status, DelegationStatus::Working);
+}
+
+/// A Codex thread cannot change mode while it runs, so its own are stopped.
+#[test]
+fn a_codex_parent_resumed_lower_stops_its_codex_child() {
+    let bench = Bench::new();
+    let claude = bench.state.get(&bench.parent).unwrap();
+    claude.stop();
+    assert!(wait_until(LIMIT, || claude.has_exited()));
+    let open = |mode: &str| {
+        let session = bench.open_with(&bench.repo, PARENT, mode, "codex");
+        assert!(wait_until(LIMIT, || bench
+            .state
+            .summary(&session)
+            .unwrap()
+            .conversation_id
+            .is_some()));
+        bench.state.get(&session).unwrap()
+    };
+    let parent = open("edit");
+    let id = bench.ask("HOLDIT", json!({"backend": "codex"})).unwrap().id;
+    let d = bench.working(&id);
+    assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "edit");
+    parent.stop();
+    assert!(wait_until(LIMIT, || parent.has_exited()));
+    open("ask");
+    let stopped = bench.settled(&id);
+    assert_eq!(stopped.status, DelegationStatus::Stopped);
+    assert_eq!(stopped.error.as_deref(), Some(PARENT_LOWERED));
+}
+
+/// Under bypass the parent's agent could have started it too, but the person
+/// did: lowering the parent does not take it from them.
+#[test]
+fn lowering_a_bypass_parent_leaves_what_the_person_started_as_another_agent() {
+    let bench = Bench::with(quick(), "bypass");
+    let id = delegate(
+        &bench.host,
+        &Asker::Person,
+        of(DelegateBackend::Codex, "HOLDIT"),
+    )
+    .unwrap()
+    .id;
+    let session = bench.working(&id).session_id.unwrap();
+    bench.person_sets(&bench.parent, "edit");
+    assert_eq!(bench.mode(&session), "auto_review");
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
 }
 
 /// The lower mode met no running thread. One the person opens wider afterwards is
@@ -791,7 +1235,7 @@ fn a_custom_acp_agent_is_refused_where_it_would_have_to_ask() {
     assert!(inspect.contains("to inspect mode"), "{inspect}");
     drop(bench);
 
-    let bench = Bench::with(quick(), "edit");
+    let bench = Bench::with(quick(), "bypass");
     let done = bench.settled(&bench.delegate("COMMITIT")).id;
     let review = bench
         .ask("PASSIT", acp(json!({"review_of": done})))
@@ -1021,11 +1465,11 @@ fn a_refused_scope_starts_nothing_unless_forced() {
     // The page offers "Delegate anyway" for this kind only, so it must arrive
     // with it, and a refusal nothing lifts must not have it.
     use crate::ipc_error::IpcErrorKind;
-    let refused = delegate(&bench.host, request("REFUSEIT")).unwrap_err();
+    let refused = delegate(&bench.host, &Asker::Person, request("REFUSEIT")).unwrap_err();
     assert_eq!(refused.kind(), IpcErrorKind::PreflightBlocked);
     let mut broader = request("Look");
     broader.mode = Some("bypass".into());
-    let refused = delegate(&bench.host, broader).unwrap_err();
+    let refused = delegate(&bench.host, &Asker::Person, broader).unwrap_err();
     assert_eq!(refused.kind(), IpcErrorKind::Unclassified);
     assert!(lock(&bench.state.delegates.inner).entries.is_empty());
     bench.ask("REFUSEIT", json!({"force": true})).unwrap();
@@ -1102,6 +1546,10 @@ fn sixteen_results_share_one_message() {
     assert_eq!(sent.matches("\n### ").count(), 16);
     assert_eq!(sent.matches("> short answer").count(), 15);
     assert!(sent.contains("waylode_thread_status"));
+    // The tool is not named to an agent that is refused it.
+    bench.delegation(false);
+    let off = text::results(&all);
+    assert!(off.contains("left out") && !off.contains("waylode_thread_status"));
 }
 
 // --- 6. Once, and never lost ---------------------------------------------------
@@ -1259,6 +1707,7 @@ fn an_answer_fits_the_mailbox_and_what_it_leaves_out_stays_unread() {
             d,
             told: None,
             asked_mode: None,
+            by_person: false,
             review: None,
             task_id: None,
             symbols: Vec::new(),
@@ -1821,7 +2270,7 @@ fn ending_the_parent_ends_every_child() {
         assert_eq!(d.delivery, DelegationDelivery::None);
     }
     assert!(wait_until(LIMIT, || bench.live() == 0));
-    let late = delegate(&bench.host, request("HOLDIT"));
+    let late = delegate(&bench.host, &Asker::Person, request("HOLDIT"));
     assert!(late.is_err());
 }
 
@@ -2085,7 +2534,7 @@ fn closing_the_app_starts_nothing_more() {
     assert_eq!(bench.live(), 0);
     bench.pause();
     assert_eq!(bench.live(), 0);
-    assert!(delegate(&bench.host, request("HOLDIT")).is_err());
+    assert!(delegate(&bench.host, &Asker::Person, request("HOLDIT")).is_err());
     // Nor does a thread of the person's that was past its first checks.
     let late = serde_json::from_value(json!({
         "repoPath": bench.repo, "mode": "ask", "threadKey": OTHER,

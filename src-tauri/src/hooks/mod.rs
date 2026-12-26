@@ -2630,6 +2630,16 @@ fn collision_guard_evaluated(
             None,
         );
     }
+    // Before anything asks which checkout this is: Waylode's own settings are
+    // in none.
+    if let Some(verdict) = harness::waylode_settings_write(&input.cwd, &input.file_path) {
+        let judged = ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict,
+        };
+        return (write_scope_decision(&judged), None, None);
+    }
     if input.cwd.is_empty() {
         return (
             unchecked(&input.file_path, "the hook payload carried no cwd"),
@@ -3635,11 +3645,13 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
             }
             harness::check_agent_command_in_scope(lane, &root.to_string_lossy(), cwd, command)
         }
-        // Outside a repository the line can still name one.
+        // Outside a repository the line can still name one, or Waylode's settings.
         None => ScopedVerdict {
-            verdict: harness::branch_protection::gate_shell_command(cwd, command).unwrap_or_else(
-                || harness::policy::check_command_on(lane, cwd, command, None, &[]),
-            ),
+            verdict: harness::waylode_settings_command(cwd, command)
+                .or_else(|| harness::branch_protection::gate_shell_command(cwd, command))
+                .unwrap_or_else(|| {
+                    harness::policy::check_command_on(lane, cwd, command, None, &[])
+                }),
             bound: false,
             unscoped: None,
         },
@@ -12596,6 +12608,20 @@ done
             &format!("{}/README.md", b.display()),
         ));
         assert!(quiet.is_silent(), "{:?}", quiet.render());
+    }
+
+    /// Waylode's settings are in no checkout, where the guard otherwise says
+    /// only that it did not look.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_of_waylodes_settings_is_denied_outside_any_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = guard_here(&edit_call(
+            dir.path().to_str().unwrap(),
+            "/Users/a/Library/Application Support/Waylode/tools.json",
+        ));
+        assert_eq!(decision_of(&output), Some(PermissionDecision::Deny));
+        assert!(reason_of(&output).contains("Settings > Agents"));
     }
 
     /// [B-agents-01] A task-bound lane writing into the main checkout is

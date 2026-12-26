@@ -86,13 +86,20 @@ Pick the agent in the new-thread form's **Agent and model** menu.
 
 What the permission modes mean to Codex:
 
-| Mode | Approval policy | Sandbox |
-| --- | --- | --- |
-| Inspect | never asks | read-only |
-| Ask first | on request | read-only |
-| Edit | on failure | workspace-write |
-| Auto review, Preapproved | on request | workspace-write |
-| Bypass | never asks | full access |
+| Mode | Approval policy | Sandbox | Who reviews a request |
+| --- | --- | --- | --- |
+| Inspect | never asks | read-only | nobody |
+| Ask first | on request | read-only | you |
+| Edit | on failure | workspace-write | you |
+| Auto review | on request | workspace-write | whoever your Codex configuration names |
+| Preapproved | on request | workspace-write | you |
+| Bypass | never asks | full access | nobody |
+
+In every mode but Auto review, Waylode names you as the reviewer of Codex's
+approvals. In Auto review your Codex configuration picks the reviewer, which may
+be Codex's classifier. Your configuration file is not changed. So between Codex
+threads, Auto counts as more than Edit files and Preapproved only: neither may
+start an Auto thread.
 
 When Codex asks to run a command or change a file, you answer in the thread. Mavi
 does not show any other kind of request from it: a thread waiting on one stays at
@@ -265,24 +272,66 @@ and a name. The same panel lists the thread's children, with **Message**,
 **Open request** when a child waits for you.
 
 **The agent** starts one with `waylode_thread_delegate`, so it needs Waylode's
-MCP server. See [the agents guide](AGENTS_GUIDE.md#delegating-to-other-mavi-threads).
+MCP server, and only once you turn on **Settings → Agents → Let agents start
+other agent threads** (`"mcp": {"delegation": true}` in `tools.json`). It is off
+by default, and an organization's policy can lock it. There is no money limit:
+each thread spends on your account until it finishes or you stop it. See
+[the agents guide](AGENTS_GUIDE.md#delegating-to-other-mavi-threads).
+
+While it is off, the `waylode_thread_*` tools are not listed, the app refuses the
+agent's requests, threads are not told about delegating, and what an agent asked
+for and has not started does not start. Your own delegations work as before; a
+result is shown and waits for you to send it on, rather than starting a turn by
+itself.
 
 ### What a child may do
 
 - **Its own worktree.** A child gets a new worktree and a `mavi/<title>-<id>`
   branch at the parent's last commit. Uncommitted changes are not included, and
   the delegation says so. Waylode never deletes work it made.
-- **No more permission than the parent.** It takes the parent's mode or a
-  narrower one, never Bypass, and it cannot delegate further. When you lower the
-  parent's mode, or resume the parent in a lower one, running Claude Code
-  children are lowered with it. Codex and custom ACP children cannot change mode
-  while they run, so they are stopped, with the reason in the list; their
-  worktrees stay. When the parent's agent goes into plan mode by itself, its
-  running children keep their mode. A child you had let do more
-  than its parent stays as you set it. A child you lowered stays lowered when it
-  is sent more.
-- **A custom ACP agent needs a mode that may edit.** Waylode cannot hold one to
-  Plan only or Ask first, so it is refused as a child there, and as a reviewer.
+- **Threads, not terminals.** These rules apply to threads. What an agent may do
+  with Waylode's terminals is decided by the terminal tools' own switch
+  (`"mcp": {"terminal": false}` in `tools.json` turns them off) and by the
+  command check.
+- **What a thread may start by itself.** Only a thread of its own agent (for a
+  custom ACP agent, the same one), in a mode that allows nothing more than its
+  own. Two different agents' modes are not compared, since what each allows
+  depends on its own settings. A parent in Bypass may start any agent. A child is
+  never in Bypass and cannot delegate further.
+- **What you may start.** In the delegation form you may choose another agent,
+  in any mode but Bypass; the form shows both before you start it. The parent's
+  own agent stays within the parent there too. A thread of another agent that you
+  started takes no messages from the parent's agent, unless the parent is in
+  Bypass.
+- **Which mode.** A child given no mode takes the parent's, or the most that
+  agent may have within it. Claude Code's Plan only still asks before a command,
+  so under Preapproved only, which refuses instead of asking, a Claude Code child
+  is Preapproved only and cannot review.
+- **Each agent's own settings apply.** A child of the same agent has the allow
+  lists and rules that agent reads from its own configuration.
+  `.worktreeinclude` copies no agent settings into a delegated worktree
+  (`.claude/settings*.json`, `.codex`, `.mcp.json`, hook and grant files). What
+  the parent committed is in the child's worktree like any other file.
+- **Isolation.** A child is refused where the isolation level is now weaker than
+  the one the parent started under. Reopen the parent to delegate again.
+- **Lowering the parent.** When you lower the parent's mode, or resume the parent
+  in a lower one, running Claude Code children are lowered with it. Codex and
+  custom ACP children cannot change mode while they run, so they are stopped,
+  with the reason in the list; their worktrees stay. When the parent's agent goes
+  into plan mode by itself, its running children keep their mode. A child you had
+  let do more than its parent, or started as another agent, stays as you set it.
+  A child you lowered stays lowered when it is sent more.
+- **A custom ACP agent.** Waylode cannot tell when one asks, and cannot hold it
+  to Plan only or Ask first, so it is refused as a child in those modes and as a
+  reviewer.
+- **What Plan only is on each agent.** Codex reads in a read-only sandbox and
+  asks nobody. Claude Code asks you before a command outside its read-only set
+  that your settings do not allow. Waylode starts Claude Code with
+  [`useAutoModeDuringPlan`](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
+  off, because with it on the auto mode classifier approves commands, which can
+  change files. Use Claude Code 2.1.212 or newer: with an older version Waylode
+  cannot rely on Plan only asking before every such command. Waylode does not
+  check the version.
 - **You answer for it.** Its permission requests and questions wait for you. No
   tool lets the parent agent answer them, and it cannot interrupt a child that
   waits for you. A child is told which messages came from the parent agent.
@@ -302,8 +351,8 @@ the tests its changes may affect. Credentials are redacted and the text is cut a
 16,000 bytes. A result the parent already read with a tool is not sent again.
 
 After five such messages without one from you, after you interrupt the parent,
-when the parent is not running, or when its agent refused the message, results
-are held until you send them.
+when the parent is not running, when its agent refused the message, or while
+delegation by agents is off, results are held until you send them.
 
 When you message a finished child whose result the parent has not had, or whose
 result the parent's agent then refuses, that result goes to the parent together

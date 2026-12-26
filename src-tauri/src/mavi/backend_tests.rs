@@ -436,6 +436,28 @@ fn a_resumed_codex_thread_keeps_the_model_that_was_chosen() {
     assert_eq!(params["model"], "gpt-5-codex");
     assert_eq!(params["sandbox"], "read-only");
     assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["approvalsReviewer"], "user");
+}
+
+/// The person's own Codex setting picks the reviewer where they chose the
+/// agent's classifier, and nowhere else.
+#[test]
+fn codex_is_told_that_the_person_reviews_except_in_auto_review() {
+    for (mode, reviewer) in [
+        ("ask", Some("user")),
+        ("edit", Some("user")),
+        ("preapproved", Some("user")),
+        ("auto_review", None),
+    ] {
+        let bench = Bench::new(&codex_script(":", ":"));
+        let id = bench
+            .start(bench.page_request("codex", json!({ "mode": mode })))
+            .unwrap()
+            .id;
+        bench.wait(&id, |s| s.conversation_id.is_some());
+        let params = bench.asked("thread/start")["params"].clone();
+        assert_eq!(params["approvalsReviewer"].as_str(), reviewer, "{mode}");
+    }
 }
 
 #[test]

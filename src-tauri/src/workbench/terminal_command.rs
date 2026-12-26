@@ -826,7 +826,7 @@ fn merge_settings_value_into_args(
     let head = &args[..end];
     if head.iter().any(|arg| arg.starts_with("--settings=")) {
         return Err(
-            "cannot apply Contained Claude Code sandbox: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
+            "cannot add Waylode's Claude Code settings: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
                 .to_owned(),
         );
     }
@@ -837,20 +837,20 @@ fn merge_settings_value_into_args(
         .collect();
     if settings_indices.len() > 1 {
         return Err(
-            "cannot apply Contained Claude Code sandbox: multiple --settings flags are not permitted"
+            "cannot add Waylode's Claude Code settings: multiple --settings flags are not permitted"
                 .to_owned(),
         );
     }
     if let Some(&at) = settings_indices.first() {
         let Some(raw) = args.get(at + 1) else {
             return Err(
-                "cannot apply Contained Claude Code sandbox: --settings flag is missing a value"
+                "cannot add Waylode's Claude Code settings: --settings flag is missing a value"
                     .to_owned(),
             );
         };
         let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
             .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                "cannot add Waylode's Claude Code settings: caller --settings must be a JSON object rather than a file path or invalid JSON"
                     .to_owned()
             })?;
         obj.insert(key.to_owned(), value);
@@ -1797,7 +1797,15 @@ pub(crate) fn apply_permission_mode(
             "Bypass requires acknowledgment for this attempt.".to_owned()
         });
     }
-    let (flags, _) = policy(provider, mode).map_err(|error| error.message)?;
+    let (flags, inspect) = policy(provider, mode).map_err(|error| error.message)?;
+    let mut args = args;
+    if inspect && provider == "claude" {
+        merge_settings_value_into_args(
+            args.get_or_insert_with(Vec::new),
+            PLAN_CLASSIFIER_SETTING,
+            serde_json::Value::Bool(false),
+        )?;
+    }
     let mut expanded: Vec<String> = flags.into_iter().map(String::from).collect();
     expanded.extend(args.unwrap_or_default());
     Ok(Some(expanded))
@@ -1846,6 +1854,13 @@ pub(crate) fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str
         _ => None,
     }
 }
+
+/// In Claude Code's plan mode the auto mode classifier approves shell commands,
+/// which can change files, unless this setting is false. Then the person is
+/// asked before each command outside the built-in read-only set that their
+/// allow rules do not cover. Every Claude Code launch that promises Plan only
+/// passes it (code.claude.com/docs/en/settings-reference#useautomodeduringplan).
+pub(crate) const PLAN_CLASSIFIER_SETTING: &str = "useAutoModeDuringPlan";
 
 fn policy(provider: &str, mode: &str) -> Result<(Vec<&'static str>, bool), WorkbenchError> {
     let flags = match (provider, mode) {
@@ -1947,6 +1962,13 @@ pub(super) fn arguments(
         launch_flags(provider, &extras.launch)
             .map_err(|message| error("invalid_input", message))?,
     );
+    if inspect && provider == "claude" {
+        merge_claude_settings(
+            &mut args,
+            vec![(PLAN_CLASSIFIER_SETTING, serde_json::Value::Bool(false))],
+        )
+        .map_err(|message| error("invalid_input", message))?;
+    }
     match provider {
         "codex" => args.extend(["--cd".into(), cwd.into()]),
         "grok" => args.extend(["--cwd".into(), cwd.into()]),
@@ -2034,7 +2056,7 @@ mod permission_default_tests {
                 "--permission-mode",
                 "plan",
                 "--settings",
-                "{}",
+                r#"{"useAutoModeDuringPlan":false}"#,
                 "--",
                 "do the thing"
             ]
@@ -2127,7 +2149,13 @@ mod permission_default_tests {
                 // typo, not a different mode.
                 assert_eq!(
                     out.unwrap().unwrap(),
-                    vec!["--permission-mode", "plan", "--keep"]
+                    vec![
+                        "--permission-mode",
+                        "plan",
+                        "--settings",
+                        r#"{"useAutoModeDuringPlan":false}"#,
+                        "--keep"
+                    ]
                 );
             } else {
                 assert!(out.is_err(), "{mode:?} was accepted");
@@ -2308,9 +2336,40 @@ mod permission_default_tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(out.len(), carried.len() + 2);
+        assert_eq!(out.len(), carried.len() + 4);
         assert_eq!(&out[..2], &["--permission-mode", "plan"]);
-        assert_eq!(&out[2..], &carried[..]);
+        assert_eq!(&out[4..], &carried[..]);
+    }
+
+    /// A terminal tab and a task's terminal both promise that Plan only changes
+    /// nothing unasked.
+    #[test]
+    fn plan_mode_is_launched_without_the_classifier() {
+        let off = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--settings")?;
+            let settings: serde_json::Value = serde_json::from_str(&args[at + 1]).ok()?;
+            settings[PLAN_CLASSIFIER_SETTING].as_bool()
+        };
+        let tab = apply_permission_mode(Some("claude"), Some("inspect"), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(off(&tab), Some(false), "{tab:?}");
+        let task = arguments(
+            "claude",
+            "inspect",
+            false,
+            "/c",
+            std::path::Path::new("/brief.md"),
+        )
+        .unwrap();
+        assert_eq!(off(&task), Some(false), "{task:?}");
+        assert!(apply_permission_mode(
+            Some("claude"),
+            Some("inspect"),
+            false,
+            args(&["--settings", "/tmp/theirs.json"]),
+        )
+        .is_err());
     }
 
     #[test]

@@ -16,22 +16,21 @@
   /**
    * Gives part of a thread's work to another agent. The host makes the
    * worktree, starts the agent and brings its result back; this only asks.
-   * Modes stop at what the thread itself holds now. When the host refuses over
+   * The host says which agents and modes may be chosen. When it refuses over
    * scope, its reason is shown with "Delegate anyway", for as long as the request
    * is the one it refused; no other refusal can be overridden from here.
    */
   import { untrack } from "svelte";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import {
-    acpRefusal,
-    delegateModes,
-    inheritedMode,
+    delegationClient,
     isForceable,
     MAX_TASK_BYTES,
     MAX_TITLE_CHARS,
     parseDelegateFiles,
     refusalText,
     ROLE_LABEL,
+    type DelegateOption,
     type DelegateRequest,
     type DelegationRole,
   } from "../../mavi/delegation";
@@ -72,18 +71,17 @@
 
   let parent = $derived(request ? maviStore.record(request.parentKey) : undefined);
   let parentMode = $derived((parent && maviStore.summaryOf(parent)?.mode) || parent?.mode || "inspect");
-  let modes = $derived(delegateModes(parentMode));
-  let inherited = $derived(MAVI_MODES.find((m) => m.id === inheritedMode(parentMode))!);
+  /** What the host allows from this thread now; null until it has said. */
+  let offered = $state<readonly DelegateOption[] | null>(null);
+  let offerError = $state<string | null>(null);
+  const offerFor = (backend: string, launcherId: string | null) =>
+    offered?.find((o) => o.backend === backend && o.launcher_id === launcherId);
   let reviewed = $derived(request?.reviewOf ? (maviStore.delegations[request.reviewOf] ?? null) : null);
   let reviewing = $derived(!!request?.reviewOf);
-  /** The parent's mode can be lowered while the form is open, and takes the choice with it. */
-  let mode = $derived(modes.some((m) => m.id === pickedMode) ? pickedMode : "");
   let options = $derived<ProviderOption[]>(
     maviStore.delegateAgents.map((a) => {
       const reason = a.available
-        ? a.backend === "acp"
-          ? acpRefusal(mode || inherited.id, reviewing)
-          : null
+        ? (offerFor(a.backend, a.launcher_id)?.reason ?? null)
         : (a.reason ?? "Not available here.");
       return {
         backend: a.backend,
@@ -103,10 +101,23 @@
     return first ? { backend: first.backend, launcherId: first.launcherId } : null;
   });
   let choice = $derived(pickedAgent ?? suggested);
+  let otherAgent = $derived(
+    !!choice && !sameProvider(choice, { backend: parent?.backend ?? "claude", launcherId: parent?.launcherId ?? null }),
+  );
+  /** What a child may do depends on which agent it is. */
+  let offer = $derived(choice ? offerFor(choice.backend, choice.launcherId) : undefined);
+  let modes = $derived(MAVI_MODES.filter((m) => offer?.modes.includes(m.id)));
+  let inherited = $derived(MAVI_MODES.find((m) => m.id === offer?.inherited));
+  /** The parent's mode can be lowered while the form is open, and takes the choice with it. */
+  let mode = $derived(modes.some((m) => m.id === pickedMode) ? pickedMode : "");
+  /** A mode's name says what it does in Claude Code; on Codex these write. */
+  let codexWrites = $derived(
+    choice?.backend === "codex" && ["edit", "auto_review", "preapproved"].includes(mode || (inherited?.id ?? "")),
+  );
   /** An agent picked first and ruled out by the mode after stays picked, with its reason, and cannot be sent. */
   let choiceUsable = $derived(!!choice && options.some((o) => o.available && sameProvider(o, choice)));
   let taskTooLong = $derived(new TextEncoder().encode(task).length > MAX_TASK_BYTES);
-  let ready = $derived(!!parent && choiceUsable && task.trim().length > 0 && !taskTooLong && !sending);
+  let ready = $derived(!!parent && offered !== null && choiceUsable && task.trim().length > 0 && !taskTooLong && !sending);
   let parsedFiles = $derived(parseDelegateFiles(files));
   /** What the fields ask for now; null while they cannot be sent. */
   let body = $derived.by<Omit<DelegateRequest, "force"> | null>(() => {
@@ -125,6 +136,28 @@
   });
   // An edited request is one the host has not checked, so it is asked again first.
   let forceable = $derived(refused !== null && !!body && JSON.stringify(body) === refused);
+
+  // Asked again when the thread's mode changes, which the host judges by.
+  $effect(() => {
+    if (!open || !request) return;
+    const key = request.parentKey;
+    const review = !!request.reviewOf;
+    void parentMode;
+    let current = true;
+    offered = null;
+    offerError = null;
+    delegationClient.options(key, review).then(
+      (list) => {
+        if (current) offered = list;
+      },
+      (e) => {
+        if (current) offerError = e instanceof Error ? e.message : String(e);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  });
 
   // Each opening starts from its own request; what was typed for another is not carried over.
   $effect(() => {
@@ -192,6 +225,9 @@
       {:else}
         It works in its own worktree, starting from this thread's last commit. Uncommitted changes are not included. Its result comes back to this thread when it finishes.
       {/if}
+      {#if otherAgent}
+        This agent uses its own settings, including those in this branch.
+      {/if}
     </p>
 
     <label class="grid gap-1">
@@ -222,14 +258,34 @@
       <p class="text-meta text-textMuted" role="status">Looking for agents…</p>
     {/if}
 
+    {#if offerError}
+      <p class="gp-notice gp-notice-error text-meta mx-0" role="alert">Couldn't read what this thread may delegate: {offerError}</p>
+    {/if}
+
     {#if !reviewing}
       <div class="mavi-delegate-pair">
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Permission mode</span>
           <select class="gp-select w-full" bind:value={() => mode, (next) => (pickedMode = next)} disabled={sending}>
-            <option value="">{inherited.id === parentMode ? `Same as this thread (${inherited.label})` : `${inherited.label} (Bypass is never passed on)`}</option>
+            <option value="">
+              {#if !inherited}
+                This thread's mode
+              {:else if otherAgent}
+                <!-- The same name allows something else on another agent. -->
+                {inherited.label}
+              {:else if inherited.id === parentMode}
+                Same as this thread ({inherited.label})
+              {:else if parentMode === "bypass"}
+                {inherited.label} (Bypass is never passed on)
+              {:else}
+                {inherited.label} (the most this agent may have here)
+              {/if}
+            </option>
             {#each modes as m (m.id)}<option value={m.id}>{m.label}</option>{/each}
           </select>
+          {#if codexWrites}
+            <span class="text-micro text-textMuted">In this mode Codex edits files and runs commands in its sandbox without asking.</span>
+          {/if}
         </label>
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Role</span>

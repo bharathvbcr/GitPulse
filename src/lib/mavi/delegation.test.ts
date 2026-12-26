@@ -4,13 +4,10 @@
 import { describe, expect, it } from "vitest";
 import { IpcError } from "../ipc/invoke";
 import {
-  acpRefusal,
   childStatus,
   countResults,
-  delegateModes,
   delegationsHeadline,
   impactLine,
-  inheritedMode,
   isForceable,
   parseDelegateFiles,
   recordLine,
@@ -94,22 +91,7 @@ describe("a child's status", () => {
   });
 });
 
-describe("the delegate form's rules", () => {
-  it("offers no mode above the parent's and never bypass", () => {
-    expect(delegateModes("ask").map((m) => m.id)).toEqual(["inspect", "ask"]);
-    expect(delegateModes("bypass").map((m) => m.id)).not.toContain("bypass");
-    expect(delegateModes("something-new").map((m) => m.id)).toEqual(["inspect"]);
-    expect(inheritedMode("bypass")).toBe("auto_review");
-    expect(inheritedMode("edit")).toBe("edit");
-  });
-
-  it("rules a custom ACP agent out where the host does: Inspect, Ask first and any review", () => {
-    expect(acpRefusal("ask", false)).toContain("Ask first");
-    expect(acpRefusal("inspect", false)).toContain("Waylode can't hold it");
-    for (const mode of ["edit", "auto_review", "preapproved"]) expect(acpRefusal(mode, false)).toBeNull();
-    expect(acpRefusal("edit", true)).toContain("Can't review");
-  });
-
+describe("what the delegate form sends", () => {
   it("reads files as repository paths and refuses any outside it", () => {
     expect(parseDelegateFiles("src/a.ts\n ./src/b/ , src/a.ts\n\n")).toEqual({ files: ["src/a.ts", "src/b/"] });
     for (const bad of ["/etc/passwd", "../x", "src/../../x", "C:\\x", "..\\x"]) expect(parseDelegateFiles(bad)).toHaveProperty("error");

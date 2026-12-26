@@ -115,17 +115,19 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     await sleep(100);
     check("Enter there does not send the draft to this thread's agent", () => calls.sends.length === 0 && composer()!.value.trim() === "Add a changelog entry");
 
-    // ---- agents the host refuses for the mode ---------------------------------
+    // ---- the modes are the host's, per agent ----------------------------------
+    const offered = () => Array.from(field<HTMLSelectElement>(form()!, "Permission mode").options, (o) => o.value);
     check("A custom agent can be chosen while the thread may edit", () => !agent(form()!, "Goose").disabled);
     agent(form()!, "Goose").click();
-    choose(field<HTMLSelectElement>(form()!, "Permission mode"), "ask");
     await sleep(50);
-    check("In Ask first it cannot, and the reason is beside it", () => agent(form()!, "Goose").disabled && agent(form()!, "Goose").closest("label")!.textContent!.includes("can't hold it to Ask first"));
-    check("Having picked it first does not get it sent", () => agent(form()!, "Goose").checked && byId("mavi-delegate-submit")!.disabled);
-    choose(field<HTMLSelectElement>(form()!, "Permission mode"), "");
+    check("It is offered only the modes the host allows for it", () => offered().join() === ",edit");
     agent(form()!, "Codex").click();
     await sleep(50);
-    check("Back in the thread's own mode it is offered again", () => !agent(form()!, "Goose").disabled && !byId("mavi-delegate-submit")!.disabled);
+    check("Another agent is offered its own", () => offered().join() === ",inspect,ask,edit" && !byId("mavi-delegate-submit")!.disabled);
+    const unpicked = () => field<HTMLSelectElement>(form()!, "Permission mode").options[0].textContent!.trim();
+    check("For another agent the unchosen mode is named, not called this thread's", () => unpicked() === "Edit files");
+    check("A mode in which Codex writes says so", () => form()!.textContent!.includes("without asking"));
+    check("For another agent the form says whose settings it works with", () => form()!.textContent!.includes("including those in this branch"));
 
     // ---- "Delegate anyway" belongs to the request that was refused ------------
     host.refuseScope = true;

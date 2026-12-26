@@ -32,7 +32,7 @@ export const MAVI_STATUS_EVENT = "mavi-status";
 
 /** Least authority first, as the shared policy table orders them. */
 export const MAVI_MODES = [
-  { id: "inspect", label: "Plan only", hint: "Reads and plans. Never edits or runs commands." },
+  { id: "inspect", label: "Plan only", hint: "Reads and plans. Asks before commands your settings do not already allow." },
   { id: "ask", label: "Ask first", hint: "Asks before edits and commands your settings do not already allow." },
   { id: "edit", label: "Edit files", hint: "Edits files without asking. Still asks before other commands." },
   { id: "auto_review", label: "Auto", hint: "The agent's own classifier decides what needs asking." },

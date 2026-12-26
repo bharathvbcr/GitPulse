@@ -12,15 +12,32 @@ use crate::desktop::instance::{claim, Claim, Primary};
 use crate::mcp::handle_tool_call;
 use crate::terminal::orchestrate::{ORCHESTRATE_CALLER_ENV, SESSION_TOKEN_ENV};
 use crate::test_support::env::{bind_env, env_serial, EnvBinding, EnvGuard};
+use crate::tool_config::{invalidate_cache, TOOL_CONFIG_ENV};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CALLER: &str = "ext-mavi-0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
 
-/// The environment the app gives the agent of a Mavi thread.
+const DELEGATION_ON: &str = r#"{"version":1,"mcp":{"delegation":true}}"#;
+
+/// A `tools.json` with delegation by agents on: it starts off.
+fn delegation_on() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tools.json"), DELEGATION_ON).unwrap();
+        dir
+    });
+    dir.path().join("tools.json")
+}
+
+/// The environment the app gives the agent of a Mavi thread, for a person who
+/// let agents delegate.
 pub(in crate::mcp) fn as_a_mavi_thread(serial: &EnvGuard) -> EnvBinding<'_> {
     bind_env(serial)
+        .set(TOOL_CONFIG_ENV, delegation_on())
+        .invalidating(invalidate_cache)
         .remove(crate::terminal::TERMINAL_SESSION_ENV)
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(SESSION_TOKEN_ENV)
@@ -186,6 +203,39 @@ fn each_tool_reaches_the_app_as_the_thread_it_runs_in() {
         assert_eq!(seen[0].0, bench.repo, "{name}");
         assert_eq!(seen[0].1.caller(), CALLER, "{name}");
         assert_eq!(seen[0].1.tool_name(), name);
+    }
+}
+
+/// Off, and unreadable is off: the five tools are neither listed nor sent to
+/// the app.
+#[test]
+fn the_thread_tools_are_listed_and_sent_only_while_delegation_is_on() {
+    let bench = Bench::new(true);
+    let serial = env_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tools.json");
+    let _env = as_a_mavi_thread(&serial).set(TOOL_CONFIG_ENV, &file);
+    for (text, on) in [
+        (r#"{"version":1}"#, false),
+        (DELEGATION_ON, true),
+        ("{ not json", false),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        invalidate_cache();
+        let listed = crate::mcp::offered_tools()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|name| name.contains("_thread_"))
+            .count();
+        assert_eq!(listed, if on { 5 } else { 0 }, "{text}");
+        for (name, arguments) in calls(&bench.repo) {
+            let answer = handle_tool_call(name, &arguments);
+            assert_eq!(answer.is_ok(), on, "{name} {text}: {answer:?}");
+            if let Err(refused) = answer {
+                assert!(refused.contains("'delegation' tool family"), "{refused}");
+            }
+        }
+        assert_eq!(bench.seen().len(), if on { 5 } else { 0 }, "{text}");
     }
 }
 

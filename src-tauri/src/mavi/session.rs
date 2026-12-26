@@ -88,6 +88,16 @@ pub enum MaviBackend {
     Acp,
 }
 
+impl From<MaviBackend> for DelegateBackend {
+    fn from(backend: MaviBackend) -> Self {
+        match backend {
+            MaviBackend::Claude => Self::Claude,
+            MaviBackend::Codex => Self::Codex,
+            MaviBackend::Acp => Self::Acp,
+        }
+    }
+}
+
 impl From<DelegateBackend> for MaviBackend {
     fn from(backend: DelegateBackend) -> Self {
         match backend {
@@ -535,6 +545,8 @@ pub(crate) struct Session {
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
     pub ties: ThreadTies,
+    /// The isolation level in force when it started; none if it could not be read.
+    posture: Mutex<Option<crate::isolation::policy::IsolationPosture>>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
@@ -1152,6 +1164,7 @@ impl Session {
             uploads: Mutex::default(),
             resumed,
             ties,
+            posture: Mutex::default(),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -1324,6 +1337,7 @@ impl Session {
             uploads: Mutex::default(),
             resumed,
             ties,
+            posture: Mutex::default(),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -1922,7 +1936,19 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        self.send_turn(text, attachments, None)
+        self.send_turn(text, attachments, None, None)
+    }
+
+    /// [`send_with_attachments`](Self::send_with_attachments), with `aside`
+    /// after the text for the agent alone: the timeline keeps what the person
+    /// wrote.
+    pub(crate) fn send_with_aside(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        aside: Option<&str>,
+    ) -> Result<u64, String> {
+        self.send_turn(text, attachments, None, aside)
     }
 
     /// Sends what this thread's delegated threads returned as one turn. The
@@ -1949,6 +1975,7 @@ impl Session {
                 proceed,
                 confirmed: true,
             }),
+            None,
         )
     }
 
@@ -1963,6 +1990,7 @@ impl Session {
                 proceed: &|| true,
                 confirmed: false,
             }),
+            None,
         )
     }
 
@@ -1972,7 +2000,12 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
         host: Option<HostTurn<'_>>,
+        aside: Option<&str>,
     ) -> Result<u64, String> {
+        let to_agent = match aside {
+            Some(aside) => format!("{}\n\n{aside}", text.trim_end()),
+            None => text.to_owned(),
+        };
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
         if self.has_backend_ctrl() && !attachments.is_empty() {
@@ -1983,7 +2016,7 @@ impl Session {
         }
         let (line, timeline_attachments) = match &self.target {
             MaviTarget::Local { root } => {
-                wire::user_message_with_attachments(text, attachments, Some(root.as_str()))?
+                wire::user_message_with_attachments(&to_agent, attachments, Some(root.as_str()))?
             }
             MaviTarget::Ssh { host, .. } => {
                 if !attachments.is_empty() {
@@ -1991,7 +2024,7 @@ impl Session {
                     Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
                 }
                 let mut sent = 0;
-                wire::user_message_for_host(text, attachments, &mut |att| {
+                wire::user_message_for_host(&to_agent, attachments, &mut |att| {
                     self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
                         host,
                         att.path.as_deref(),
@@ -2036,7 +2069,7 @@ impl Session {
                 tx
             });
             self.send_backend(super::codex::BackendControl::SendTurn {
-                text: text.trim_end().to_owned(),
+                text: to_agent.trim_end().to_owned(),
                 taken,
             })
         } else {
@@ -2486,7 +2519,7 @@ impl Session {
         if core.chosen_mode.is_none() {
             core.chosen_mode = Some(core.widest_mode.clone());
         }
-        if allows_more(widest, &core.widest_mode) {
+        if allows_more(self.backend.into(), widest, &core.widest_mode) {
             core.widest_mode = widest.to_owned();
         }
     }
@@ -2504,11 +2537,12 @@ impl Session {
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         let mut now = core.chosen_mode.take()?;
         // The agent was let out of it meanwhile.
-        if allows_more(&core.mode, &now) {
+        let backend = self.backend.into();
+        if allows_more(backend, &core.mode, &now) {
             now.clone_from(&core.mode);
         }
         let before = std::mem::replace(&mut core.widest_mode, now.clone());
-        allows_more(&before, &now).then_some((before, now))
+        allows_more(backend, &before, &now).then_some((before, now))
     }
 
     /// Ends the agent: closes its input, asks its process group to stop,
@@ -2715,6 +2749,15 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// The isolation level it started under.
+    pub(super) fn posture(&self) -> Option<crate::isolation::policy::IsolationPosture> {
+        *self.posture.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn set_posture(&self, posture: Option<crate::isolation::policy::IsolationPosture>) {
+        *self.posture.lock().unwrap_or_else(|p| p.into_inner()) = posture;
     }
 
     /// Whether the process has been reaped.
@@ -3051,7 +3094,8 @@ impl Session {
         }
         let now = now_ms();
         core.mode = mavi_mode.to_owned();
-        if allows_more(mavi_mode, &core.widest_mode) {
+        // Only Claude Code changes its mode while it runs.
+        if allows_more(DelegateBackend::Claude, mavi_mode, &core.widest_mode) {
             core.widest_mode = mavi_mode.to_owned();
         }
         core.last_activity_ms = now;

@@ -3508,6 +3508,22 @@ pub fn tools() -> Vec<Value> {
     expanded
 }
 
+/// What `tools/list` shows: [`tools`], without the delegation tools while the
+/// person has not switched delegation by agents on.
+fn offered_tools() -> Vec<Value> {
+    let mut offered = tools();
+    if !crate::tool_config::agents_may_delegate() {
+        offered.retain(|tool| {
+            !tool["name"].as_str().is_some_and(|name| {
+                name.strip_prefix(TOOL_PREFIX)
+                    .or_else(|| name.strip_prefix(TOOL_ALIAS_PREFIX))
+                    .is_some_and(|rest| rest.starts_with("thread_"))
+            })
+        });
+    }
+    offered
+}
+
 /// The catalog itself, borrowed. Callers that only read it should use this and
 /// skip the clone.
 fn catalog() -> &'static [Value] {
@@ -6299,7 +6315,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (110 canonical tools by default: 97 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (105 canonical tools listed by default: 92 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -11359,7 +11375,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
         "ping" => ok(id, envelope(modern, json!({}))),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
+        "tools/list" => match paged("tools", offered_tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
         },
@@ -11631,6 +11647,8 @@ mod tests {
 
     #[test]
     fn modern_tools_list_is_cacheable_and_ordered() {
+        // What is offered follows `tools.json`, which other tests change.
+        let _serial = crate::test_support::env::env_serial();
         let result = modern_call("tools/list", json!({}));
         assert_eq!(result["ttlMs"], TOOLS_TTL_MS);
         assert_eq!(result["cacheScope"], "public");
@@ -11650,7 +11668,7 @@ mod tests {
             .collect();
         assert_eq!(names[0], "waylode_insights");
         assert!(names.contains(&"waylode_collision_risk"));
-        let listed = tools();
+        let listed = offered_tools();
         let again: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, again);
     }
@@ -14222,7 +14240,7 @@ mod tests {
                 }));
                 // The `awake` family starts off; this probe validates the answer
                 // the tool gives once it is on.
-                with_awake_family_on(|| {
+                with_off_families_on(|| {
                     call_writer(
                         "waylode_awake_session",
                         json!({ "action": "end" }),
@@ -14868,7 +14886,7 @@ mod tests {
             for (name, arguments) in &macos_only {
                 // `waylode_awake_session` sits behind the `awake` family, which
                 // starts off: switched on, it must refuse for the platform.
-                let answer = with_awake_family_on(|| handle_tool_call(name, arguments));
+                let answer = with_off_families_on(|| handle_tool_call(name, arguments));
                 assert!(
                     answer
                         .as_ref()
@@ -15026,15 +15044,18 @@ mod tests {
         }
     }
 
-    /// Runs `body` with a `tools.json` whose `mcp` block turns the `awake`
-    /// family on, bound only for `body`: the family starts off, and a call that
-    /// exercises `waylode_awake_session` past its gate has to say so.
-    fn with_awake_family_on<T>(body: impl FnOnce() -> T) -> T {
+    /// Runs `body` with a `tools.json` whose `mcp` block turns on the families
+    /// that start off, bound only for `body`: a call that exercises one of their
+    /// tools past its gate has to say so.
+    fn with_off_families_on<T>(body: impl FnOnce() -> T) -> T {
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::TempDir::new().expect("tempdir");
         let tools_json = dir.path().join("tools.json");
-        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
-            .expect("write tools.json");
+        std::fs::write(
+            &tools_json,
+            r#"{"version":1,"mcp":{"awake":true,"delegation":true}}"#,
+        )
+        .expect("write tools.json");
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
             .invalidating(crate::tool_config::invalidate_cache);
@@ -17370,245 +17391,248 @@ mod tests {
 
     #[test]
     fn worktree_writes_are_refused_for_an_untrusted_repository() {
-        let (_dir, _profile, repo) = task_fixture();
-        // The fixture is a plain `git init`: an inert repository, which admits
-        // Git and read tools and nothing else. Say so, so a change to the
-        // fixture cannot turn this into a test of a different state.
-        // Inert admission is unix-only (`inert::assess` refuses elsewhere), so
-        // elsewhere the repository has no scope and the same tools refuse.
-        assert_eq!(
-            crate::repository_trust::inspect(&repo).unwrap().scope,
-            if cfg!(unix) {
-                crate::repository_trust::TrustScope::Inert
-            } else {
-                crate::repository_trust::TrustScope::None
-            },
-            "the fixture must be an inert repository"
-        );
-        let table = [
-            (
-                "waylode_worktree_create",
-                json!({ "repo_path": repo, "branch": "feat/untrusted" }),
-            ),
-            (
-                "waylode_worktree_switch",
-                json!({ "repo_path": repo, "branch": "feat/untrusted", "create_if_missing": true }),
-            ),
-            (
-                "waylode_worktree_isolate",
-                json!({ "repo_path": repo, "worktree_path": repo }),
-            ),
-            (
-                "waylode_worktree_prune",
-                json!({ "repo_path": repo, "dry_run": false }),
-            ),
-            (
-                "waylode_worktree_merge",
-                json!({ "repo_path": repo, "source_branch": "feat/untrusted" }),
-            ),
-            (
-                "waylode_worktree_claim",
-                json!({ "repo_path": repo, "agent_id": "agent-untrusted", "branch": "feat/untrusted" }),
-            ),
-            (
-                "waylode_worktree_release",
-                json!({ "repo_path": repo, "agent_id": "agent-untrusted" }),
-            ),
-            (
-                "waylode_worktree_send_message",
-                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "body": "probe" }),
-            ),
-            (
-                "waylode_browser_open",
-                json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
-            ),
-            (
-                "waylode_terminal_spawn",
-                json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
-            ),
-            (
-                "waylode_terminal_exec",
-                json!({ "repo_path": repo, "command": "pwd", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
-            ),
-            (
-                "waylode_terminal_open_file",
-                json!({ "repo_path": repo, "path": "README.md", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
-            ),
-            (
-                "waylode_terminal_send",
-                json!({ "repo_path": repo, "child_session_id": "term-1-2", "input": "pwd", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
-            ),
-            (
-                "waylode_terminal_close",
-                json!({ "repo_path": repo, "child_session_id": "term-1-2", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
-            ),
-            (
-                "waylode_inbox_post",
-                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
-            ),
-            (
-                "waylode_inbox_withdraw",
-                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "reason": "probe" }),
-            ),
-            (
-                "waylode_kickoff_agent",
-                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "to_agent": "worker-1", "task_id": "gp-probe" }),
-            ),
-            (
-                "waylode_agent_register",
-                json!({ "repo_path": repo, "provider": "agy", "role": "probe" }),
-            ),
-            ("waylode_agent_peers", json!({ "repo_path": repo })),
-            (
-                "waylode_agent_send",
-                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "body": "probe" }),
-            ),
-            (
-                "waylode_agent_handoff",
-                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"] }),
-            ),
-            (
-                "waylode_agent_result",
-                json!({ "repo_path": repo, "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe" }),
-            ),
-            (
-                "waylode_agent_inbox",
-                json!({ "repo_path": repo, "for_peer": "agy:b" }),
-            ),
-            (
-                "waylode_agent_wait",
-                json!({ "repo_path": repo, "for_peer": "agy:b", "timeout_ms": 10 }),
-            ),
-            (
-                "waylode_worktree_overlay_sync",
-                json!({ "repo_path": repo }),
-            ),
-            (
-                "waylode_terminal_adopt_pool",
-                json!({ "repo_path": repo, "pool_id": "pool-probe", "pool_token": "gppt_probe_0123456789" }),
-            ),
-            (
-                "waylode_thread_delegate",
-                json!({ "repo_path": repo, "task": "probe", "agent": "claude" }),
-            ),
-            (
-                "waylode_thread_message",
-                json!({ "repo_path": repo, "delegation_id": "dlg-1", "message": "probe" }),
-            ),
-            (
-                "waylode_thread_stop",
-                json!({ "repo_path": repo, "delegation_id": "dlg-1" }),
-            ),
-            (
-                "waylode_inbox_answer",
-                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
-            ),
-            (
-                "waylode_agent_deregister",
-                json!({ "repo_path": repo, "peer_id": "agy:b" }),
-            ),
-            (
-                "waylode_claim_transfer",
-                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b" }),
-            ),
-            (
-                "waylode_session_teardown",
-                json!({ "repo_path": repo, "dry_run": true }),
-            ),
-            (
-                "waylode_worktree_merge_batch",
-                json!({ "repo_path": repo, "lanes": [{ "branch": "feat/untrusted" }] }),
-            ),
-            (
-                "waylode_land_proposals",
-                json!({ "repo_path": repo, "action": "list" }),
-            ),
-            (
-                "waylode_stack_restack",
-                json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
-            ),
-            (
-                "waylode_checkpoint_restore",
-                json!({ "repo_path": repo, "list_op_snapshots": true }),
-            ),
-            (
-                "waylode_worktree_commit",
-                json!({ "repo_path": repo, "message": "probe" }),
-            ),
-            (
-                "waylode_set_task_symbols",
-                json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
-            ),
-            (
-                "waylode_pr_create",
-                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
-            ),
-            (
-                "waylode_pr_review",
-                json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
-            ),
-            (
-                "waylode_pr_merge",
-                json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
-            ),
-            (
-                "waylode_pr_sync",
-                json!({ "repo_path": repo, "offline": true }),
-            ),
-            (
-                "waylode_pr_execute_plan",
-                json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
-            ),
-        ];
-        // Every tool that is not read-only must be probed here on the inert
-        // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
-        // for the board), so a write tool added later cannot reach an inert
-        // repository without a test saying it is refused.
-        let probed: std::collections::BTreeSet<&str> = table
-            .iter()
-            .map(|(name, _)| *name)
-            .chain([
-                "waylode_add_task",
-                "waylode_import_tasks",
-                "waylode_complete_task",
-                "waylode_delete_task",
-                "waylode_merge_tasks",
-            ])
-            .chain(
-                super::REPOSITORY_INDEPENDENT_WRITES
-                    .iter()
-                    .map(|(name, _)| *name),
-            )
-            .collect();
-        let unprobed: Vec<String> = tools()
-            .iter()
-            .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
-            .filter_map(|tool| tool["name"].as_str())
-            .filter(|name| !probed.contains(name))
-            .map(str::to_string)
-            .collect();
-        assert!(
-            unprobed.is_empty(),
-            "write tools with no inert-repository refusal probe: {unprobed:?}"
-        );
-        // Every probe is run and every miss is reported together, so one
-        // wrongly shaped probe does not hide the others.
-        let mut unrefused = Vec::new();
-        for (name, args) in table {
-            let (error, message) = tool_json(name, args);
-            let refused = error
-                && message
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(crate::repository_trust::REQUIRED);
-            if !refused {
-                unrefused.push(format!("{name}: {message}"));
+        // The thread tools reach the trust check only with their family on.
+        with_off_families_on(|| {
+            let (_dir, _profile, repo) = task_fixture();
+            // The fixture is a plain `git init`: an inert repository, which admits
+            // Git and read tools and nothing else. Say so, so a change to the
+            // fixture cannot turn this into a test of a different state.
+            // Inert admission is unix-only (`inert::assess` refuses elsewhere), so
+            // elsewhere the repository has no scope and the same tools refuse.
+            assert_eq!(
+                crate::repository_trust::inspect(&repo).unwrap().scope,
+                if cfg!(unix) {
+                    crate::repository_trust::TrustScope::Inert
+                } else {
+                    crate::repository_trust::TrustScope::None
+                },
+                "the fixture must be an inert repository"
+            );
+            let table = [
+                (
+                    "waylode_worktree_create",
+                    json!({ "repo_path": repo, "branch": "feat/untrusted" }),
+                ),
+                (
+                    "waylode_worktree_switch",
+                    json!({ "repo_path": repo, "branch": "feat/untrusted", "create_if_missing": true }),
+                ),
+                (
+                    "waylode_worktree_isolate",
+                    json!({ "repo_path": repo, "worktree_path": repo }),
+                ),
+                (
+                    "waylode_worktree_prune",
+                    json!({ "repo_path": repo, "dry_run": false }),
+                ),
+                (
+                    "waylode_worktree_merge",
+                    json!({ "repo_path": repo, "source_branch": "feat/untrusted" }),
+                ),
+                (
+                    "waylode_worktree_claim",
+                    json!({ "repo_path": repo, "agent_id": "agent-untrusted", "branch": "feat/untrusted" }),
+                ),
+                (
+                    "waylode_worktree_release",
+                    json!({ "repo_path": repo, "agent_id": "agent-untrusted" }),
+                ),
+                (
+                    "waylode_worktree_send_message",
+                    json!({ "repo_path": repo, "from_agent": "agent-untrusted", "body": "probe" }),
+                ),
+                (
+                    "waylode_browser_open",
+                    json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
+                ),
+                (
+                    "waylode_terminal_spawn",
+                    json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
+                ),
+                (
+                    "waylode_terminal_exec",
+                    json!({ "repo_path": repo, "command": "pwd", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
+                ),
+                (
+                    "waylode_terminal_open_file",
+                    json!({ "repo_path": repo, "path": "README.md", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
+                ),
+                (
+                    "waylode_terminal_send",
+                    json!({ "repo_path": repo, "child_session_id": "term-1-2", "input": "pwd", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
+                ),
+                (
+                    "waylode_terminal_close",
+                    json!({ "repo_path": repo, "child_session_id": "term-1-2", "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
+                ),
+                (
+                    "waylode_inbox_post",
+                    json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
+                ),
+                (
+                    "waylode_inbox_withdraw",
+                    json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "reason": "probe" }),
+                ),
+                (
+                    "waylode_kickoff_agent",
+                    json!({ "repo_path": repo, "from_agent": "agent-untrusted", "to_agent": "worker-1", "task_id": "gp-probe" }),
+                ),
+                (
+                    "waylode_agent_register",
+                    json!({ "repo_path": repo, "provider": "agy", "role": "probe" }),
+                ),
+                ("waylode_agent_peers", json!({ "repo_path": repo })),
+                (
+                    "waylode_agent_send",
+                    json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "body": "probe" }),
+                ),
+                (
+                    "waylode_agent_handoff",
+                    json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"] }),
+                ),
+                (
+                    "waylode_agent_result",
+                    json!({ "repo_path": repo, "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe" }),
+                ),
+                (
+                    "waylode_agent_inbox",
+                    json!({ "repo_path": repo, "for_peer": "agy:b" }),
+                ),
+                (
+                    "waylode_agent_wait",
+                    json!({ "repo_path": repo, "for_peer": "agy:b", "timeout_ms": 10 }),
+                ),
+                (
+                    "waylode_worktree_overlay_sync",
+                    json!({ "repo_path": repo }),
+                ),
+                (
+                    "waylode_terminal_adopt_pool",
+                    json!({ "repo_path": repo, "pool_id": "pool-probe", "pool_token": "gppt_probe_0123456789" }),
+                ),
+                (
+                    "waylode_thread_delegate",
+                    json!({ "repo_path": repo, "task": "probe", "agent": "claude" }),
+                ),
+                (
+                    "waylode_thread_message",
+                    json!({ "repo_path": repo, "delegation_id": "dlg-1", "message": "probe" }),
+                ),
+                (
+                    "waylode_thread_stop",
+                    json!({ "repo_path": repo, "delegation_id": "dlg-1" }),
+                ),
+                (
+                    "waylode_inbox_answer",
+                    json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
+                ),
+                (
+                    "waylode_agent_deregister",
+                    json!({ "repo_path": repo, "peer_id": "agy:b" }),
+                ),
+                (
+                    "waylode_claim_transfer",
+                    json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b" }),
+                ),
+                (
+                    "waylode_session_teardown",
+                    json!({ "repo_path": repo, "dry_run": true }),
+                ),
+                (
+                    "waylode_worktree_merge_batch",
+                    json!({ "repo_path": repo, "lanes": [{ "branch": "feat/untrusted" }] }),
+                ),
+                (
+                    "waylode_land_proposals",
+                    json!({ "repo_path": repo, "action": "list" }),
+                ),
+                (
+                    "waylode_stack_restack",
+                    json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
+                ),
+                (
+                    "waylode_checkpoint_restore",
+                    json!({ "repo_path": repo, "list_op_snapshots": true }),
+                ),
+                (
+                    "waylode_worktree_commit",
+                    json!({ "repo_path": repo, "message": "probe" }),
+                ),
+                (
+                    "waylode_set_task_symbols",
+                    json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
+                ),
+                (
+                    "waylode_pr_create",
+                    json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+                ),
+                (
+                    "waylode_pr_review",
+                    json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
+                ),
+                (
+                    "waylode_pr_merge",
+                    json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
+                ),
+                (
+                    "waylode_pr_sync",
+                    json!({ "repo_path": repo, "offline": true }),
+                ),
+                (
+                    "waylode_pr_execute_plan",
+                    json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
+                ),
+            ];
+            // Every tool that is not read-only must be probed here on the inert
+            // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
+            // for the board), so a write tool added later cannot reach an inert
+            // repository without a test saying it is refused.
+            let probed: std::collections::BTreeSet<&str> = table
+                .iter()
+                .map(|(name, _)| *name)
+                .chain([
+                    "waylode_add_task",
+                    "waylode_import_tasks",
+                    "waylode_complete_task",
+                    "waylode_delete_task",
+                    "waylode_merge_tasks",
+                ])
+                .chain(
+                    super::REPOSITORY_INDEPENDENT_WRITES
+                        .iter()
+                        .map(|(name, _)| *name),
+                )
+                .collect();
+            let unprobed: Vec<String> = tools()
+                .iter()
+                .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
+                .filter_map(|tool| tool["name"].as_str())
+                .filter(|name| !probed.contains(name))
+                .map(str::to_string)
+                .collect();
+            assert!(
+                unprobed.is_empty(),
+                "write tools with no inert-repository refusal probe: {unprobed:?}"
+            );
+            // Every probe is run and every miss is reported together, so one
+            // wrongly shaped probe does not hide the others.
+            let mut unrefused = Vec::new();
+            for (name, args) in table {
+                let (error, message) = tool_json(name, args);
+                let refused = error
+                    && message
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(crate::repository_trust::REQUIRED);
+                if !refused {
+                    unrefused.push(format!("{name}: {message}"));
+                }
             }
-        }
-        assert!(
-            unrefused.is_empty(),
-            "tools that did not refuse an inert repository: {unrefused:#?}"
-        );
+            assert!(
+                unrefused.is_empty(),
+                "tools that did not refuse an inert repository: {unrefused:#?}"
+            );
+        });
     }
 
     #[test]
@@ -18153,8 +18177,8 @@ mod tests {
 
     #[test]
     fn a_u32_argument_of_4294967296_is_refused() {
-        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
-        with_awake_family_on(|| {
+        // Every tool must reach argument validation, so the off-by-default families are switched on.
+        with_off_families_on(|| {
             for tool in tools() {
                 let name = tool["name"].as_str().unwrap();
                 for (argument, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
@@ -18377,8 +18401,8 @@ mod tests {
 
     #[test]
     fn every_bounded_string_accepts_its_limit_and_refuses_one_more() {
-        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
-        with_awake_family_on(|| {
+        // Every tool must reach argument validation, so the off-by-default families are switched on.
+        with_off_families_on(|| {
             let (_dir, _profile, _repo) = task_fixture();
             let invalid = |result: &Result<Value, String>| matches!(result, Err(error) if error.starts_with("invalid arguments for"));
             for field in bounded_strings() {

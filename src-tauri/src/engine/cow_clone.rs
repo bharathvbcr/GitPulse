@@ -132,6 +132,9 @@ pub struct CacheSelection {
     /// gets none and `CacheReport::clone_budget` says why. Creating a worktree
     /// never deletes anything in another one.
     pub max_target_clones: u32,
+    /// Leave agents' own settings out of what `.worktreeinclude` copies
+    /// ([`crate::harness::is_agent_settings_path`]).
+    pub without_agent_settings: bool,
 }
 
 impl CacheSelection {
@@ -145,6 +148,7 @@ impl CacheSelection {
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: crate::storage::hygiene::global::clone_budget().max_target_clones,
+            without_agent_settings: false,
         }
     }
 
@@ -165,6 +169,7 @@ impl CacheSelection {
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: 0,
+            without_agent_settings: false,
         }
     }
 }

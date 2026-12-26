@@ -2874,6 +2874,12 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Whether a thread's agent may start and steer other threads
+    /// (`waylode_thread_*`). Off until the person enables it: each one is an
+    /// agent that runs and spends without being asked for by a person. What the
+    /// person delegates from the page does not need it.
+    #[serde(default)]
+    pub delegation: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2886,6 +2892,7 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            delegation: false,
         }
     }
 }
@@ -4520,6 +4527,7 @@ pub enum McpFamily {
     Tasks,
     Insights,
     Awake,
+    Delegation,
 }
 
 impl McpFamily {
@@ -4533,6 +4541,7 @@ impl McpFamily {
             Self::Tasks => "tasks",
             Self::Insights => "insights",
             Self::Awake => "awake",
+            Self::Delegation => "delegation",
         }
     }
 
@@ -4545,6 +4554,7 @@ impl McpFamily {
             Self::Tasks => mcp.tasks,
             Self::Insights => mcp.insights,
             Self::Awake => mcp.awake,
+            Self::Delegation => mcp.delegation,
         }
     }
 
@@ -4565,7 +4575,7 @@ pub enum McpGate {
     Ungated(&'static str),
 }
 
-use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+use McpFamily::{Awake, Browser, Delegation, Devmap, Insights, Tasks, Terminal, Worktrees};
 
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
@@ -4578,11 +4588,14 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_kickoff_agent", &[Terminal, Worktrees]),
     ("waylode_session_teardown", &[Terminal, Worktrees]),
     // A delegated thread is an agent of its own in a worktree made for it.
-    ("waylode_thread_delegate", &[Terminal, Worktrees]),
-    ("waylode_thread_status", &[Terminal, Worktrees]),
-    ("waylode_thread_wait", &[Terminal, Worktrees]),
-    ("waylode_thread_message", &[Terminal, Worktrees]),
-    ("waylode_thread_stop", &[Terminal, Worktrees]),
+    (
+        "waylode_thread_delegate",
+        &[Terminal, Worktrees, Delegation],
+    ),
+    ("waylode_thread_status", &[Terminal, Worktrees, Delegation]),
+    ("waylode_thread_wait", &[Terminal, Worktrees, Delegation]),
+    ("waylode_thread_message", &[Terminal, Worktrees, Delegation]),
+    ("waylode_thread_stop", &[Terminal, Worktrees, Delegation]),
     ("waylode_add_task", &[Tasks]),
     ("waylode_import_tasks", &[Tasks]),
     ("waylode_list_tasks", &[Tasks]),
@@ -4801,8 +4814,16 @@ fn policy_refusal(what: &str, name: &str, gate: McpGate, why: &str) -> Option<St
         insights: false,
         browser: false,
         awake: false,
+        delegation: false,
     };
     mcp_gate_refusal(gate, &all_off).map(|_| format!("MCP {what} '{name}' is turned off: {why}"))
+}
+
+/// Whether a thread's agent may start and steer other threads: the delegation
+/// family and the two it needs are on. A `tools.json` that is missing or cannot
+/// be read leaves delegation off.
+pub fn agents_may_delegate() -> bool {
+    mcp_tool_refusal("waylode_thread_delegate").is_none()
 }
 
 /// Whether the person has the worktree tools on, for a command Waylode vouches
@@ -7120,6 +7141,45 @@ mod tests {
         assert_eq!(refused("waylode_worktree_create", &mcp), None);
         assert_eq!(refused("waylode_status", &mcp), None);
         assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn delegation_by_agents_is_off_unless_the_file_says_so_and_can_be_read() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(TOOL_CONFIG_ENV, &file)
+            .invalidating(invalidate_cache);
+        let with = |text: Option<&str>| {
+            match text {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => drop(std::fs::remove_file(&file)),
+            }
+            invalidate_cache();
+            agents_may_delegate()
+        };
+        assert!(!with(None), "no file");
+        assert!(!with(Some(r#"{"version":1}"#)), "not named");
+        assert!(!with(Some(r#"{"version":1,"mcp":{"terminal":true}}"#)));
+        assert!(with(Some(r#"{"version":1,"mcp":{"delegation":true}}"#)));
+        assert!(!with(Some(r#"{"version":1,"mcp":{"delegation":false}}"#)));
+        assert!(!with(Some("{ not json")), "unreadable");
+        assert!(
+            !with(Some(r#"{"version":1,"mcp":{"delegation":"true"}}"#)),
+            "text is not a switch turned on"
+        );
+        assert!(
+            !with(Some(
+                r#"{"version":1,"mcp":{"delegation":true,"terminal":false}}"#
+            )),
+            "it needs the terminal family"
+        );
+        let said = mcp_tool_refusal("waylode_thread_stop").unwrap();
+        assert!(said.contains("'terminal' tool family"), "{said}");
+        with(Some(r#"{"version":1}"#));
+        let said = mcp_tool_refusal("waylode_thread_delegate").unwrap();
+        assert!(said.contains(r#""mcp": {"delegation": true}"#), "{said}");
     }
 
     #[test]

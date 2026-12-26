@@ -112,7 +112,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "compiler-cache", "spend-breakers"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },

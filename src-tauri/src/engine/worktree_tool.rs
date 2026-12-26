@@ -68,10 +68,10 @@ pub enum Contents<'a> {
         scope: &'a [String],
         share_caches: bool,
     },
-    /// Build caches when asked for, a DevMap store as `devmap` says, and the
-    /// repository's approved `post_create` hooks.
-    Seeded {
-        share_caches: bool,
+    /// For a delegated thread: the build caches, a DevMap store as `devmap`
+    /// says, the repository's approved `post_create` hooks, and of the files
+    /// `.worktreeinclude` names all but agents' settings.
+    Delegated {
         devmap: DevmapMode,
     },
 }
@@ -141,18 +141,18 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 hook_error: None,
             })
         }
-        Contents::Seeded {
-            share_caches,
-            devmap,
-        } => {
-            let caches = CacheSelection::for_new_worktree();
+        Contents::Delegated { devmap } => {
+            let caches = CacheSelection {
+                without_agent_settings: true,
+                ..CacheSelection::for_new_worktree()
+            };
             add_worktree_with_devmap(
                 repo,
                 target,
                 Some(branch),
                 base,
                 false,
-                share_caches.then_some(&caches),
+                Some(&caches),
                 true,
                 devmap,
             )

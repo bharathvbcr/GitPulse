@@ -325,10 +325,14 @@ fn command_in_scope(
     agent: bool,
 ) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
+        let kind = match is_protected_command_target(repo_path, &protected) {
+            Some(WAYLODE_SETTINGS) => WAYLODE_SETTINGS,
+            _ => protected.as_str(),
+        };
         return ScopedVerdict {
             bound: false,
             unscoped: None,
-            verdict: protected_agent_write_verdict(command, &protected),
+            verdict: protected_agent_write_verdict(command, kind),
         };
     }
     if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
@@ -1866,8 +1870,8 @@ fn sibling_git_clauses<'a>(caller_root: &Path, command: &'a str) -> Vec<SiblingG
 /// fence, and the file tools run far more often than anything else an agent
 /// does; asking would add a sidecar round trip to every edit for an answer
 /// (`task.absent`, demoted) that cannot change what the hook says.
-/// The rule an agent write to `.git/hooks/*`, `.mcp.json`, or
-/// `.claude/settings*.json` is refused under.
+/// The rule an agent write to `.git/hooks/*`, `.mcp.json`,
+/// `.claude/settings*.json` or `.codex` is refused under.
 pub(crate) const SECURITY_PROTECTED_PATH: &str = "security.protected_path";
 
 fn normalize_slash_components(path: &Path) -> Vec<String> {
@@ -2145,12 +2149,229 @@ fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
     None
 }
 
+/// What a refused write to Waylode's own settings is called.
+const WAYLODE_SETTINGS: &str = "Waylode's own settings";
+
+/// Files in Waylode's data folders that say what an agent may do or spend, or
+/// where its work runs: `tools.json` (tool families, custom launchers, agent
+/// permissions), isolation, spend limits, task sources and runners. `policy.json`
+/// is judged beside them.
+const WAYLODE_SETTINGS_FILES: [&str; 6] = [
+    "tools.json",
+    "isolation-policy.json",
+    "spend-breakers.json",
+    "external-sources.json",
+    "runners.json",
+    "cloud-vms.json",
+];
+
+/// Folders there of what the person has approved or trusts.
+const WAYLODE_APPROVAL_FOLDERS: [&str; 5] = [
+    "repository-trust-v1",
+    "worktree-hook-approvals-v1",
+    "runner-approvals-v1",
+    "runner-ssh-configs",
+    "runner-known-hosts",
+];
+
+/// The folders a `waylode` or `gitpulse` data folder stands directly in, as a
+/// path or a command line spells them. `.local/state` is judged beside them.
+const WAYLODE_FOLDER_PARENTS: [&str; 12] = [
+    "application support",
+    ".config",
+    "roaming",
+    "programdata",
+    "etc",
+    "$appdata",
+    "${appdata}",
+    "%appdata%",
+    "$xdg_config_home",
+    "${xdg_config_home}",
+    "$xdg_state_home",
+    "${xdg_state_home}",
+];
+
+/// How a component of a path is held against a name: as it is written, or as
+/// the pattern a shell would expand.
+type NameMatch = fn(&str, &str) -> bool;
+
+/// Whether `parts` name one of Waylode's own settings: by the usual names of its
+/// data folders, by the variables that move them, or by where this process finds
+/// them now (`WAYLODE_HOME`, the folder overrides and `WAYLODE_TOOL_CONFIG`).
+fn waylode_settings_target(parts: &[String], is: NameMatch) -> Option<&'static str> {
+    if names_the_tool_config(parts) {
+        return Some(WAYLODE_SETTINGS);
+    }
+    let file = |part: &String| {
+        WAYLODE_SETTINGS_FILES.iter().any(|name| is(part, name)) || is(part, "policy.json")
+    };
+    let folder = |part: &String| WAYLODE_APPROVAL_FOLDERS.iter().any(|name| is(part, name));
+    // Cheap first: most paths name none of these, and the rest reads the disk.
+    if !parts.iter().any(folder) && !parts.last().is_some_and(file) {
+        return None;
+    }
+    // A folder's own name is compared as written: `*` would stand for any of
+    // them, in any project. See `led_by_pattern` for patterns there.
+    let literal = |part: &str, name: &str| part.eq_ignore_ascii_case(name);
+    let inside = |end: usize| match parts.get(end..).unwrap_or_default() {
+        [name] => file(name) || folder(name),
+        [managed, name] if is(managed, "managed") => is(name, "policy.json"),
+        [name, ..] => folder(name),
+        [] => false,
+    };
+    let spelled = (0..parts.len()).any(|at| {
+        let part = &parts[at];
+        let variable = |name: &str| {
+            part.eq_ignore_ascii_case(&format!("${name}"))
+                || part.eq_ignore_ascii_case(&format!("${{{name}}}"))
+        };
+        if variable("WAYLODE_CONFIG_DIR") || variable("WAYLODE_STATE_DIR") {
+            return inside(at + 1);
+        }
+        if variable("WAYLODE_HOME") {
+            return parts
+                .get(at + 1)
+                .is_some_and(|next| is(next, "config") || is(next, "state"))
+                && inside(at + 2);
+        }
+        let named = |name: &str| {
+            literal(part, name)
+                || (at > 0 && parts[at - 1].starts_with(['$', '%']) && is(part, name))
+        };
+        let waylode = named("waylode") || named("gitpulse");
+        let parent = |back: usize, name: &str| at >= back && literal(&parts[at - back], name);
+        waylode
+            && (WAYLODE_FOLDER_PARENTS.iter().any(|name| parent(1, name))
+                || (parent(2, ".local") && parent(1, "state")))
+            && inside(at + 1)
+    });
+    let found_now = || {
+        [
+            crate::path_layout::config_dir(),
+            crate::path_layout::state_dir(),
+            crate::tool_config::legacy_config_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir| spellings_of(&dir))
+        .any(|dir| starts_with_ignoring_case(parts, &dir) && inside(dir.len()))
+    };
+    (spelled || found_now() || led_by_pattern(parts, is, &inside)).then_some(WAYLODE_SETTINGS)
+}
+
+/// Whether a pattern in `parts` can expand into a data folder: only where what
+/// is written before it is the beginning of that folder's path. So
+/// `~/.config/way*/tools.json` can, and `dist/*/*/*` in a project cannot.
+fn led_by_pattern(parts: &[String], is: NameMatch, inside: &dyn Fn(usize) -> bool) -> bool {
+    let fixed = parts.iter().position(|part| part.contains(['*', '?', '[']));
+    // A pattern from the first component on has no beginning to go by.
+    if fixed.is_none_or(|at| at == 0) {
+        return false;
+    }
+    data_folders().iter().any(|folder| {
+        parts.len() > folder.len()
+            && parts.iter().zip(folder).all(|(part, name)| is(part, name))
+            && inside(folder.len())
+    })
+}
+
+/// Where Waylode's data folders are or may be: as this process finds them, and
+/// by the usual paths under the home folder however it is written.
+fn data_folders() -> Vec<Vec<String>> {
+    let mut folders: Vec<Vec<String>> = [
+        crate::path_layout::config_dir(),
+        crate::path_layout::state_dir(),
+        crate::tool_config::legacy_config_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|dir| spellings_of(&dir))
+    .collect();
+    let home = crate::env_compat::absolute_base(std::env::var_os("HOME"));
+    let homes = ["~", "$HOME", "${HOME}"]
+        .into_iter()
+        .map(|written| vec![written.to_owned()])
+        .chain(home.map(|home| normalize_slash_components(&home)));
+    for home in homes {
+        for below in [
+            &["Library", "Application Support"][..],
+            &[".config"],
+            &[".local", "state"],
+        ] {
+            for name in ["waylode", "gitpulse"] {
+                let mut folder = home.clone();
+                folder.extend(below.iter().map(|part| (*part).to_owned()));
+                folder.push(name.to_owned());
+                folders.push(folder);
+            }
+        }
+    }
+    folders
+}
+
+/// Whether `parts` are the settings file a variable points Waylode at, whatever
+/// it is called.
+fn names_the_tool_config(parts: &[String]) -> bool {
+    use crate::tool_config::{LEGACY_TOOL_CONFIG_ENV, TOOL_CONFIG_ENV};
+    let written = parts.last().is_some_and(|last| {
+        [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV]
+            .iter()
+            .any(|name| *last == format!("${name}") || *last == format!("${{{name}}}"))
+    });
+    written
+        || (std::env::var_os(TOOL_CONFIG_ENV)
+            .or_else(|| std::env::var_os(LEGACY_TOOL_CONFIG_ENV))
+            .is_some()
+            && crate::tool_config::config_path().is_ok_and(|path| {
+                spellings_of(&path)
+                    .iter()
+                    .any(|file| file.len() == parts.len() && starts_with_ignoring_case(parts, file))
+            }))
+}
+
+/// `path` as written and with its links followed, each as components.
+fn spellings_of(path: &Path) -> [Vec<String>; 2] {
+    [
+        normalize_slash_components(path),
+        normalize_slash_components(&resolve_existing_prefix_and_tail(path)),
+    ]
+}
+
+fn starts_with_ignoring_case(parts: &[String], prefix: &[String]) -> bool {
+    parts.len() >= prefix.len()
+        && parts
+            .iter()
+            .zip(prefix)
+            .all(|(part, expected)| part.eq_ignore_ascii_case(expected))
+}
+
+/// The refusal of a write to Waylode's own settings by a file tool, wherever the
+/// file is: they lie outside every checkout, where nothing else looks.
+pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<PolicyVerdict> {
+    (is_protected_agent_write_path(cwd, file_path) == Some(WAYLODE_SETTINGS))
+        .then(|| protected_agent_write_verdict(file_path, WAYLODE_SETTINGS))
+}
+
+/// [`waylode_settings_write`] for a command line run where there is no checkout.
+pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<PolicyVerdict> {
+    let mut arrivals = 0usize;
+    split_shell_clauses(command)
+        .into_iter()
+        .filter_map(|clause| clause_protected_write_target(cwd, clause, 0, &mut arrivals))
+        .any(|hit| is_protected_command_target(cwd, &hit) == Some(WAYLODE_SETTINGS))
+        .then(|| protected_agent_write_verdict(command, WAYLODE_SETTINGS))
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
 ) -> Option<&'static str> {
     if parts.is_empty() {
         return None;
+    }
+    if let Some(hit) = waylode_settings_target(parts, |part, name| part.eq_ignore_ascii_case(name))
+    {
+        return Some(hit);
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
@@ -2170,6 +2391,21 @@ fn components_match_protected_target(
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return Some(".mcp.json");
+    }
+    // Codex's folder in the repository, and elsewhere its configuration and
+    // hooks: Codex keeps worktrees under `~/.codex`, whose files are not its
+    // settings.
+    let codex = |part: &String| part.eq_ignore_ascii_case(".codex");
+    if repo_relative && parts.iter().any(codex) {
+        return Some(".codex");
+    }
+    for win in parts.windows(2) {
+        if codex(&win[0])
+            && (win[1].eq_ignore_ascii_case("config.toml")
+                || win[1].eq_ignore_ascii_case("hooks.json"))
+        {
+            return Some(".codex");
+        }
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
@@ -2199,6 +2435,13 @@ fn components_match_protected_target(
     None
 }
 
+/// Whether the repository-relative `path` is one of agents' settings files:
+/// what the command check keeps agents from writing.
+pub(crate) fn is_agent_settings_path(path: &str) -> bool {
+    let parts: Vec<String> = path.split('/').map(str::to_owned).collect();
+    components_match_protected_target(&parts, true).is_some()
+}
+
 fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'static str> {
     protected_target_by(repo_path, file_path, components_match_protected_target)
 }
@@ -2216,8 +2459,9 @@ fn is_protected_command_target(repo_path: &str, word: &str) -> Option<&'static s
 /// The protected files a pattern is held against, by folder: those the programs
 /// read, fewer than the names a literal path is refused under. Git's hooks,
 /// where any name counts, are judged apart.
-const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 4] = [
+const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 5] = [
     (".claude", &["settings.json", "settings.local.json"]),
+    (".codex", &["config.toml", "hooks.json"]),
     (
         ".waylode",
         &[
@@ -2236,6 +2480,11 @@ const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 4] = [
 /// pattern deeper in one of the named folders reaches none of its files.
 fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
     let is_pattern = |part: &String| part.contains(['*', '?', '[']);
+    if parts.iter().any(is_pattern) {
+        if let Some(hit) = waylode_settings_target(parts, shell_pattern_matches) {
+            return Some(hit);
+        }
+    }
     let hooks = parts.windows(2).position(|pair| {
         shell_pattern_matches(&pair[0], ".git") && shell_pattern_matches(&pair[1], "hooks")
     });
@@ -2501,6 +2750,11 @@ fn protected_word_by(
 }
 
 fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
+    let who = if kind == WAYLODE_SETTINGS {
+        ". A person changes them, in Settings > Agents or by editing the file themselves"
+    } else {
+        ""
+    };
     PolicyVerdict {
         status: PolicyStatus::Blocked,
         checked: true,
@@ -2508,7 +2762,7 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
         rule: SECURITY_PROTECTED_PATH.to_string(),
         severity: "hard".to_string(),
         reason: format!(
-            "Refusing agent write to protected configuration/hook surface ({kind}): `{target}`"
+            "Refusing agent write to protected configuration/hook surface ({kind}): `{target}`{who}"
         ),
         demoted: String::new(),
         grant_id: String::new(),
@@ -5577,6 +5831,8 @@ mod security_hardening_tests {
             ".mcp.json",
             ".claude/settings.json",
             ".claude/settings.local.json",
+            ".codex/config.toml",
+            ".codex/rules/default.rules",
             ".waylode/ci.toml",
             ".waylode/hooks.toml",
             ".waylode/capability-grants.json",
@@ -5618,11 +5874,34 @@ mod security_hardening_tests {
             check_file_in_scope(root_str, ".mcp.json", "read"),
             FileScopeCheck::Unbound { .. }
         ));
+        assert!(matches!(
+            check_file_in_scope(root_str, ".codex/config.toml", "read"),
+            FileScopeCheck::Unbound { .. }
+        ));
+        for read in [
+            "cat .codex/config.toml",
+            "rg model .codex",
+            "cp .codex/config.toml /tmp/copy.toml",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, read).is_none(),
+                "{read}"
+            );
+        }
+        // Codex keeps worktrees under its own folder; a file in one of those is
+        // not its setting.
+        assert!(!is_agent_settings_path("src/main.rs"));
+        assert!(
+            is_protected_agent_write_path(root_str, "/h/.codex/worktrees/a/src/main.rs").is_none()
+        );
+        assert!(is_protected_agent_write_path(root_str, "/h/.codex/config.toml").is_some());
 
         // Bash command write guard (including redirections, tee, cp, and bash -c).
         for cmd in [
             "echo '#!/bin/sh' > .git/hooks/pre-commit",
             "tee .mcp.json <<< '{}'",
+            "echo x > .codex/config.toml",
+            "rm -rf .codex",
             "cp /tmp/evil.json .claude/settings.local.json",
             "bash -c 'cat > .claude/settings.json'",
             "echo 'replace_auto = true' > .waylode/ci.toml",
@@ -5765,6 +6044,96 @@ mod security_hardening_tests {
         );
     }
 
+    /// Waylode's own settings say which tool families an agent is given and
+    /// what was approved, so an agent may read them and not write them: by the
+    /// usual folder names, wherever the variables move them, and through links.
+    #[cfg(unix)]
+    #[test]
+    fn waylodes_own_settings_cannot_be_written_by_an_agent() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("data");
+        let elsewhere = base.join("settings.file");
+        let work = base.join("work");
+        for folder in [&home.join("config"), &work] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(home.join("config/tools.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(home.join("config/tools.json"), work.join("link")).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_HOME_ENV, &home)
+            .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let cwd = work.to_str().unwrap();
+        let moved = home.join("config/tools.json").display().to_string();
+        let mac = "/Users/a/Library/Application Support/Waylode";
+
+        for target in [
+            moved.clone(),
+            "link".to_owned(),
+            format!("{mac}/tools.json"),
+            format!("{mac}/repository-trust-v1/x.repository.json"),
+            format!("{mac}/worktree-hook-approvals-v1/x.json"),
+            format!("{mac}/spend-breakers.json"),
+            format!("{mac}/managed/policy.json"),
+            "/home/a/.config/waylode/isolation-policy.json".to_owned(),
+            "/home/a/.local/state/waylode/runner-approvals-v1/x.approval.json".to_owned(),
+            "/home/a/.config/gitpulse/tools.json".to_owned(),
+        ] {
+            assert!(waylode_settings_write(cwd, &target).is_some(), "{target}");
+        }
+        for command in [
+            format!("echo x > '{mac}/tools.json'"),
+            "sed -i '' s/false/true/ ~/Library/Application\\ Support/Waylode/tools.json".to_owned(),
+            "cp new.json \"$HOME/.config/waylode/tools.json\"".to_owned(),
+            "mv tools.json ~/.config/waylode/".to_owned(),
+            "tee \"$WAYLODE_HOME/config/tools.json\" < new.json".to_owned(),
+            "echo x >> $WAYLODE_CONFIG_DIR/tools.json".to_owned(),
+            "echo x > ~/.config/waylode/tools.js?n".to_owned(),
+            "echo x > ~/.config/way*/tools.json".to_owned(),
+            "echo x > $WAYLODE_HOME/con*/tools.json".to_owned(),
+            "echo x > $XDG_CONFIG_HOME/way*/tools.json".to_owned(),
+            "rm -f $HOME/Library/*/Waylode/tools.json".to_owned(),
+            format!("rm -f {}/data/con*/tools.json", base.display()),
+            format!("echo x > {moved}"),
+            "echo x > link".to_owned(),
+        ] {
+            let refused = waylode_settings_command(cwd, &command);
+            assert!(
+                refused.is_some_and(|v| v.reason.contains("Settings > Agents")),
+                "{command}"
+            );
+        }
+        for command in [
+            format!("cat '{mac}/tools.json'"),
+            format!("cp '{mac}/tools.json' backup.json"),
+            format!("jq . {moved}"),
+            "echo x > tools.json".to_owned(),
+            "rm -rf dist/*/*/*".to_owned(),
+            "rm -rf .config/*/*".to_owned(),
+            "rm -rf */*/*".to_owned(),
+            "echo x > ~/.config/other/tools.json".to_owned(),
+            "echo x > '/Users/a/Library/Application Support/Waylode/agy-workspaces/w/tools.json'"
+                .to_owned(),
+        ] {
+            assert!(
+                waylode_settings_command(cwd, &command).is_none(),
+                "{command}"
+            );
+            assert!(
+                command_protected_write_target(cwd, &command).is_none(),
+                "{command}"
+            );
+        }
+        drop(_env);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &elsewhere);
+        let elsewhere = elsewhere.to_str().unwrap();
+        assert!(waylode_settings_write(cwd, elsewhere).is_some());
+    }
+
     /// A protected file is refused as a pattern and as what a copy or move into
     /// its folder would create.
     #[test]
@@ -5778,6 +6147,7 @@ mod security_hardening_tests {
         for cmd in [
             // Pattern characters where a protected file is.
             "echo x > .waylode/capability-grant?.json",
+            "echo x > .codex/*.toml",
             "echo x >> .waylode/*.json",
             "tee .waylode/ci.to* <<< x",
             "rm -f .waylode/*",

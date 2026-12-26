@@ -355,6 +355,7 @@
     "allow-cmd-mavi-close-thread-children",
     "allow-cmd-mavi-conversation-check",
     "allow-cmd-mavi-delegate",
+    "allow-cmd-mavi-delegate-options",
     "allow-cmd-mavi-delegation-deliver",
     "allow-cmd-mavi-delegation-message",
     "allow-cmd-mavi-delegation-stop",

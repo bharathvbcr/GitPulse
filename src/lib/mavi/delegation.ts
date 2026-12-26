@@ -13,7 +13,6 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, readIpcError } from "../ipc/invoke";
-import { MAVI_MODES, type MaviModeId } from "./client";
 import type { ThreadStatus } from "./threads";
 
 export const MAVI_DELEGATION_EVENT = "mavi-delegation";
@@ -139,6 +138,21 @@ export interface DelegateAgent {
   readonly can_resume: boolean;
 }
 
+/**
+ * What the form may offer for one agent, as the host would judge the person's
+ * request (`options` in `src-tauri/src/mavi/delegate.rs`).
+ */
+export interface DelegateOption {
+  readonly backend: DelegateBackend;
+  readonly launcher_id: string | null;
+  /** The modes the person may give it; a review has one. */
+  readonly modes: string[];
+  /** The mode it gets when none is chosen. */
+  readonly inherited: string | null;
+  /** Why it cannot be delegated to from this thread. */
+  readonly reason: string | null;
+}
+
 export interface DelegationList {
   readonly delegations: Delegation[];
   readonly agents: DelegateAgent[];
@@ -149,6 +163,8 @@ export interface DelegationList {
 export const delegationClient = {
   delegate: (request: DelegateRequest) => invoke<Delegation>("cmd_mavi_delegate", { request }),
   list: () => invoke<DelegationList>("cmd_mavi_delegations"),
+  options: (parentKey: string, review: boolean) =>
+    invoke<DelegateOption[]>("cmd_mavi_delegate_options", { parentKey, review }),
   message: (id: string, text: string, interrupt: boolean) =>
     invoke<Delegation>("cmd_mavi_delegation_message", { id, text, interrupt }),
   stop: (id: string) => invoke<Delegation>("cmd_mavi_delegation_stop", { id }),
@@ -292,7 +308,7 @@ export function deliveryLine(delegation: Pick<Delegation, "delivery">): string {
     case "pending":
       return "Its result goes to this thread's agent when the agent is free.";
     case "held":
-      return "Its result is waiting for you to send it to this thread's agent.";
+      return "Its result is held until you select Send result to agent. Results are held while agents may not start threads, after you stop this thread's agent, or after several results in a row.";
     case "delivered":
     case "acknowledged":
       return "This thread's agent has its result.";
@@ -338,33 +354,6 @@ export function childStatus(
     default:
       return base;
   }
-}
-
-/**
- * The modes a child of a thread in `parent` may be given: never more than the
- * parent holds now, and never Bypass.
- */
-export function delegateModes(parent: string): readonly (typeof MAVI_MODES)[number][] {
-  const at = MAVI_MODES.findIndex((m) => m.id === parent);
-  // An unknown parent mode grants nothing beyond the least.
-  return MAVI_MODES.slice(0, Math.max(at, 0) + 1).filter((m) => m.id !== "bypass");
-}
-
-/** The mode a child gets when none is chosen: the parent's, or Auto under Bypass. */
-export function inheritedMode(parent: string): MaviModeId {
-  const known = MAVI_MODES.find((m) => m.id === parent)?.id ?? "inspect";
-  return known === "bypass" ? "auto_review" : known;
-}
-
-/**
- * Why the host refuses a custom ACP agent for this work, or null. It decides
- * for itself when to ask, so Waylode cannot hold it to a mode that must not
- * edit unasked, nor trust it to only read in a review.
- */
-export function acpRefusal(mode: string, reviewing: boolean): string | null {
-  if (reviewing) return "Can't review: Waylode can't keep it from changing files.";
-  if (mode !== "inspect" && mode !== "ask") return null;
-  return `Waylode can't hold it to ${MAVI_MODES.find((m) => m.id === mode)?.label ?? mode} mode.`;
 }
 
 /** Repository-relative paths from a box with one per line (or comma separated), or why not. */

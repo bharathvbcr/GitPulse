@@ -29,12 +29,13 @@ mod tests;
 use super::session::{Emit, MaviPhase, MaviSummary, MaviTarget, STATUS_EVENT};
 use super::{canonical_thread_key, DelegateStart, MaviBackend, MaviState, StartRequest};
 use crate::delegation::{
-    allows_more, bounded, check_message, child_mode, narrower, DelegateAgent, DelegateBackend,
-    DelegateRequest, Delegation, DelegationDelivery, DelegationList, DelegationOutcome,
-    DelegationRecordState, DelegationReview, DelegationRole, DelegationStatus, DelegationVerdict,
-    ThreadCall, WaitMode, MAX_RUNNING, MAX_UNFINISHED,
+    bounded, check_message, child_mode, permits, person_permits, same_agent, Agent, DelegateAgent,
+    DelegateBackend, DelegateOption, DelegateRequest, Delegation, DelegationDelivery,
+    DelegationList, DelegationOutcome, DelegationRecordState, DelegationReview, DelegationRole,
+    DelegationStatus, DelegationVerdict, ThreadCall, WaitMode, Wanted, MAX_RUNNING, MAX_UNFINISHED,
+    MODES,
 };
-use crate::isolation::policy::IsolationPolicy;
+use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
 use council::{Council, Ending, GitFacts, Judged, Lane, RunTicket, ScopeAsk, Sibling};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -71,7 +72,7 @@ const NEXT_STILL_RUNNING: &str = "The rest is still running, and nothing is lost
 const CLOSED: &str = "Waylode is closing.";
 const BACKGROUND_CUT: &str = "Its background work was still running after 10 minutes and was stopped with it, so this may be incomplete.";
 const PARENT_LOWERED: &str = "It was stopped because the mode of the thread that delegated it was lowered, and its agent could not be held to the new mode while it ran. Its worktree and branch stay.";
-const AGENT_MESSAGE_DROPPED: &str = "A waiting message from the agent that delegated this was not sent: this thread may now do more than that agent, or that agent no longer runs. Send it again if it is still wanted.";
+const AGENT_MESSAGE_DROPPED: &str = "A waiting message from the agent that delegated this was not sent: this thread may now do more than that agent, that agent no longer runs, or delegation by agents was switched off. Send it again if it is still wanted.";
 /// How long a running agent has to take a lower mode before it is stopped.
 const LOWER_WAIT: Duration = Duration::from_secs(10);
 const ACP_REVIEW: &str = "A custom ACP agent cannot review: Waylode cannot keep it from changing files. Choose Claude Code or Codex.";
@@ -171,6 +172,21 @@ enum Job {
     Finish,
 }
 
+/// What one [`Registry::held_note`] told a parent's agent of, by delegation.
+pub(super) struct Told {
+    held: Vec<String>,
+    withdrawn: Vec<String>,
+}
+
+/// The end a thread had reached before it was sent more.
+struct Before {
+    status: DelegationStatus,
+    result: Option<String>,
+    truncated: bool,
+    /// Where its result stands once it is put back.
+    delivery: DelegationDelivery,
+}
+
 struct Entry {
     d: Delegation,
     /// What the page was last told.
@@ -178,6 +194,9 @@ struct Entry {
     /// The mode asked for. None inherits the parent's, whatever it is when the
     /// child starts.
     asked_mode: Option<String>,
+    /// The person started it on the delegation form, so it is judged as theirs
+    /// ([`person_permits`]).
+    by_person: bool,
     review: Option<ReviewSubject>,
     task_id: Option<String>,
     /// The symbols its task names, where no file is known ([`Judged`]).
@@ -190,6 +209,13 @@ struct Entry {
     /// A result that a message took the place of while it was on its way to the
     /// parent, whose agent may still refuse it.
     on_its_way: Option<String>,
+    /// How it had finished, kept while what would start it again has yet to
+    /// begin its turn, so that a restart given up costs nothing.
+    before: Option<Before>,
+    /// The parent's agent has been told that its result is held.
+    told_held: bool,
+    /// A message of the parent's agent was withdrawn and it has not been told.
+    untold_withdrawal: bool,
     /// The last turn sent from here in this session. An earlier turn's end is
     /// not this one's.
     sent_turn: Option<u32>,
@@ -552,6 +578,75 @@ impl Registry {
         }
     }
 
+    /// What the parent's agent is told with the person's next turn: results it
+    /// was told would arrive by themselves and that are held, delegation being
+    /// off, and messages of its own that were withdrawn.
+    pub(super) fn held_note(&self, thread_key: Option<&str>) -> Option<(String, Told)> {
+        let off = !crate::tool_config::agents_may_delegate();
+        let key = canonical_thread_key(thread_key?);
+        let mut told = Told {
+            held: Vec::new(),
+            withdrawn: Vec::new(),
+        };
+        let (mut held, mut withdrawn) = (Vec::new(), Vec::new());
+        for e in &lock(&self.inner).entries {
+            if e.d.parent_key != key || e.forgotten {
+                continue;
+            }
+            let name = || format!("\"{}\" ({})", e.d.title.replace(['\n', '"'], " "), e.d.id);
+            // What the person delegated, the agent was told nothing about.
+            if off
+                && !e.by_person
+                && !e.told_held
+                && e.settled
+                && matches!(
+                    e.d.delivery,
+                    DelegationDelivery::Pending | DelegationDelivery::Held
+                )
+            {
+                held.push(name());
+                told.held.push(e.d.id.clone());
+            }
+            if e.untold_withdrawal {
+                withdrawn.push(name());
+                told.withdrawn.push(e.d.id.clone());
+            }
+        }
+        let mut said = Vec::new();
+        if !held.is_empty() {
+            said.push(format!(
+                "Delegation by agents is switched off, so the result of {} is held and will not \
+                 arrive unless the person sends it. Do not wait for it.",
+                held.join(", ")
+            ));
+        }
+        if !withdrawn.is_empty() {
+            said.push(format!(
+                "An earlier message of yours to delegated thread {} was not sent and will not be.",
+                withdrawn.join(", ")
+            ));
+        }
+        (!said.is_empty()).then(|| {
+            let note = format!("[From Waylode, not from the person: {}]", said.join(" "));
+            (note, told)
+        })
+    }
+
+    pub(super) fn told(&self, told: &Told) {
+        self.edit(|inner| {
+            for id in &told.held {
+                if let Some(e) = inner.find(id) {
+                    e.told_held = true;
+                }
+            }
+            for id in &told.withdrawn {
+                if let Some(e) = inner.find(id) {
+                    e.untold_withdrawal = false;
+                }
+            }
+        });
+    }
+
     pub(super) fn person_interrupted(&self, thread_key: Option<&str>) {
         if let Some(key) = thread_key.map(canonical_thread_key) {
             self.edit(|inner| {
@@ -691,6 +786,11 @@ pub(crate) fn execute_unless_gone(
     gone: &dyn Fn() -> bool,
 ) -> Result<Value, String> {
     call.validate()?;
+    // Asked of the MCP server too, but what arrives here came over the app's
+    // socket, which anything running as the person can write to.
+    if let Some(refusal) = crate::tool_config::mcp_tool_refusal(call.tool_name()) {
+        return Err(refusal);
+    }
     let registry = &state.delegates;
     let host = registry.host()?;
     // The key is only a name. It counts because a thread of that name runs here
@@ -700,7 +800,8 @@ pub(crate) fn execute_unless_gone(
     let asker = Asker::Agent(key.clone());
     match call {
         ThreadCall::Delegate { request, .. } => {
-            let d = delegate(&host, request.for_parent(key)).map_err(CommandError::into_message)?;
+            let d = delegate(&host, &asker, request.for_parent(key))
+                .map_err(CommandError::into_message)?;
             Ok(json!({"delegation": agent_view(&d), "next": NEXT_AFTER_DELEGATE}))
         }
         ThreadCall::Status { delegation_id, .. } => {
@@ -880,38 +981,123 @@ fn live_parent(state: &MaviState, key: &str) -> Result<MaviSummary, String> {
     Ok(parent)
 }
 
-/// The mode a thread starts in under a parent now in `parent`. One that goes on
-/// (`last` is the mode it ran in last) gets no more than it had: the person may
-/// have lowered it. A custom ACP agent is refused where it would have to ask
-/// before it edits, because nothing tells it to.
-fn judge_mode(
-    backend: DelegateBackend,
-    parent: &str,
-    asked: Option<&str>,
-    last: Option<&str>,
-) -> Result<String, String> {
-    let mode = match last {
-        None => child_mode(parent, asked)?,
-        Some(last) => {
-            let inherited = match asked {
-                Some(asked) => asked.to_owned(),
-                None => child_mode(parent, None)?,
-            };
-            child_mode(parent, Some(narrower(&inherited, last)))?
-        }
-    };
-    if backend == DelegateBackend::Acp && !allows_more(&mode, "ask") {
-        return Err(format!(
-            "Waylode cannot hold a custom ACP agent to {mode} mode: the agent decides for itself when to ask. Delegate to Claude Code or Codex, or in a mode that may edit."
-        ));
+/// What a session is now, as far as what it may do goes.
+fn agent_of(summary: &MaviSummary) -> Agent<'_> {
+    Agent {
+        backend: summary.backend.into(),
+        launcher_id: summary.launcher_id.as_deref(),
+        mode: &summary.mode,
     }
-    Ok(mode)
+}
+
+/// The isolation level an agent delegated to now starts under.
+fn posture_now(host: &Host) -> Result<IsolationPosture, String> {
+    match &host.policy {
+        Some(policy) => Ok(policy.posture),
+        None => Ok(crate::isolation::effective::effective_isolation_policy()?.posture),
+    }
+}
+
+/// Refuses a child that starts, or runs, under a weaker isolation level than the
+/// thread in session `parent` started with.
+fn within_posture(host: &Host, parent: &str, child: IsolationPosture) -> Result<(), String> {
+    let parent = host
+        .state
+        .get(parent)
+        .ok()
+        .and_then(|session| session.posture())
+        .ok_or("The isolation level this thread started under is not known.")?;
+    crate::terminal::orchestrate::enforce_child_spawn_posture(parent, child).map_err(|why| {
+        format!("{why}. This thread started under a stricter level than is set now; once the person reopens it, it can delegate.")
+    })
+}
+
+/// Refuses the thread in session `child` if it did start under a weaker
+/// isolation level than its parent's, or under one that is not known.
+fn started_within_posture(host: &Host, parent: &str, child: &str) -> Result<(), String> {
+    let under = host
+        .state
+        .get(child)
+        .ok()
+        .and_then(|session| session.posture())
+        .ok_or("The isolation level it started under is not known.")?;
+    within_posture(host, parent, under)
+}
+
+/// Whether the parent's agent may have the running thread `child` work for it
+/// ([`permits`]), at the isolation level that one started under.
+fn within_parent(host: &Host, parent: &MaviSummary, child: &MaviSummary) -> bool {
+    permits(agent_of(parent), agent_of(child))
+        && host
+            .state
+            .get(&child.id)
+            .ok()
+            .and_then(|session| session.posture())
+            .is_some_and(|posture| within_posture(host, &parent.id, posture).is_ok())
+}
+
+/// The mode a thread starts in under `parent` as it is now ([`child_mode`]), at
+/// the isolation level it would start under.
+fn judge_mode(host: &Host, parent: &MaviSummary, wanted: Wanted) -> Result<String, String> {
+    within_posture(host, &parent.id, posture_now(host)?)?;
+    child_mode(agent_of(parent), wanted)
+}
+
+/// What the person may delegate from thread `parent_key`: for each agent the
+/// modes the delegation form offers, as [`delegate`] would judge them.
+fn options(host: &Host, parent_key: &str, review: bool) -> Result<Vec<DelegateOption>, String> {
+    let parent = live_parent(&host.state, &canonical_thread_key(parent_key))?;
+    Ok(agents()
+        .into_iter()
+        .map(|agent| {
+            let judge = |asked: Option<&str>| {
+                judge_mode(
+                    host,
+                    &parent,
+                    Wanted {
+                        backend: agent.backend,
+                        launcher_id: agent.launcher_id.as_deref(),
+                        asked: if review { Some("inspect") } else { asked },
+                        had: None,
+                        review,
+                        by_person: true,
+                    },
+                )
+            };
+            let inherited = if review && agent.backend == DelegateBackend::Acp {
+                Err(ACP_REVIEW.to_owned())
+            } else {
+                judge(None)
+            };
+            let modes = if review {
+                inherited.iter().cloned().collect()
+            } else {
+                MODES
+                    .into_iter()
+                    .filter(|mode| judge(Some(mode)).is_ok())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let reason = match &inherited {
+                Err(why) if modes.is_empty() => Some(why.clone()),
+                _ => None,
+            };
+            DelegateOption {
+                backend: agent.backend,
+                launcher_id: agent.launcher_id,
+                modes,
+                inherited: inherited.ok(),
+                reason,
+            }
+        })
+        .collect())
 }
 
 /// Accepts a delegation and queues it. Everything the asker should hear as a
 /// refusal is judged here, before anything exists.
-pub(crate) fn delegate(
+fn delegate(
     host: &Arc<Host>,
+    asker: &Asker,
     request: DelegateRequest,
 ) -> Result<Delegation, CommandError> {
     let registry = &host.state.delegates;
@@ -934,7 +1120,19 @@ pub(crate) fn delegate(
         Some(_) => Some("inspect".to_owned()),
         None => request.mode.clone(),
     };
-    let mode = judge_mode(request.backend, &parent.mode, asked_mode.as_deref(), None)?;
+    let by_person = matches!(asker, Asker::Person);
+    let mode = judge_mode(
+        host,
+        &parent,
+        Wanted {
+            backend: request.backend,
+            launcher_id: request.launcher_id.as_deref(),
+            asked: asked_mode.as_deref(),
+            had: None,
+            review: request.review_of.is_some(),
+            by_person,
+        },
+    )?;
     has_room(&lock(&registry.inner), &key)?;
     if host.program.is_none() {
         match agents()
@@ -1034,12 +1232,16 @@ pub(crate) fn delegate(
             d: d.clone(),
             told: None,
             asked_mode,
+            by_person,
             review,
             task_id: request.task_id,
             symbols,
             queue: Vec::new(),
             earlier: None,
             on_its_way: None,
+            before: None,
+            told_held: false,
+            untold_withdrawal: false,
             sent_turn: None,
             busy: None,
             idle_since: None,
@@ -1150,26 +1352,40 @@ fn message(
 ) -> Result<(Delegation, Option<String>), String> {
     check_message(text)?;
     let registry = &host.state.delegates;
-    let (child_key, parent_key, session) = {
+    let d = {
         let mut inner = lock(&registry.inner);
-        let e = inner.owned(asker, id)?;
-        (
-            e.d.child_key.clone(),
-            e.d.parent_key.clone(),
-            e.d.session_id.clone(),
-        )
+        inner.owned(asker, id)?.d.clone()
     };
+    let (child_key, parent_key, session) = (
+        d.child_key.clone(),
+        d.parent_key.clone(),
+        d.session_id.clone(),
+    );
     let parent = live_parent(&host.state, &parent_key);
     // Its mode now, not as last seen: the person may just have changed it.
     let child = host.state.summary_for_thread(&child_key);
     let last_mode = child.as_ref().map(|s| s.mode.clone());
+    // A parent's agent may message only what it could start itself: its own
+    // agent (any, in bypass), running or to be started again, and while it runs
+    // only in no more than the parent may. One started again is held to that by
+    // [`start_child`].
     let child = child.filter(|s| s.phase != MaviPhase::Ended);
-    if let (Asker::Agent(_), Ok(parent), Some(child)) = (asker, &parent, &child) {
-        if child_mode(&parent.mode, Some(&child.mode)).is_err() {
-            return Err(format!(
-                "That thread may do more ({}) than this one may now ({}). While that is so, only the person can send it messages.",
-                child.mode, parent.mode
-            ));
+    if let (Asker::Agent(_), Ok(parent)) = (asker, &parent) {
+        let theirs = Agent {
+            backend: d.backend,
+            launcher_id: d.launcher_id.as_deref(),
+            mode: &d.mode,
+        };
+        if !same_agent(agent_of(parent), theirs) && parent.mode != "bypass" {
+            return Err("That thread runs another agent than this one, so only the person can send it messages.".into());
+        }
+        if let Some(child) = &child {
+            if !within_parent(host, parent, child) {
+                return Err(format!(
+                    "That thread may do more ({}) than this one may now ({}). While that is so, only the person can send it messages.",
+                    child.mode, parent.mode
+                ));
+            }
         }
     }
     let from_agent = matches!(asker, Asker::Agent(_));
@@ -1182,6 +1398,11 @@ fn message(
     {
         return Err("That thread is waiting for the person, and only they can answer it, so its turn cannot be interrupted. Send the message without interrupt, and tell the person.".into());
     }
+    // Read before the registry is locked. Only starting it again needs it.
+    let posture = parent
+        .as_ref()
+        .ok()
+        .map(|parent| posture_now(host).and_then(|now| within_posture(host, &parent.id, now)));
     let said = Waiting {
         text: text.trim().to_owned(),
         from_agent,
@@ -1224,13 +1445,33 @@ fn message(
         } else {
             resumable?;
             let parent = parent.as_ref().map_err(Clone::clone)?;
-            judge_mode(
-                e.d.backend,
-                &parent.mode,
-                e.asked_mode.as_deref(),
-                Some(last_mode.as_deref().unwrap_or(&e.d.mode)),
+            if let Some(posture) = &posture {
+                posture.clone()?;
+            }
+            child_mode(
+                agent_of(parent),
+                Wanted {
+                    backend: e.d.backend,
+                    launcher_id: e.d.launcher_id.as_deref(),
+                    asked: e.asked_mode.as_deref(),
+                    had: Some(last_mode.as_deref().unwrap_or(&e.d.mode)),
+                    review: e.review.is_some(),
+                    by_person: e.by_person,
+                },
             )?;
             room?;
+            e.before = Some(Before {
+                status: e.d.status,
+                result: e.d.result.clone(),
+                truncated: e.d.result_truncated,
+                // An agent is given an unread result with the answer to this.
+                delivery: match e.d.delivery {
+                    DelegationDelivery::Pending | DelegationDelivery::Held if from_agent => {
+                        DelegationDelivery::Acknowledged
+                    }
+                    delivery => delivery,
+                },
+            });
             e.d.session_id = None;
             e.d.status = DelegationStatus::Queued;
             e.sent_turn = None;
@@ -1243,6 +1484,7 @@ fn message(
         e.quiet_since = None;
         e.had_background = false;
         e.notes.clear();
+        e.told_held = false;
         let mut unread = e.d.result.take();
         match e.d.delivery {
             DelegationDelivery::Pending | DelegationDelivery::Held => {}
@@ -1399,19 +1641,38 @@ pub(super) fn parent_mode_changed(state: &MaviState, parent: &str) {
     let Some((before, now)) = session.take_lowering() else {
         return;
     };
+    let summary = session.summary();
+    let before = Agent {
+        mode: &before,
+        ..agent_of(&summary)
+    };
+    let now = Agent {
+        mode: &now,
+        ..agent_of(&summary)
+    };
     let children: Vec<(String, String)> = lock(&state.delegates.inner)
         .entries
         .iter()
         .filter(|e| e.active() && e.d.parent_key == *key)
+        // Another agent that the person started is theirs ([`person_permits`]).
+        .filter(|e| {
+            let started = Agent {
+                backend: e.d.backend,
+                launcher_id: e.d.launcher_id.as_deref(),
+                mode: &e.d.mode,
+            };
+            !e.by_person || same_agent(now, started)
+        })
         .filter_map(|e| Some((e.d.id.clone(), e.d.session_id.clone()?)))
         .collect();
     for (id, session) in children {
         let above = state.summary(&session).is_ok_and(|child| {
+            let child_now = agent_of(&child);
             child.phase != MaviPhase::Ended
-                && allows_more(&child.mode, &now)
-                && !allows_more(&child.mode, &before)
+                && !permits(now, child_now)
+                && permits(before, child_now)
         });
-        if above && !hold_to(state, &session, &now) {
+        if above && !hold_to(state, &session, now) {
             stop_where(&host, StoppedBy::Person, Some(PARENT_LOWERED), |e| {
                 e.d.id == id
             });
@@ -1419,21 +1680,35 @@ pub(super) fn parent_mode_changed(state: &MaviState, parent: &str) {
     }
 }
 
-/// Brings the running agent of `session` down to `mode`, and says whether it may
-/// do no more than that now.
-fn hold_to(state: &MaviState, session: &str, mode: &str) -> bool {
+/// Brings the running agent of `session` within `parent`, and says whether it
+/// may do no more than that now.
+fn hold_to(state: &MaviState, session: &str, parent: Agent) -> bool {
     let Ok(child) = state.get(session) else {
         return true;
     };
-    if let Ok(wire) =
-        crate::workbench::terminal_command::claude_control_permission_mode(mode, false)
-    {
-        if let Err(why) = child.set_mode_with_timeout(mode.to_owned(), wire, LOWER_WAIT) {
-            log::info!(target: "mavi", "a delegated thread did not take {mode}: {why}");
+    let found = child.summary();
+    let lower = child_mode(
+        parent,
+        Wanted {
+            backend: found.backend.into(),
+            launcher_id: found.launcher_id.as_deref(),
+            asked: None,
+            had: Some(&found.mode),
+            review: false,
+            by_person: false,
+        },
+    );
+    if let Ok(mode) = lower {
+        if let Ok(wire) =
+            crate::workbench::terminal_command::claude_control_permission_mode(&mode, false)
+        {
+            if let Err(why) = child.set_mode_with_timeout(mode.clone(), wire, LOWER_WAIT) {
+                log::info!(target: "mavi", "a delegated thread did not take {mode}: {why}");
+            }
         }
     }
     let found = child.summary();
-    found.phase == MaviPhase::Ended || !allows_more(&found.mode, mode)
+    found.phase == MaviPhase::Ended || permits(parent, agent_of(&found))
 }
 
 /// The page forgot thread `key`: its delegated threads stop and leave the list.
@@ -1760,6 +2035,8 @@ fn act_on(host: &Arc<Host>, glance: Glance) -> Duration {
         mut chosen,
     } = glance;
     let free = host.state.available_slots();
+    // Read before the registry is locked.
+    let may_wake = crate::tool_config::agents_may_delegate();
     let (jobs, wakes, pause) = registry.edit(|inner| {
         chosen.retain(|(key, _)| {
             let parent = inner.parents.entry(key.clone()).or_default();
@@ -1783,7 +2060,7 @@ fn act_on(host: &Arc<Host>, glance: Glance) -> Duration {
             }
         }
         jobs.extend(admit(inner, free));
-        let wakes = due_results(inner, &parents, &host.timing, &mut soon);
+        let wakes = due_results(inner, &parents, may_wake, &host.timing, &mut soon);
         let pause =
             if soon {
                 (host.timing.grace / 4)
@@ -1979,6 +2256,8 @@ struct Wake {
 fn due_results(
     inner: &mut Inner,
     parents: &HashMap<String, Option<Seen>>,
+    // Whether a result may start a turn in the parent by itself.
+    may_wake: bool,
     timing: &Timing,
     soon: &mut bool,
 ) -> Vec<Wake> {
@@ -2004,11 +2283,14 @@ fn due_results(
         let live = seen
             .as_ref()
             .filter(|(summary, _)| summary.phase != MaviPhase::Ended);
-        let (Some((summary, own_turn)), false, true) =
-            (live, parent.interrupted, parent.wakes < MAX_WAKES)
-        else {
-            // Nobody to tell, the person ended its turn, or the threads have
-            // kept each other busy long enough without the person.
+        let (Some((summary, own_turn)), false, true) = (
+            live,
+            parent.interrupted,
+            may_wake && parent.wakes < MAX_WAKES,
+        ) else {
+            // Nobody to tell, the person ended its turn, the threads have kept
+            // each other busy long enough without the person, or delegation by
+            // agents is off.
             for e in inner.entries.iter_mut().filter(|e| waiting(e)) {
                 e.d.delivery = DelegationDelivery::Held;
             }
@@ -2182,6 +2464,54 @@ enum NoStart {
     /// It was stopped meanwhile.
     Stopped,
     Failed(String),
+    /// A finished thread is not started again after all; with the session
+    /// launched for it, if one was.
+    Withdrawn(Option<String>),
+}
+
+/// Puts a finished thread back as it was: what would have started it again is
+/// not to be sent.
+fn withdraw(host: &Arc<Host>, id: &str, session: Option<String>) {
+    if let Some(session) = session {
+        host.state.stop_session(&session);
+    }
+    let held = host.state.delegates.edit(|inner| {
+        let e = inner.find(id)?;
+        if e.d.status == DelegationStatus::Stopped {
+            return None;
+        }
+        // Only what an agent sent is ever withdrawn.
+        e.untold_withdrawal = true;
+        let waiting = e.queue.len();
+        e.queue.retain(|message| !message.from_agent);
+        if e.queue.len() < waiting {
+            e.notes.push(AGENT_MESSAGE_DROPPED);
+        }
+        e.d.session_id = None;
+        // The person wrote meanwhile: it starts again for that.
+        if !e.queue.is_empty() {
+            e.d.status = DelegationStatus::Queued;
+            return None;
+        }
+        let before = e.before.take().unwrap_or_else(|| Before {
+            status: DelegationStatus::Failed,
+            result: e.d.result.clone(),
+            truncated: e.d.result_truncated,
+            delivery: DelegationDelivery::Held,
+        });
+        e.d.status = before.status;
+        e.d.result = before.result;
+        e.d.result_truncated = before.truncated;
+        let said: Vec<&str> = e.notes.drain(..).collect();
+        e.d.error = (!said.is_empty()).then(|| said.join(" "));
+        let held = e.held();
+        e.close(before.delivery);
+        e.read = before.delivery == DelegationDelivery::Acknowledged;
+        Some(held)
+    });
+    if let Some(why) = held.and_then(|held| held.let_go(host.council.as_ref())) {
+        log::warn!(target: "mavi", "the end of a delegated thread was not recorded: {why}");
+    }
 }
 
 fn work(host: &Arc<Host>, id: &str, job: Job) {
@@ -2199,6 +2529,7 @@ fn work(host: &Arc<Host>, id: &str, job: Job) {
                 });
             }
             Err(NoStart::Stopped) => {}
+            Err(NoStart::Withdrawn(session)) => withdraw(host, id, session),
             Err(NoStart::Failed(why)) => {
                 registry.edit(|inner| {
                     if let Some(e) = inner.find(id) {
@@ -2250,14 +2581,34 @@ fn still_starting<T>(
 
 fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
     let failed = |why: String| NoStart::Failed(why);
-    let (d, asked, review) = still_starting(host, id, |e| {
+    let (d, asked, review, by_person) = still_starting(host, id, |e| {
         e.d.started_at_ms.get_or_insert(super::session::now_ms());
-        (e.d.clone(), e.asked_mode.clone(), e.review.clone())
+        (
+            e.d.clone(),
+            e.asked_mode.clone(),
+            e.review.clone(),
+            e.by_person,
+        )
     })?;
     // The parent's mode now, not when it asked: the person may have lowered it
     // while this waited. One that goes on also stays as low as it was, and the
     // person may have opened it in another mode since it finished.
-    let judged = || {
+    let judged = || -> Result<_, NoStart> {
+        // Asked each time: making a worktree takes long, and the person may
+        // have switched delegation off, or written to it, since.
+        if let Some(refusal) = crate::tool_config::mcp_tool_refusal("waylode_thread_delegate") {
+            let for_person = still_starting(host, id, |e| {
+                e.queue.iter().any(|message| !message.from_agent)
+            })?;
+            // What an agent asked for and has not started does not start, and
+            // nothing an agent sent starts a finished thread again.
+            if !for_person && d.conversation_id.is_some() {
+                return Err(NoStart::Withdrawn(None));
+            }
+            if !for_person && !by_person {
+                return Err(failed(refusal));
+            }
+        }
         let last = d.conversation_id.is_some().then(|| {
             host.state
                 .summary_for_thread(&d.child_key)
@@ -2265,7 +2616,18 @@ fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
         });
         live_parent(&host.state, &d.parent_key)
             .and_then(|parent| {
-                judge_mode(d.backend, &parent.mode, asked.as_deref(), last.as_deref())
+                judge_mode(
+                    host,
+                    &parent,
+                    Wanted {
+                        backend: d.backend,
+                        launcher_id: d.launcher_id.as_deref(),
+                        asked: asked.as_deref(),
+                        had: last.as_deref(),
+                        review: review.is_some(),
+                        by_person,
+                    },
+                )
             })
             .map_err(failed)
     };
@@ -2338,9 +2700,24 @@ fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
     };
     // The parent may have been lowered since the mode was judged. From here on
     // `parent_mode_changed` finds the session itself.
-    let limit = judged()?;
-    if allows_more(&mode, &limit) && !hold_to(&host.state, &session, &limit) {
+    let parent = live_parent(&host.state, &d.parent_key).map_err(failed)?;
+    let held = host.state.summary(&session).is_ok_and(|child| {
+        if by_person {
+            person_permits(agent_of(&parent), agent_of(&child))
+        } else {
+            permits(agent_of(&parent), agent_of(&child))
+        }
+    }) || hold_to(&host.state, &session, agent_of(&parent));
+    if !held {
         return Err(failed(PARENT_LOWERED.to_owned()));
+    }
+    // And, whatever its mode, at the level it did start under.
+    started_within_posture(host, &parent.id, &session).map_err(failed)?;
+    let mut queued = queued;
+    drop_beyond_parent(host, id, &d.parent_key, &session, &mut queued);
+    // Started again only for what has just been taken out.
+    if resume.is_some() && queued.is_empty() {
+        return Err(NoStart::Withdrawn(Some(session)));
     }
     let queued = text::as_sent(&queued);
     let first = match resume {
@@ -2354,6 +2731,7 @@ fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
     still_starting(host, id, |e| {
         e.sent_turn = u32::try_from(turn).ok();
         e.d.status = DelegationStatus::Working;
+        e.before = None;
     })?;
     record(host, id, session);
     Ok(())
@@ -2445,8 +2823,7 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
         branch,
         base: Some(base),
         target: None,
-        contents: Contents::Seeded {
-            share_caches: true,
+        contents: Contents::Delegated {
             devmap: crate::engine::worktree::DevmapMode::Stacked,
         },
     })
@@ -2466,6 +2843,35 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
     ))
 }
 
+/// Takes out of `waiting` what the parent's agent sent, unless it may still
+/// have the thread in `session` work for it: the person may have let the thread
+/// do more since. Dropped, not kept: it would hold up the end for ever.
+fn drop_beyond_parent(
+    host: &Host,
+    id: &str,
+    parent_key: &str,
+    session: &str,
+    waiting: &mut Vec<Waiting>,
+) {
+    if !waiting.iter().any(|message| message.from_agent) {
+        return;
+    }
+    let may = crate::tool_config::agents_may_delegate()
+        && live_parent(&host.state, parent_key).is_ok_and(|parent| {
+            host.state
+                .summary(session)
+                .is_ok_and(|child| within_parent(host, &parent, &child))
+        });
+    if !may {
+        waiting.retain(|message| !message.from_agent);
+        host.state.delegates.edit(|inner| {
+            if let Some(e) = inner.find(id) {
+                e.notes.push(AGENT_MESSAGE_DROPPED);
+            }
+        });
+    }
+}
+
 /// Sends the waiting messages as one turn.
 fn send_waiting(host: &Arc<Host>, id: &str) {
     let registry = &host.state.delegates;
@@ -2478,23 +2884,7 @@ fn send_waiting(host: &Arc<Host>, id: &str) {
     let Some((session, parent, mut waiting)) = taken else {
         return;
     };
-    // Judged again now: the person may have let the thread do more since the
-    // agent sent it this. Dropped, not kept: it would hold up the end for ever.
-    if waiting.iter().any(|message| message.from_agent) {
-        let may = live_parent(&host.state, &parent).is_ok_and(|parent| {
-            host.state
-                .summary(&session)
-                .is_ok_and(|child| child_mode(&parent.mode, Some(&child.mode)).is_ok())
-        });
-        if !may {
-            waiting.retain(|message| !message.from_agent);
-            registry.edit(|inner| {
-                if let Some(e) = inner.find(id) {
-                    e.notes.push(AGENT_MESSAGE_DROPPED);
-                }
-            });
-        }
-    }
+    drop_beyond_parent(host, id, &parent, &session, &mut waiting);
     if waiting.is_empty() {
         return;
     }
@@ -2635,6 +3025,8 @@ fn finish(host: &Arc<Host>, id: &str) {
     let verdict = verdict
         .filter(|_| !closed)
         .map(|(of, verdict)| (reviewed_now(host, &of.delegation_id), of, verdict));
+    // Read before the registry is locked.
+    let may_send = crate::tool_config::agents_may_delegate();
     let held = registry.edit(|inner| inner.find(id).map(Entry::held));
     let unrecorded = held.and_then(|held| {
         let ending = match d.status {
@@ -2668,9 +3060,31 @@ fn finish(host: &Arc<Host>, id: &str) {
         if let (Some(why), Some(record)) = (unrecorded, e.d.record.as_mut()) {
             record.reason = Some(format!("Its end could not be written to the board: {why}"));
         }
+        // A restart queued at the end of a turn and stopped before it began:
+        // that turn's result is still the thread's. One a message asked for
+        // keeps its result in `earlier`, or the agent was given it.
+        if let Some(before) = e.before.take() {
+            if result.is_none()
+                && e.d.result.is_none()
+                && e.earlier != before.result
+                && before.delivery == DelegationDelivery::Pending
+            {
+                e.d.result = before.result;
+                e.d.result_truncated = before.truncated;
+            }
+        }
         if let Some(reply) = result {
             e.d.result = Some(reply.text);
             e.d.result_truncated = reply.truncated;
+        }
+        // Taken out before it is asked whether there is more: what an agent
+        // may no longer send must not cost the result.
+        if !may_send {
+            let waiting = e.queue.len();
+            e.queue.retain(|message| !message.from_agent);
+            if e.queue.len() < waiting {
+                e.notes.push(AGENT_MESSAGE_DROPPED);
+            }
         }
         // Said to it after its last turn ended: it goes on with that, and what
         // it answers then is the result.
@@ -2682,7 +3096,12 @@ fn finish(host: &Arc<Host>, id: &str) {
             e.notes.retain(|note| *note != BACKGROUND_CUT);
             e.busy = None;
             e.d.session_id = None;
-            e.d.result = None;
+            e.before = Some(Before {
+                status: ended_as,
+                result: e.d.result.take(),
+                truncated: e.d.result_truncated,
+                delivery: DelegationDelivery::Pending,
+            });
             e.d.result_truncated = false;
             e.sent_turn = None;
             e.idle_since = None;
@@ -2849,7 +3268,23 @@ pub async fn cmd_mavi_delegate(
     let state = state.inner().clone();
     off_thread(move || {
         let host = host_for(&app, &state)?;
-        delegate(&host, request)
+        delegate(&host, &Asker::Person, request)
+    })
+    .await
+}
+
+/// What the person may delegate from a thread, for the delegation form.
+#[tauri::command(async)]
+pub async fn cmd_mavi_delegate_options(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, MaviState>,
+    parent_key: String,
+    review: bool,
+) -> Result<Vec<DelegateOption>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let host = host_for(&app, &state)?;
+        options(&host, &parent_key, review).map_err(CommandError::plain)
     })
     .await
 }

@@ -34,8 +34,8 @@ pub const MAX_UNFINISHED: usize = 16;
 const MAX_ID_BYTES: usize = 128;
 const MAX_MODEL_BYTES: usize = 200;
 
-/// Mavi's permission modes, from the least authority to the most. A child never
-/// runs further along this list than its parent does now.
+/// Mavi's permission modes. What one lets an agent do depends on the agent, so
+/// this order says nothing: [`permits`] and [`allows_more`] do.
 pub const MODES: [&str; 6] = [
     "inspect",
     "ask",
@@ -554,57 +554,301 @@ pub fn check_message(message: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn mode_rank(mode: &str) -> Option<usize> {
-    MODES.iter().position(|known| *known == mode)
+/// The commands that change something which run without a person. `Sandboxed`
+/// is any command, held in by a sandbox; `Classified` is what the agent's own
+/// classifier lets through, outside one. Neither is within the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commands {
+    None,
+    /// File commands (`rm`, `mv`, `sed` and the like) inside its own folder.
+    InFolder,
+    Sandboxed,
+    Classified,
+    Any,
 }
 
-/// Whether `mode` lets an agent do more than `limit` does. A mode nobody knows
-/// is taken for more.
-pub fn allows_more(mode: &str, limit: &str) -> bool {
-    match (mode_rank(mode), mode_rank(limit)) {
-        (Some(mode), Some(limit)) => mode > limit,
+/// What happens to anything else, from the least to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Otherwise {
+    Refuses,
+    AsksPerson,
+    ClassifierDecides,
+    Runs,
+}
+
+/// What an agent in a mode can do without its parent being able to tell it no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reach {
+    edits: bool,
+    /// Runs what the person's own settings already allow.
+    preapproved: bool,
+    commands: Commands,
+    otherwise: Otherwise,
+}
+
+impl Reach {
+    const fn new(edits: bool, preapproved: bool, commands: Commands, otherwise: Otherwise) -> Self {
+        Self {
+            edits,
+            preapproved,
+            commands,
+            otherwise,
+        }
+    }
+
+    /// Reads, and nothing else: within every other.
+    const READS: Self = Self::new(false, false, Commands::None, Otherwise::Refuses);
+
+    fn within(self, limit: Self) -> bool {
+        let commands = self.commands == limit.commands
+            || self.commands == Commands::None
+            || limit.commands == Commands::Any
+            || (self.commands == Commands::InFolder && limit.commands != Commands::None);
+        (!self.edits || limit.edits)
+            && (!self.preapproved || limit.preapproved)
+            && commands
+            && self.otherwise <= limit.otherwise
+    }
+}
+
+/// What `mode` means for Claude Code (`terminal_command`'s table) and for Codex
+/// (`mavi::codex::codex_policy_for_mode`). Nothing for a custom ACP agent,
+/// which is told no mode, or for a mode nobody knows.
+fn reach(backend: DelegateBackend, mode: &str) -> Option<Reach> {
+    use Commands as C;
+    use Otherwise as O;
+    let everything = Reach::new(true, true, C::Any, O::Runs);
+    Some(match (backend, mode) {
+        (DelegateBackend::Acp, _) => return None,
+        (_, "inspect") => Reach::READS,
+        (_, "bypass") => everything,
+        (DelegateBackend::Claude, "preapproved") => Reach::new(false, true, C::None, O::Refuses),
+        (DelegateBackend::Claude, "ask") => Reach::new(false, true, C::None, O::AsksPerson),
+        (DelegateBackend::Claude, "edit") => Reach::new(true, true, C::InFolder, O::AsksPerson),
+        (DelegateBackend::Claude, "auto_review") => {
+            Reach::new(true, true, C::Classified, O::ClassifierDecides)
+        }
+        // Its sandbox is read-only: what runs unasked changes nothing.
+        (DelegateBackend::Codex, "ask") => Reach::new(false, true, C::None, O::AsksPerson),
+        (DelegateBackend::Codex, "edit" | "preapproved") => {
+            Reach::new(true, true, C::Sandboxed, O::AsksPerson)
+        }
+        // The reviewer is whatever Codex is configured with, a classifier too.
+        (DelegateBackend::Codex, "auto_review") => {
+            Reach::new(true, true, C::Sandboxed, O::ClassifierDecides)
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `mode` lets one agent do more than `limit` lets that same agent. A
+/// mode nobody knows is taken for more. A custom ACP agent does what it does in
+/// any mode, so its modes are compared as Claude Code's are: that is what the
+/// person means by changing them.
+pub fn allows_more(backend: DelegateBackend, mode: &str, limit: &str) -> bool {
+    let of = |mode| match backend {
+        DelegateBackend::Acp => reach(DelegateBackend::Claude, mode),
+        _ => reach(backend, mode),
+    };
+    match (of(mode), of(limit)) {
+        (Some(mode), Some(limit)) => !mode.within(limit),
         _ => true,
     }
 }
 
-/// The mode of the two that allows less.
-pub fn narrower<'a>(a: &'a str, b: &'a str) -> &'a str {
-    if mode_rank(a) <= mode_rank(b) {
-        a
-    } else {
-        b
-    }
+/// An agent in a mode, as far as what it may do goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agent<'a> {
+    pub backend: DelegateBackend,
+    /// Which custom ACP agent it is.
+    pub launcher_id: Option<&'a str>,
+    pub mode: &'a str,
 }
 
-fn known_child_mode(mode: &str) -> Result<usize, String> {
+/// Whether the two run the same agent: the same program, and for a custom ACP
+/// agent the same launcher.
+pub fn same_agent(a: Agent, b: Agent) -> bool {
+    a.backend == b.backend
+        && (a.backend != DelegateBackend::Acp
+            || (a.launcher_id.is_some() && a.launcher_id == b.launcher_id))
+}
+
+/// Whether Waylode can say at all what `child` is held to. A delegated thread
+/// never runs in bypass, and nothing holds a custom ACP agent to a mode that
+/// must not edit unasked.
+fn holdable(child: Agent) -> bool {
+    MODES.contains(&child.mode)
+        && child.mode != "bypass"
+        && !(child.backend == DelegateBackend::Acp && matches!(child.mode, "inspect" | "ask"))
+}
+
+/// Whether the agent in `parent` may on its own have `child` work for it: the
+/// same agent, in a mode that lets it do nothing more. Two different agents'
+/// modes are not compared: what each allows depends on its own settings. A
+/// parent in bypass may do anything, so its child may run any agent.
+pub fn permits(parent: Agent, child: Agent) -> bool {
+    if !MODES.contains(&parent.mode) || !holdable(child) {
+        return false;
+    }
+    if parent.mode == "bypass" {
+        return true;
+    }
+    // Claude Code's plan mode changes nothing by itself, but asks the person
+    // before a command where `preapproved` refuses, and runs what their
+    // settings allow: as much as `ask`.
+    let does = match (child.backend, child.mode) {
+        (DelegateBackend::Claude, "inspect") if parent.mode != "inspect" => "ask",
+        (_, mode) => mode,
+    };
+    same_agent(parent, child) && !allows_more(child.backend, does, parent.mode)
+}
+
+/// Whether the person may start `child` under `parent` from the delegation
+/// form. Another agent is theirs to choose, since the form shows which agent and
+/// mode. The parent's own gets no more than the parent.
+pub fn person_permits(parent: Agent, child: Agent) -> bool {
+    MODES.contains(&parent.mode)
+        && holdable(child)
+        && (!same_agent(parent, child) || permits(parent, child))
+}
+
+fn known_child_mode(mode: &str) -> Result<(), String> {
     if mode == "bypass" {
         return Err("A delegated thread never runs in bypass.".into());
     }
-    mode_rank(mode).ok_or_else(|| {
+    if !MODES.contains(&mode) {
         let known: Vec<&str> = MODES.into_iter().filter(|m| *m != "bypass").collect();
-        format!("Unknown permission mode; use one of {}.", known.join(", "))
-    })
+        return Err(format!(
+            "Unknown permission mode; use one of {}.",
+            known.join(", ")
+        ));
+    }
+    Ok(())
 }
 
-/// The mode a child runs in, from the parent's mode now. Without a request it is
-/// the parent's own, except that a parent in bypass gives `auto_review`. A mode
-/// broader than the parent's is refused, not lowered: the caller would otherwise
-/// believe it got what it asked for.
-pub fn child_mode(parent: &str, requested: Option<&str>) -> Result<String, String> {
-    let limit = mode_rank(parent).ok_or_else(|| {
-        "The parent thread's permission mode is not one Waylode knows.".to_owned()
-    })?;
-    match requested.map(str::trim).filter(|mode| !mode.is_empty()) {
-        None if parent == "bypass" => Ok("auto_review".to_owned()),
-        None => Ok(parent.to_owned()),
-        Some(mode) => {
-            if known_child_mode(mode)? > limit {
-                return Err(format!(
-                    "A delegated thread cannot do more than its parent: this thread runs in {parent}, and {mode} allows more."
-                ));
-            }
-            Ok(mode.to_owned())
+/// A child to be given a mode.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    pub backend: DelegateBackend,
+    /// Which custom ACP agent it is.
+    pub launcher_id: Option<&'a str>,
+    /// The mode asked for; none takes the parent's.
+    pub asked: Option<&'a str>,
+    /// The mode it ran in last, if it goes on.
+    pub had: Option<&'a str>,
+    /// It reviews, so it is in `inspect` and takes no other mode.
+    pub review: bool,
+    /// The person asked, on the delegation form ([`person_permits`]), not the
+    /// parent's agent ([`permits`]).
+    pub by_person: bool,
+}
+
+/// The mode a child runs in, from what its parent is now. One that goes on gets
+/// no more than it had, since the person may have lowered it.
+///
+/// Without a request it is the parent's own (a parent in bypass gives
+/// `auto_review`), or, where this agent would do more in it than the parent may,
+/// the most it may have. A request for more than the parent's is refused, not
+/// lowered: the caller would otherwise believe it got what it asked for.
+pub fn child_mode(parent: Agent, wanted: Wanted) -> Result<String, String> {
+    let Wanted {
+        backend,
+        launcher_id,
+        had,
+        review,
+        by_person,
+        ..
+    } = wanted;
+    if !MODES.contains(&parent.mode) {
+        return Err("The parent thread's permission mode is not one Waylode knows.".into());
+    }
+    let asked = wanted.asked.map(str::trim).filter(|mode| !mode.is_empty());
+    if let Some(asked) = asked {
+        known_child_mode(asked)?;
+    }
+    let inherited = match parent.mode {
+        "bypass" => "auto_review",
+        own => own,
+    };
+    let over = |mode: &str| had.is_some_and(|had| allows_more(backend, mode, had));
+    let may = |mode: &str| {
+        let child = Agent {
+            backend,
+            launcher_id,
+            mode,
+        };
+        if by_person {
+            person_permits(parent, child)
+        } else {
+            permits(parent, child)
         }
+    };
+    let fitting = || {
+        [Some(inherited), had, Some("edit"), Some("ask")]
+            .into_iter()
+            .chain([Some("preapproved"), Some("inspect")])
+            .flatten()
+            .find(|mode| !over(mode) && may(mode))
+    };
+    let asked = asked.map(|asked| match had {
+        Some(had) if over(asked) => had,
+        _ => asked,
+    });
+    let chosen = match asked {
+        Some(mode) => Some(mode).filter(|mode| may(mode)),
+        None => fitting(),
+    };
+    if let Some(mode) = chosen {
+        return Ok(mode.to_owned());
+    }
+    let mode = asked.unwrap_or(inherited);
+    let child = Agent {
+        backend,
+        launcher_id,
+        mode,
+    };
+    let other = !same_agent(parent, child) && parent.mode != "bypass";
+    let why = if backend == DelegateBackend::Acp && matches!(mode, "inspect" | "ask") {
+        format!(
+            "Waylode cannot hold a custom ACP agent to {mode} mode: the agent decides for itself when to ask."
+        )
+    } else if other && !by_person {
+        "A thread may start only its own agent by itself; another agent is the person's to choose."
+            .to_owned()
+    } else {
+        format!(
+            "A delegated thread cannot do more than its parent: this thread runs in {}, and {mode} allows more on this agent.",
+            parent.mode
+        )
+    };
+    let advice = if !other && !review && fitting().is_some() {
+        format!(
+            " For this agent, {} mode is within it.",
+            fitting().unwrap_or_default()
+        )
+    } else if by_person {
+        String::new()
+    } else {
+        advice_for_agent(parent, review)
+    };
+    Err(format!("{why}{advice}"))
+}
+
+/// What a parent's agent that was refused can do instead.
+fn advice_for_agent(parent: Agent, review: bool) -> String {
+    let own_works = !(review && parent.backend == DelegateBackend::Acp)
+        && MODES.into_iter().any(|mode| {
+            (!review || mode == "inspect") && permits(parent, Agent { mode, ..parent })
+        });
+    let own = match parent.backend {
+        DelegateBackend::Claude => "Delegate to Claude Code",
+        DelegateBackend::Codex => "Delegate to Codex",
+        DelegateBackend::Acp => "Delegate to the custom agent this thread runs on",
+    };
+    if own_works {
+        format!(" {own}, or ask the person to start another agent from the delegation form.")
+    } else {
+        " Ask the person to start another agent from the delegation form.".to_owned()
     }
 }
 
@@ -717,6 +961,19 @@ fn id(what: &str, value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// What the delegation form offers for one agent.
+#[derive(Debug, Clone, Serialize)]
+pub struct DelegateOption {
+    pub backend: DelegateBackend,
+    pub launcher_id: Option<String>,
+    /// The modes the person may give it; none for a review, which has one.
+    pub modes: Vec<String>,
+    /// The mode it gets when none is chosen.
+    pub inherited: Option<String>,
+    /// Why it cannot be delegated to from this thread.
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,39 +989,216 @@ mod tests {
         ask().for_parent("0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into())
     }
 
+    use DelegateBackend::{Acp, Claude, Codex};
+
+    fn agent(backend: DelegateBackend, mode: &str) -> Agent<'_> {
+        let launcher_id = (backend == Acp).then_some("mine");
+        Agent {
+            backend,
+            launcher_id,
+            mode,
+        }
+    }
+
+    const EVERY: &str = "inspect ask edit auto_review preapproved";
+    const EDITING: &str = "edit auto_review preapproved";
+
+    /// Parent; then the modes its agent may give a child of each kind by itself:
+    /// Claude Code, Codex, the custom ACP agent "mine", another custom ACP one.
+    /// A custom ACP parent is "mine".
+    #[rustfmt::skip]
+    const TABLE: [(DelegateBackend, &str, [&str; 4]); 18] = [
+        (Claude, "inspect",     ["inspect", "", "", ""]),
+        (Claude, "ask",         ["inspect ask preapproved", "", "", ""]),
+        (Claude, "edit",        ["inspect ask edit preapproved", "", "", ""]),
+        (Claude, "auto_review", [EVERY, "", "", ""]),
+        (Claude, "preapproved", ["preapproved", "", "", ""]),
+        (Claude, "bypass",      [EVERY, EVERY, EDITING, EDITING]),
+        (Codex,  "inspect",     ["", "inspect", "", ""]),
+        (Codex,  "ask",         ["", "inspect ask", "", ""]),
+        (Codex,  "edit",        ["", "inspect ask edit preapproved", "", ""]),
+        (Codex,  "auto_review", ["", EVERY, "", ""]),
+        (Codex,  "preapproved", ["", "inspect ask edit preapproved", "", ""]),
+        (Codex,  "bypass",      [EVERY, EVERY, EDITING, EDITING]),
+        (Acp,    "inspect",     ["", "", "", ""]),
+        (Acp,    "ask",         ["", "", "preapproved", ""]),
+        (Acp,    "edit",        ["", "", "edit preapproved", ""]),
+        (Acp,    "auto_review", ["", "", EDITING, ""]),
+        (Acp,    "preapproved", ["", "", "preapproved", ""]),
+        (Acp,    "bypass",      [EVERY, EVERY, EDITING, EDITING]),
+    ];
+
+    const CHILDREN: [(DelegateBackend, Option<&str>); 4] = [
+        (Claude, None),
+        (Codex, None),
+        (Acp, Some("mine")),
+        (Acp, Some("other")),
+    ];
+
     #[test]
-    fn a_child_never_gets_a_mode_beyond_its_parents() {
-        for (parent_rank, parent) in MODES.iter().enumerate() {
-            for (rank, mode) in MODES.iter().enumerate() {
-                let got = child_mode(parent, Some(mode));
-                if *mode == "bypass" || rank > parent_rank {
-                    assert!(got.is_err(), "{parent} -> {mode}: {got:?}");
-                } else {
-                    assert_eq!(got.as_deref(), Ok(*mode), "{parent}");
+    fn what_each_parents_agent_may_start_by_itself() {
+        let mut cells = 0;
+        for (backend, mode, row) in TABLE {
+            for ((child, launcher_id), allowed) in CHILDREN.into_iter().zip(row) {
+                for asked in MODES {
+                    let got = permits(
+                        agent(backend, mode),
+                        Agent {
+                            backend: child,
+                            launcher_id,
+                            mode: asked,
+                        },
+                    );
+                    let want = allowed.split(' ').any(|m| m == asked);
+                    assert_eq!(
+                        got, want,
+                        "{backend:?} {mode} -> {child:?} {launcher_id:?} {asked}"
+                    );
+                    cells += 1;
                 }
             }
-            let inherited = child_mode(parent, None).unwrap();
-            assert_eq!(
-                inherited,
-                if *parent == "bypass" {
-                    "auto_review"
-                } else {
-                    parent
-                }
-            );
-            assert_eq!(child_mode(parent, Some("  ")).unwrap(), inherited);
         }
-        assert!(child_mode("ask", Some("yolo")).is_err());
-        assert!(child_mode("yolo", None).is_err(), "an unknown parent mode");
+        assert_eq!(cells, 18 * 4 * 6);
+    }
+
+    /// The person chooses another agent freely, short of bypass; the parent's own
+    /// agent stays within the parent for them too.
+    #[test]
+    fn what_the_person_may_start() {
+        for (backend, mode, row) in TABLE {
+            let parent = agent(backend, mode);
+            for ((child, launcher_id), allowed) in CHILDREN.into_iter().zip(row) {
+                for asked in MODES {
+                    let child = Agent {
+                        backend: child,
+                        launcher_id,
+                        mode: asked,
+                    };
+                    let want = if same_agent(parent, child) {
+                        allowed.split(' ').any(|m| m == asked)
+                    } else if child.backend == Acp {
+                        EDITING.split(' ').any(|m| m == asked)
+                    } else {
+                        asked != "bypass"
+                    };
+                    assert_eq!(
+                        person_permits(parent, child),
+                        want,
+                        "{backend:?} {mode} -> {child:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn wanted(backend: DelegateBackend) -> Wanted<'static> {
+        Wanted {
+            backend,
+            launcher_id: (backend == Acp).then_some("mine"),
+            asked: None,
+            had: None,
+            review: false,
+            by_person: false,
+        }
     }
 
     #[test]
-    fn the_narrower_mode_allows_less_and_an_unknown_one_counts_as_more() {
-        assert_eq!(narrower("edit", "ask"), "ask");
-        assert_eq!(narrower("inspect", "ask"), "inspect");
-        assert!(allows_more("edit", "ask"));
-        assert!(!allows_more("ask", "ask") && !allows_more("inspect", "ask"));
-        assert!(allows_more("odd", "bypass") && allows_more("inspect", "odd"));
+    fn the_same_agent_takes_its_parents_mode() {
+        for backend in [Claude, Codex, Acp] {
+            for mode in MODES {
+                if backend == Acp && matches!(mode, "inspect" | "ask") {
+                    continue;
+                }
+                let want = if mode == "bypass" {
+                    "auto_review"
+                } else {
+                    mode
+                };
+                let got = child_mode(agent(backend, mode), wanted(backend));
+                assert_eq!(got.as_deref(), Ok(want), "{backend:?} {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_that_goes_on_gets_no_more_than_it_had() {
+        let parent = agent(Claude, "edit");
+        let go_on = |asked, had| {
+            child_mode(
+                parent,
+                Wanted {
+                    asked,
+                    had: Some(had),
+                    ..wanted(Claude)
+                },
+            )
+        };
+        assert_eq!(go_on(None, "ask").as_deref(), Ok("ask"));
+        assert_eq!(go_on(Some("edit"), "inspect").as_deref(), Ok("inspect"));
+        assert_eq!(go_on(None, "auto_review").as_deref(), Ok("edit"));
+    }
+
+    #[test]
+    fn a_refusal_names_what_would_work() {
+        let refused = |parent: DelegateBackend, mode: &str, child: Wanted| {
+            child_mode(agent(parent, mode), child).unwrap_err()
+        };
+        let edit = refused(
+            Claude,
+            "preapproved",
+            Wanted {
+                asked: Some("edit"),
+                ..wanted(Claude)
+            },
+        );
+        assert!(edit.contains("For this agent, preapproved mode"), "{edit}");
+
+        let another = refused(Claude, "edit", wanted(Codex));
+        assert!(another.contains("only its own agent"), "{another}");
+        assert!(another.contains("Delegate to Claude Code"), "{another}");
+        assert!(another.contains("delegation form"), "{another}");
+
+        // Its own agent cannot review either, so only the person is named, and no
+        // mode, which a review does not take.
+        let review = refused(
+            Claude,
+            "preapproved",
+            Wanted {
+                asked: Some("inspect"),
+                review: true,
+                ..wanted(Claude)
+            },
+        );
+        assert!(!review.contains("Delegate to"), "{review}");
+        assert!(!review.contains("For this agent"), "{review}");
+        assert!(review.contains("delegation form"), "{review}");
+
+        for said in [edit, another, review, refused(Acp, "inspect", wanted(Acp))] {
+            assert!(!said.contains("Contained"), "{said}");
+        }
+        let parent = agent(Claude, "ask");
+        let yolo = Wanted {
+            asked: Some("yolo"),
+            ..wanted(Claude)
+        };
+        assert!(child_mode(parent, yolo).is_err());
+        assert!(
+            child_mode(agent(Claude, "yolo"), wanted(Claude)).is_err(),
+            "an unknown parent mode"
+        );
+    }
+
+    #[test]
+    fn a_lower_mode_is_judged_for_the_agent_that_has_it() {
+        assert!(allows_more(Claude, "auto_review", "preapproved"));
+        assert!(allows_more(Claude, "ask", "preapproved"));
+        assert!(!allows_more(Claude, "preapproved", "ask"));
+        assert!(allows_more(Codex, "preapproved", "ask"));
+        assert!(!allows_more(Codex, "preapproved", "edit"));
+        assert!(allows_more(Codex, "auto_review", "edit"));
+        assert!(!allows_more(Codex, "edit", "auto_review"));
+        assert!(allows_more(Acp, "edit", "ask"));
+        assert!(allows_more(Claude, "odd", "bypass") && allows_more(Claude, "inspect", "odd"));
     }
 
     #[test]

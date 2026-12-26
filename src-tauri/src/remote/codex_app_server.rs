@@ -44,6 +44,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 const FORBIDDEN_REMOTE_POLICY_KEYS: &[&str] = &[
     "approval_policy",
     "approvalPolicy",
+    "approvalsReviewer",
+    "approvals_reviewer",
     "askForApproval",
     "ask_for_approval",
     "sandbox_mode",
@@ -137,6 +139,9 @@ pub struct CodexLaunchConfig {
     pub env_remove: Vec<String>,
     /// Host guidance for the agent, sent when a thread starts or resumes.
     pub developer_instructions: Option<String>,
+    /// Name the person as the reviewer of approvals. Otherwise Codex's own
+    /// configuration picks, which may be its classifier.
+    pub person_reviews: bool,
 }
 
 impl CodexLaunchConfig {
@@ -151,6 +156,7 @@ impl CodexLaunchConfig {
             env: Vec::new(),
             env_remove: Vec::new(),
             developer_instructions: None,
+            person_reviews: true,
         }
     }
 }
@@ -561,6 +567,9 @@ impl CodexAppServerClient {
             "sandbox".into(),
             json!(self.config.sandbox_mode.as_wire_str()),
         );
+        if self.config.person_reviews {
+            params.insert("approvalsReviewer".into(), json!("user"));
+        }
         if let Some(model) = model.map(str::trim).filter(|s| !s.is_empty()) {
             params.insert("model".into(), json!(model));
         }

@@ -35,7 +35,7 @@ super::tool_args! {
             MAX_TASK_BYTES,
         ),
         agent: String = Spec::one_of(
-            "Which agent runs the thread. 'acp' is a custom agent the person set up, named by launcher_id. It decides for itself when to ask, so it is refused where the mode would be 'inspect' or 'ask', and for review_of",
+            "Which agent runs the thread: your own, unless this thread is in bypass; another is refused, and the person can start one. 'acp' is a custom agent the person set up, named by launcher_id. It decides for itself when to ask, so it is refused where the mode would be 'inspect' or 'ask', and for review_of",
             AGENTS,
         ),
         launcher_id: Option<String> = Spec::bytes(
@@ -45,7 +45,7 @@ super::tool_args! {
         ),
         model: Option<String> = Spec::bytes("Model for that agent; its own default when omitted", 1, 200),
         mode: Option<String> = Spec::one_of(
-            "Permission mode, from the least to the most. It may not go beyond this thread's own mode, which it takes when omitted",
+            "Permission mode. The thread may do nothing this one cannot. When omitted it takes this thread's mode, or the nearest one that fits",
             CHILD_MODES,
         ),
         role: Option<String> = Spec::one_of(
@@ -257,7 +257,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_thread_delegate",
             "Hand work to another Mavi thread",
-            "From a Mavi thread, start another Mavi thread on a separate piece of work, or on a review of a finished one (review_of), with any agent the person has set up. It works in a new worktree and branch from this thread's last commit; uncommitted changes are not included (scope.warnings says so). It cannot get more permission than this thread has, and it cannot delegate further. Four run at once and the rest wait their turn. It returns at once; the result arrives as a new message when the thread settles, so do not poll, and end your turn when nothing else is left. If it needs the person (status needs_you), tell the person: its questions are not yours to answer. Refused, with the reason, when the files or symbols collide with other work under way; force: true overrides that. Needs the running app; outside a Mavi thread use waylode_terminal_spawn",
+            "From a Mavi thread, start another Mavi thread of your own agent on a separate piece of work, or on a review of a finished one (review_of); another agent only from a thread in bypass, else the person starts it. It works in a new worktree and branch from this thread's last commit; uncommitted changes are not included (scope.warnings says so). It cannot get more permission than this thread has, and it cannot delegate further. Four run at once and the rest wait their turn. It returns at once; the result arrives as a new message when the thread settles, so do not poll, and end your turn when nothing else is left. If it needs the person (status needs_you), tell the person: its questions are not yours to answer. Refused, with the reason, when the files or symbols collide with other work under way; force: true overrides that. Needs the running app; outside a Mavi thread use waylode_terminal_spawn",
             ThreadDelegateArgs::properties(),
             &ThreadDelegateArgs::required(),
             json!({

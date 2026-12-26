@@ -182,6 +182,7 @@
   import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
@@ -2100,7 +2101,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2134,6 +2135,9 @@
                   </div>
                   <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
                     <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="agent-delegation" hidden={!shown("agent-delegation")}>
+                    <AgentDelegationSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
                     <CompilerCacheSettings active={isOpen && activeSection === "agents"} />

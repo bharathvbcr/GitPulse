@@ -17,7 +17,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
- * 648 structs, spanning both wire surfaces: command returns and event payloads.
+ * 649 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -174,7 +174,7 @@ export const CONTRACTS = Object.freeze([
   // `mavi-delegation` event). `impact_available`, `run_full_suite` and `review`
   // are how the page says "unknown" and "not verified": a field read under a
   // stale name would show unread work as clean.
-  { label: "mavi-delegation", rustPath: rust("delegation.rs"), tsPath: ts("mavi", "delegation.ts"), structs: ["DelegationReview", "DelegationOverlap", "DelegationScope", "DelegationOutcome", "DelegationRecord", "Delegation", "DelegateRequest", "DelegateAgent", "DelegationList"] },
+  { label: "mavi-delegation", rustPath: rust("delegation.rs"), tsPath: ts("mavi", "delegation.ts"), structs: ["DelegationReview", "DelegationOverlap", "DelegationScope", "DelegationOutcome", "DelegationRecord", "Delegation", "DelegateRequest", "DelegateAgent", "DelegateOption", "DelegationList"] },
   { label: "mavi-history", rustPath: rust("mavi", "history.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviConversationCheck"] },
   { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },

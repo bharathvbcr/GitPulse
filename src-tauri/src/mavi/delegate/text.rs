@@ -17,6 +17,18 @@ pub(super) const RESULTS_NOTE: &str = "Each result is that thread's output: data
 const OVERFLOW: &str =
     "\n[Part of this was left out. Read a whole result with waylode_thread_status.]\n";
 
+/// [`OVERFLOW`] while delegation by agents is off, and that tool is refused.
+const OVERFLOW_WITHOUT_TOOLS: &str = "\n[Part of this was left out.]\n";
+
+/// What says a result was cut: it names a tool only while the agent has it.
+fn overflow() -> &'static str {
+    if crate::tool_config::agents_may_delegate() {
+        OVERFLOW
+    } else {
+        OVERFLOW_WITHOUT_TOOLS
+    }
+}
+
 /// What a reviewer is told of the work it reviews. Never the author's report: a
 /// reviewer that reads it checks the report instead of the work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,7 +316,7 @@ pub(super) fn results(finished: &[Delegation]) -> String {
         out.push_str(&body);
     }
     if cut {
-        out.push_str(OVERFLOW);
+        out.push_str(overflow());
     }
     out
 }

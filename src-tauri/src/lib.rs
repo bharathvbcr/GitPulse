@@ -999,6 +999,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_set_model,
             mavi::cmd_mavi_stop,
             mavi::delegate::cmd_mavi_delegate,
+            mavi::delegate::cmd_mavi_delegate_options,
             mavi::delegate::cmd_mavi_delegations,
             mavi::delegate::cmd_mavi_delegation_message,
             mavi::delegate::cmd_mavi_delegation_stop,

@@ -106,6 +106,8 @@ export interface ToolConfigView {
     shared_checkout_guard?: SharedCheckoutGuardMode;
     cross_worktree_claim_guard?: SharedCheckoutGuardMode;
     turn_checkpoints?: { enabled: boolean };
+    /** Which tool families agents are given; the page changes only `delegation`. */
+    mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {
       speculative_train_enabled: boolean;
       speculative_train_depth: number;

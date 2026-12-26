@@ -255,6 +255,11 @@
       case "cmd_mavi_delegations":
         if (host.listFails) throw new Error("The host did not answer.");
         return scenario === "restarted" ? { ...delegations, delegations: [] } : { ...delegations, delegations: scenario === "delegations" ? delegations.delegations : [] };
+      case "cmd_mavi_delegate_options":
+        return delegations.agents.map((a) => {
+          const modes = a.backend === "acp" ? ["edit"] : ["inspect", "ask", "edit"];
+          return { backend: a.backend, launcher_id: a.launcher_id, modes, inherited: "edit", reason: null };
+        });
       case "cmd_mavi_delegate": {
         const request = args.request;
         calls.delegates.push(request); show();

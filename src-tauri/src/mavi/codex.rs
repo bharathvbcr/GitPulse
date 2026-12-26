@@ -1273,6 +1273,20 @@ mod tests {
     use crate::acp::AcpPendingPermission;
     use crate::mavi::wire::{self, Signal};
 
+    /// `delegation` compares Codex modes without this module's table.
+    #[test]
+    fn delegation_takes_a_codex_mode_to_write_where_its_sandbox_does() {
+        use crate::delegation::{allows_more, DelegateBackend, MODES};
+        for mode in MODES.into_iter().filter(|mode| *mode != "bypass") {
+            let (_, sandbox) = codex_policy_for_mode(mode, false).unwrap();
+            assert_eq!(
+                allows_more(DelegateBackend::Codex, mode, "ask"),
+                sandbox != CodexSandboxMode::ReadOnly,
+                "{mode}"
+            );
+        }
+    }
+
     #[test]
     fn codex_policy_mapping_enforces_bypass_acknowledgement() {
         assert_eq!(
