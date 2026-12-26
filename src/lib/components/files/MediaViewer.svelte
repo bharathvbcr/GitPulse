@@ -4,25 +4,21 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import ImageIcon from "@lucide/svelte/icons/image";
-  import Binary from "@lucide/svelte/icons/binary";
   import Maximize2 from "@lucide/svelte/icons/maximize-2";
-  import ExternalLink from "@lucide/svelte/icons/external-link";
-  import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
   import type { NoteFileHost } from "../../files/pendingAnchor";
-  import { describeError } from "../../ui/copy/describeFailure";
-  import { bytesFromBase64Prefix, hexDumpRows } from "../../files/hexDump";
   import { isHtmlFile } from "../../files/htmlPreview";
   import { isSvgFile } from "../../files/svgPreview";
   import CodeViewer from "./CodeViewer.svelte";
   import LazyMount from "../LazyMount.svelte";
   import ScrollCue from "../ScrollCue.svelte";
-  // The Markdown, HTML, and SVG viewers stay deferred in separate chunks until
+  // The Markdown, HTML, SVG, and asset viewers stay deferred in separate chunks until
   // opened. Module scope: the loader identity is LazyMount's cache key.
   const loadMarkDevViewer = () => import("./MarkDevViewer.svelte");
   const loadHtmlPreviewViewer = () => import("./HtmlPreviewViewer.svelte");
   const loadSvgPreviewViewer = () => import("./SvgPreviewViewer.svelte");
+  const loadAssetViewer = () => import("./AssetViewer.svelte");
 
   let {
     filePath,
@@ -51,6 +47,7 @@
       base64?: string | null;
       invalid_utf8_bytes?: number;
       disk_base?: string | null;
+      prefix_stamp?: string | null;
       eol?: LineEnding | null;
     };
     repoPath?: string | null;
@@ -78,7 +75,6 @@
   let naturalWidth = $state<number | null>(null);
   let naturalHeight = $state<number | null>(null);
   let imageBar: HTMLDivElement | undefined = $state();
-  let binaryBar: HTMLDivElement | undefined = $state();
 
   let isSvg = $derived(
     isSvgFile(filePath) && (!blob.is_binary || (blob.is_image && Boolean(blob.base64))),
@@ -114,19 +110,6 @@
     const img = e.target as HTMLImageElement;
     naturalWidth = img.naturalWidth;
     naturalHeight = img.naturalHeight;
-  }
-
-  let hexRows = $derived.by(() => {
-    if (!blob.is_binary || !blob.base64) return [];
-    return hexDumpRows(bytesFromBase64Prefix(blob.base64));
-  });
-
-  function openMediaInDefaultApp() {
-    const repo = effectiveRepoPath;
-    if (!repo) return;
-    void openInDefaultApp(repo, filePath).catch((err) =>
-      repoStore.setError(describeError(err, "repo")),
-    );
   }
 </script>
 
@@ -233,7 +216,7 @@
       </div>
     </div>
   </div>
-{:else if isMarkdown}
+{:else if isMarkdown && !blob.is_binary}
   <!-- MarkDev Integrated Markdown Viewer -->
   <LazyMount
     load={loadMarkDevViewer}
@@ -277,54 +260,18 @@
     }}
   />
 {:else if blob.is_binary}
-  <!-- Binary Hex View & File Inspector -->
-  <div class="flex flex-col h-full bg-background font-sans text-xs min-h-0 select-text">
-    <div class="relative shrink-0 select-none" data-tip-place="above">
-      <div bind:this={binaryBar} class="gp-header-scroll">
-        <div class="flex items-center justify-between gap-2 px-3 py-2 min-w-max w-full">
-      <div class="flex items-center gap-2 shrink-0">
-        <Binary size={13} class="text-warn" />
-        <span class="font-semibold text-textPrimary">Binary file</span>
-        <span class="text-faint">•</span>
-        <span class="font-mono text-textMuted">{blob.mime}</span>
-      </div>
-      {#if !readOnly}
-      <div class="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          onclick={openMediaInDefaultApp}
-          class="gp-btn text-meta"
-          data-size="sm"
-        >
-          <ExternalLink size={12} />
-          <span>Open in external app</span>
-        </button>
-      </div>
-      {/if}
-        </div>
-      </div>
-      <ScrollCue target={binaryBar} axis="x" />
-    </div>
-
-    <div class="flex-1 min-h-0 p-4 overflow-auto gp-scroll font-mono text-meta leading-5">
-      <div class="space-y-1">
-        <div class="flex items-center gap-4 text-faint pb-1 select-none font-semibold min-w-max">
-          <span class="w-20">Offset</span>
-          <span class="flex-1">00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</span>
-          <span class="w-36">Decoded ASCII</span>
-        </div>
-        {#each hexRows as r}
-          <div class="flex items-center gap-4 hover:bg-surface/60 transition-colors min-w-max">
-            <span class="w-20 text-accent font-semibold select-none">{r.offset}</span>
-            <span class="flex-1 text-textPrimary/90 tracking-wider">
-              {r.hex.slice(0, 8).join(" ")} &nbsp; {r.hex.slice(8).join(" ")}
-            </span>
-            <span class="w-36 text-ok font-medium">{r.ascii}</span>
-          </div>
-        {/each}
-      </div>
-    </div>
-  </div>
+  <!-- Audio, video, game files, archives and every other binary -->
+  <LazyMount
+    load={loadAssetViewer}
+    name="The asset viewer"
+    props={{
+      filePath,
+      blob,
+      repoPath: effectiveRepoPath,
+      folderMode,
+      readOnly,
+    }}
+  />
 {:else}
   <!-- Default Code Viewer -->
   <CodeViewer

@@ -22,6 +22,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod asset;
 pub mod browser;
 pub mod build_cache;
 pub mod campaigns;
@@ -1037,6 +1038,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_inspect_asset,
+            cmd_read_asset_bytes,
+            cmd_read_asset_texture,
+            cmd_read_asset_model,
             cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,

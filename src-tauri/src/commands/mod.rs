@@ -49,6 +49,7 @@ use tauri::{AppHandle, State};
 
 mod analysis;
 mod app;
+mod assets;
 pub(crate) mod assist;
 mod audit;
 mod best_of_n;
@@ -83,6 +84,7 @@ mod worktrees;
 
 pub use analysis::*;
 pub use app::*;
+pub use assets::*;
 pub use assist::*;
 pub use audit::*;
 pub use best_of_n::*;

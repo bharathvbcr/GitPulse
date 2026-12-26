@@ -54,13 +54,20 @@ describe("MediaViewer", () => {
     expect(source).toContain("dirty");
   });
 
-  it("supports binary hex dump viewing", () => {
-    expect(source).toContain("hexRows");
-    expect(source).toContain("hexDumpRows");
-    expect(source).toContain("bytesFromBase64Prefix");
-    expect(source).toContain("blob.is_binary");
-    expect(source).toContain("Offset");
-    expect(source).toContain("Decoded ASCII");
+  it("hands every other binary to the deferred asset viewer", () => {
+    expect(source).toMatch(
+      /const loadAssetViewer = \(\) => import\("\.\/AssetViewer\.svelte"\)/,
+    );
+    const branch = source.slice(source.indexOf("{:else if blob.is_binary}"));
+    const props = branch.slice(0, branch.indexOf("/>"));
+    expect(props).toContain("load={loadAssetViewer}");
+    for (const prop of ["filePath", "blob", "repoPath: effectiveRepoPath", "folderMode", "readOnly"]) {
+      expect(props).toContain(prop);
+    }
+  });
+
+  it("never opens a binary file in the Markdown editor", () => {
+    expect(source).toContain("{:else if isMarkdown && !blob.is_binary}");
   });
 
   it("delegates HTML files to lazy HtmlPreviewViewer with full draft and reveal props", () => {
@@ -115,8 +122,9 @@ describe("MediaViewer", () => {
     }
   });
 
-  it("opens through the validated shell gate, not the opener plugin", () => {
-    expect(source).toContain("openInDefaultApp");
-    expect(source).not.toContain("@tauri-apps/plugin-opener");
+  it("opens binaries through the validated shell gate, not the opener plugin", () => {
+    const asset = readFileSync(join(here, "AssetViewer.svelte"), "utf8");
+    expect(asset).toContain("openInDefaultApp");
+    expect(asset).not.toContain("@tauri-apps/plugin-opener");
   });
 });

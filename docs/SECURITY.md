@@ -1082,6 +1082,16 @@ duplication from malformed wikilinks such as `[[a|]]`) and `RUSTSEC-2026-0433`
 lockfile ever resolves an older 0.13 release. Pictures beside a note are read only from inside its
 repository, through the same containment check as `cmd_get_file_blob`.
 
+Binary files opened in the asset viewer are untrusted too. Rust reads their
+headers (`src-tauri/src/asset`) through a reader that caps one read at 4 MiB, an
+inspection at 16 MiB and 20,000 reads, and refuses a texture or a 3D model by its stated
+size before allocating it. Text found inside a file (tags, titles, entry names) is
+stripped of control and direction-changing characters and shown as text.
+`cmd_read_asset_bytes` passes the same containment check, hands out only files
+the viewer can play or draw, up to 64 MiB, and the page gives them to an
+`<audio>`, `<video>`, `<img>` or `FontFace` under a MIME type chosen by Waylode,
+never one read from the file. Nothing in an archive is extracted.
+
 ### Browser Sessions: Pages With No Route to Waylode
 
 A Browser session in the terminal dock (macOS) shows a web page

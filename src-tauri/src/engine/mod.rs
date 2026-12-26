@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent_bus;
+pub mod asset_read;
 pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;
