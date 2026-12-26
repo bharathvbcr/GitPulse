@@ -1732,6 +1732,13 @@ impl Default for TerminalSessions {
     }
 }
 
+/// How long a unit test's host waits for its first or next connection. The app
+/// side looks for the socket every 25 ms, but a loaded runner can keep it from
+/// running for longer than half a second, and a host that left meanwhile takes
+/// its socket with it.
+#[cfg(all(unix, test))]
+const UNIT_HOST_IDLE_EXIT: Duration = Duration::from_secs(2);
+
 #[cfg(all(unix, test))]
 impl Default for TerminalSessions {
     /// Unit-test host-backed registry running an in-process `gitpulse-ptyd` server
@@ -1750,7 +1757,7 @@ impl Default for TerminalSessions {
         let config = host::client::HostConfig {
             dir: unit_dir.path().to_path_buf(),
             binary: None,
-            idle_exit: Some(Duration::from_millis(500)),
+            idle_exit: Some(UNIT_HOST_IDLE_EXIT),
             log_dir: None,
         };
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
@@ -1768,7 +1775,7 @@ impl Default for TerminalSessions {
                 let engine = server_engine.clone();
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
-                    idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    idle_exit: cfg.idle_exit.unwrap_or(UNIT_HOST_IDLE_EXIT),
                     wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
