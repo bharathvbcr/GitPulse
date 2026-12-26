@@ -201,7 +201,7 @@
       await click("Close Settings");
 
       await next();
-      check("tips step", () => text().includes("Shortcuts and power tips") && text().includes("Command Palette (8 modes)"));
+      check("tips step", () => text().includes("Shortcuts and power tips") && text().includes("Command Palette (10 modes)"));
       await click("Open Command Palette");
       check("Open Command Palette callback fires", () => palette === 1);
       await click("Keyboard Shortcuts");
