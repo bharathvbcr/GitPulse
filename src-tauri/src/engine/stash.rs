@@ -273,7 +273,8 @@ pub(crate) const AUTOSTASH_ENTRY: &str = "Autostash kept by Waylode";
 ///
 /// With no merge or rebase under way they are put on the stash list and the
 /// marker is removed, in that order. Otherwise, or when anything fails, the
-/// marker stays. Nothing is applied. The caller holds the mutation locks.
+/// marker stays. Nothing is applied. No lock keeps another checkout from the
+/// stash list they share, so the entry need not be the newest one.
 pub(crate) fn keep_autostash(repo: &Path, error: CommandError) -> CommandError {
     match autostash_note(repo) {
         Some(note) => error.map_message(|message| format!("{note}\n\n{message}")),
@@ -478,10 +479,7 @@ fn keep_one(
     }
     let stored = refuse_symbolic_list(repo)
         .and_then(|()| stash_once(repo, &["stash", "store", "-m", AUTOSTASH_ENTRY, oid]))
-        .and_then(|_| match tip(repo)? {
-            Some(top) if top == oid => Ok(()),
-            _ => Err("the stash list does not show it".into()),
-        });
+        .and_then(|_| on_the_list(repo, oid));
     if let Err(why) = stored {
         return locked(format!(
             "Your uncommitted changes may not be back and are not on the stash list. \
@@ -506,6 +504,14 @@ fn keep_one(
             why.message().trim()
         ),
     })
+}
+
+/// Refuses unless `oid` is an entry of the stash list, wherever on it.
+fn on_the_list(repo: &Path, oid: &str) -> Result<(), CommandError> {
+    if entries(repo)?.iter().any(|(entry, ..)| entry == oid) {
+        return Ok(());
+    }
+    Err("the stash list does not show it".into())
 }
 
 /// What the stash list held, and where this checkout stood, before a push.

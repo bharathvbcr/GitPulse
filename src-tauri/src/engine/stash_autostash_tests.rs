@@ -318,6 +318,21 @@ fn when_storing_fails_the_marker_stays_and_the_message_names_the_commit() {
     assert_eq!(std::fs::read_to_string(repo.clone.join("f")).unwrap(), MINE);
 }
 
+/// Every checkout shares the list, so an entry can come on top at any moment.
+#[test]
+fn a_kept_autostash_is_found_below_a_newer_entry() {
+    let repo = behind();
+    let clone = &repo.clone;
+    let kept = git_text(clone, &["stash", "create"]).unwrap();
+    let kept = kept.trim();
+    assert!(super::on_the_list(clone, kept).is_err());
+    git_in(clone, &["stash", "store", "-m", AUTOSTASH_ENTRY, kept]);
+    std::fs::write(clone.join("f"), "somebody else's\n").unwrap();
+    git_in(clone, &["stash", "push", "-q"]);
+    assert_ne!(super::tip(clone).unwrap().as_deref(), Some(kept));
+    super::on_the_list(clone, kept).unwrap();
+}
+
 #[test]
 fn a_stopped_pull_with_nothing_stashed_says_nothing_about_a_stash() {
     let repo = behind();
