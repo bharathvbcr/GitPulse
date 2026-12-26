@@ -89,8 +89,30 @@ interface Sample {
   stalled: boolean;
 }
 
-/** Collect rAF timestamps for `durationMs` of frame time. A wall-clock guard
- * ends a run whose frames stop arriving, so a page that is never painted
+/** Frames spent starting the animation and laying out the first frames; their
+ * intervals describe set-up, not steady state. */
+const WARMUP_MS = 250;
+const MIN_FRAMES = 30;
+/** How far a slow phase may run past its window, as a multiple of it, to reach
+ * `MIN_FRAMES`. At the default 3 s that accepts down to about 5 Hz. Four phases
+ * at this limit and its guard take 36 s of the runner's 60. */
+const MAX_WINDOWS = 2;
+/** Wall-clock time past that limit before missing frames mean a stall. */
+const STALL_MS = 3000;
+
+/** The intervals between frames after warm-up. */
+function usableIntervals(stamps: number[]): number[] {
+  const intervals: number[] = [];
+  for (let i = 1; i < stamps.length; i += 1) {
+    if (stamps[i] - stamps[0] >= WARMUP_MS) intervals.push(stamps[i] - stamps[i - 1]);
+  }
+  return intervals;
+}
+
+/** Collect rAF timestamps for `durationMs` of frame time, or for longer, up to
+ * `MAX_WINDOWS` times that, while there are too few to summarise: a slow host
+ * is a low rate to report, not a phase that failed to measure. A wall-clock
+ * guard ends a run whose frames stop arriving, so a page that is never painted
  * reports `stalled` instead of hanging until the runner's deadline. */
 function sampleFrames(durationMs: number): Promise<Sample> {
   return new Promise(resolve => {
@@ -107,22 +129,19 @@ function sampleFrames(durationMs: number): Promise<Sample> {
     };
     const onVisibility = () => { if (document.hidden) sample.hidden = true; };
     document.addEventListener("visibilitychange", onVisibility);
-    const guard = setTimeout(() => finish(true), durationMs + 3000);
+    const guard = setTimeout(() => finish(true), durationMs * MAX_WINDOWS + STALL_MS);
     const step = (stamp: number) => {
       if (finished) return;
       if (document.hidden) sample.hidden = true;
       sample.stamps.push(stamp);
-      if (stamp - sample.stamps[0] >= durationMs) finish(false);
+      const elapsed = stamp - sample.stamps[0];
+      const enough = elapsed >= durationMs && usableIntervals(sample.stamps).length >= MIN_FRAMES;
+      if (enough || elapsed >= durationMs * MAX_WINDOWS) finish(false);
       else requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   });
 }
-
-/** Frames spent starting the animation and laying out the first frames; their
- * intervals describe set-up, not steady state. */
-const WARMUP_MS = 250;
-const MIN_FRAMES = 30;
 
 function focusState(seen: Set<boolean>): FocusState {
   if (seen.size > 1) return "mixed";
@@ -131,19 +150,17 @@ function focusState(seen: Set<boolean>): FocusState {
 
 const nanStats = (): FrameStats => summarize([]);
 
-async function measure(phase: PhaseName, durationMs: number, animation: Animation | null, preflight: string | null): Promise<PhaseResult> {
+/** Time one phase. Exported for its test. */
+export async function measure(phase: PhaseName, durationMs: number, animation: Animation | null, preflight: string | null): Promise<PhaseResult> {
   if (preflight) return { phase, ...nanStats(), status: "float-blur-not-applied", focus: focusState(new Set([document.hasFocus()])), note: preflight };
   const sample = await sampleFrames(durationMs);
   const focus = focusState(sample.focusSeen);
   const base = { phase, focus };
   if (sample.hidden) return { ...base, ...nanStats(), status: "hidden", note: "the document was hidden during the phase; the engine withholds animation frames from a hidden page" };
   if (sample.stalled || sample.stamps.length === 0) {
-    return { ...base, ...nanStats(), status: "stalled", note: `requestAnimationFrame delivered ${sample.stamps.length} frame(s) in ${durationMs + 3000} ms` };
+    return { ...base, ...nanStats(), status: "stalled", note: `requestAnimationFrame delivered ${sample.stamps.length} frame(s) in ${durationMs * MAX_WINDOWS + STALL_MS} ms` };
   }
-  const intervals: number[] = [];
-  for (let i = 1; i < sample.stamps.length; i += 1) {
-    if (sample.stamps[i] - sample.stamps[0] >= WARMUP_MS) intervals.push(sample.stamps[i] - sample.stamps[i - 1]);
-  }
+  const intervals = usableIntervals(sample.stamps);
   const stats = summarize(intervals);
   if (intervals.length < MIN_FRAMES) return { ...base, ...stats, status: "too-few-frames", note: `${intervals.length} intervals after warm-up; ${MIN_FRAMES} needed` };
   if (animation) {
