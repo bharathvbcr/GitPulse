@@ -8,6 +8,7 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { unmount, type mount as Mount } from "svelte";
 import MaviNewThread from "../src/lib/components/mavi/MaviNewThread.svelte";
+import { maviStore } from "../src/lib/mavi/store.svelte";
 import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../src/lib/stores/composerDraftStore";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { MAIN_SESSION, summary } from "./maviFixture";
@@ -165,6 +166,91 @@ export async function maviFormChecks(page: {
   const left = () => composerDraftStore.get<MaviNewThreadDraft>(keyA);
   check("what was written during the start stays, without what was sent", () =>
     left()?.message === "written meanwhile" && left()?.attachments.length === 0, () => JSON.stringify(left()));
+  await unmount(form);
+
+  // Whoever filled the form hears that its text went out, although the form that was
+  // handed the callback is gone: the pane reopens one without it after a view switch.
+  const heard: string[] = [];
+  const onSent = (message: string) => heard.push(message);
+  // By now a thread works in this repository, so a start may make a worktree first.
+  const sendIt = async () => {
+    finishWorktree = null;
+    starts.length = 0;
+    stage.querySelector("form")!.requestSubmit();
+    for (let i = 0; i < 50 && starts.length === 0; i++) {
+      await settle();
+      if (finishWorktree) { (finishWorktree as () => void)(); finishWorktree = null; }
+    }
+    check("the thread is started", () => starts.length === 1, () => JSON.stringify(starts));
+  };
+  composerDraftStore.clear();
+  await repoStore.openRepo(A);
+  // What MaviView and MaviPane do with a request: take it, hand its callback to the form.
+  const fill = (text: string, told: (message: string) => void) => {
+    maviStore.requestCompose(text, { onSent: told });
+    const request = maviStore.composeRequest!;
+    maviStore.takeCompose(request.id);
+    return open({ prefill: request.message, onSent: request.onSent });
+  };
+  const reopen = () => open({ onSent: maviStore.tellOwed });
+  await unmount(await fill("the batch", onSent));
+  form = await reopen();
+  check("the form reopened after a view switch holds the draft", () => box().value === "the batch", () => box().value);
+  await sendIt();
+  for (let i = 0; i < 50 && heard.length === 0; i++) await settle();
+  check("sending it then tells whoever filled it", () => heard.join("|") === "the batch", () => JSON.stringify(heard));
+  await unmount(form);
+  const toldOnce = async (what: string) => {
+    await type("the batch");
+    await sendIt();
+    for (let i = 0; i < 10; i++) await settle();
+    check(what, () => heard.length === 1, () => JSON.stringify(heard));
+    await unmount(form);
+  };
+  form = await reopen();
+  await toldOnce("and only once");
+
+  // Text edited after it was placed is not that text any more.
+  const edited: string[] = [];
+  composerDraftStore.clear();
+  await unmount(await fill("edited batch", (m) => edited.push(m)));
+  form = await reopen();
+  await type("edited, batch");
+  await sendIt();
+  for (let i = 0; i < 10; i++) await settle();
+  check("a text changed before sending tells nobody", () => edited.length === 0, () => JSON.stringify(edited));
+  await unmount(form);
+
+  // Two callers in one draft, sent after a view switch.
+  const one: string[] = [];
+  const two: string[] = [];
+  composerDraftStore.clear();
+  await unmount(await fill("first batch", (m) => one.push(m)));
+  await unmount(await fill("second batch", (m) => two.push(m)));
+  form = await reopen();
+  await sendIt();
+  for (let i = 0; i < 50 && two.length === 0; i++) await settle();
+  check("both callers of one draft are told, once each", () => one.length === 1 && two.length === 1, () => `${one.length} ${two.length}`);
+  await unmount(form);
+
+  // A draft of another repository that does not hold the text.
+  const alpha: string[] = [];
+  composerDraftStore.clear();
+  await unmount(await fill("alpha batch", (m) => alpha.push(m)));
+  await repoStore.openRepo(B);
+  await settle();
+  form = await reopen();
+  await type("work on beta");
+  await sendIt();
+  for (let i = 0; i < 10; i++) await settle();
+  check("another repository's draft tells nobody of this one", () => alpha.length === 0, () => JSON.stringify(alpha));
+  await unmount(form);
+  await repoStore.openRepo(A);
+  await settle();
+  form = await reopen();
+  await sendIt();
+  for (let i = 0; i < 50 && alpha.length === 0; i++) await settle();
+  check("and the first repository's draft still does", () => alpha.length === 1, () => JSON.stringify(alpha));
   await unmount(form);
 
   composerDraftStore.clear();

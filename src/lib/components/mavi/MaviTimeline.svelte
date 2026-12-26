@@ -32,6 +32,7 @@
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
+  import { answerHandle } from "../../mavi/answerHandle";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { findMatchingRows, stepMatchIndex } from "../../mavi/find";
   import { elapsed, turnWait } from "../../mavi/progress";
@@ -511,21 +512,25 @@
           </div>
         {:else if row.kind === "approval"}
           <div class="mavi-row">
-            {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
-              <MaviQuestion
-                tool={row.tool}
-                onSubmit={(answers) => onAnswer(row.tool.approval!.requestId, "allow", encodeAnswers(answers))}
-                onDecline={() => onAnswer(row.tool.approval!.requestId, "deny")}
-              />
-            {:else}
-              <MaviApproval
-                tool={row.tool}
-                {root}
-                bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
-                {focused}
-                onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
-              />
-            {/if}
+            <!-- A new request is a new card: nothing chosen or typed for the
+                 one before carries over, and its Allow waits again. -->
+            {#key answerHandle(row.tool.approval!)}
+              {#if row.tool.name === ASK_TOOL && parseQuestions(row.tool.input)}
+                <MaviQuestion
+                  tool={row.tool}
+                  onSubmit={(answers) => onAnswer(answerHandle(row.tool.approval!), "allow", encodeAnswers(answers))}
+                  onDecline={() => onAnswer(answerHandle(row.tool.approval!), "deny")}
+                />
+              {:else}
+                <MaviApproval
+                  tool={row.tool}
+                  {root}
+                  bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+                  {focused}
+                  onAnswer={(decision, message) => onAnswer(answerHandle(row.tool.approval!), decision, message)}
+                />
+              {/if}
+            {/key}
           </div>
         {:else if row.kind === "question"}
           <div class="mavi-row"><MaviQuestion tool={row.tool} /></div>

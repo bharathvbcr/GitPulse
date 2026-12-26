@@ -489,9 +489,17 @@ function onAssistant(state: ThreadState, line: Json, s: Scratch): void {
       if (stream) closeBare(state, stream);
       const input = obj(block.input) ?? {};
       const tool = toolById(state, id) ?? newTool(state, id, str(block.name) ?? "tool", input, parent);
-      tool.name = str(block.name) ?? tool.name;
-      tool.input = input;
       tool.partialInput = "";
+      const asking = tool.approval?.state === "open" ? tool.approval : null;
+      if (!asking) {
+        tool.name = str(block.name) ?? tool.name;
+        tool.input = input;
+      } else if (asking.awaitsCall) {
+        // The card shows what was asked. The call's own line adds only what
+        // the request did not carry, and only once.
+        asking.awaitsCall = false;
+        tool.input = { ...input, ...tool.input };
+      }
     }
   }
 }
@@ -540,10 +548,31 @@ function onControlRequest(state: ThreadState, line: Json): void {
   // answers with the agent's real input.
   const hidden = typeof sent.mavi_input_hidden === "string";
   const input = hidden ? {} : sent;
-  const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
-  if (Object.keys(tool.input).length === 0) tool.input = input;
+  const known = toolById(state, toolId);
+  const ask = num(line.mavi_ask);
+  // The host numbers what it holds: a line without a number is not a newer
+  // request than one that has it.
+  if (ask === null && known?.approval?.state === "open" && known.approval.ask !== undefined) return;
+  // A call that already asked, or has ended, is asking about something else
+  // under the same id: nothing of the earlier one stays on the card.
+  const again = known !== undefined && (known.approval !== null || known.status !== "running");
+  const awaitsCall = !again && (!known || Object.keys(known.input).length === 0);
+  const tool = known ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
+  if (again) {
+    tool.name = str(request.tool_name) ?? tool.name;
+    tool.input = input;
+    tool.partialInput = "";
+    tool.patch = null;
+    tool.result = "";
+    tool.status = "running";
+  } else {
+    // The request's own values win: they are what an Allow approves.
+    tool.input = { ...tool.input, ...input };
+  }
   tool.approval = {
     requestId,
+    ...(ask === null ? {} : { ask }),
+    ...(awaitsCall ? { awaitsCall } : {}),
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
@@ -572,10 +601,12 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   }
   const interrupted = subtype === "error_during_execution";
   for (const item of state.items) {
+    // The host closes every request at a turn's end, one under an earlier
+    // turn's call included.
+    if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
     if (item.turn !== state.turn) continue;
     if (item.kind === "tool") {
       if (item.status === "running" && !item.background) item.status = "interrupted";
-      if (item.approval?.state === "open") item.approval.state = "void";
     } else if (item.kind === "assistant" || item.kind === "thinking") {
       item.streaming = false;
     }
@@ -778,8 +809,10 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_answered": {
       const requestId = str(line.request_id);
+      const ask = num(line.ask);
       for (const item of state.items) {
-        if (item.kind === "tool" && item.approval?.requestId === requestId) {
+        // The answer to an earlier request can arrive after the next one.
+        if (item.kind === "tool" && item.approval?.requestId === requestId && (ask === null || item.approval.ask === ask)) {
           item.approval.state = line.decision === "allow" ? "allowed" : "denied";
         }
       }
@@ -790,8 +823,9 @@ function onMavi(state: ThreadState, line: Json): void {
       const outcome = line.outcome;
       if (outcome !== "passed" && outcome !== "noted" && outcome !== "refused") break;
       const text = str(line.text) ?? "";
+      const ask = num(line.ask);
       for (const item of state.items) {
-        if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open") {
+        if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open" && (ask === null || item.approval.ask === ask)) {
           item.approval.policy = { outcome, text };
         }
       }

@@ -39,7 +39,7 @@ export function mainLines(): string[] {
     result("t3", "12\texport async function retryWithBackoff(fn, { attempts = 3, baseMs = 200 } = {}) {"),
     text("m4", "The charge path calls the gateway directly instead of going through `retryWithBackoff`, so a timeout is final. I'll route it through the helper and treat timeouts as retryable."),
     assistantTool("m5", "t4", "Edit", { file_path: `${ROOT}/src/charge.ts`, old_string: "  const res = await gateway.charge(req);\n", new_string: "  const res = await retryWithBackoff(() => gateway.charge(req), {\n    attempts: 4,\n    retryOn: isTimeout,\n  });\n" }),
-    { type: "control_request", request_id: "r1", request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t4", input: {}, description: "src/charge.ts" } },
+    { type: "control_request", request_id: "r1", mavi_ask: 1, request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t4", input: {}, description: "src/charge.ts" } },
     { type: "mavi_answered", request_id: "r1", decision: "allow" },
     result("t4", "The file has been updated.", {
       tool_use_result: {
@@ -51,7 +51,7 @@ export function mainLines(): string[] {
       },
     }),
     assistantTool("m6", "t5", "Bash", { command: "npm test -- charge", description: "Run the charge tests" }),
-    { type: "control_request", request_id: "r2", request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t5", input: {}, description: "Run the charge tests" } },
+    { type: "control_request", request_id: "r2", mavi_ask: 2, request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t5", input: {}, description: "Run the charge tests" } },
     { type: "mavi_answered", request_id: "r2", decision: "allow" },
     result("t5", "PASS src/charge.test.ts\n  ✓ charges once (12 ms)\n  ✓ snapshot (4 ms)\n\nTests: 2 passed"),
     text("m7", "Charging now retries timeouts up to **4 times** with exponential backoff; other gateway errors still fail fast.\n\n- `src/charge.ts` goes through `retryWithBackoff`\n- The test run updated a snapshot as a side effect"),
@@ -71,7 +71,7 @@ export function mainLines(): string[] {
       old_string: "describe('charge', () => {\n",
       new_string: "describe('charge', () => {\n  it('retries a timeout', async () => {\n    const gw = flakyGateway({ timeouts: 2 });\n    await expect(charge(req, gw)).resolves.toMatchObject({ ok: true });\n    expect(gw.calls).toBe(3);\n  });\n\n  it('does not retry a decline', async () => {\n    const gw = decliningGateway();\n    await expect(charge(req, gw)).rejects.toThrow('declined');\n    expect(gw.calls).toBe(1);\n  });\n",
     }),
-    { type: "control_request", request_id: "r3", request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t7", input: {}, description: "src/charge.test.ts" } },
+    { type: "control_request", request_id: "r3", mavi_ask: 3, request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t7", input: {}, description: "src/charge.test.ts" } },
     { type: "system", subtype: "task_summary", detail: "Waiting to edit charge.test.ts" },
   ];
   return lines.map((l) => JSON.stringify(l));
@@ -208,7 +208,7 @@ export function childWaitingLines(): string[] {
     { type: "mavi_user", text: "Write tests for timeout retries and fast-fail declines.", turn: 1, at: Date.now() - 180_000 },
     text("c1", "The helper already takes an injectable clock, so the tests can run without waiting. I'll run what exists first."),
     assistantTool("c2", "ct1", "Bash", { command: "npm test -- charge", description: "Run the charge tests" }),
-    { type: "control_request", request_id: "cr1", request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "ct1", input: { command: "npm test -- charge", description: "Run the charge tests" }, description: "npm test -- charge" } },
+    { type: "control_request", request_id: "cr1", mavi_ask: 4, request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "ct1", input: { command: "npm test -- charge", description: "Run the charge tests" }, description: "npm test -- charge" } },
   ].map((l) => JSON.stringify(l));
 }
 

@@ -391,9 +391,13 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   agent terminal and the default is **Ask first**.
 - **The command gate.** A Claude Code thread on this computer is started with
   Waylode's command gate, as an agent terminal is, in every permission mode and
-  whether or not the Waylode plugin is on. If the app cannot find the
-  `waylode-hook` binary the thread starts without it and the log says so. SSH
-  threads have no gate, which is why they refuse the unattended modes. Codex
+  whether or not the Waylode plugin is on. The `waylode-hook` binary counts only
+  at an absolute path and once it has said what it is. If there is no such
+  binary the thread starts only as Plan only, Ask first or Edit
+  files, says in the thread that its commands are not checked, and refuses a
+  switch to a wider mode; Best-of-N candidates and campaign steps, which run
+  unattended, fail with that reason. SSH threads have no gate, which is why they
+  refuse the unattended modes. Codex
   and ACP threads run no hook, so Waylode judges each permission request of a
   local one itself (`mavi/approval_gate.rs`), with the hooks' own code: a
   command, or every file an edit names. A refusal is sent as the denial, with

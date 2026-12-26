@@ -126,6 +126,10 @@ pub struct AcpPendingPermission {
     pub request_id: String,
     pub rpc_id: Value,
     pub params: RequestPermissionParams,
+    /// This client's number for the request, from 1. An agent may ask twice
+    /// under one tool call id; the number says which is being answered.
+    #[serde(default)]
+    pub serial: u64,
 }
 
 /// Events emitted from the ACP agent stream for consumers (UI, Mavi, tests).
@@ -154,10 +158,14 @@ type PendingCalls = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpErro
 struct PendingPermissions {
     entries: HashMap<String, AcpPendingPermission>,
     order: VecDeque<String>,
+    numbered: u64,
 }
 
 impl PendingPermissions {
-    fn insert_bounded(&mut self, req: AcpPendingPermission) {
+    /// Holds `req` under its request id, and answers it with its number.
+    fn insert_bounded(&mut self, mut req: AcpPendingPermission) -> AcpPendingPermission {
+        self.numbered += 1;
+        req.serial = self.numbered;
         if !self.entries.contains_key(&req.request_id) {
             while self.entries.len() >= MAX_PENDING_PERMISSIONS {
                 let Some(oldest) = self.order.pop_front() else {
@@ -167,7 +175,8 @@ impl PendingPermissions {
             }
             self.order.push_back(req.request_id.clone());
         }
-        self.entries.insert(req.request_id.clone(), req);
+        self.entries.insert(req.request_id.clone(), req.clone());
+        req
     }
 
     fn remove(&mut self, request_id: &str) -> Option<AcpPendingPermission> {
@@ -347,6 +356,7 @@ impl AcpShared {
                         request_id: request_id.clone(),
                         rpc_id: id.clone(),
                         params: parsed.clone(),
+                        serial: 0,
                     };
                     let callback = self
                         .permission_callback
@@ -372,19 +382,21 @@ impl AcpShared {
                             });
                         } else {
                             // No runtime available: fail closed immediately.
-                            self.pending_permissions
+                            let pending = self
+                                .pending_permissions
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert_bounded(pending.clone());
+                                .insert_bounded(pending);
                             let _ = self
                                 .events_tx
                                 .try_send(AcpEvent::PermissionRequest(pending));
                         }
                     } else {
-                        self.pending_permissions
+                        let pending = self
+                            .pending_permissions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert_bounded(pending.clone());
+                            .insert_bounded(pending);
                         let _ = self
                             .events_tx
                             .try_send(AcpEvent::PermissionRequest(pending));
@@ -653,17 +665,25 @@ impl AcpClient {
     pub async fn resolve_permission(
         &self,
         request_id: &str,
+        serial: u64,
         decision: AcpPermissionDecision,
     ) -> Result<PermissionOutcome, AcpError> {
-        let req = self
-            .shared
-            .pending_permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request_id)
-            .ok_or_else(|| AcpError::PermissionNotFound {
-                request_id: request_id.to_string(),
-            })?;
+        let req = {
+            let mut held = self
+                .shared
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same = held
+                .entries
+                .get(request_id)
+                .is_some_and(|req| req.serial == serial);
+            same.then(|| held.remove(request_id))
+                .flatten()
+                .ok_or_else(|| AcpError::PermissionNotFound {
+                    request_id: request_id.to_string(),
+                })?
+        };
         let outcome = decision.into_outcome(&req.params.options);
         let frame = encode_response(&req.rpc_id, json!({ "outcome": outcome }));
         self.shared.send_json(&frame).await?;
@@ -1138,6 +1158,58 @@ mod tests {
         assert_eq!(resp3["result"]["outcome"]["outcome"], "cancelled");
 
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn a_reused_tool_call_id_is_resolved_only_by_its_number() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let client = AcpClient::from_io(client_read, client_write, test_config(), None);
+        let mut lines = BufReader::new(server_read).lines();
+
+        let mut numbers = Vec::new();
+        for (rpc, title) in [(7, "List files"), (8, "Delete build")] {
+            let perm = json!({
+                "jsonrpc": "2.0",
+                "id": rpc,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "toolCall": { "toolCallId": "tc-1", "title": title },
+                    "options": [
+                        { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                    ]
+                }
+            });
+            server_write
+                .write_all(format!("{perm}\n").as_bytes())
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), client.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            let AcpEvent::PermissionRequest(pending) = event else {
+                panic!("not a permission request: {event:?}");
+            };
+            numbers.push(pending.serial);
+        }
+        assert_ne!(numbers[0], numbers[1]);
+
+        let allow = || AcpPermissionDecision::SelectOption {
+            option_id: "allow-once".into(),
+        };
+        assert!(client
+            .resolve_permission("tc-1", numbers[0], allow())
+            .await
+            .is_err());
+        client
+            .resolve_permission("tc-1", numbers[1], allow())
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(sent["id"], 8);
     }
 
     #[tokio::test]

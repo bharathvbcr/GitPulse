@@ -261,11 +261,24 @@ pub(crate) fn remote_agent_command(
     in_sh(&remote_script(dir, &before, program, args))
 }
 
+/// Printed by [`remote_end_command`] when the attachments could not be removed.
+const UPLOADS_LEFT_MARK: &str = "MAVI_UPLOADS_LEFT";
+
 /// The remote command that ends every agent `owner` started and left running.
-/// Exit 1 when one is, or may be, still running.
-fn remote_end_command(owner: &str) -> String {
+/// Exit 1 when one is, or may be, still running. Once none is, the attachment
+/// directory `uploads` is removed too.
+fn remote_end_command(owner: &str, uploads: Option<&str>) -> String {
+    let remove = uploads
+        .filter(|dir| valid_upload_dir(dir))
+        // In a shell of its own: attachments that stay say nothing of the agent.
+        .map_or_else(String::new, |dir| {
+            format!(
+                " || exit 1; ( {} ) || echo {UPLOADS_LEFT_MARK}",
+                remove_uploads_script(dir)
+            )
+        });
     in_sh(&format!(
-        r#"{AGENT_RECORDS}mavi_conv=; mavi_owner={}; mavi_sweep; [ -z "$mavi_left$mavi_unsure" ]"#,
+        r#"{AGENT_RECORDS}mavi_conv=; mavi_owner={}; mavi_sweep; [ -z "$mavi_left$mavi_unsure" ]{remove}"#,
         quote(owner)
     ))
 }
@@ -276,13 +289,31 @@ const REMOTE_END_DEADLINE: Duration = Duration::from_secs(18);
 
 /// Ends the agents `owner` left running on `host`. `Err` when the host could
 /// not be asked, or could not say that none is left.
-pub(crate) fn end_remote_agents(host: &str, owner: &str) -> Result<(), String> {
-    let (ended, _, _) = run_remote(
+pub(crate) fn end_remote_agents(
+    host: &str,
+    owner: &str,
+    uploads: Option<&str>,
+) -> Result<(), String> {
+    end_remote_agents_with(&ssh_program()?, host, owner, uploads)
+}
+
+/// [`end_remote_agents`] with `program` as ssh.
+pub(crate) fn end_remote_agents_with(
+    program: &str,
+    host: &str,
+    owner: &str,
+    uploads: Option<&str>,
+) -> Result<(), String> {
+    let (ended, printed, _) = run_remote_with(
+        program,
         host,
-        &remote_end_command(owner),
+        &remote_end_command(owner, uploads),
         REMOTE_END_DEADLINE,
         MAX_PROBE_OUTPUT,
     )?;
+    if String::from_utf8_lossy(&printed).contains(UPLOADS_LEFT_MARK) {
+        log::warn!(target: "mavi", "attachments copied to an ssh host were not removed");
+    }
     if ended {
         Ok(())
     } else {
@@ -405,14 +436,27 @@ pub(crate) fn run_remote(
     deadline: Duration,
     max: usize,
 ) -> Result<(bool, Vec<u8>, bool), String> {
+    run_remote_with(&ssh_program()?, host, remote, deadline, max)
+}
+
+fn ssh_program() -> Result<String, String> {
+    crate::engine::process::find_external_tool("ssh")
+        .ok_or_else(|| "ssh is not installed on this computer.".to_string())
+}
+
+fn run_remote_with(
+    program: &str,
+    host: &str,
+    remote: &str,
+    deadline: Duration,
+    max: usize,
+) -> Result<(bool, Vec<u8>, bool), String> {
     if !valid_host(host) {
         return Err("That is not a host name ssh accepts here.".into());
     }
-    let program = crate::engine::process::find_external_tool("ssh")
-        .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
     let args = ssh_args(host, remote);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
+    super::worktree::run_capped_with(program, &refs, None, deadline, max, confine_env)
 }
 
 /// How long a remote fingerprint may take: a connection, then `git status`.
@@ -558,7 +602,7 @@ fn upload_script(dir: Option<&str>, name: &str, size: usize) -> String {
 /// The POSIX script that removes an upload directory this account owns.
 fn remove_uploads_script(dir: &str) -> String {
     format!(
-        r#"d={}; [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] && rm -rf -- "$d"; exit 0"#,
+        r#"d={}; [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] && {{ rm -rf -- "$d" || exit 1; }}; exit 0"#,
         quote(dir)
     )
 }
@@ -663,6 +707,11 @@ impl Uploads {
         self.dir.is_none()
     }
 
+    /// The directory on the host, while there is one to remove.
+    pub(crate) fn dir(&self) -> Option<&str> {
+        self.dir.as_deref()
+    }
+
     /// Nothing more is copied. Answers the directory to remove, once.
     pub(crate) fn close(&mut self) -> Option<String> {
         self.closed = true;
@@ -675,7 +724,7 @@ pub(crate) fn remove_uploads(host: &str, dir: &str) -> Result<(), String> {
     let script = in_sh(&remove_uploads_script(dir));
     match run_remote(host, &script, PROBE_DEADLINE, 4096)? {
         (true, _, _) => Ok(()),
-        (false, _, _) => Err("the host did not answer".into()),
+        (false, _, _) => Err("the host did not remove them".into()),
     }
 }
 
@@ -1022,6 +1071,9 @@ const PLATFORM_ENV_KEEP: &[&str] = &[
     "LOCALAPPDATA",
     "ProgramData",
     "ProgramFiles",
+    // Set by `look_on_path_alone`; without it `ProxyCommand`'s `cmd.exe` looks
+    // for a program in the current folder first.
+    crate::engine::process::NOT_IN_CURRENT_FOLDER,
 ];
 #[cfg(not(windows))]
 const PLATFORM_ENV_KEEP: &[&str] = &[];
@@ -1200,7 +1252,7 @@ mod tests {
     fn the_agent_scripts_survive_a_csh_login_shell() {
         for command in [
             remote_agent_command("/srv/app", "claude", &[], &AGENT, true),
-            remote_end_command(AGENT.owner),
+            remote_end_command(AGENT.owner, None),
             in_sh(&upload_script(
                 Some("/tmp/mavi-attachments.Ab12"),
                 "1-a.txt",
@@ -1285,6 +1337,56 @@ mod tests {
         ] {
             assert_eq!(parse_upload_dir(bad), None, "{bad}");
         }
+    }
+
+    /// The command that ends a thread's agents takes its attachments with it.
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_threads_agents_removes_its_attachments() {
+        let home = tempfile::tempdir().unwrap();
+        let uploads = home.path().join(format!("{UPLOAD_DIR_PREFIX}Ab12"));
+        std::fs::create_dir(&uploads).unwrap();
+        std::fs::write(uploads.join("1-note.txt"), "x").unwrap();
+        let script = remote_end_command("nobody", uploads.to_str());
+        let status = Command::new("sh")
+            .args(["-c", &script])
+            .env("HOME", home.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        assert!(!uploads.exists());
+    }
+
+    /// An `rm` that fails is not reported as a removal, and does not make the
+    /// command that ends the agents say one is left.
+    #[cfg(unix)]
+    #[test]
+    fn attachments_that_stay_are_said_apart_from_the_agents() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let uploads = home.path().join(format!("{UPLOAD_DIR_PREFIX}Ab12"));
+        std::fs::create_dir(&uploads).unwrap();
+        let rm = home.path().join("rm");
+        std::fs::write(&rm, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&rm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            home.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |script: String| {
+            Command::new("sh")
+                .args(["-c", &script])
+                .env("HOME", home.path())
+                .env("PATH", &path)
+                .output_locked()
+                .unwrap()
+        };
+        let dir = uploads.to_str().unwrap();
+        assert!(!run(in_sh(&remove_uploads_script(dir))).status.success());
+        let ended = run(remote_end_command("nobody", Some(dir)));
+        assert!(ended.status.success());
+        assert!(String::from_utf8_lossy(&ended.stdout).contains(UPLOADS_LEFT_MARK));
     }
 
     #[test]
@@ -1624,6 +1726,20 @@ mod tests {
         }
     }
 
+    /// The setting that keeps Windows from starting a program out of the current
+    /// folder survives the clearing.
+    #[cfg(windows)]
+    #[test]
+    fn an_ssh_child_still_looks_for_programs_on_path_alone() {
+        let mut command = std::process::Command::new("ssh");
+        crate::engine::process::look_on_path_alone(&mut command);
+        confine_env(&mut command);
+        let kept = command.get_envs().any(|(name, value)| {
+            name == crate::engine::process::NOT_IN_CURRENT_FOLDER && value.is_some()
+        });
+        assert!(kept, "{:?}", command.get_envs().collect::<Vec<_>>());
+    }
+
     /// Runs one of the remote scripts here, through `sh -c` as the host would,
     /// with no git environment from the test runner leaking into it.
     #[cfg(unix)]
@@ -1756,7 +1872,7 @@ mod tests {
         }
 
         fn end(&self, owner: &str) -> Option<i32> {
-            self.command(&remote_end_command(owner))
+            self.command(&remote_end_command(owner, None))
                 .output_locked()
                 .unwrap()
                 .status

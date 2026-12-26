@@ -1067,12 +1067,51 @@ impl Decision {
     }
 }
 
-/// The permission requests a session has open, keyed by request id. The input
-/// is what the agent sent, held so the answer echoes it.
+/// The field of the page's copy of a permission request that numbers it. An
+/// answer names the number, so it applies to that request and no other.
+pub(crate) const ASK_FIELD: &str = "mavi_ask";
+
+/// The number a Codex or ACP client gave the request it holds, carried to the
+/// answer so that the client resolves that one.
+pub(crate) const SERIAL_FIELD: &str = "mavi_serial";
+
+const NOT_WAITING: &str = "That request is no longer waiting for an answer.";
+const ASKED_AGAIN: &str = "The agent has since asked something else under this request, so nothing was answered. Read the card again, then answer.";
+
+/// The page's copy of a permission request, numbered `ask` if the host holds it.
+/// A number the agent printed itself is not kept.
+pub(crate) fn numbered(text: String, ask: Option<u64>) -> String {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(mut line)) => {
+            line.remove(SERIAL_FIELD);
+            line.remove(ASK_FIELD);
+            if let Some(ask) = ask {
+                line.insert(ASK_FIELD.to_owned(), ask.into());
+            }
+            Value::Object(line).to_string()
+        }
+        _ => text,
+    }
+}
+
+/// One open permission request.
+pub(crate) struct Open {
+    pub tool: String,
+    /// What the agent sent, held so the answer echoes it.
+    pub input: Value,
+    /// The number this host gave the request.
+    pub ask: u64,
+    /// [`SERIAL_FIELD`], for a Codex or ACP agent.
+    pub serial: Option<u64>,
+}
+
+/// The permission requests a session has open, keyed by request id. The id is
+/// the agent's own and it may use one again: the newest request replaces the
+/// older under a new number.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Request id to the tool the agent asked about and the input it sent.
-    open: HashMap<String, (String, Value)>,
+    open: HashMap<String, Open>,
+    asks: u64,
 }
 
 impl Pending {
@@ -1092,8 +1131,31 @@ impl Pending {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.open.insert(request_id.to_owned(), (tool, input));
+        self.asks += 1;
+        let open = Open {
+            tool,
+            input,
+            ask: self.asks,
+            serial: line.get(SERIAL_FIELD).and_then(Value::as_u64),
+        };
+        self.open.insert(request_id.to_owned(), open);
         true
+    }
+
+    /// The number of the request open under `request_id`.
+    pub(crate) fn ask_of(&self, request_id: &str) -> Option<u64> {
+        self.open.get(request_id).map(|open| open.ask)
+    }
+
+    /// Whether an answer naming `request_id` and `ask` answers the request that
+    /// is open.
+    pub(crate) fn admits(&self, request_id: &str, ask: u64) -> Result<(), &'static str> {
+        let open = self.open.get(request_id).ok_or(NOT_WAITING)?;
+        if open.ask == ask {
+            Ok(())
+        } else {
+            Err(ASKED_AGAIN)
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1107,7 +1169,7 @@ impl Pending {
             && self
                 .open
                 .values()
-                .all(|(tool, _)| tool == "AskUserQuestion")
+                .all(|open| open.tool == "AskUserQuestion")
     }
 
     /// Every open request is void once the process is gone or the turn ended.
@@ -1135,17 +1197,26 @@ impl Pending {
 
     /// The tool and input of an open request, without closing it.
     pub(crate) fn peek(&self, request_id: &str) -> Option<(String, Value)> {
-        self.open.get(request_id).cloned()
+        self.open
+            .get(request_id)
+            .map(|open| (open.tool.clone(), open.input.clone()))
     }
 
-    /// Closes a request, returning the tool and input the agent sent with it.
-    pub(crate) fn take(&mut self, request_id: &str) -> Option<(String, Value)> {
+    /// Closes a request, returning it.
+    pub(crate) fn take(&mut self, request_id: &str) -> Option<Open> {
         self.open.remove(request_id)
     }
 
-    /// Reopens a request whose answer could not be delivered.
-    pub(crate) fn restore(&mut self, request_id: &str, tool: String, input: Value) {
-        self.open.insert(request_id.to_owned(), (tool, input));
+    /// Reopens a request whose answer could not be delivered, unless a newer
+    /// one has taken its id. Answers whether it did.
+    pub(crate) fn restore(&mut self, request_id: &str, open: Open) -> bool {
+        match self.open.entry(request_id.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(open);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
     }
 
     /// The line answering `request_id` for `tool`. A question is answered by

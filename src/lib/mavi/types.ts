@@ -229,6 +229,10 @@ export interface ToolItem {
   parentId: string | null;
   approval: {
     requestId: string;
+    /** The host's number for this request; without one it can't be answered. */
+    ask?: number;
+    /** The call's own input had not arrived when the request did. */
+    awaitsCall?: boolean;
     state: ApprovalState;
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */

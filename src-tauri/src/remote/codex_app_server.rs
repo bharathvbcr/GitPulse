@@ -168,6 +168,10 @@ pub struct CodexApprovalRequest {
     /// on mobile per Opus M1/M3).
     pub canonical_bytes: String,
     pub input_sha256: String,
+    /// This client's number for the request, from 1. An agent may ask twice
+    /// under one item id; the number says which is being answered.
+    #[serde(default)]
+    pub serial: u64,
 }
 
 /// Server notification emitted by `codex app-server`.
@@ -301,10 +305,14 @@ const MAX_PENDING_APPROVALS: usize = 256;
 struct PendingApprovals {
     entries: HashMap<String, CodexApprovalRequest>,
     order: VecDeque<String>,
+    numbered: u64,
 }
 
 impl PendingApprovals {
-    fn insert_bounded(&mut self, req: CodexApprovalRequest) {
+    /// Holds `req` under its item id, and answers it with its number.
+    fn insert_bounded(&mut self, mut req: CodexApprovalRequest) -> CodexApprovalRequest {
+        self.numbered += 1;
+        req.serial = self.numbered;
         if !self.entries.contains_key(&req.item_id) {
             while self.entries.len() >= MAX_PENDING_APPROVALS {
                 let Some(oldest) = self.order.pop_front() else {
@@ -314,7 +322,8 @@ impl PendingApprovals {
             }
             self.order.push_back(req.item_id.clone());
         }
-        self.entries.insert(req.item_id.clone(), req);
+        self.entries.insert(req.item_id.clone(), req.clone());
+        req
     }
 
     fn remove(&mut self, item_id: &str) -> Option<CodexApprovalRequest> {
@@ -423,10 +432,10 @@ impl CodexAppServerClient {
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     if is_approval_method(&method) {
                         let req = parse_approval_request(rpc_id, method, params);
-                        approvals_reader
+                        let req = approvals_reader
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert_bounded(req.clone());
+                            .insert_bounded(req);
                         let _ = approvals_tx.blocking_send(req);
                     }
                 } else if has_id {
@@ -650,16 +659,24 @@ impl CodexAppServerClient {
     pub async fn resolve_approval(
         &self,
         item_id: &str,
+        serial: u64,
         decision: ApprovalDecisionKind,
     ) -> Result<(), CodexError> {
-        let req = self
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(item_id)
-            .ok_or_else(|| CodexError::ApprovalNotFoundOrResolved {
-                item_id: item_id.to_string(),
-            })?;
+        let req = {
+            let mut held = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same = held
+                .entries
+                .get(item_id)
+                .is_some_and(|req| req.serial == serial);
+            same.then(|| held.remove(item_id))
+                .flatten()
+                .ok_or_else(|| CodexError::ApprovalNotFoundOrResolved {
+                    item_id: item_id.to_string(),
+                })?
+        };
 
         let wire_decision = match decision {
             ApprovalDecisionKind::AllowOnce => "accept",
@@ -799,6 +816,7 @@ fn parse_approval_request(rpc_id: Value, method: String, params: Value) -> Codex
         summary,
         canonical_bytes,
         input_sha256,
+        serial: 0,
     }
 }
 

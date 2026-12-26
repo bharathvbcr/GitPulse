@@ -260,8 +260,12 @@ impl Bench {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let serial = crate::harness::sidecar::test_serial();
+        // Without a hook program only watched modes start.
+        let hook = root.join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
         let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
             .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap())
+            .set("WAYLODE_HOOK_PATH", &hook)
             .set(crate::tool_config::TOOL_CONFIG_ENV, root.join("tools.json"))
             .invalidating(crate::tool_config::invalidate_cache);
         let repo = root.join("repo");

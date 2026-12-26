@@ -550,6 +550,7 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     json!({
         "type": "control_request",
         "request_id": req.item_id,
+        "mavi_serial": req.serial,
         "request": {
             "subtype": "can_use_tool",
             "tool_name": tool_name,
@@ -681,6 +682,7 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
                 json!({
                     "type": "control_request",
                     "request_id": req.request_id,
+                    "mavi_serial": req.serial,
                     "request": {
                         "subtype": "can_use_tool",
                         "tool_name": tool_name,
@@ -698,8 +700,18 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
             ));
         }
         // A stray line is checked like any other process output.
+        // A permission request comes over the protocol: one only printed has
+        // nothing behind it, and would replace the card of one that has.
         AcpEvent::DiagnosticLine(line) => {
-            out.lines.extend(super::wire::from_process(line.clone()));
+            let printed_request = serde_json::from_str::<Value>(line).is_ok_and(|value| {
+                matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("control_request" | "control_cancel_request")
+                )
+            });
+            if !printed_request {
+                out.lines.extend(super::wire::from_process(line.clone()));
+            }
         }
         AcpEvent::Closed => {
             tracker.flush_message(&mut out.lines);
@@ -718,6 +730,8 @@ pub(crate) enum BackendControl {
     },
     Answer {
         request_id: String,
+        /// Which of the client's requests under that id is answered.
+        serial: Option<u64>,
         decision: super::wire::Decision,
     },
     Interrupt,
@@ -915,10 +929,16 @@ pub(crate) fn spawn_codex_driver(
                     }
                     BackendControl::Answer {
                         request_id,
+                        serial,
                         decision,
                     } => {
+                        // The client numbers from 1, so none resolves nothing.
                         if let Err(err) = client
-                            .resolve_approval(&request_id, codex_decision_from_mavi(decision))
+                            .resolve_approval(
+                                &request_id,
+                                serial.unwrap_or_default(),
+                                codex_decision_from_mavi(decision),
+                            )
                             .await
                         {
                             let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -1129,14 +1149,17 @@ pub(crate) fn spawn_acp_driver(
                     }
                     BackendControl::Answer {
                         request_id,
+                        serial,
                         decision,
                     } => {
+                        // The client numbers from 1, so none resolves nothing.
+                        let serial = serial.unwrap_or_default();
                         let acp_dec = match decision {
                             super::wire::Decision::Allow => {
                                 let allow_opt = client
                                     .open_permissions()
                                     .into_iter()
-                                    .find(|p| p.request_id == request_id)
+                                    .find(|p| p.request_id == request_id && p.serial == serial)
                                     .and_then(|p| {
                                         p.params
                                             .options
@@ -1156,7 +1179,7 @@ pub(crate) fn spawn_acp_driver(
                             }
                             super::wire::Decision::Deny => AcpPermissionDecision::Deny,
                         };
-                        if let Err(err) = client.resolve_permission(&request_id, acp_dec).await {
+                        if let Err(err) = client.resolve_permission(&request_id, serial, acp_dec).await {
                             let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                         }
                     }
@@ -1556,6 +1579,7 @@ mod tests {
             canonical_bytes: r#"{"command":"cargo test","cwd":"/w/sub","reason":"Run tests"}"#
                 .into(),
             input_sha256: "abc123".into(),
+            serial: 1,
         };
         let line = translate_codex_approval(&req);
         let prep = wire::prepare(line);
@@ -1597,6 +1621,7 @@ mod tests {
         let perm_ev = AcpEvent::PermissionRequest(AcpPendingPermission {
             request_id: "tc-9".into(),
             rpc_id: json!(42),
+            serial: 1,
             params: RequestPermissionParams {
                 session_id: "s-1".into(),
                 tool_call: PermissionToolCall {
@@ -1635,5 +1660,7 @@ mod tests {
         };
         assert!(lines(r#"{"type":"mavi_answered","request_id":"q1"}"#).is_empty());
         assert_eq!(lines("starting up"), ["starting up"]);
+        // A request only printed would replace the card of a real one.
+        assert!(lines(r#"{"type":"control_request","request_id":"tc-9"}"#).is_empty());
     }
 }

@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { answerHandle } from "./answerHandle";
 import { MAVI_EVENT, MAVI_MODES, MAVI_STATUS_EVENT, maviClient, onMaviEvents, onMaviStatus } from "./client";
 
 beforeEach(() => {
@@ -38,6 +39,7 @@ describe("maviClient", () => {
     await maviClient.inspectAttachments(["/r/a.png", "/r/dir"]);
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
+    await maviClient.answer("s", answerHandle({ requestId: "r3", ask: 4 }), "allow");
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.setModel("s", "opus");
@@ -62,6 +64,7 @@ describe("maviClient", () => {
       // The host reads an absent message as null, never as undefined.
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
+      ["cmd_mavi_answer", { id: "s", requestId: "r3", ask: 4, decision: "allow", message: null }],
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_set_model", { id: "s", model: "opus" }],

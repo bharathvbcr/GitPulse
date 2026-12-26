@@ -311,6 +311,8 @@ struct Core {
     widest_mode: String,
     /// `stop` was called: a signal exit is then the one this host sent.
     stopped: bool,
+    /// This process was given a turn: before that its agent has done nothing.
+    worked: bool,
     exit_ok: bool,
     /// An interrupt was sent during the running turn.
     interrupting: bool,
@@ -478,9 +480,27 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
-/// Ends what the session may have left running on its host. `Err` when that
-/// could not be done, or not confirmed.
-pub(crate) type RemoteEnd = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Ends what the session may have left running on its host, and removes the
+/// attachment directory given to it. `Err` when that could not be done, or not
+/// confirmed.
+pub(crate) type EndRemote = Box<EndRemoteFn>;
+
+type EndRemoteFn = dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync;
+
+/// How long quitting waits for SSH hosts to end their agents, all of them
+/// together.
+pub(crate) const HOST_QUIT_LIMIT: Duration = STOP_GRACE;
+
+/// An SSH thread's agent on its host: how to end it, and what is known of it.
+struct RemoteEnd {
+    call: Arc<EndRemoteFn>,
+    /// A request to the host is under way.
+    asking: bool,
+    /// The agent is known to be gone from the host.
+    ended: bool,
+    /// Attachments whose removal from the host failed or is under way.
+    uploads: Option<String>,
+}
 
 /// Refuses what a thread cannot do while its connection is being brought back.
 const RECONNECTING: &str = "Reconnecting SSH session; try again in a moment.";
@@ -527,9 +547,11 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
-    /// Run once after a stop: ending the local ssh does not end the agent on
-    /// the host when the link is down.
+    /// Ending the local ssh does not end the agent on the host when the link is
+    /// down, so the host is asked too ([`Session::end_on_host`]).
     remote_end: Mutex<Option<RemoteEnd>>,
+    /// Set for a local Claude thread started without Waylode's command gate.
+    commands_unchecked: std::sync::atomic::AtomicBool,
     emit: Emit,
 }
 
@@ -737,6 +759,48 @@ pub(crate) enum Msg {
     Drained(mpsc::Sender<()>),
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
+}
+
+/// Asks every SSH thread's host, all at once, to end the thread's agent. Run
+/// before the sweep that refuses every new process; the closure it answers
+/// waits for the hosts, at most `limit` after this call, and goes just before
+/// that sweep.
+pub(crate) fn begin_host_ends(state: &super::MaviState, limit: Duration) -> impl FnOnce() {
+    let deadline = std::time::Instant::now() + limit;
+    // No start gets past its claim from here on. One already under way may
+    // still finish, and its host is not asked here.
+    {
+        let _claims = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    let (done, answers) = mpsc::channel();
+    for session in state.all() {
+        let Some((host, end, uploads)) = session.quit_host_end() else {
+            continue;
+        };
+        let done = done.clone();
+        let spawned = crate::supervisor::spawn_one_of_many("mavi-quit-end", SUBSYSTEM, move || {
+            let outcome = end(uploads.as_deref());
+            let _ = done.send((session, host, outcome));
+        });
+        if let Err(error) = spawned {
+            log::warn!(target: "mavi", "an ssh host was not asked to end its agent: {error}");
+        }
+    }
+    drop(done);
+    move || loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match answers.recv_timeout(left) {
+            Ok((session, host, outcome)) => session.host_answered(&host, outcome),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                log::warn!(target: "mavi", "an ssh host did not answer before quitting; its agent may still be running");
+                break;
+            }
+        }
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -1120,6 +1184,7 @@ impl Session {
                 late_modes: Vec::new(),
                 chosen_mode: None,
                 stopped: false,
+                worked: false,
                 exit_ok: false,
                 interrupting: false,
                 finishing: false,
@@ -1135,6 +1200,7 @@ impl Session {
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             remote_end: Mutex::new(None),
+            commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -1290,6 +1356,7 @@ impl Session {
                 late_modes: Vec::new(),
                 chosen_mode: None,
                 stopped: false,
+                worked: false,
                 exit_ok: false,
                 interrupting: false,
                 finishing: false,
@@ -1305,6 +1372,7 @@ impl Session {
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             remote_end: Mutex::new(None),
+            commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -1328,7 +1396,7 @@ impl Session {
         stdout: std::process::ChildStdout,
         stderr: Option<std::process::ChildStderr>,
         tx: &mpsc::Sender<Msg>,
-        mut reconnect: Option<usize>,
+        mut reconnect: Option<(usize, Arc<std::sync::atomic::AtomicBool>)>,
     ) -> Result<(usize, mpsc::Receiver<()>), String> {
         crate::supervisor::spawn_one_of_many("mavi-stdin", SUBSYSTEM, move || {
             for line in stdin_rx {
@@ -1347,12 +1415,15 @@ impl Session {
         let out_done = done_tx.clone();
         crate::supervisor::spawn_one_of_many("mavi-stdout", SUBSYSTEM, move || {
             read_lines_admitting(stdout, wire::from_process, |line| {
-                let msg = match reconnect {
-                    Some(attempt) if line == super::ssh::REMOTE_UP_MARK => {
-                        reconnect = None;
+                let marked = (line == super::ssh::REMOTE_UP_MARK)
+                    .then(|| reconnect.take())
+                    .flatten();
+                let msg = match marked {
+                    Some((attempt, up)) => {
+                        up.store(true, std::sync::atomic::Ordering::Release);
                         Msg::Reconnected { attempt }
                     }
-                    _ => Msg::Line(line),
+                    None => Msg::Line(line),
                 };
                 let _ = out_tx.send(msg);
             });
@@ -1387,6 +1458,9 @@ impl Session {
     ) {
         let mut attempts = 0usize;
         let mut spawned_at = std::time::Instant::now();
+        // For a reconnect's child, whether its script reached the agent. One
+        // that stops before that says nothing of the agent already there.
+        let mut reached: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         loop {
             let reaped = reap(&self.child, &current_reg);
             let lived = spawned_at.elapsed();
@@ -1439,6 +1513,21 @@ impl Session {
             });
 
             if !should_retry {
+                // ssh answered with the agent's own status, so the agent is
+                // over there. 255 is the link's, no status is a signal, and
+                // after a stop the exit is one this host caused.
+                let agents = reached
+                    .as_ref()
+                    .is_none_or(|up| up.load(std::sync::atomic::Ordering::Acquire));
+                if agents
+                    && !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+                    && exit_code.is_some_and(|code| code != 255)
+                {
+                    let mut held = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(held) = held.as_mut() {
+                        held.ended = true;
+                    }
+                }
                 self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = wait_tx.send(Msg::Exit(exit_pair));
                 return;
@@ -1532,20 +1621,33 @@ impl Session {
                 };
                 let new_stderr = new_child.stderr.take();
                 let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
+                let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 match Self::attach_pipes(
                     new_stdin,
                     new_stdin_rx,
                     new_stdout,
                     new_stderr,
                     &wait_tx,
-                    Some(attempts),
+                    Some((attempts, Arc::clone(&up))),
                 ) {
                     Ok((new_readers, new_done_rx)) => {
                         let new_reg_arc = Arc::new(new_reg);
                         *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(Arc::clone(&new_reg_arc));
-                        *self.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_child);
-                        *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_stdin_tx);
+                        {
+                            let mut held = self.child.lock().unwrap_or_else(|p| p.into_inner());
+                            // A stop or a quit that found no child to signal
+                            // had set `stopped` before it looked, under this
+                            // lock.
+                            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                                new_reg_arc.kill_tree(&mut new_child);
+                            } else {
+                                *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(new_stdin_tx);
+                            }
+                            *held = Some(new_child);
+                        }
+                        reached = Some(up);
                         readers = new_readers;
                         done_rx = new_done_rx;
                         current_reg = new_reg_arc;
@@ -1769,11 +1871,42 @@ impl Session {
         }
         let (me, host) = (Arc::clone(self), host.clone());
         let _ = crate::supervisor::spawn_one_of_many("mavi-uploads", SUBSYSTEM, move || {
-            let dir = me.uploads.lock().unwrap_or_else(|p| p.into_inner()).close();
-            if let Some(Err(err)) = dir.map(|dir| super::ssh::remove_uploads(&host, &dir)) {
-                log::warn!(target: "mavi", "attachments copied to an ssh host were not removed: {err}");
+            let dir = {
+                let mut uploads = me.uploads.lock().unwrap_or_else(|p| p.into_inner());
+                let dir = uploads.close();
+                // Noted before the copies are let go of, so a quit that comes
+                // while the host is being asked still knows of the directory.
+                me.note_uploads(dir.clone());
+                dir
+            };
+            let Some(dir) = dir else { return };
+            match super::ssh::remove_uploads(&host, &dir) {
+                Ok(()) => me.note_uploads(None),
+                Err(err) => {
+                    log::warn!(target: "mavi", "attachments copied to an ssh host were not removed: {err}")
+                }
             }
         });
+    }
+
+    fn note_uploads(&self, dir: Option<String>) {
+        let mut held = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = held.as_mut() {
+            held.uploads = dir;
+        }
+    }
+
+    /// The directory on the host that may still hold this thread's attachments.
+    fn uploads_left(&self) -> Option<String> {
+        let held = self
+            .uploads
+            .try_lock()
+            .ok()
+            .and_then(|uploads| uploads.dir().map(str::to_owned));
+        held.or_else(|| {
+            let noted = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+            noted.as_ref().and_then(|noted| noted.uploads.clone())
+        })
     }
 
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
@@ -1956,6 +2089,7 @@ impl Session {
             return Err("The thread is no longer free for this.".into());
         }
         core.turns += 1;
+        core.worked = true;
         core.phase = MaviPhase::Working;
         core.own_turn = false;
         core.baseline = baseline;
@@ -1966,19 +2100,43 @@ impl Session {
         Ok(core.turns)
     }
 
-    /// Answers one open permission request. One Waylode checks itself is only
-    /// allowed once its check is done, and never when that refused it.
+    /// [`Session::answer_asked`] for the request now open under `request_id`.
+    #[cfg(test)]
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input, gate) = {
+        let ask = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .ask_of(request_id);
+        // Numbers start at 1, so 0 answers nothing.
+        self.answer_asked(request_id, ask.unwrap_or_default(), decision, message)
+    }
+
+    /// Answers one open permission request, the one numbered `ask`
+    /// ([`wire::Pending::admits`]). One Waylode checks itself is only allowed
+    /// once its check is done, and never when that refused it.
+    pub(crate) fn answer_asked(
+        &self,
+        request_id: &str,
+        ask: u64,
+        decision: wire::Decision,
+        message: Option<&str>,
+    ) -> Result<(), String> {
+        let (line, open, gate) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            // Before the wait: an answer to another request waits for no check.
+            core.pending.admits(request_id, ask)?;
             if decision == wire::Decision::Allow {
                 core = self.await_gate(core, request_id)?;
             }
+            // Again: the wait lets go of the lock.
+            core.pending.admits(request_id, ask)?;
             let (tool, input) = core
                 .pending
                 .peek(request_id)
@@ -1986,16 +2144,21 @@ impl Session {
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
-            core.pending.take(request_id);
+            let open = core
+                .pending
+                .take(request_id)
+                .ok_or("That request is no longer waiting for an answer.")?;
             let gate = core.gates.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input, gate)
+            (line, open, gate)
         };
+        let answered = open.ask;
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
+                serial: open.serial,
                 decision,
             })
         } else {
@@ -2004,12 +2167,13 @@ impl Session {
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            core.pending.restore(request_id, tool, input);
-            if let Some(gate) = gate {
-                core.gates.insert(request_id.to_owned(), gate);
-            }
-            if core.phase == MaviPhase::Working {
-                core.phase = MaviPhase::Approval;
+            if core.pending.restore(request_id, open) {
+                if let Some(gate) = gate {
+                    core.gates.insert(request_id.to_owned(), gate);
+                }
+                if core.phase == MaviPhase::Working {
+                    core.phase = MaviPhase::Approval;
+                }
             }
             return Err(e);
         }
@@ -2019,7 +2183,7 @@ impl Session {
         };
         self.note(
             "mavi_answered",
-            json!({"request_id": request_id, "decision": decision}),
+            json!({"request_id": request_id, "ask": answered, "decision": decision}),
         );
         self.emit_status();
         Ok(())
@@ -2116,26 +2280,26 @@ impl Session {
             (ApprovalVerdict::Refused(_), Some(text)) => ApprovalVerdict::Refused(text.clone()),
             (verdict, _) => verdict,
         };
-        let open = {
+        // The number of the request this check is of, while it is open.
+        let ask = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             match core.gates.get_mut(request_id) {
                 Some(gate) if gate.ticket == ticket => {
                     gate.verdict = Some(verdict);
-                    true
+                    core.pending.ask_of(request_id)
                 }
-                _ => false,
+                _ => None,
             }
         };
         self.gated.notify_all();
-        if !open {
-            return;
-        }
+        let Some(ask) = ask else { return };
         self.note(
             "mavi_policy",
-            json!({"request_id": request_id, "outcome": outcome, "text": text}),
+            json!({"request_id": request_id, "ask": ask, "outcome": outcome, "text": text}),
         );
         if outcome == "refused" {
-            if let Err(error) = self.answer(request_id, wire::Decision::Deny, text.as_deref()) {
+            let denied = self.answer_asked(request_id, ask, wire::Decision::Deny, text.as_deref());
+            if let Err(error) = denied {
                 log::warn!(target: "mavi", "a refused request could not be denied: {error}");
             }
         }
@@ -2362,6 +2526,9 @@ impl Session {
         {
             let _ = tx.send(super::codex::BackendControl::Stop);
         }
+        // Asked even of a thread whose process here is gone: after the link
+        // failed, that says nothing about the host.
+        self.end_on_host(false);
         if self.has_exited() {
             return;
         }
@@ -2370,7 +2537,6 @@ impl Session {
             return;
         }
         self.ask_to_stop();
-        self.end_on_host();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-stop", SUBSYSTEM, move || {
             std::thread::sleep(STOP_GRACE);
@@ -2379,46 +2545,128 @@ impl Session {
         });
     }
 
-    /// What a stop runs once the local ssh is gone ([`RemoteEnd`]).
-    pub(crate) fn set_remote_end(&self, end: RemoteEnd) {
-        *self.remote_end.lock().unwrap_or_else(|p| p.into_inner()) = Some(end);
+    /// Says once, at the start, that no command of this thread is checked.
+    pub(crate) fn set_commands_unchecked(&self) {
+        self.commands_unchecked
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Ends the agent on the host too, off the caller's thread, and says so in
-    /// the thread when that could not be confirmed: with the link down the
-    /// stop reached only this computer's ssh. An app that is quitting does not
-    /// wait for it; the next resume of the conversation ends what is left.
-    fn end_on_host(self: &Arc<Self>) {
+    pub(crate) fn commands_unchecked(&self) -> bool {
+        self.commands_unchecked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// What a stop runs once the local ssh is gone ([`RemoteEnd`]).
+    pub(crate) fn set_remote_end(&self, end: EndRemote) {
+        *self.remote_end.lock().unwrap_or_else(|p| p.into_inner()) = Some(RemoteEnd {
+            call: Arc::from(end),
+            asking: false,
+            ended: false,
+            uploads: None,
+        });
+    }
+
+    /// Ends the agent on the host too, off the caller's thread, once: nothing
+    /// is asked again while a request is under way or after the host confirmed
+    /// the end. With the link down the stop reached only this computer's ssh.
+    /// `unasked` is a lost connection rather than a person's stop.
+    fn end_on_host(self: &Arc<Self>, unasked: bool) {
         let MaviTarget::Ssh { host, .. } = &self.target else {
             return;
         };
-        let end = self
+        let end = {
+            let mut held = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(held) = held.as_mut().filter(|held| !held.asking && !held.ended) else {
+                return;
+            };
+            held.asking = true;
+            Arc::clone(&held.call)
+        };
+        let host = host.clone();
+        let me = Arc::clone(self);
+        let spawned =
+            crate::supervisor::spawn_one_of_many("mavi-remote-end", SUBSYSTEM, move || {
+                // After the exit line, which this may have to correct.
+                let deadline = std::time::Instant::now() + STOP_GRACE + READER_DRAIN * 2;
+                while me.is_live() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(WAIT_POLL);
+                }
+                let outcome = end(me.uploads_left().as_deref());
+                let ended = outcome.is_ok();
+                me.host_answered(&host, outcome);
+                if ended && unasked {
+                    me.notice(&format!(
+                        "Waylode reached {host} again and ended the agent there."
+                    ));
+                }
+            });
+        if spawned.is_err() {
+            let mut held = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(held) = held.as_mut() {
+                held.asking = false;
+            }
+        }
+    }
+
+    /// Takes in what the host said of an end it was asked for, and says in the
+    /// thread when that could not be confirmed.
+    fn host_answered(&self, host: &str, outcome: Result<(), String>) {
+        if let Some(held) = self
             .remote_end
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take();
-        let Some(end) = end else { return };
-        let host = host.clone();
-        // An agent that was never sent a message has done nothing.
-        let unused = self.core.lock().unwrap_or_else(|p| p.into_inner()).phase == MaviPhase::Ready;
-        let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-remote-end", SUBSYSTEM, move || {
-            // After the exit line, which this may have to correct.
-            let deadline = std::time::Instant::now() + STOP_GRACE + READER_DRAIN * 2;
-            while me.is_live() && std::time::Instant::now() < deadline {
-                std::thread::sleep(WAIT_POLL);
+            .as_mut()
+        {
+            held.asking = false;
+            if outcome.is_ok() {
+                held.ended = true;
+                held.uploads = None;
             }
-            let Err(why) = end() else { return };
-            log::warn!(target: "mavi", "a stopped agent was not confirmed ended on its host: {why}");
-            if unused {
+        }
+        let Err(why) = outcome else { return };
+        log::warn!(target: "mavi", "a thread's agent was not confirmed ended on its host: {why}");
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            // An agent that was never sent a message has done nothing.
+            if !core.worked {
                 return;
             }
-            me.core.lock().unwrap_or_else(|p| p.into_inner()).exit_ok = false;
-            me.notice(&format!(
-                "The agent may still be running on {host}: Waylode could not confirm that it ended there. Resuming this conversation ends it first."
-            ));
-            me.emit_status();
-        });
+            core.exit_ok = false;
+        }
+        self.notice(&format!(
+            "The agent may still be running on {host}: Waylode could not confirm that it ended there. Resuming this conversation ends it first."
+        ));
+        self.emit_status();
+    }
+
+    /// For a quit: stops this side of an SSH thread and answers how to ask its
+    /// host to end the agent. `None` when the host has nothing left to do.
+    fn quit_host_end(self: &Arc<Self>) -> Option<(String, Arc<EndRemoteFn>, Option<String>)> {
+        let MaviTarget::Ssh { host, .. } = &self.target else {
+            return None;
+        };
+        let uploads = self.uploads_left();
+        let live = self.is_live();
+        let worked = self.core.lock().unwrap_or_else(|p| p.into_inner()).worked;
+        let end = {
+            let mut held = self.remote_end.lock().unwrap_or_else(|p| p.into_inner());
+            let held = held.as_mut()?;
+            let agent_left = !held.ended && (live || worked);
+            if !agent_left && uploads.is_none() {
+                return None;
+            }
+            held.asking = true;
+            Arc::clone(&held.call)
+        };
+        // From here no reconnect may start another agent there.
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        if live {
+            self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+            self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+            self.ask_to_stop();
+        }
+        Some((host.clone(), end, uploads))
     }
 
     /// Remembers the processes below the agent while it can still be told that
@@ -2678,6 +2926,11 @@ impl Session {
                         }
                     };
                     let cut_short = unfinished.is_some();
+                    // Nobody stopped it, and it was given work.
+                    let unasked = {
+                        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.worked && !core.stopped
+                    };
                     self.flush(&mut batch, &mut status_dirty);
                     // A turn the process did not finish still changed files.
                     if let Some((baseline, turn)) = unfinished {
@@ -2730,6 +2983,11 @@ impl Session {
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
                     self.remove_uploads();
+                    // The connection was given up on: asked once, unless the
+                    // host has already said the agent is over.
+                    if unasked {
+                        self.end_on_host(true);
+                    }
                     break;
                 }
                 Some(Msg::Group(group)) => {
@@ -2864,6 +3122,7 @@ impl Session {
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut switch_reply = None;
         let mut gate = None;
+        let mut ask = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -2871,6 +3130,7 @@ impl Session {
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
                     if core.pending.record(request_id, value) {
+                        ask = core.pending.ask_of(request_id);
                         gate = self.gate_request(&mut core, request_id);
                     }
                 }
@@ -3053,7 +3313,17 @@ impl Session {
             dirty |= self.track(&mut core, value);
             core.reply.feed(value, &prepared.text);
         }
-        let entry = Self::push(&mut core, prepared.text, prepared.keep);
+        let request = prepared
+            .value
+            .as_ref()
+            .and_then(|value| value.get("type"))
+            .is_some_and(|kind| kind == "control_request");
+        let text = if request {
+            wire::numbered(prepared.text, ask)
+        } else {
+            prepared.text
+        };
+        let entry = Self::push(&mut core, text, prepared.keep);
         let switch_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
@@ -3540,6 +3810,7 @@ mod tests {
                 if let Ok(super::super::codex::BackendControl::Answer {
                     request_id,
                     decision,
+                    ..
                 }) = answers.try_recv()
                 {
                     found = Some((request_id, decision == wire::Decision::Allow));
@@ -3626,6 +3897,135 @@ mod tests {
             assert_eq!(next_answer(&mut answers), ("r1".to_owned(), !refused));
             lines.send(Msg::Exit(("ended".into(), true))).unwrap();
         }
+    }
+
+    /// The number the page was given with each request, oldest first.
+    #[cfg(unix)]
+    fn numbers(seen: &Seen) -> Vec<u64> {
+        lines_of(&seen.lock().unwrap())
+            .iter()
+            .filter(|line| line["type"] == "control_request")
+            .filter_map(|line| line[wire::ASK_FIELD].as_u64())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn asked_times(seen: &Seen, times: usize) -> Vec<u64> {
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || numbers(seen).len() == times
+        ));
+        numbers(seen)
+    }
+
+    /// The agent's own id is what a Codex or ACP request is known by, and it
+    /// may use one again while the card for the first is still up.
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_for_a_replaced_request_approves_nothing() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp] {
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |_, _, _| ApprovalVerdict::Passed);
+            ask(&lines, "r1", "ls");
+            let shown = asked_times(&seen, 1)[0];
+            ask(&lines, "r1", "rm -rf build");
+            let newest = asked_times(&seen, 2)[1];
+            assert_ne!(shown, newest);
+            for decision in [wire::Decision::Allow, wire::Decision::Deny] {
+                assert!(session.answer_asked("r1", shown, decision, None).is_err());
+            }
+            assert!(answers.try_recv().is_err());
+            assert_eq!(session.summary().pending, 1);
+            session
+                .answer_asked("r1", newest, wire::Decision::Allow, None)
+                .unwrap();
+            assert_eq!(next_answer(&mut answers), ("r1".to_owned(), true));
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_id_used_again_after_its_answer_takes_no_older_answer() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp, MaviBackend::Claude] {
+            // A Claude thread here has no process to write to, so its first
+            // request stays open.
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |_, _, _| ApprovalVerdict::Passed);
+            ask(&lines, "r1", "ls");
+            let first = asked_times(&seen, 1)[0];
+            if backend != MaviBackend::Claude {
+                session
+                    .answer_asked("r1", first, wire::Decision::Allow, None)
+                    .unwrap();
+                assert_eq!(next_answer(&mut answers), ("r1".to_owned(), true));
+                assert!(session
+                    .answer_asked("r1", first, wire::Decision::Allow, None)
+                    .is_err());
+            }
+            ask(&lines, "r1", "rm -rf build");
+            asked_times(&seen, 2);
+            assert!(session
+                .answer_asked("r1", first, wire::Decision::Allow, None)
+                .is_err());
+            assert!(answers.try_recv().is_err());
+            assert_eq!(session.summary().pending, 1);
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_numbered_answer_to_a_claude_request_reaches_the_agent() {
+        let (session, dir, seen) = asking_session();
+        let number = asked_times(&seen, 1)[0];
+        assert!(session
+            .answer_asked("q1", number + 1, wire::Decision::Deny, None)
+            .is_err());
+        session
+            .answer_asked("q1", number, wire::Decision::Deny, None)
+            .unwrap();
+        assert_eq!(
+            written_answer(&dir)["response"]["response"]["behavior"],
+            "deny"
+        );
+        session.stop();
+    }
+
+    /// The page's parser takes lines the host's does not (a lone surrogate,
+    /// very deep nesting). Such a request is not one the host holds: it gets no
+    /// number, so the page cannot answer it.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_the_host_cannot_read_reaches_the_page_without_a_number() {
+        const UNREADABLE: &str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls","x":"\ud800"}}}"#;
+        assert!(serde_json::from_str::<Value>(UNREADABLE).is_err());
+        assert_eq!(
+            wire::from_process(UNREADABLE.to_owned()).as_deref(),
+            Some(UNREADABLE)
+        );
+        // One that brings its own number names a `mavi_` field, so it is only
+        // ever text.
+        let numbered = UNREADABLE.replacen('{', r#"{"mavi_ask":1,"#, 1);
+        let text: Value = serde_json::from_str(&wire::from_process(numbered).unwrap()).unwrap();
+        assert_eq!(text["type"], "mavi_stderr");
+
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Acp, local(), |_, _, _| ApprovalVerdict::Passed);
+        ask(&lines, "r1", "ls");
+        let held = asked_times(&seen, 1)[0];
+        lines.send(Msg::Line(UNREADABLE.to_owned())).unwrap();
+        wait_for(&seen, |events| {
+            events
+                .iter()
+                .filter(|(name, _)| *name == EVENT)
+                .flat_map(|(_, value)| value["entries"].as_array().cloned().unwrap_or_default())
+                .any(|entry| entry["line"] == UNREADABLE)
+        });
+        assert_eq!(numbers(&seen), [held]);
+        assert_eq!(session.summary().pending, 1);
+        assert!(answers.try_recv().is_err());
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
     }
 
     /// A Deny is never held up, and the late answer of a check changes nothing.
@@ -4705,7 +5105,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             session.set_remote_end({
                 let asked = Arc::clone(&asked);
                 let answer = answer.clone();
-                Box::new(move || {
+                Box::new(move |_| {
                     asked.fetch_add(1, Ordering::SeqCst);
                     answer.clone()
                 })
@@ -4740,6 +5140,256 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             assert_eq!(session.summary().phase, MaviPhase::Ended);
             assert_eq!(asked.load(Ordering::SeqCst), 1);
         }
+    }
+
+    /// A stand-in for ssh that records each call, then does `then`. No test
+    /// here reaches a real ssh.
+    #[cfg(unix)]
+    fn stand_in_ssh(dir: &std::path::Path, then: &str) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (program, calls) = (dir.join("stand-in-ssh"), dir.join("calls"));
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\n{then}\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (program.to_string_lossy().into_owned(), calls)
+    }
+
+    #[cfg(unix)]
+    fn calls_in(calls: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// An SSH thread whose agent was given a turn (begun here, so that no host
+    /// is asked for a fingerprint), ending its remote agent through `program`.
+    #[cfg(unix)]
+    fn working_ssh_thread(
+        dir: &std::path::Path,
+        first: &str,
+        program: &str,
+        host: &'static str,
+    ) -> (Arc<Session>, Seen) {
+        let (session, seen) = flapping(dir, first, "exit 255", Duration::from_millis(10));
+        let program = program.to_owned();
+        session.set_remote_end(Box::new(move |uploads: Option<&str>| {
+            super::super::ssh::end_remote_agents_with(&program, host, "owner-of-this", uploads)
+        }));
+        session.begin_turn(None, None, None).unwrap();
+        (session, seen)
+    }
+
+    #[cfg(unix)]
+    fn notices(seen: &Seen) -> Vec<String> {
+        lines_of(&seen.lock().unwrap())
+            .iter()
+            .filter(|line| line["type"] == "mavi_notice")
+            .filter_map(|line| line["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The sweep refuses every new process, so the ssh that ends an agent on
+    /// its host has to have run before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_asks_every_ssh_host_to_end_its_agent_before_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, calls) = stand_in_ssh(dir.path(), "exit 0");
+        let state = super::super::MaviState::default();
+        let mut sessions = Vec::new();
+        for host in ["devbox", "buildbox"] {
+            let (session, _seen) = working_ssh_thread(dir.path(), "read hold", &program, host);
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(host.to_owned(), Arc::clone(&session));
+            sessions.push(session);
+        }
+        let terminals = crate::terminal::TerminalSessions::default();
+        let mut at_the_sweep = Vec::new();
+        crate::teardown::steps_after(
+            &terminals,
+            Duration::from_secs(10),
+            || begin_host_ends(&state, Duration::from_secs(10)),
+            || at_the_sweep = calls_in(&calls),
+        );
+        assert_eq!(at_the_sweep.len(), 2, "{at_the_sweep:?}");
+        for host in ["devbox", "buildbox"] {
+            assert!(
+                at_the_sweep
+                    .iter()
+                    .any(|call| call.contains(host) && call.contains("owner-of-this")),
+                "{at_the_sweep:?}"
+            );
+        }
+        // The host confirmed: a later stop asks nothing more.
+        for session in &sessions {
+            session.stop();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(calls_in(&calls).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_never_answers_does_not_hold_up_a_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, calls) = stand_in_ssh(dir.path(), "exec sleep 8");
+        let state = super::super::MaviState::default();
+        let (session, _seen) = working_ssh_thread(dir.path(), "read hold", &program, "devbox");
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("a".to_owned(), session);
+        let started = Instant::now();
+        let answered = begin_host_ends(&state, Duration::from_millis(500));
+        answered();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || calls_in(&calls).len() == 1
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_whose_link_was_given_up_on_is_ended_on_its_host_or_said_to_be_running() {
+        for (answer, reached) in [("exit 255", false), ("exit 0", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (program, calls) = stand_in_ssh(dir.path(), answer);
+            let (session, seen) =
+                working_ssh_thread(dir.path(), "read go; exit 255", &program, "devbox");
+            session.write("go".into()).unwrap();
+            // Asked once when the reconnect attempts run out, with no stop.
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || !notices(&seen).is_empty()
+            ));
+            assert_eq!(calls_in(&calls).len(), 1);
+            assert_eq!(session.summary().phase, MaviPhase::Ended);
+            assert!(!session.summary().exit_ok);
+            if reached {
+                assert_eq!(
+                    notices(&seen),
+                    ["Waylode reached devbox again and ended the agent there."]
+                );
+                session.stop();
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(calls_in(&calls).len(), 1);
+            } else {
+                assert!(notices(&seen)[0].starts_with("The agent may still be running on devbox:"));
+                // A stop tries again, once.
+                session.stop();
+                assert!(crate::test_support::wait_until(
+                    Duration::from_secs(10),
+                    || notices(&seen).len() == 2
+                ));
+                assert_eq!(calls_in(&calls).len(), 2);
+                assert!(!session.summary().exit_ok);
+            }
+        }
+    }
+
+    /// A reconnect's script can stop before it reaches the agent (93: the one
+    /// there could not be stopped; 97: no directory), which is no word on it.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_that_never_reached_the_agent_still_asks_the_host() {
+        for (later, asked) in [("exit 93", 1), ("exit 97", 1), ("echo MAVI_UP; exit 1", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (program, calls) = stand_in_ssh(dir.path(), "exit 255");
+            let (session, seen) = flapping(
+                dir.path(),
+                "read go; exit 255",
+                later,
+                Duration::from_millis(10),
+            );
+            session.set_remote_end(Box::new(move |uploads: Option<&str>| {
+                super::super::ssh::end_remote_agents_with(&program, "devbox", "owner", uploads)
+            }));
+            session.begin_turn(None, None, None).unwrap();
+            session.write("go".into()).unwrap();
+            wait_for(&seen, |s| {
+                lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+            });
+            if asked == 1 {
+                assert!(crate::test_support::wait_until(
+                    Duration::from_secs(10),
+                    || !notices(&seen).is_empty()
+                ));
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(notices(&seen).is_empty());
+            }
+            assert_eq!(calls_in(&calls).len(), asked, "{later}");
+        }
+    }
+
+    /// A quit that comes while the next ssh is being built finds no child to
+    /// signal, and no grace thread follows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_started_after_a_stop_is_ended_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let held: Arc<Mutex<std::sync::Weak<Session>>> = Arc::default();
+        let root = dir.path().to_path_buf();
+        let child = move |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).current_dir(&root);
+            command
+        };
+        let initial = child("read go; exit 255");
+        let factory: ReconnectFactory = {
+            let held = Arc::clone(&held);
+            Arc::new(move |_, _, _| {
+                if let Some(session) = held.lock().unwrap().upgrade() {
+                    session
+                        .stopped
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(child("exec sleep 30"))
+            })
+        };
+        let (emit, _seen) = collector();
+        let session = Session::spawn_with_reconnect(
+            "ssh-late-child".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "edit".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(ReconnectPolicy {
+                delays: vec![Duration::from_millis(10)],
+                stable_after: Duration::from_secs(30),
+                factory,
+            }),
+            ThreadTies::default(),
+        )
+        .unwrap();
+        *held.lock().unwrap() = Arc::downgrade(&session);
+        session.write("go".into()).unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !session.is_live()
+        ));
     }
 
     #[cfg(unix)]

@@ -231,15 +231,24 @@ done
     assert_eq!(approval.input_sha256.len(), 64);
     assert_eq!(client.open_approvals().len(), 1);
 
+    // A number the client did not give this request resolves nothing.
+    assert!(client
+        .resolve_approval(
+            "item-99",
+            approval.serial + 1,
+            ApprovalDecisionKind::AllowOnce
+        )
+        .await
+        .is_err());
     client
-        .resolve_approval("item-99", ApprovalDecisionKind::AllowOnce)
+        .resolve_approval("item-99", approval.serial, ApprovalDecisionKind::AllowOnce)
         .await
         .expect("resolve approval");
     assert!(client.open_approvals().is_empty());
 
     assert!(matches!(
         client
-            .resolve_approval("item-99", ApprovalDecisionKind::AllowOnce)
+            .resolve_approval("item-99", approval.serial, ApprovalDecisionKind::AllowOnce)
             .await,
         Err(CodexError::ApprovalNotFoundOrResolved { .. })
     ));

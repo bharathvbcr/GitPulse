@@ -5931,6 +5931,11 @@ read wait_eof
         let mut perms = std::fs::metadata(&fake_agent).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_agent, perms).unwrap();
+        // A candidate runs unwatched, so it starts only with a hook program.
+        let hook = script_dir.path().join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &hook);
 
         let mavi = crate::mavi::MaviState::default();
         let mut policy = crate::isolation::policy::IsolationPolicy::default();

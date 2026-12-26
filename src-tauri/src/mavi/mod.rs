@@ -587,7 +587,7 @@ fn refuse_live_bypass(
 }
 
 /// A local agent's arguments without the switch that lets a live control
-/// request move it into bypass, when `isolated`: the refusal in
+/// request move it into bypass, when `isolated` (or its commands go unchecked): the refusal in
 /// [`refuse_live_bypass`] is Waylode's, this is the agent's own second wall,
 /// as for a remote agent.
 fn without_bypass_switch(mut args: Vec<String>, isolated: bool) -> Vec<String> {
@@ -718,10 +718,31 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
     Ok(args)
 }
 
+/// What helps when the hook program is not there.
+const HOOK_REPAIR: &str = "Reinstall Waylode, or set WAYLODE_HOOK_PATH to the waylode-hook program";
+
+/// Why a thread whose commands are not checked refuses a live switch to a mode
+/// outside [`SSH_MODES`].
+const UNCHECKED_SWITCH_REFUSAL: &str = "Commands in this thread are not checked by Waylode's command gate, so it runs only as Plan only, Ask first or Edit files. Start a new thread once the gate can run.";
+
+/// What a local Claude thread does when the command gate cannot run: it starts
+/// only in a mode where a person approves the agent's steps ([`SSH_MODES`], the
+/// rule for an ssh host), and says so. `Ok` is what to say in the thread, `Err`
+/// why it does not start.
+fn without_command_gate(mode: &str, reason: &str) -> Result<String, String> {
+    if SSH_MODES.contains(&mode) {
+        return Ok(format!(
+            "Commands in this chat are not checked by Waylode's command gate: {reason}. {HOOK_REPAIR}, then start a new thread."
+        ));
+    }
+    Err(format!(
+        "This thread did not start: its mode relies on Waylode's command gate, which cannot run: {reason}. {HOOK_REPAIR}, or start the thread as Plan only, Ask first or Edit files."
+    ))
+}
+
 /// A local agent's arguments with Waylode's command gate, run from `hook`, as
-/// a terminal's agent gets it. Unchanged without one: the thread still starts,
-/// and [`crate::workbench::claude_hook::for_launch`] has logged that it is not
-/// gated. Applied before the isolation's settings, which are merged into this
+/// a terminal's agent gets it. Unchanged without one, which
+/// [`without_command_gate`] has judged by then. Applied before the isolation's settings, which are merged into this
 /// `--settings`: Claude Code reads only one.
 fn with_command_gate(args: Vec<String>, hook: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(hook) = hook else {
@@ -929,7 +950,8 @@ fn start_inner(
             ));
         }
     }
-    let mut guard_notice = None;
+    let mut notices: Vec<String> = Vec::new();
+    let mut unchecked_commands = false;
     let claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
     } else {
@@ -947,10 +969,17 @@ fn start_inner(
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
             let cmd = if let Some(args) = claude_command_args.clone() {
                 let hook = claude_hook::for_launch("claude");
+                if let HookInjection::BinaryMissing(reason) = &hook {
+                    notices.push(
+                        without_command_gate(request.mode.trim(), reason)
+                            .map_err(CommandError::plain)?,
+                    );
+                    unchecked_commands = true;
+                }
                 let args = with_command_gate(args, hook.binary())?;
                 let (args, unguarded) =
                     with_collision_guard(&request, args, &hook).map_err(CommandError::plain)?;
-                guard_notice = unguarded;
+                notices.extend(unguarded);
                 let (isolated_args, isolation_spec) = session::apply_local_isolation(
                     "claude",
                     request.mode.trim(),
@@ -959,7 +988,10 @@ fn start_inner(
                     policy_override,
                 )
                 .map_err(CommandError::plain)?;
-                let isolated_args = without_bypass_switch(isolated_args, isolation_spec.is_some());
+                let isolated_args = without_bypass_switch(
+                    isolated_args,
+                    isolation_spec.is_some() || unchecked_commands,
+                );
                 let (program, path) = match program_override.as_deref() {
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
@@ -1168,8 +1200,9 @@ fn start_inner(
                 MaviTarget::Local { .. } => None,
                 MaviTarget::Ssh { host, .. } => {
                     let host = host.clone();
-                    let end: session::RemoteEnd =
-                        Box::new(move || ssh::end_remote_agents(&host, &remote_owner));
+                    let end: session::EndRemote = Box::new(move |uploads: Option<&str>| {
+                        ssh::end_remote_agents(&host, &remote_owner, uploads)
+                    });
                     Some(end)
                 }
             };
@@ -1282,8 +1315,11 @@ fn start_inner(
             )?
         }
     };
-    if let Some(text) = guard_notice {
-        session.notice(&text);
+    if unchecked_commands {
+        session.set_commands_unchecked();
+    }
+    for text in &notices {
+        session.notice(text);
     }
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -1444,6 +1480,7 @@ pub async fn cmd_mavi_answer(
     state: tauri::State<'_, MaviState>,
     id: String,
     request_id: String,
+    ask: Option<u64>,
     decision: String,
     message: Option<String>,
 ) -> Result<(), IpcError> {
@@ -1457,9 +1494,14 @@ pub async fn cmd_mavi_answer(
         {
             return Err(CommandError::plain("The note is too long."));
         }
+        let ask = ask.ok_or_else(|| {
+            CommandError::plain(
+                "That answer names no particular request, so nothing was answered. Reload the window and answer from the card.",
+            )
+        })?;
         Ok(state
             .get(&id)?
-            .answer(&request_id, decision, message.as_deref())?)
+            .answer_asked(&request_id, ask, decision, message.as_deref())?)
     })
     .await
 }
@@ -1507,6 +1549,9 @@ fn person_sets_mode(
     let mode = mode.trim().to_owned();
     let session = state.get(id)?;
     check_mode_for(&session.target, &mode)?;
+    if session.commands_unchecked() && !SSH_MODES.contains(&mode.as_str()) {
+        return Err(CommandError::plain(UNCHECKED_SWITCH_REFUSAL));
+    }
     refuse_delegate_bypass(session.ties.parent_key.as_deref(), &mode)?;
     // Read only for bypass, so a policy that cannot be read never stops a
     // thread from being moved to a tighter mode.
@@ -1954,7 +1999,7 @@ mod tests {
                 .set("WAYLODE_HOOK_PATH", &hook_path);
             crate::test_support::git_in(&repo, &["init", "-q"]);
             crate::test_support::trust_repo(&repo);
-            let mut start = request("auto_review", false);
+            let mut start = request("edit", false);
             start.repo_path = Some(repo.to_string_lossy().into_owned());
             let state = MaviState::default();
             let summary = state
@@ -1981,6 +2026,77 @@ mod tests {
                 "{args}"
             );
             assert_eq!(warned, !present);
+        }
+    }
+
+    /// Without the hook program nothing checks a command, so only a mode where
+    /// a person approves the agent's steps starts, it says so, and it stays in
+    /// such a mode.
+    #[cfg(unix)]
+    #[test]
+    fn without_the_hook_program_only_watched_modes_start_and_the_thread_says_so() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap())
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", root.join("absent"));
+        let ran = root.join("ran");
+        let agent = root.join("agent");
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 20\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let native = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..IsolationPolicy::default()
+        };
+        let state = MaviState::default();
+        let start = |mode: &str| {
+            let repo = root.join(format!("repo-{mode}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            crate::test_support::git_in(&repo, &["init", "-q"]);
+            crate::test_support::trust_repo(&repo);
+            let mut req = request(mode, mode == "bypass");
+            req.repo_path = Some(repo.to_string_lossy().into_owned());
+            state.start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(agent.to_string_lossy().into_owned()),
+                Some(&native),
+            )
+        };
+
+        for mode in ["auto_review", "preapproved", "bypass"] {
+            let refusal = start(mode).expect_err(mode);
+            let said = refusal.message();
+            assert!(said.contains("This thread did not start"), "{mode}: {said}");
+            assert!(said.contains("WAYLODE_HOOK_PATH"), "{mode}: {said}");
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(!ran.exists(), "a refused agent ran");
+
+        for mode in SSH_MODES {
+            let summary = start(mode).expect(mode);
+            let (entries, _) = state.get(&summary.id).unwrap().replay(0);
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.line.contains("mavi_notice")
+                        && entry.line.contains("Commands in this chat are not checked")),
+                "{mode}"
+            );
+            for wider in ["auto_review", "preapproved", "bypass"] {
+                let refusal = person_sets_mode(&state, &summary.id, wider, wider == "bypass")
+                    .expect_err(wider);
+                assert_eq!(refusal.message(), UNCHECKED_SWITCH_REFUSAL, "{wider}");
+            }
+            state.stop_session(&summary.id);
         }
     }
 

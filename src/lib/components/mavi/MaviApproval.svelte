@@ -27,6 +27,7 @@
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { UNANSWERABLE } from "../../mavi/answerHandle";
   import { createApprovalGuard } from "../../mavi/approvalGuard";
   import { reachesReader } from "../../mavi/onScreen";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -79,6 +80,7 @@
   let showAllInput = $state(false);
 
   let inputHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let unanswerable = $derived(tool.approval?.ask === undefined);
   let requestId = $derived(tool.approval?.requestId);
   const guard = createApprovalGuard();
   /** The key going down now is a held key's repeat. The keymap's event does not say. */
@@ -102,7 +104,7 @@
   });
 
   async function answer(decision: "allow" | "deny") {
-    if (busy) return;
+    if (busy || unanswerable) return;
     busy = true;
     pendingDecision = decision;
     error = null;
@@ -123,6 +125,7 @@
 
   /** What the Allow chord does: denies once the deny note is open, as the buttons then would. */
   function approveByShortcut() {
+    if (unanswerable) return;
     if (!denying) {
       if (inputHidden) {
         error = "The shortcut doesn't allow input that isn't shown. Use the Allow button.";
@@ -134,7 +137,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || busy) return;
+    if (event.defaultPrevented || event.isComposing || busy || unanswerable) return;
     if (!reachesReader(sectionEl)) return;
     if (event.key === "Escape" && denying) {
       event.preventDefault();
@@ -166,7 +169,7 @@
   function onKeymapAction(rawEvent: Event) {
     // The event is window-wide: a card in another pane, or one that something
     // covers, must not be answered by it.
-    if (!focused || busy || rawEvent.defaultPrevented || !reachesReader(sectionEl)) return;
+    if (!focused || busy || unanswerable || rawEvent.defaultPrevented || !reachesReader(sectionEl)) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
@@ -296,7 +299,9 @@
     {/if}
 
     <footer class="flex flex-wrap items-center gap-2 mt-3.5">
-      {#if denying}
+      {#if unanswerable}
+        <p class="text-meta text-warn" role="note" data-unanswerable>{UNANSWERABLE}</p>
+      {:else if denying}
         <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />

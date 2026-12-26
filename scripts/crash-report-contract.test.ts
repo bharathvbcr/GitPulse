@@ -72,10 +72,10 @@ describe("crash marker writers", () => {
   });
 
   it("a clean exit is recorded as the quit begins, before any teardown step can wedge", () => {
-    const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run(");
+    const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run<W: FnOnce()>(");
     const mark = run.search(call("crate::logging::crash::mark_clean_exit"));
     expect(mark).toBeGreaterThanOrEqual(0);
-    expect(mark).toBeLessThan(run.search(call("steps")));
+    expect(mark).toBeLessThan(run.search(call("steps_after")));
   });
 
   it("the macOS reply path that calls process::exit records the clean exit first", () => {

@@ -8,6 +8,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type { EffortLevel } from "../terminal/agentDefaults";
+import { readAnswerHandle } from "./answerHandle";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
@@ -85,8 +86,11 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
-  answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
-    invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  /** `handle` is an `answerHandle`, or a bare request id. */
+  answer: (id: string, handle: string, decision: "allow" | "deny", message?: string) => {
+    const { requestId, ask } = readAnswerHandle(handle);
+    return invoke<void>("cmd_mavi_answer", { id, requestId, ask, decision, message: message ?? null });
+  },
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   /** `null` is the agent's own default. */

@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import MaviQuestion from "./MaviQuestion.svelte";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
@@ -25,6 +26,7 @@ describe("MaviApproval keyboard triage", () => {
     parentId: null,
     approval: {
       requestId: "req-1",
+      ask: 1,
       state: "open",
       reason: null,
     },
@@ -33,6 +35,28 @@ describe("MaviApproval keyboard triage", () => {
   };
 
   afterEach(() => resetHostPlatformForTests());
+
+  it("offers no answer for a request the host gave no number, and says why", () => {
+    const tool: ToolItem = { ...sampleTool, approval: { requestId: "req-1", state: "open", reason: null } };
+    const { body } = render(MaviApproval, { props: { tool, root: "/repo", onAnswer: async () => {} } });
+    expect(body).toContain("data-unanswerable");
+    expect(body).toContain("Waylode has no record of this request");
+    expect(body).not.toContain("Allow");
+    expect(body).not.toContain("Deny");
+  });
+
+  it("offers no answer for a question the host gave no number", () => {
+    const tool: ToolItem = {
+      ...sampleTool,
+      name: "AskUserQuestion",
+      input: { questions: [{ question: "Which?", header: "Pick", multiSelect: false, options: [{ label: "A", description: "a" }] }] },
+      approval: { requestId: "req-1", state: "open", reason: null },
+    };
+    const { body } = render(MaviQuestion, { props: { tool, onSubmit: async () => {}, onDecline: async () => {} } });
+    expect(body).toContain("data-unanswerable");
+    expect(body).not.toContain("Send answers");
+    expect(body).not.toContain("Decline");
+  });
 
   // The keycaps follow the host platform, so each OS is pinned rather than
   // inherited from whatever machine runs the suite: a Linux runner reads

@@ -625,7 +625,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // reaches the same teardown from `RunEvent::Exit`.
             {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
-                procguard::set_shutdown_hook(move || teardown::run(&terminals));
+                let threads = app.state::<mavi::MaviState>().inner().clone();
+                procguard::set_shutdown_hook(move || {
+                    teardown::run(&terminals, || {
+                        mavi::session::begin_host_ends(&threads, mavi::session::HOST_QUIT_LIMIT)
+                    })
+                });
             }
             // Before any terminal is reconnected or agent hook runs: a hook in
             // another process treats a person's mailbox message as theirs only
@@ -1615,7 +1620,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 let _ = devmap::serve::clear_mcp_client_pool();
                 #[cfg(unix)]
                 alerts::approval_broker::shutdown_desktop_broker();
-                teardown::run(&app.state::<terminal::TerminalSessions>());
+                teardown::run(&app.state::<terminal::TerminalSessions>(), || {
+                    mavi::session::begin_host_ends(
+                        &app.state::<mavi::MaviState>(),
+                        mavi::session::HOST_QUIT_LIMIT,
+                    )
+                });
                 // No campaign starts another agent from here on.
                 campaigns::shared_campaign_runner().shut_down();
                 // No Mavi agent outlives the app that shows it.
