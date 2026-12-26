@@ -276,9 +276,10 @@ describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
     expect(files.filter((file) => staticBoot.test(file.text)).map((file) => file.path)).toEqual([]);
   });
 
-  it("partitions Markdown and terminal block-chip CSS out of eager src/app.css", () => {
+  it("partitions Markdown, terminal block-chip and moving-wallpaper CSS out of eager src/app.css", () => {
     expect(appCss).not.toContain(".gp-markdown {");
     expect(appCss).not.toContain(".gp-block-deco");
+    expect(appCss).not.toContain("@keyframes gp-wp-");
   });
 
   it('keeps @source "../harness" out of eager src/app.css', () => {
