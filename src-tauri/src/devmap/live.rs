@@ -1422,6 +1422,8 @@ impl SeededRetry {
     fn ask_until_decided(&self, repo: &str, limit: Duration) {
         let began = Instant::now();
         let mut pause = SEEDED_RETRY_EVERY;
+        // Whether a probe of an earlier ask may still have an answer to collect.
+        let mut probe_pending = true;
         loop {
             std::thread::sleep(pause);
             if !self.0.still_there() {
@@ -1444,6 +1446,16 @@ impl SeededRetry {
                 }
                 // A build ran; its outcome is for the next ask from elsewhere.
                 Some(_) => return,
+                // The build in the way outlasted the limit, and its outcome
+                // went to another ask: asking now would be a new try.
+                None if !probe_pending && began.elapsed() >= limit => {
+                    log::warn!(
+                        target: "devmap",
+                        "seeded worktree {repo}: gave up on its index refresh after {}s, once the build in the way had ended; if that build did not run, it keeps the seeded index until something asks again",
+                        began.elapsed().as_secs()
+                    );
+                    return;
+                }
                 None => {}
             }
             let outcome = refresh_leaving_finished_builds(repo);
@@ -1451,6 +1463,7 @@ impl SeededRetry {
                 log_seeded_refresh(repo, &outcome);
                 return;
             }
+            probe_pending = outcome.probe_pending;
             // A probe still running is waited for, whatever the limit.
             if !outcome.probe_pending && began.elapsed() >= limit {
                 // A build this try started, or found running, goes on.
@@ -5252,6 +5265,52 @@ exit 2
         // That one try's build thread may still be about to be shed.
         wait_for("no build was shed", || shed_builds().len() < 100);
         assert_eq!(shed_builds().len(), 99, "one try, then the limit");
+        shed_builds().clear();
+        assert!(!repo.path().join("built").exists());
+    }
+
+    /// Another build can hold the worktree past the limit and leave nothing to
+    /// collect. The retry does not start a new try after that.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_starts_no_try_after_a_build_that_outlasts_its_limit() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        bound.set_status(stale_status());
+        let path = repo.path().to_string_lossy().into_owned();
+        let canon = canonical_repo_path(repo.path());
+        let shed_builds = || {
+            TEST_SHED_BUILDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        shed_builds().extend(std::iter::repeat_n(path.clone(), 100));
+        let limit = Duration::from_secs(3);
+        ask_again_for_seeded(&path, limit);
+        wait_for("no build was shed", || shed_builds().len() < 100);
+
+        let held = std::cell::RefCell::new(None);
+        wait_for("the worktree was never free", || {
+            *held.borrow_mut() = cli::claim_build(&path).ok();
+            held.borrow().is_some()
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        lock_finished_builds().remove(&path);
+        let left = shed_builds().len();
+        drop(held);
+        wait_for("the retry went on past its limit", || {
+            retries_for(&canon) == 0
+        });
+        // A try counts once its build is shed, which can follow the retry's end.
+        wait_for("a build is still running", || {
+            !cli::is_build_in_flight(&path)
+        });
+        assert_eq!(shed_builds().len(), left, "a try began after the limit");
         shed_builds().clear();
         assert!(!repo.path().join("built").exists());
     }

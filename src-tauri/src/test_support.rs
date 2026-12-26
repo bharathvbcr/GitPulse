@@ -1128,7 +1128,7 @@ pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
     };
     let refused = || {
         std::net::TcpStream::connect_timeout(&addr, bound)
-            .is_err_and(|error| error.kind() != std::io::ErrorKind::TimedOut)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
     };
     assert!(
         wait_until(Duration::from_secs(10), refused),
@@ -1523,6 +1523,8 @@ mod tests {
     /// rather than `GIT_CONFIG_GLOBAL`, so the home copy is the one checked.
     #[test]
     fn a_fresh_repository_resolves_the_hermetic_identity_not_the_hosts() {
+        // The app's own reader follows the process's HOME.
+        let _serial = crate::test_support::env::env_serial();
         let repo = tempfile::tempdir().unwrap();
         super::git_in(repo.path(), &["init", "-q"]);
         let identity =
