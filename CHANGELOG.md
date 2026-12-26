@@ -504,12 +504,36 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   stopwords to the store, which made "crash in the login" demand words starting "in" and
   "the", and it finds "dependency" for "dependencies".
 
-- **The nightly benchmark job finishes inside its time limit again.** It
-  built each benchmark in its own `cargo bench` call, so 55 of its 67 minutes
-  on Linux were spent compiling and the job was cut off before the last
-  benchmark ran. Every benchmark is now built in one call before any runs,
-  and the PTY helper comes out of that same build instead of a separate
-  28-minute release build; the measured code is unchanged.
+- **The nightly benchmark workflow's four reasons for never passing since
+  14 November are fixed.**
+  - macOS jobs failed with `mapfile: command not found`: macOS runs bash 3.2.
+    The bench list is now read with a loop bash 3.2 runs, and a contract test
+    keeps bash-4-only constructs out of the workflow.
+  - `terminal_pty` and `idle_wakeups` failed on every run: the benchmark
+    harness scrubs `WAYLODE_PTYD` before `main`, so the exported daemon path
+    never reached them. They now use the daemon Cargo builds for them.
+  - Linux ran out of time: each benchmark was linked in its own `cargo bench`
+    call (55 of 67 minutes), after a separate 28-minute build of the PTY
+    helper that the benchmarks never used. All benchmarks are now built in
+    one call before any run, and the limit allows for the cold build.
+  - Building them in parallel then ran the runner out of memory (a 10 GB
+    library compile beside two more), so the job lost its runner. Cargo now
+    runs two jobs at a time.
+
+  - `watcher` stopped at its first check: it still expected 8 planned
+    watches on a `.git` folder after linked-worktree folders became watched
+    too (3 more in its fixture). It now expects 11, and its later checks run.
+  - `real_repo_commit_graph` measured this repository at whatever commit was
+    checked out. In CI that was a one-commit shallow clone, so its GitPulse
+    rows walked 1 commit instead of 5,000, and on a full clone every new
+    commit would have changed its counts. It now fetches a pinned commit
+    (the one its baselines were taken at) the way it already fetches its
+    pinned 100k-commit repository, and stops if fewer than 5,000 commits come
+    back.
+
+  macOS, which only compares counters, builds without LTO: its fully
+  optimised build of the PTY helper alone took 71-80 minutes there. Linux
+  still measures the shipped release profile.
 
 - **A release tag named `undefined` no longer counts as the release of every
   untagged commit** in the DORA lead-time report.
