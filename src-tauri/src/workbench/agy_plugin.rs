@@ -2270,7 +2270,10 @@ mod tests {
         let mcp = make_dummy_bin(tmp.path(), "waylode-mcp");
         let hook = make_dummy_bin(tmp.path(), "waylode-hook");
         let end = if cfg!(windows) { ".cmd" } else { "" };
-        let bin = home.join(".gemini/config/plugins/waylode/bin");
+        // Joined part by part, as the message spells it on Windows too.
+        let bin = [".gemini", "config", "plugins", "waylode", "bin"]
+            .iter()
+            .fold(home.clone(), |path, part| path.join(part));
         for (broken, checked, program) in [
             ("waylode-mcp", "waylode-hook", &hook),
             ("waylode-hook", "waylode-mcp", &mcp),

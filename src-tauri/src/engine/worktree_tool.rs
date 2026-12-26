@@ -69,8 +69,7 @@ pub enum Contents<'a> {
         share_caches: bool,
     },
     /// Build caches when asked for, a DevMap store as `devmap` says, and the
-    /// repository's approved `post_create` hooks. What the `waylode-worktree`
-    /// command line makes.
+    /// repository's approved `post_create` hooks.
     Seeded {
         share_caches: bool,
         devmap: DevmapMode,
@@ -111,6 +110,25 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
     route
         .guard(repo, &add.line())
         .map_err(CommandError::plain)?;
+    let seeded = |caches: Option<CacheSelection>, devmap| {
+        add_worktree_with_devmap(
+            repo,
+            target,
+            Some(branch),
+            base,
+            false,
+            caches.as_ref(),
+            true,
+            devmap,
+        )
+        .map(|made| Made {
+            path: made.path,
+            devmap: made.devmap,
+            zero_copy_devmap: false,
+            sparse_cone: None,
+            hook_error: made.hook_error,
+        })
+    };
     match asked.contents {
         Contents::Nothing => {
             add_worktree(repo, target, Some(branch), base, false).map(|path| Made {
@@ -151,49 +169,17 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
         Contents::Seeded {
             share_caches,
             devmap,
-        } => {
-            let caches = CacheSelection::for_new_worktree();
-            add_worktree_with_devmap(
-                repo,
-                target,
-                Some(branch),
-                base,
-                false,
-                share_caches.then_some(&caches),
-                true,
-                devmap,
-            )
-            .map(|made| Made {
-                path: made.path,
-                devmap: made.devmap,
-                zero_copy_devmap: false,
-                sparse_cone: None,
-                hook_error: made.hook_error,
-            })
-        }
-        Contents::Delegated { devmap } => {
-            let caches = CacheSelection {
+        } => seeded(
+            share_caches.then_some(CacheSelection::for_new_worktree()),
+            devmap,
+        ),
+        Contents::Delegated { devmap } => seeded(
+            Some(CacheSelection {
                 without_agent_settings: true,
                 ..CacheSelection::for_new_worktree()
-            };
-            add_worktree_with_devmap(
-                repo,
-                target,
-                Some(branch),
-                base,
-                false,
-                Some(&caches),
-                true,
-                devmap,
-            )
-            .map(|made| Made {
-                path: made.path,
-                devmap: made.devmap,
-                zero_copy_devmap: false,
-                sparse_cone: None,
-                hook_error: made.hook_error,
-            })
-        }
+            }),
+            devmap,
+        ),
     }
 }
 
