@@ -127,6 +127,10 @@ const ENV_HANDED_OVER: &str = "WAYLODE_BUILD_CACHE_HANDED_OVER";
 const BUILD_CACHE_SUBDIR: &str = "gitpulse/build-cache";
 const STATS_FILE: &str = "stats.json";
 const STATS_LOCK_FILE: &str = ".stats.lock";
+/// Counter updates whose writer could not get the stats lock, one file each. They
+/// count from the moment they are written; the next holder of the lock adds them to
+/// `stats.json`.
+const STATS_PENDING_DIR: &str = "stats.pending";
 
 /// Persistent hit/miss/reflink counters stored in `<cache_dir>/stats.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,9 +153,40 @@ pub struct BuildCacheCounters {
     /// whose content does not match its digest.
     #[serde(default)]
     pub restore_failures: u64,
-    /// Times an unreadable `stats.json` was moved aside and the counters restarted.
+    /// Times an unreadable `stats.json` was moved aside and the counters restarted, or
+    /// an unreadable waiting update was discarded.
     #[serde(default)]
     pub stats_resets: u64,
+}
+
+impl BuildCacheCounters {
+    /// Every field is named, so a new counter cannot be left out of the sum.
+    fn add(&mut self, other: &Self) {
+        let Self {
+            hits,
+            zero_copy_hits,
+            misses,
+            passthroughs,
+            probes,
+            stage2_invalidations,
+            bytes_saved,
+            bytes_stored,
+            store_failures,
+            restore_failures,
+            stats_resets,
+        } = other;
+        self.hits += hits;
+        self.zero_copy_hits += zero_copy_hits;
+        self.misses += misses;
+        self.passthroughs += passthroughs;
+        self.probes += probes;
+        self.stage2_invalidations += stage2_invalidations;
+        self.bytes_saved += bytes_saved;
+        self.bytes_stored += bytes_stored;
+        self.store_failures += store_failures;
+        self.restore_failures += restore_failures;
+        self.stats_resets += stats_resets;
+    }
 }
 
 /// Full build-cache inspection and optional pruning report.
@@ -312,6 +347,12 @@ pub fn clear(dir: &Path) -> Result<(), String> {
     for file in [STATS_FILE, "stats.json.corrupt"] {
         gone(fs::remove_file(dir.join(file)))?;
     }
+    // One by one, and the folder only if that empties it: a build that is running
+    // leaves updates there because this holds the lock, and must not stop the clear.
+    for path in pending_updates(dir)? {
+        gone(fs::remove_file(path))?;
+    }
+    let _ = fs::remove_dir(dir.join(STATS_PENDING_DIR));
     Ok(())
 }
 
@@ -421,11 +462,68 @@ fn acquire_stats_lock(cache_dir: &Path) -> Option<StatsLockGuard> {
     }
 }
 
+/// Adds to the counters. `f` must only add: when the lock is not free in time (many
+/// compilers ending at once on a busy machine), what it adds to zero is left for the
+/// next holder. The build does not wait longer, and the update is not lost.
 fn update_counters(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounters)) {
-    let Some(_guard) = acquire_stats_lock(cache_dir) else {
+    if let Some(_guard) = acquire_stats_lock(cache_dir) {
+        update_counters_locked(cache_dir, f);
         return;
+    }
+    let mut added = BuildCacheCounters::default();
+    f(&mut added);
+    if let Err(error) = leave_pending(cache_dir, &added) {
+        log::warn!("a build cache statistics update was lost: {error}");
+    }
+}
+
+fn leave_pending(cache_dir: &Path, added: &BuildCacheCounters) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = cache_dir.join(STATS_PENDING_DIR);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(added).map_err(|e| e.to_string())?;
+    // The time tells apart two processes that were given the same id.
+    let name = format!(
+        "{}-{}-{}.json",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    write_atomic(&dir.join(name), &bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The updates waiting to be added. A file still being written has another extension.
+fn pending_updates(cache_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = cache_dir.join(STATS_PENDING_DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
-    update_counters_locked(cache_dir, f);
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// `stats.json` plus the updates still waiting. Exact under the stats lock; without
+/// it, an update being added at this moment can be missed.
+fn read_counters(cache_dir: &Path) -> Result<BuildCacheCounters, String> {
+    let mut counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
+    for path in pending_updates(cache_dir)? {
+        counters.add(&read_json_bounded(&path)?);
+    }
+    Ok(counters)
 }
 
 /// The caller holds the stats lock.
@@ -443,9 +541,31 @@ fn update_counters_locked(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounte
             }
         }
     };
+    // Before the waiting updates, so that a caller that sets a counter does not
+    // overwrite what came after it looked.
     f(&mut counters);
+    let mut pending = pending_updates(cache_dir).unwrap_or_default();
+    pending.retain(|path| match read_json_bounded(path) {
+        Ok(added) => {
+            counters.add(&added);
+            true
+        }
+        // Readable but damaged: discarded and counted. One that cannot be read now
+        // stays for the next holder.
+        Err(_) => {
+            let damaged = fs::read(path).is_ok();
+            counters.stats_resets += u64::from(damaged);
+            damaged
+        }
+    });
     if let Ok(bytes) = serde_json::to_vec_pretty(&counters) {
-        let _ = write_atomic(&stats_path, &bytes);
+        // Removed only once they are counted: a process killed in between counts some
+        // twice, which a clear or a prune puts right, rather than losing them all.
+        if write_atomic(&stats_path, &bytes).is_ok() {
+            for path in &pending {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -461,7 +581,12 @@ pub fn inspect_or_prune_cache(
     }
     // A corrupt or oversize stats file is an error, never an all-zero report: zero
     // counters would read as "an empty cache that never hit".
-    let counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
+    let counters = read_counters(cache_dir)?;
+    if prune && !pending_updates(cache_dir)?.is_empty() {
+        // The blobs of the updates waiting now are in the sizes added up below; those
+        // of later ones may not be, and are added to the total when it is set.
+        update_counters_locked(cache_dir, |_| {});
+    }
 
     let mut blobs: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
     let blobs_root = cache_dir.join("blobs");
@@ -3145,7 +3270,7 @@ fn store_successful_compile(
     }
     // A full cache takes nothing more. Nothing is deleted to make room: that
     // is a person's choice.
-    let kept: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
+    let kept = read_counters(cache_dir)?;
     if kept.bytes_stored >= DEFAULT_MAX_CACHE_BYTES {
         return Err("the cache is full".to_string());
     }
@@ -3748,6 +3873,81 @@ mod tests {
             Some(&wt_b),
             Some(&mdir_b)
         ));
+    }
+
+    /// Many compilers ending together on a slow machine: the update of whoever could not
+    /// get the lock in time was dropped, so the statistics did not add up to the builds
+    /// and the size the cap is measured by fell short.
+    #[test]
+    fn updates_made_while_the_stats_lock_is_held_are_all_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let held = acquire_stats_lock(&dir).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    update_counters(&dir, |c| {
+                        c.misses += 1;
+                        c.bytes_stored += 10;
+                    })
+                });
+            }
+        });
+        let counted = |dir: &Path| {
+            let c = inspect_or_prune_cache(dir, false, None).unwrap().counters;
+            (c.misses, c.bytes_stored, c.stats_resets)
+        };
+        // Counted at once, by a reader that cannot get the lock either.
+        assert_eq!(counted(&dir), (4, 40, 0));
+        drop(held);
+        assert_eq!(counted(&dir), (4, 40, 0));
+
+        // The next writer adds them to `stats.json`, once.
+        update_counters(&dir, |c| c.misses += 1);
+        assert_eq!(pending_updates(&dir).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(counted(&dir), (5, 40, 0));
+        let stored: BuildCacheCounters = read_json_bounded(&dir.join(STATS_FILE)).unwrap();
+        assert_eq!((stored.misses, stored.bytes_stored), (5, 40));
+    }
+
+    #[test]
+    fn a_waiting_update_goes_with_a_cleared_cache_and_a_damaged_one_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let one_miss = BuildCacheCounters {
+            misses: 1,
+            ..BuildCacheCounters::default()
+        };
+        leave_pending(&dir, &one_miss).unwrap();
+        // Half written by a build that is still running.
+        let unfinished = dir.join(STATS_PENDING_DIR).join("x.json.1.0.tmp");
+        fs::write(&unfinished, b"").unwrap();
+        clear(&dir).unwrap();
+        assert_eq!(status_of(&dir, true).unwrap().misses, 0);
+        fs::remove_file(&unfinished).unwrap();
+
+        leave_pending(&dir, &one_miss).unwrap();
+        fs::write(dir.join(STATS_PENDING_DIR).join("bad.json"), b"{").unwrap();
+        assert!(status_of(&dir, true).is_err());
+        update_counters(&dir, |c| c.misses += 1);
+        let counters = read_counters(&dir).unwrap();
+        assert_eq!((counters.misses, counters.stats_resets), (2, 1));
+    }
+
+    /// A prune sets the stored size from the blobs it saw; an update that came after
+    /// that is added to it, not overwritten.
+    #[test]
+    fn setting_a_counter_keeps_the_updates_that_are_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        update_counters(&dir, |c| c.bytes_stored += 500);
+        let later = BuildCacheCounters {
+            bytes_stored: 30,
+            ..BuildCacheCounters::default()
+        };
+        leave_pending(&dir, &later).unwrap();
+        update_counters_locked(&dir, |c| c.bytes_stored = 100);
+        assert_eq!(read_counters(&dir).unwrap().bytes_stored, 130);
     }
 
     #[test]
