@@ -627,6 +627,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   directory, inside a checkout's agent settings other than directly in
   `.claude/worktrees/`, at a link, or at a path with a `.` or `..` part. In a bare
   repository, worktrees beside git's own files work as before.
+- **Refreshing a stack whose branches have not moved is fast again.** Reading the
+  branch list in-process skipped the ref cache, so every refresh counted each
+  branch's commits ahead and behind again. The list is kept again until a
+  branch, the remote branches, `HEAD` or the config change: refreshing 20
+  stacked branches takes about 2 ms instead of 19 ms when nothing moved, and
+  about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
+  for a moment, or a remote branch that points at a tag, is now listed by git
+  instead of being left out or shown with the tagged commit's details.
 
 ### Security
 

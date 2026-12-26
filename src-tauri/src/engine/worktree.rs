@@ -892,6 +892,10 @@ pub(crate) mod read_log {
         /// Only the in-process route is recorded: a fallback is a
         /// `for-each-ref` child in the spawn log.
         RefDecorations,
+        /// The branch list with its ahead/behind counts
+        /// (`gix_refs::list_branches_payload`). Only the in-process route is
+        /// recorded: a fallback is a `for-each-ref` child in the spawn log.
+        BranchListing,
         /// One tip counted against a base (`gix_pool::ahead_behind_revs`).
         /// Only the in-process route is recorded: a fallback is a `rev-list`
         /// child in the spawn log.
