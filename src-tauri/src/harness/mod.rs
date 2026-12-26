@@ -325,14 +325,11 @@ fn command_in_scope(
     agent: bool,
 ) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
-        let kind = match is_protected_command_target(repo_path, &protected) {
-            Some(WAYLODE_SETTINGS) => WAYLODE_SETTINGS,
-            _ => protected.as_str(),
-        };
         return ScopedVerdict {
             bound: false,
             unscoped: None,
-            verdict: protected_agent_write_verdict(command, kind),
+            verdict: waylode_settings_command(repo_path, command)
+                .unwrap_or_else(|| protected_agent_write_verdict(command, &protected)),
         };
     }
     if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
@@ -2348,18 +2345,68 @@ fn starts_with_ignoring_case(parts: &[String], prefix: &[String]) -> bool {
 /// The refusal of a write to Waylode's own settings by a file tool, wherever the
 /// file is: they lie outside every checkout, where nothing else looks.
 pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<PolicyVerdict> {
-    (is_protected_agent_write_path(cwd, file_path) == Some(WAYLODE_SETTINGS))
+    (protected_target_by(cwd, file_path, own_settings_target) == Some(WAYLODE_SETTINGS))
         .then(|| protected_agent_write_verdict(file_path, WAYLODE_SETTINGS))
 }
 
-/// [`waylode_settings_write`] for a command line run where there is no checkout.
+/// [`waylode_settings_write`] for a command line: whether any file it writes is
+/// one of them, whatever else it writes. A line past the bounds on the check is
+/// refused.
 pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<PolicyVerdict> {
-    let mut arrivals = 0usize;
-    split_shell_clauses(command)
-        .into_iter()
-        .filter_map(|clause| clause_protected_write_target(cwd, clause, 0, &mut arrivals))
-        .any(|hit| is_protected_command_target(cwd, &hit) == Some(WAYLODE_SETTINGS))
-        .then(|| protected_agent_write_verdict(command, WAYLODE_SETTINGS))
+    let hit = command_write_target(cwd, command, &OWN_SETTINGS)?;
+    let kind = match protected_target_by(cwd, &hit, OWN_SETTINGS.in_command) {
+        Some(WAYLODE_SETTINGS) => WAYLODE_SETTINGS,
+        _ => hit.as_str(),
+    };
+    Some(protected_agent_write_verdict(command, kind))
+}
+
+/// Names what a path, as components, is protected as. The flag says that they
+/// start at the repository's root.
+type Judge = fn(&[String], bool) -> Option<&'static str>;
+
+/// Which files a command line is searched for.
+struct Protected {
+    /// For a word taken as it is written.
+    written: Judge,
+    /// For a word whose pattern characters the shell expands.
+    in_command: Judge,
+}
+
+const EVERY_PROTECTED: Protected = Protected {
+    written: components_match_protected_target,
+    in_command: command_word_target,
+};
+
+/// Only Waylode's own settings.
+const OWN_SETTINGS: Protected = Protected {
+    written: own_settings_target,
+    in_command: |parts, repo_relative| {
+        own_settings_target(parts, repo_relative).or_else(|| own_settings_pattern(parts))
+    },
+};
+
+impl Protected {
+    fn is_written(&self, repo_path: &str, word: &str) -> bool {
+        protected_target_by(repo_path, word, self.written).is_some()
+    }
+
+    fn is_reached(&self, repo_path: &str, word: &str) -> bool {
+        protected_target_by(repo_path, word, self.in_command).is_some()
+    }
+}
+
+fn own_settings_target(parts: &[String], _repo_relative: bool) -> Option<&'static str> {
+    waylode_settings_target(parts, |part, name| part.eq_ignore_ascii_case(name))
+}
+
+/// [`own_settings_target`] for `parts` with `*`, `?` or `[` in them.
+fn own_settings_pattern(parts: &[String]) -> Option<&'static str> {
+    parts
+        .iter()
+        .any(|part| part.contains(['*', '?', '[']))
+        .then(|| waylode_settings_target(parts, shell_pattern_matches))
+        .flatten()
 }
 
 fn components_match_protected_target(
@@ -2369,8 +2416,7 @@ fn components_match_protected_target(
     if parts.is_empty() {
         return None;
     }
-    if let Some(hit) = waylode_settings_target(parts, |part, name| part.eq_ignore_ascii_case(name))
-    {
+    if let Some(hit) = own_settings_target(parts, repo_relative) {
         return Some(hit);
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
@@ -2446,14 +2492,12 @@ fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'s
     protected_target_by(repo_path, file_path, components_match_protected_target)
 }
 
-/// [`is_protected_agent_write_path`] for a word of a command line, where the
+/// [`components_match_protected_target`] for a word of a command line, where the
 /// shell expands pattern characters: a pattern that could name a protected file
 /// is one too. A path given to a file tool is taken as written.
-fn is_protected_command_target(repo_path: &str, word: &str) -> Option<&'static str> {
-    protected_target_by(repo_path, word, |parts, repo_relative| {
-        components_match_protected_target(parts, repo_relative)
-            .or_else(|| pattern_reaches_protected_target(parts, repo_relative))
-    })
+fn command_word_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
+    components_match_protected_target(parts, repo_relative)
+        .or_else(|| pattern_reaches_protected_target(parts, repo_relative))
 }
 
 /// The protected files a pattern is held against, by folder: those the programs
@@ -2480,10 +2524,8 @@ const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 5] = [
 /// pattern deeper in one of the named folders reaches none of its files.
 fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
     let is_pattern = |part: &String| part.contains(['*', '?', '[']);
-    if parts.iter().any(is_pattern) {
-        if let Some(hit) = waylode_settings_target(parts, shell_pattern_matches) {
-            return Some(hit);
-        }
+    if let Some(hit) = own_settings_pattern(parts) {
+        return Some(hit);
     }
     let hooks = parts.windows(2).position(|pair| {
         shell_pattern_matches(&pair[0], ".git") && shell_pattern_matches(&pair[1], "hooks")
@@ -2659,11 +2701,7 @@ fn bracket_end(pattern: &[char], open: usize) -> Option<usize> {
     None
 }
 
-fn protected_target_by(
-    repo_path: &str,
-    file_path: &str,
-    judge: fn(&[String], bool) -> Option<&'static str>,
-) -> Option<&'static str> {
+fn protected_target_by(repo_path: &str, file_path: &str, judge: Judge) -> Option<&'static str> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -2684,11 +2722,7 @@ fn protected_target_by(
 }
 
 /// [`protected_target_by`] for one word whose braces, if any, are literal.
-fn protected_word_by(
-    repo_path: &str,
-    trimmed: &str,
-    judge: fn(&[String], bool) -> Option<&'static str>,
-) -> Option<&'static str> {
+fn protected_word_by(repo_path: &str, trimmed: &str, judge: Judge) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
     let raw_path = Path::new(&normalized_raw);
     let repo = Path::new(repo_path);
@@ -2818,11 +2852,13 @@ fn sed_file_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     files
 }
 
+/// The first file `clause` writes that is one of `files`.
 fn clause_protected_write_target(
     repo_path: &str,
     clause: &str,
     depth: usize,
     arrivals: &mut usize,
+    files: &Protected,
 ) -> Option<String> {
     let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
 
@@ -2833,7 +2869,7 @@ fn clause_protected_write_target(
         let tok = &tokens[idx];
         if tok.is_redirect && tok.text.contains('>') {
             if let Some(next) = tokens.get(idx + 1) {
-                if is_protected_command_target(repo_path, next.word()).is_some() {
+                if files.is_reached(repo_path, next.word()) {
                     return Some(next.word().to_string());
                 }
             }
@@ -2861,16 +2897,14 @@ fn clause_protected_write_target(
             "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
                 .iter()
                 .copied()
-                .find(|a| {
-                    !a.starts_with('-') && is_protected_command_target(repo_path, a).is_some()
-                })
+                .find(|a| !a.starts_with('-') && files.is_reached(repo_path, a))
                 .map(str::to_string),
             "chmod" | "chown" => args
                 .iter()
                 .copied()
                 .filter(|a| !a.starts_with('-'))
                 .skip(1)
-                .find(|a| is_protected_command_target(repo_path, a).is_some())
+                .find(|a| files.is_reached(repo_path, a))
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
                 // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
@@ -2923,13 +2957,13 @@ fn clause_protected_write_target(
                             let name = Path::new(&src).file_name()?;
                             Some(Path::new(dir).join(name).to_string_lossy().into_owned())
                         })
-                        .find(|dest| is_protected_command_target(repo_path, dest).is_some())
+                        .find(|dest| files.is_reached(repo_path, dest))
                 };
                 if let Some(dir) = target_dir {
                     arrives_protected(dir, &pos_args)
                 } else {
                     pos_args.split_last().and_then(|(dest, sources)| {
-                        if is_protected_command_target(repo_path, dest).is_some() {
+                        if files.is_reached(repo_path, dest) {
                             Some((*dest).to_string())
                         } else {
                             arrives_protected(dest, sources)
@@ -2940,7 +2974,7 @@ fn clause_protected_write_target(
             "dd" => args
                 .iter()
                 .filter_map(|a| a.strip_prefix("of="))
-                .find(|dest| is_protected_command_target(repo_path, dest).is_some())
+                .find(|dest| files.is_reached(repo_path, dest))
                 .map(str::to_string),
             "sed"
                 if args.iter().any(|a| {
@@ -2954,13 +2988,11 @@ fn clause_protected_write_target(
                 // script is full of characters that are not one.
                 args.iter()
                     .copied()
-                    .find(|a| {
-                        !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
-                    })
+                    .find(|a| !a.starts_with('-') && files.is_written(repo_path, a))
                     .or_else(|| {
                         sed_file_args(&args)
                             .into_iter()
-                            .find(|a| is_protected_command_target(repo_path, a).is_some())
+                            .find(|a| files.is_reached(repo_path, a))
                     })
                     .map(str::to_string)
             }
@@ -2976,10 +3008,10 @@ fn clause_protected_write_target(
         if let Some((eval_at, kind)) = locate_evaluator(&tokens) {
             if let Some(script) = script_of(&tokens, eval_at, kind) {
                 for inner in split_shell_clauses(&script) {
-                    if let Some(hit) =
-                        clause_protected_write_target(repo_path, inner, depth + 1, arrivals)
-                    {
-                        return Some(hit);
+                    let hit =
+                        clause_protected_write_target(repo_path, inner, depth + 1, arrivals, files);
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
             }
@@ -2988,14 +3020,16 @@ fn clause_protected_write_target(
     None
 }
 
-fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+/// The first file `command` writes that is one of `files`.
+fn command_write_target(repo_path: &str, command: &str, files: &Protected) -> Option<String> {
     let mut arrivals = 0usize;
-    for clause in split_shell_clauses(command) {
-        if let Some(hit) = clause_protected_write_target(repo_path, clause, 0, &mut arrivals) {
-            return Some(hit);
-        }
-    }
-    None
+    split_shell_clauses(command).into_iter().find_map(|clause| {
+        clause_protected_write_target(repo_path, clause, 0, &mut arrivals, files)
+    })
+}
+
+fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+    command_write_target(repo_path, command, &EVERY_PROTECTED)
 }
 
 pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) -> FileScopeCheck {
@@ -6127,11 +6161,75 @@ mod security_hardening_tests {
                 "{command}"
             );
         }
+        // A file tool's path is judged by where it leads too.
+        std::fs::create_dir(work.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join("config/tools.json"),
+            work.join(".claude/settings.json"),
+        )
+        .unwrap();
+        assert!(waylode_settings_write(cwd, ".claude/settings.json").is_some());
         drop(_env);
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &elsewhere);
         let elsewhere = elsewhere.to_str().unwrap();
         assert!(waylode_settings_write(cwd, elsewhere).is_some());
+    }
+
+    /// Every file a command writes is looked at, in and outside a repository.
+    #[test]
+    fn waylodes_own_settings_are_protected_among_other_files() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let own = "~/.config/waylode/tools.json";
+        for command in [
+            format!("rm -f notes.txt {own}"),
+            format!("rm -f ~/.codex/config.toml {own}"),
+            format!("rm -f ~/.codex/config.toml {own} notes.txt"),
+            format!("chmod 600 ~/.codex/config.toml {own}"),
+            format!("echo x > ~/.claude/settings.json 2> {own}"),
+            format!("rm -f {own} > ~/.claude/settings.json"),
+            format!("tee -a ~/.codex/hooks.json {own} notes.txt < new.json"),
+            format!("sed -i s/a/b/ ~/.codex/config.toml {own}"),
+            format!("sh -c 'rm -f ~/.codex/config.toml {own}'"),
+            format!("rm -f ~/.codex/config.toml; bash -c 'echo x > a; tee b {own}'"),
+            format!("tee ~/.codex/config.toml && sh -c \"sh -c 'touch {own}'\""),
+            "touch ~/.{codex/config.toml,config/waylode/tools.json}".to_owned(),
+            "rm -f ~/.codex/*.toml ~/.config/way*/tools.json".to_owned(),
+        ] {
+            for verdict in [
+                waylode_settings_command(cwd, &command),
+                Some(check_command_in_scope(Lane::Shared, cwd, &command).verdict),
+            ] {
+                assert!(
+                    verdict.is_some_and(|v| v.blocks() && v.reason.contains("Settings > Agents")),
+                    "{command}"
+                );
+            }
+        }
+        // Other protected files are not called Waylode's.
+        let other = "rm -f notes.txt ~/.codex/config.toml ~/.claude/settings.json";
+        assert!(waylode_settings_command(cwd, other).is_none());
+        assert!(command_protected_write_target(cwd, other).is_some());
+        for command in [
+            "rm -f a.txt b.txt c.txt".to_owned(),
+            "tee -a a.txt b.txt < c.txt > d.txt 2> e.txt".to_owned(),
+            "sh -c 'rm -f a.txt b.txt; echo x > c.txt'".to_owned(),
+            format!("cat a.txt {own} > b.txt"),
+        ] {
+            assert!(
+                waylode_settings_command(cwd, &command).is_none(),
+                "{command}"
+            );
+            assert!(
+                command_protected_write_target(cwd, &command).is_none(),
+                "{command}"
+            );
+        }
     }
 
     /// A protected file is refused as a pattern and as what a copy or move into
