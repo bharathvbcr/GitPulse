@@ -833,6 +833,14 @@
     creatingPr = false;
   }
 
+  /** `#12` is another pull request now, here and in linked worktrees, which share the choice. */
+  function forgetRepositoryReads(repo: string) {
+    forgetPullRequests(repo);
+    for (const tab of get(repoStore.openTabs)) {
+      if (sameCheckoutFamily(tab.path, repo, get(repoStore.openTabs), { caseInsensitive: isCaseInsensitiveFs() })) forgetPullRequests(tab.path);
+    }
+  }
+
   /**
    * Drops the rows when `next` is about another repository than they are: the
    * default was changed outside the app (`gh repo set-default`). An action takes
@@ -846,6 +854,9 @@
     // A run poll that began before is about the old repository.
     remoteEpoch += 1;
     dropRemoteRows();
+    // A listing that failed records nothing over what was read before, and
+    // `#12` would go on showing the old repository's pull request.
+    if (next.prs_error) forgetRepositoryReads(repo);
     workflowsCache.clear();
     void loadWorkflowsFor(repo);
   }
@@ -1449,11 +1460,7 @@
       fileVerdict(result, repo);
       remoteEpoch += 1;
       invalidateGitHubContext(repo);
-      // Its linked worktrees share the choice, and #12 there is another number now.
-      forgetPullRequests(repo);
-      for (const tab of get(repoStore.openTabs)) {
-        if (sameCheckoutFamily(tab.path, repo, get(repoStore.openTabs), { caseInsensitive: isCaseInsensitiveFs() })) forgetPullRequests(tab.path);
-      }
+      forgetRepositoryReads(repo);
       ctxCache.clear();
       workflowsCache.clear();
       if ($repoStore.currentPath !== repo) return;

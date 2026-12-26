@@ -949,6 +949,24 @@
           button("Refresh").click();
           await until(() => !text().includes("PR 5") && !detailOf(5));
           check("a detail whose pull request left the fetched list is closed", () => !detailOf(5));
+          {
+            const { pullRequestReads } = await import("../src/lib/github/pullRequestReads.ts");
+            const { get } = await import("svelte/store");
+            const held = () => get(pullRequestReads).has(A);
+            const name = contexts[A].repo;
+            await until(() => !button("Refresh").disabled);
+            check("(what a #number shows was read for this checkout)", held);
+            contexts[A].repo = "elsewhere";
+            contexts[A].prs_error = "gh pr list: HTTP 403";
+            button("Refresh").click();
+            await until(() => !held()).catch(() => {});
+            check("another default repository whose listing failed leaves no old pull request behind a #number", () => !held());
+            await until(() => !button("Refresh").disabled);
+            contexts[A].repo = name;
+            contexts[A].prs_error = null;
+            button("Refresh").click();
+            await until(() => held() && prCards() === 3 && !button("Refresh").disabled);
+          }
 
           // ---- a link elsewhere in the app names a pull request -----------------------------
           const pinOf = (n) => $(`[data-pr-pinned="${n}"]`, stage);
