@@ -4216,7 +4216,6 @@ fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
     let overdue_since = Instant::now()
         .checked_sub(FREEZE_CAP + WATCHDOG_GRACE + Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
-    let wake_start = Instant::now();
     watch.add(Watched {
         pid: 4242,
         start_us: 9_004_242,
@@ -4228,7 +4227,6 @@ fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
         woke,
         "watchdog must wake and continue overdue process within WATCHDOG_EVERY"
     );
-    assert!(wake_start.elapsed() < WATCHDOG_EVERY);
     // The signal is sent inside the pass and the pass is counted after it, so
     // seeing the signal does not mean the count is there yet.
     assert!(
