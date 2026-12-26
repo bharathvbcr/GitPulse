@@ -25,6 +25,7 @@
   } from "../../stores/composerDraftStore";
   import { authorName } from "../../github/prPresentation";
   import { hunkTail } from "../../github/reviewThread";
+  import { openWebAddress, webAddress } from "../../github/webAddress";
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
 
@@ -176,7 +177,14 @@
         </div>
       {/each}
       {#if thread.comments_truncated}
-        <div class="text-warn">More replies are on GitHub.</div>
+        <div class="flex flex-wrap items-center gap-1.5 text-warn" data-testid="review-thread-truncated">
+          <span>Only the first {thread.comments.length} comments are shown.</span>
+          {#if firstComment && webAddress(firstComment.url)}
+            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => void openWebAddress(firstComment.url)}>Read the rest on GitHub</button>
+          {/if}
+        </div>
+      {:else if thread.comments.length === 0}
+        <div class="text-warn">The comments in this thread couldn't be read.</div>
       {/if}
 
       {#if onReply && replyOpen}

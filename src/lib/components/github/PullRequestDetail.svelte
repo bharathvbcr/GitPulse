@@ -764,6 +764,8 @@
   let threadsError = $state<string | null>(null);
   let threadsGuard: AsyncGuard | null = null;
   let loadedThreadsKey = $state("");
+  /** The head the threads on screen were read at; `detail` may have moved on since. */
+  const threadsHead = $derived(loadedThreadsKey.slice(loadedThreadsKey.lastIndexOf(":") + 1));
   const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
   const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
   /** Which files the reader has viewed; null until the Files tab first asks. */
@@ -942,7 +944,7 @@
 
   const threadsMessage = $derived(
     detail && threads
-      ? reviewThreadsMessage({ number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid }, threads.threads, threads.truncated)
+      ? reviewThreadsMessage({ number, title: detail.title, headRef: prHeadLabel(detail), headOid: threadsHead }, threads.threads, threads.truncated)
       : "",
   );
 
@@ -951,7 +953,7 @@
     sendingThread = true;
     try {
       // It reports its own refusal: with no live agent the text goes nowhere.
-      if (await sendUntrustedToAgentFromPage(reviewThreadPrompt(detail, slug, thread), repoPath)) {
+      if (await sendUntrustedToAgentFromPage(reviewThreadPrompt({ number, head_oid: threadsHead }, slug, thread), repoPath)) {
         toastStore.success("Placed the thread in the agent's prompt. Read it there, then send it.");
       }
     } finally {

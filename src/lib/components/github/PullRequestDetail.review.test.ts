@@ -303,3 +303,11 @@ describe("GitHub review threads on the diff", () => {
     expect(action.indexOf("if (!result) return false;")).toBeLessThan(action.indexOf("onChanged("));
   });
 });
+
+describe("review threads sent to an agent", () => {
+  it("name the commit they were read at, not one that arrived since", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).toContain("reviewThreadPrompt({ number, head_oid: threadsHead }, slug, thread)");
+    expect(source).toContain("headOid: threadsHead }, threads.threads, threads.truncated)");
+  });
+});
