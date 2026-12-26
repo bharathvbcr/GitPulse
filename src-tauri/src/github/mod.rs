@@ -5888,12 +5888,15 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
         .iter()
         .map(|node| {
             let comments = node.get("comments").unwrap_or(&Value::Null);
+            // GitHub gives a thread on a whole file a line of 1 that nobody chose.
+            let on_file = node.get("subjectType").and_then(Value::as_str) == Some("FILE");
+            let line_at = |key: &str| node.get(key).and_then(Value::as_u64).filter(|_| !on_file);
             PullRequestReviewThread {
                 id: graphql_text(node, "id"),
                 path: graphql_text(node, "path"),
-                line: node.get("line").and_then(Value::as_u64),
-                original_line: node.get("originalLine").and_then(Value::as_u64),
-                start_line: node.get("startLine").and_then(Value::as_u64),
+                line: line_at("line"),
+                original_line: line_at("originalLine"),
+                start_line: line_at("startLine"),
                 diff_side: match node.get("diffSide").and_then(Value::as_str) {
                     Some("LEFT") => "LEFT".to_string(),
                     _ => "RIGHT".to_string(),
