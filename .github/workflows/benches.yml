@@ -6,14 +6,14 @@ name: Benchmarks
 #   Discovers every `[[bench]]` target from `src-tauri/Cargo.toml` via
 #   `scripts/bench-manifest.mjs`, runs them in smoke mode (3 samples per row)
 #   on `ubuntu-latest` (`linux-x86_64`, full timing + counter gates across all
-#   32 Linux-compatible benches) and `macos-latest` (`macos-latest`, strict
-#   deterministic counter-only gates across all 33 benches), and enforces
+#   Linux-compatible benches) and `macos-latest` (`macos-latest`, strict
+#   deterministic counter-only gates across every bench), and enforces
 #   `--strict-new` so newly added benches or rows cannot go ungated.
 #
 # Tier 2 (`benches-dedicated-macos` — self-hosted Apple Silicon runner):
 #   Hardened to execute ONLY on trusted `main` scheduled runs or manual
 #   maintainer dispatches on `bharathvbcr/GitPulse` (never untrusted fork PRs).
-#   Runs all 33 benchmarks in full mode (`N=7`) against
+#   Runs every benchmark in full mode (`N=7`) against
 #   `src-tauri/benches/baselines/dedicated-macos-aarch64.json` with a tight
 #   `--ratio 1.35 --strict-new` timing gate, captures live macOS `footprint -v`
 #   memory metrics via `scripts/bench-idle-soak.mjs --live-footprint`, and
@@ -30,6 +30,8 @@ name: Benchmarks
 # measurements. Commit one with:
 #   node scripts/bench-compare.mjs --results <unzipped dir> \
 #        --write-baseline src-tauri/benches/baselines/<runner>.json
+# adding --counter-only for macos-latest. --write-baseline replaces the whole
+# file with the benches in <unzipped dir>; there is no merge mode.
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
@@ -60,7 +62,13 @@ jobs:
   benches:
     name: Benches, Tier 1 smoke (${{ matrix.os }} / ${{ matrix.runner_class }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Every job starts cold until one succeeds and saves the Rust cache. On
+    # ubuntu-latest the dependencies take ~10 min at two jobs, the library
+    # ~22 min (one codegen unit, so one core), the bench links ~15 min two at
+    # a time, the runs ~12 min and the extended step's headless rebuild ~25
+    # min: 90 was cut off on every night since 2026-11-14. Public-repository
+    # hosted minutes are free, so the limit only bounds a hang.
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,14 +77,45 @@ jobs:
             platform: linux
             runner_class: linux-x86_64
             baseline: src-tauri/benches/baselines/linux-x86_64.json
+            timeout_minutes: 150
+            # One thin-LTO release rustc of the library peaks near 10 GB; two
+            # more bench compiles beside it pushed a 13.4 GB build to the OOM
+            # killer, and ubuntu-latest has 16 GB, so the runner itself died
+            # ("lost communication") on 2026-12-22 and 2026-12-24. Two jobs
+            # peaked at 9 GB here.
+            build_jobs: 2
+            # Linux is timed against its baseline: build the shipped profile.
+            profile_lto: thin
+            profile_codegen_units: 1
           - os: macos-latest
             platform: macos
             runner_class: macos-latest
             baseline: src-tauri/benches/baselines/macos-latest.json
+            timeout_minutes: 180
+            build_jobs: 2
+            # macos-latest is counter-only (3 vCPU, 7 GB): its baseline compares
+            # spawn and scan counts, never times, so it builds without LTO and
+            # with parallel codegen. The shipped profile's release build of the
+            # PTY helper alone took 71-80 minutes there (four nights in
+            # December), leaving no time to build or run a bench. The compare
+            # step still checks every counter against the committed rows, which
+            # is what shows the counts do not depend on the profile.
+            profile_lto: "off"
+            profile_codegen_units: 16
     env:
       # The baseline is keyed on this: times are only compared within a class.
       GITPULSE_BENCH_RUNNER_CLASS: ${{ matrix.runner_class }}
       GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
+      CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
+      # The bench profile inherits release; set both so neither drifts.
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.profile_lto }}
+      CARGO_PROFILE_BENCH_LTO: ${{ matrix.profile_lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.profile_codegen_units }}
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: ${{ matrix.profile_codegen_units }}
+      # build.rs runs `git status` and reruns when .git/index changes; without
+      # this, git may rewrite the index during the first build and force every
+      # later `cargo bench --bench X` to rebuild the library.
+      GIT_OPTIONAL_LOCKS: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -101,6 +140,9 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # No run has succeeded since 2026-11-14, so without this the cache
+          # is never saved and every night compiles every dependency cold.
+          cache-on-failure: true
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -128,40 +170,42 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
-          mapfile -t discovered < <(node scripts/bench-manifest.mjs --group standard --platform "${{ matrix.platform }}")
+          # Which shell and how much room: a runner that dies leaves no log.
+          echo "bash ${BASH_VERSION} at $(command -v bash); ${CARGO_BUILD_JOBS} cargo jobs"
+          df -h "$GITHUB_WORKSPACE" || true
+          # bash 3.2 (macOS /bin/bash) has no mapfile: it failed every macOS
+          # job that reached this step in December with exit 127. Capturing
+          # the list first also fails the step if the manifest script fails,
+          # which a read from a process substitution would not notice.
+          bench_list="$(node scripts/bench-manifest.mjs --group standard --platform "${{ matrix.platform }}")" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
+          discovered=()
+          while IFS= read -r bench || [[ -n "$bench" ]]; do
+            if [[ -n "$bench" ]]; then discovered+=("$bench"); fi
+          done <<< "$bench_list"
+          # bash 3.2 treats "${arr[@]}" on an empty array as unbound under
+          # set -u: this guard must stay before any expansion of the arrays.
           if [[ "${#discovered[@]}" -eq 0 ]]; then
             echo "::error::scripts/bench-manifest.mjs discovered zero benchmarks"
             exit 1
           fi
           failed=0
           # Build every bench in one cargo call first. Built one `cargo bench`
-          # at a time, each binary was linked on its own under the release
-          # profile (thin LTO, one codegen unit): on 2026-12-24 that was 55 of
-          # the step's 67 minutes on ubuntu-latest, and the job hit its limit
-          # before the last bench ran. One call links them in parallel, and
-          # each run below finds its binary fresh. A build failure is not
-          # fatal here: the loop still runs every bench, so the one that does
-          # not compile fails on its own and the rest still report.
+          # at a time, each binary was linked on its own: 55 of the step's 67
+          # minutes on ubuntu-latest on 2026-12-24. One call links them
+          # CARGO_BUILD_JOBS at a time and each run below finds its binary
+          # fresh. A failure here is recorded, not fatal: the loop still
+          # builds and runs every bench, so one that does not compile fails
+          # on its own and the rest still report. terminal_pty and
+          # idle_wakeups spawn the waylode-ptyd this build makes beside them
+          # (CARGO_BIN_EXE_waylode-ptyd), so no separate build is needed.
           bench_args=()
           for bench in "${discovered[@]}"; do bench_args+=(--bench "$bench"); done
           echo "::group::cargo bench --no-run (${#discovered[@]} benches)"
-          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}" || echo "::warning::building the benches together failed; each is built again on its own below"
-          echo "::endgroup::"
-          # terminal_pty and idle_wakeups spawn the real PTY daemon. Building
-          # a bench builds the crate's [[bin]] targets too, into the same
-          # target/release, so the build above already made waylode-ptyd; a
-          # separate `cargo build --release` beforehand cost 28 minutes on
-          # ubuntu-latest and none of it was reused, because the bench build
-          # compiles the library with the dev-dependencies' features.
-          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
-          if [[ ! -x "$ptyd" ]]; then
-            echo "::warning::the bench build left no $ptyd; building it on its own"
-            cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
+          if ! cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}"; then
+            echo "::error::building the benches together failed; each is built again on its own below"
+            failed=1
           fi
-          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
-          export WAYLODE_PTYD="$ptyd" GITPULSE_PTYD="$ptyd"
-          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
-          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          echo "::endgroup::"
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
@@ -169,7 +213,10 @@ jobs:
           done
           exit "$failed"
 
+      # Runs even when a standard bench failed, so the uploaded reports are
+      # complete enough to seed or review a baseline from.
       - name: Run extended real-repo and idle-soak benchmarks (smoke)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -uo pipefail
@@ -203,7 +250,7 @@ jobs:
           baseline="${{ matrix.baseline }}"
           if [[ ! -f "$baseline" ]]; then
             if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
-              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
+              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline} (add --counter-only for macos-latest)"
               exit 0
             fi
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
@@ -228,6 +275,9 @@ jobs:
       GITPULSE_BENCH_RUNNER_CLASS: dedicated-macos-aarch64
       GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
       WAYLODE_DEDICATED_REPORTS_DIR: ${{ github.workspace }}/bench-dedicated-reports
+      # See the Tier 1 job: keeps build.rs's `git status` from rewriting the
+      # index and forcing a library rebuild between bench builds.
+      GIT_OPTIONAL_LOCKS: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -253,13 +303,27 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
+      # The startup and competitor-parity harnesses time this build. Building
+      # a bench re-links every [[bin]] into the same target/release with the
+      # dev-dependencies' features, so the desktop binary and the sidecars it
+      # resolves from beside itself (PTY daemon, MCP server, hook, CLI, daemon)
+      # are built and copied aside before any bench is built. Until 2026-12
+      # both harnesses timed the bench-relinked binary instead, so their series
+      # break here. (The PTY benches use CARGO_BIN_EXE_waylode-ptyd.)
       - name: Build release helpers and desktop binary
+        shell: bash
         run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd --bin waylode
-          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
-          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
-          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
-          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          set -euo pipefail
+          bins="waylode waylode-ptyd waylode-mcp waylode-hook wl wayloded"
+          build_args=()
+          for bin in $bins; do build_args+=(--bin "$bin"); done
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked "${build_args[@]}"
+          desktop="$RUNNER_TEMP/desktop"
+          mkdir -p "$desktop"
+          for bin in $bins; do
+            cp "src-tauri/target/release/$bin" "$desktop/"
+            test -x "$desktop/$bin" || { echo "::error::missing $desktop/$bin"; exit 1; }
+          done
 
       - name: Install pinned git-town (v24.3.0)
         shell: bash
@@ -281,24 +345,30 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR" "$WAYLODE_DEDICATED_REPORTS_DIR"
-          mapfile -t discovered < <(node scripts/bench-manifest.mjs --group standard --platform macos)
+          echo "bash ${BASH_VERSION} at $(command -v bash)"
+          # bash 3.2 (macOS /bin/bash) has no mapfile; see the Tier 1 step.
+          bench_list="$(node scripts/bench-manifest.mjs --group standard --platform macos)" || { echo "::error::scripts/bench-manifest.mjs failed (exit $?)"; exit 1; }
+          discovered=()
+          while IFS= read -r bench || [[ -n "$bench" ]]; do
+            if [[ -n "$bench" ]]; then discovered+=("$bench"); fi
+          done <<< "$bench_list"
+          # bash 3.2 treats "${arr[@]}" on an empty array as unbound under
+          # set -u: this guard must stay before any expansion of the arrays.
           if [[ "${#discovered[@]}" -eq 0 ]]; then
             echo "::error::scripts/bench-manifest.mjs discovered zero benchmarks"
             exit 1
           fi
           failed=0
-          # Build every bench in one cargo call first. Built one `cargo bench`
-          # at a time, each binary was linked on its own under the release
-          # profile (thin LTO, one codegen unit): on 2026-12-24 that was 55 of
-          # the step's 67 minutes on ubuntu-latest, and the job hit its limit
-          # before the last bench ran. One call links them in parallel, and
-          # each run below finds its binary fresh. A build failure is not
-          # fatal here: the loop still runs every bench, so the one that does
-          # not compile fails on its own and the rest still report.
+          # Build every bench in one cargo call so the binaries link in
+          # parallel instead of one `cargo bench` at a time. A failure is
+          # recorded, not fatal: the loop still builds and runs each bench.
           bench_args=()
           for bench in "${discovered[@]}"; do bench_args+=(--bench "$bench"); done
           echo "::group::cargo bench --no-run (${#discovered[@]} benches)"
-          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}" || echo "::warning::building the benches together failed; each is built again on its own below"
+          if ! cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-run "${bench_args[@]}"; then
+            echo "::error::building the benches together failed; each is built again on its own below"
+            failed=1
+          fi
           echo "::endgroup::"
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench (full)"
@@ -315,6 +385,7 @@ jobs:
           exit "$failed"
 
       - name: Run extended real-repo and idle-soak benchmarks (full mode)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -uo pipefail
@@ -338,10 +409,10 @@ jobs:
           mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
           failed=0
           echo "::group::bench-competitor-parity"
-          node scripts/bench-competitor-parity.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          node scripts/bench-competitor-parity.mjs --waylode-bin "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
           echo "::endgroup::"
           echo "::group::bench-startup"
-          node scripts/bench-startup.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
+          node scripts/bench-startup.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
           echo "::endgroup::"
           exit "$failed"
 

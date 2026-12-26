@@ -149,11 +149,18 @@ fn main() {
     );
     assert_eq!(
         common_dir_plan.excluded_dirs, 6,
-        "objects, worktrees, logs, hooks, info, and modules must all be pruned"
+        "objects, worktrees, logs, hooks, info, and modules must all be pruned from the refs pass"
     );
+    // .git (non-recursive) and refs, refs/heads, refs/heads/team,
+    // refs/heads/team/feature, refs/remotes, refs/remotes/origin, refs/tags: 8.
+    // The 256 object shards, logs, hooks, info and modules take none. Linked
+    // worktrees are watched after the refs, one per folder (worktrees, wt-01,
+    // wt-01/logs: 3), so a worktree being added or removed reaches every
+    // open checkout; linux_budget's own test counts them the same way.
     assert_eq!(
-        common_dir_plan.descriptors_needed, 8,
-        "256 object shards + worktrees/logs/hooks/info/modules must not consume descriptors"
+        common_dir_plan.descriptors_needed,
+        8 + 3,
+        "256 object shards + logs/hooks/info/modules must not consume descriptors"
     );
 
     // `git ls-files -o -i --directory -z` output: NUL-separated, trailing '/'.
