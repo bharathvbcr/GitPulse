@@ -24,6 +24,7 @@
     type PrTriageReport,
   } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
+  import PullRequestEditForm from "./PullRequestEditForm.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
   import {
@@ -32,6 +33,8 @@
     describePrWorktree,
     mapReviewCommentsToGitHub,
     openPullRequestWorktree,
+    prActionFailure,
+    setPullRequestFileViewed,
     withVerdict,
   } from "../../github/prActions";
   import type {
@@ -50,8 +53,12 @@
     PullRequestThreadsReport,
     PullRequestTimelineItem,
     PullRequestTimelinePage,
+    PullRequestViewedFiles,
   } from "../../github/types";
+  import { createViewedSync, type ViewedFiles, type ViewedSync } from "../../github/prViewedSync";
+  import { viewedFilesStore } from "../../diff/viewedFiles";
   import { shortHash } from "../../format";
+  import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import MarkdownBody from "../MarkdownBody.svelte";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
@@ -69,6 +76,10 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { repoStore } from "../../stores/repoStore";
+  import { openReviewThreads } from "../../github/failureText";
+  import { failedCheckMessage, handToAgent, reviewThreadsMessage, type AgentTarget } from "../../github/agentHandoff";
+  import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
@@ -142,6 +153,7 @@
   let deleteBranch = $state(false);
   let overridePreflight = $state(false);
   let overrideReason = $state("");
+  let editing = $state(false);
   let inflight: AsyncGuard | null = null;
 
   // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
@@ -425,6 +437,7 @@
     void detailKey;
     overridePreflight = false;
     overrideReason = "";
+    editing = false;
     expandedCheckKey = null;
     annotationsByCheck = {};
     logsByCheck = {};
@@ -510,7 +523,8 @@
         // effect is left to drop the draft: reopening would offer it again.
         composerDraftStore.delete(commentKeyAtSubmit);
         if (commentDraftKey === commentKeyAtSubmit) commentBody = "";
-      } else if (action.kind !== "toggle_checklist_item") reviewBody = "";
+      } else if (action.kind === "review" || action.kind === "merge") reviewBody = "";
+      if (action.kind === "edit") editing = false;
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
@@ -525,13 +539,8 @@
         await load();
       }
     } catch (error) {
-      const baseError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : action.kind === "comment"
-          ? failure("post", "the comment", error)
-          : action.kind === "toggle_checklist_item"
-            ? failure("update", "the checklist", error)
-            : failure("submit", "the review", error);
+      const { verb, object } = prActionFailure(action);
+      const baseError = failure(verb, object, error);
       if (submittedInline) {
         actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
       } else {
@@ -683,6 +692,11 @@
   let threadsGuard: AsyncGuard | null = null;
   let loadedThreadsKey = $state("");
   const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
+  const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
+  /** Which files the reader has viewed; null until the Files tab first asks. */
+  let viewedFiles = $state.raw<ViewedFiles | null>(null);
+  let viewedSync: ViewedSync | null = null;
+  let viewedKey = "";
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -762,6 +776,54 @@
     }
   }
 
+  /** Writing one failure or thread list to the board; one at a time, so two clicks can't make two tasks. */
+  let addingTask = $state(false);
+
+  async function addToTasks(subject: PullRequestTaskSubject) {
+    if (!detail || addingTask) return;
+    addingTask = true;
+    actionError = null;
+    const target = { number, title: detail.title, url: detail.url, headRef: prHeadLabel(detail), headOid: detail.head_oid };
+    try {
+      const { created } = await addPullRequestTask(repoPath, target, subject);
+      toastStore.add({
+        kind: created ? "success" : "info",
+        message: created ? `Added a task for #${target.number}.` : `#${target.number} already has a task for this.`,
+        action: { label: "Open tasks", onClick: () => repoStore.setViewSection("work", "tasks") },
+      });
+    } catch (error) {
+      actionError = failure("create", "the task", error);
+    } finally {
+      addingTask = false;
+    }
+  }
+
+  let handingOver = $state(false);
+
+  /** Puts a failure or the open threads in front of an agent. Nothing is run: the person reads and sends it. */
+  async function handOver(text: string, target: AgentTarget) {
+    if (handingOver) return;
+    handingOver = true;
+    try {
+      if ((await handToAgent(text, target, repoPath)) && target === "terminal") {
+        toastStore.success("The text is in the agent's input line. Read it, then send it.");
+      }
+    } finally {
+      handingOver = false;
+    }
+  }
+
+  function checkMessage(check: PullRequestCheckRun, logs: CheckRunLogsReport | undefined): string {
+    if (!detail) return "";
+    return failedCheckMessage({ check, logs, pr: { number, title: detail.title }, branch: prHeadLabel(detail), headOid: detail.head_oid });
+  }
+
+  const threadsMessage = $derived(
+    detail && threads
+      ? reviewThreadsMessage({ number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid }, threads.threads, threads.truncated)
+      : "",
+  );
+
   async function loadThreads(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key && threads !== null) return;
@@ -783,6 +845,34 @@
     }
   }
 
+  /** Reads the viewed marks of the head on screen; a moved head starts over with its own. */
+  function loadViewed() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (viewedKey === key) return;
+    viewedSync?.dispose();
+    viewedKey = key;
+    // Bound now: a write can outlive this row, which a list reload may take away.
+    const [repo, pr, scope] = [repoPath, number, `pr:${key}`];
+    viewedSync = createViewedSync({
+      read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
+      write: (id, path, viewed) => setPullRequestFileViewed(repo, pr, id, path, viewed),
+      local: {
+        paths: () => viewedFilesStore.getSet(scope),
+        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+      },
+      onChange: (next) => (viewedFiles = next),
+    });
+    void viewedSync.load();
+  }
+
+  const viewedError = $derived.by(() => {
+    if (!viewedFiles?.error) return null;
+    const { action, cause } = viewedFiles.error;
+    return action === "read"
+      ? failure("read", "the viewed files from GitHub", cause)
+      : failure("save", "a viewed file on GitHub", cause);
+  });
+
   /** Confirms and sends one review-thread action; `true` once GitHub took it. */
   async function runThreadAction(
     action: Extract<PrAction, { kind: "reply_thread" | "resolve_thread" }>,
@@ -799,8 +889,8 @@
       await loadThreads(true);
       return true;
     } catch (error) {
-      const verb = action.kind === "reply_thread" ? "reply to" : action.resolved ? "resolve" : "unresolve";
-      actionError = failure(verb, "the review thread", error);
+      const { verb, object } = prActionFailure(action);
+      actionError = failure(verb, object, error);
       return false;
     } finally {
       busy = false;
@@ -981,6 +1071,7 @@
     if (tab === "files") {
       void loadDiff();
       void loadThreads();
+      loadViewed();
     }
   }
 
@@ -1014,6 +1105,10 @@
     threadsLoading = false;
     threadsError = null;
     loadedThreadsKey = "";
+    viewedSync?.dispose();
+    viewedSync = null;
+    viewedKey = "";
+    viewedFiles = null;
     triage = null;
     triageLoading = false;
     triageError = null;
@@ -1022,6 +1117,7 @@
       triageGuard?.cancel();
       timelineGuard?.cancel();
       threadsGuard?.cancel();
+      viewedSync?.dispose();
     };
   });
 
@@ -1033,6 +1129,7 @@
     if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
       void loadThreads();
     }
+    if (activeTab === "files" && detail && viewedKey !== "" && viewedKey !== key) untrack(loadViewed);
   });
 </script>
 
@@ -1047,7 +1144,8 @@
   {:else}
     <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      <span>{prHeadLabel(detail)} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
@@ -1248,6 +1346,34 @@
             Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
           </div>
         {/if}
+        {#if threads && openThreads.length > 0}
+          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="pr-open-threads-bar">
+            <span>{openThreads.length} open review {openThreads.length === 1 ? "thread" : "threads"}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-add-task"
+              disabled={addingTask}
+              onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
+            >Add to tasks</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-send-to-agent"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "terminal")}
+            >Send to agent</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "mavi")}
+            >Send to Mavi</button>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -1402,6 +1528,23 @@
             <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={diffLoading} onclick={() => void (prFiles ? loadMoreFiles() : loadDiff(true))}>Try again</button>
           </div>
         {/if}
+        {#if viewedFiles && (viewedError || viewedFiles.localOnly.length > 0)}
+          <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-viewed-notice">
+            <span class="min-w-0 flex-1">
+              {#if viewedError}{viewedError}{/if}
+              {#if viewedFiles.localOnly.length > 0}
+                {viewedFiles.localOnly.length} viewed {viewedFiles.localOnly.length === 1 ? "file is" : "files are"} marked only on this computer.
+              {:else if !viewedFiles.synced}
+                Files you mark are kept on this computer.
+              {/if}
+            </span>
+            {#if viewedFiles.synced && viewedFiles.localOnly.length > 0}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => viewedSync?.sendLocal()}>Mark on GitHub</button>
+            {:else if !viewedFiles.synced}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={viewedFiles.loading} onclick={() => void viewedSync?.load()}>Try again</button>
+            {/if}
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff?.patch ?? ""}
           fileList={prFiles}
@@ -1419,6 +1562,9 @@
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
           onReplyThread={replyToThread}
           onResolveThread={resolveThread}
+          viewedPaths={viewedFiles?.viewed}
+          changedSinceViewed={viewedFiles?.changed}
+          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
         />
       {/if}
     {:else}
@@ -1479,7 +1625,33 @@
                 {/if}
               </div>
               {#if isExpanded}
+                {@const failureMessage = checkMessage(check, logReport)}
                 <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-add-task"
+                      disabled={addingTask || !logReport}
+                      onclick={() => void addToTasks({ kind: "check", check, logs: logReport ?? null })}
+                    >Add to tasks</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-send-to-agent"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "terminal")}
+                    >Send to agent</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "mavi")}
+                    >Send to Mavi</button>
+                  </div>
                   {#if annotationsLoadingKey === rowKey}
                     <div class="text-textMuted">Loading annotations…</div>
                   {:else if annReport && !annReport.available}
@@ -1817,6 +1989,29 @@
           onclick={() => void merge()}
         >Merge…</button>
       </div>
+      {#if editing}
+        <PullRequestEditForm
+          {detail}
+          disabled={busy || locked}
+          onSave={(action) => void run(action, `Saved the changes to #${number}.`)}
+          onCancel={() => (editing = false)}
+        />
+      {/if}
+      <div class="flex flex-wrap gap-1.5" data-testid="pr-lifecycle">
+        {#if !editing}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => (editing = true)}>Edit</button>
+        {/if}
+        {#if detail.is_draft}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
+        {:else}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+        {/if}
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+      </div>
+    {:else if detail.state === "CLOSED"}
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
     {/if}
   {/if}

@@ -104,6 +104,11 @@
           await held(heldBuilds);
           return { ok: true, binary: "devmap", lookup: "path", exit_code: 0, stdout: "", stderr: "", timed_out: false, report: { unchanged: false } };
         },
+        cmd_github_review_requests: () => {
+          if (count("cmd_github_review_requests") > 1) throw new Error("gh: HTTP 502");
+          const row = (repo_slug, number, extra = {}) => ({ repo_slug, number, title: `Change ${number}`, url: `https://github.com/${repo_slug}/pull/${number}`, author: "ada", is_draft: false, ci_status: "success", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", ...extra });
+          return { pull_requests: [row("acme/app", 7), row("acme/site", 7, { ci_status: "failure" }), row("acme/app", 12, { is_draft: true })], total_count: 60, warning: null };
+        },
         cmd_fleet_snapshot: (a) => ({
           repos: a.repoPaths.map(facet), requested: a.repoPaths.length, scanned: a.repoPaths.length,
           anchor_epoch: nowEpoch, truncated: false, duration_ms: 3,
@@ -393,6 +398,19 @@
           removeOf("beta").click();
           await until(() => !rowOf("beta"));
           check("the remove button closes an open repository", () => !get(repoStore).openTabs.some((t) => t.path === BETA));
+
+          // ---- review requests ------------------------------------------------
+          const reviews = () => $('[data-testid="pr-inbox"]');
+          check("review requests are not read until the list is opened", () => count("cmd_github_review_requests") === 0);
+          $('[data-testid="fleet-reviews-toggle"]').click();
+          await until(() => reviews() && words(reviews()).includes("Change 12"));
+          check("opening it reads once and groups every repository's rows", () =>
+            count("cmd_github_review_requests") === 1 && $$("h4", reviews()).map(words).join() === "acme/app,acme/site" &&
+            $$("li", reviews()).length === 3 && words(reviews()).includes("Showing the 3 most recently updated of 60."));
+          $$("button", reviews()).find((el) => words(el) === "Refresh").click();
+          await until(() => words(reviews()).includes("Couldn't read your review requests"));
+          check("a failed refresh keeps the rows and says they are from the last read", () =>
+            $$("li", reviews()).length === 3 && words(reviews()).includes("from the last read"));
 
           check("no expensive scan ever ran except the ones asked for", () =>
             count("cmd_get_language_stats") === 2 && count("cmd_storage_scan") === 1 && count("cmd_scan_deps_health") === 0 && count("cmd_scan_coverage") === 0);

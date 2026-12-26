@@ -97,6 +97,23 @@ pub async fn cmd_rename_branch(
     .await
 }
 
+/// Makes a local branch track `upstream`, a full `refs/remotes/…` ref, or stop
+/// tracking anything when it is absent.
+#[tauri::command(async)]
+pub async fn cmd_set_upstream(
+    repo_path: String,
+    branch_name: String,
+    upstream: Option<String>,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::set_upstream_argv(&branch_name, upstream.as_deref())?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::set_upstream(&repo_path, &branch_name, upstream.as_deref())?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// Force-moves an unchecked-out local branch to `target` (`git branch -f`) and
 /// returns its previous tip SHA so the UI can offer an undo action.
 #[tauri::command(async)]
@@ -262,6 +279,46 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         GitWriter::delete_tag(&repo_path, &tag_name)?;
         Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Pushes one existing tag to `remote`. The commits it would send are scanned
+/// for credentials first; `shown_findings` is what the person read before
+/// "Push anyway", after that scan refused (see `secret_policy`).
+#[tauri::command(async)]
+pub async fn cmd_push_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::push_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::push_tag_with_policy(
+            &repo_path,
+            &remote,
+            &tag_name,
+            super::staging::secret_policy(shown_findings),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Deletes one tag on `remote`. The local tag stays.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::delete_remote_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_tag(&repo_path, &remote, &tag_name)?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

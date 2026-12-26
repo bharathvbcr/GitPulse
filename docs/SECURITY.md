@@ -822,8 +822,10 @@ flowchart TD
   Restore action.
 
 ### Worktree Lifecycle Hooks & Trust Gating
-- `.gitpulse/hooks.toml` supports `post_create`, `pre_merge`, and `post_merge`
-  lifecycle commands.
+- `.gitpulse/hooks.toml` supports `post_create`, `pre_merge`, `post_merge` and
+  `pre_remove` lifecycle commands. `pre_remove` runs in a worktree right before
+  it is removed; when it fails, the worktree is kept unless the removal is
+  forced.
 - Lifecycle commands run with the user's permissions and are strictly gated on
   explicit repository trust. Untrusted checkouts unconditionally refuse to
   execute lifecycle hooks.

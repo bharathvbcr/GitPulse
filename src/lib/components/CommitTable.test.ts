@@ -239,6 +239,8 @@ describe("CommitTable single current commit", () => {
     expect(effect).toContain("graphStore.selectCommit(row)");
     expect(effect).toContain("repoStore.selectCommitDiff(plan.loadDiffId)");
     expect(effect).not.toContain("$repoStore");
+    // A whole range names no file; without its kind the diff would be replaced.
+    expect(effect).toContain('repo.selectionKind === "range" ||');
   });
 });
 

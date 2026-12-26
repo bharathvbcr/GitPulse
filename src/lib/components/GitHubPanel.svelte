@@ -59,8 +59,9 @@
   import PageBody from "./PageBody.svelte";
   import IssueTaskActions from "./IssueTaskActions.svelte";
   import ReleasePublish from "./ReleasePublish.svelte";
+  import RunFailureDetail from "./github/RunFailureDetail.svelte";
   import { freshnessStore } from "../provenance/store";
-  import { prHeadFreshness, prRevisions } from "../provenance/pullRequests";
+  import { FORK_CHIP_TITLE, isForkPr, prHeadFreshness, prHeadLabel, prRevisions } from "../provenance/pullRequests";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
@@ -72,6 +73,7 @@
     PrState,
     PullRequestInfo,
     PullRequestPage,
+    PullRequestSearch,
   } from "../github/types";
   import {
     canCancelRun,
@@ -109,6 +111,7 @@
     PR_STATE_LABELS,
     PR_STATES,
     prFacetCounts,
+    prSearchRequest,
     relativeAge,
     runsOnBranch,
     sortPullRequestsByRisk,
@@ -239,8 +242,22 @@
   const prsExtraPagesLoaded = $derived(
     prOverride !== null && prOverride.state === prState && prOverride.extraPagesLoaded,
   );
+  /** The filter box: narrows the loaded rows as typed, and is what a search on GitHub sends. */
+  let prQuery = $state("");
+  /* What GitHub found for a submitted search. It stands in for the listing only
+     while the filter box still holds that search and the picker that state, so
+     editing either goes back to the loaded pull requests by itself. */
+  let prSearchRead = $state<(PullRequestSearch & { query: string; state: PrState }) | null>(null);
+  let prSearching = $state(false);
+  let prSearchError = $state<string | null>(null);
+  let prSearchInflight: AsyncGuard | null = null;
+  const prSearch = $derived(
+    prSearchRead && prSearchRead.query === prQuery.trim() && prSearchRead.state === prState ? prSearchRead : null,
+  );
+  /** The pull requests on screen before narrowing: a search's, or the loaded listing. */
+  const listedPrs = $derived(prSearch ? prSearch.pull_requests : activePrs);
   /** Every open pull request loaded, whichever state is on screen. */
-  const openPrs = $derived(prState === "open" ? activePrs : (ctx?.pull_requests ?? []));
+  const openPrs = $derived(prState === "open" ? listedPrs : (ctx?.pull_requests ?? []));
   const velocity = $derived(summarizeVelocity(activePrs, velocityNow));
   const prCreateUrl = $derived(
     pullRequestCreateUrl(
@@ -292,7 +309,12 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
-  const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  const currentBranchInfo = $derived($repoStore.branches.find((b) => b.is_current) ?? null);
+  const currentBranch = $derived(currentBranchInfo?.name ?? null);
+  /** The checked-out branch tracks nothing, or its remote branch is gone: the form offers to push it first. */
+  const currentUnpublished = $derived(
+    currentBranchInfo !== null && (!currentBranchInfo.upstream || currentBranchInfo.is_gone),
+  );
   /** The checked-out branch name, compared by value so a status poll re-runs nothing keyed on it. */
   const checkedOutBranch = $derived($repoStore.currentBranch);
   let actionError = $state<string | null>(null);
@@ -304,7 +326,6 @@
      connected to nothing. Facet and list share one predicate, so a chip's
      number and the rows under it cannot disagree. */
   let prFacet = $state<PrFacet>("all");
-  let prQuery = $state("");
   let prSort = $state<PrSortOrder>("default");
   let prTriageBatchGuard: AsyncGuard | null = null;
   let issueQuery = $state("");
@@ -325,6 +346,8 @@
    * know to keep scrolling.
    */
   let workflowsExpanded = $state(false);
+  /** The one failed run whose jobs are shown under its row. */
+  let openFailedRunId = $state<number | null>(null);
   let runsExpanded = $state(false);
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
@@ -382,7 +405,8 @@
   });
 
   const prCounts = $derived(prFacetCounts(activePrs));
-  const filteredPrs = $derived(filterPullRequests(activePrs, prFacet, prQuery));
+  // GitHub matched its own rows (descriptions and qualifiers too), so they are not matched again here.
+  const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));
   const visiblePrs = $derived(
     prSort === "risk"
       ? sortPullRequestsByRisk(
@@ -394,6 +418,10 @@
   const directLookupNumber = $derived(parseDirectPrNumber(prQuery));
   const directLookupAvailable = $derived(
     directLookupNumber !== null && !activePrs.some((p) => p.number === directLookupNumber),
+  );
+  /** A search reaches only GitHub; other forges are filtered over what is loaded. */
+  const prSearchOffered = $derived(
+    prQuery.trim() !== "" && prSearch === null && (discoveredForge === null || discoveredForge.kind === "git_hub"),
   );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
 
@@ -515,7 +543,7 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    activePrs.length > 0 && visiblePrs.length === 0,
+    listedPrs.length > 0 && visiblePrs.length === 0,
   );
   const issuesNarrowedToNothing = $derived(
     (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
@@ -652,6 +680,45 @@
   function clearPrFilter() {
     prFacet = "all";
     prQuery = "";
+    dropPrSearch();
+  }
+
+  function dropPrSearch() {
+    prSearchInflight?.cancel();
+    prSearchRead = null;
+    prSearching = false;
+    prSearchError = null;
+  }
+
+  /** Asks GitHub for what the filter box holds; one `gh` call, only when a person submits it. */
+  async function searchPrs() {
+    const repo = $repoStore.currentPath;
+    const query = prQuery.trim();
+    if (!repo || !query) return;
+    const { state, search } = prSearchRequest(query, prState);
+    // Results of this same search stay up while it is read again, open detail included.
+    prSearchInflight?.cancel();
+    prSearching = false;
+    prSearchError = null;
+    if (state !== prState) void selectPrState(state);
+    if (!search) {
+      // Only a state was named: that is the picker's own listing.
+      prQuery = "";
+      return;
+    }
+    const guard = createAsyncGuard();
+    prSearchInflight = guard;
+    prSearching = true;
+    try {
+      const found = await invoke<PullRequestSearch>("cmd_github_pr_search", { repoPath: repo, prState: state, search });
+      if (!guard.isLive() || $repoStore.currentPath !== repo) return;
+      prSearchRead = { ...found, query, state };
+      velocityNow = Date.now();
+    } catch (err) {
+      if (guard.isLive()) prSearchError = failure("search", `${state} pull requests on GitHub`, err);
+    } finally {
+      if (guard.isLive()) prSearching = false;
+    }
   }
 
   function openDirectPrLookup() {
@@ -904,6 +971,7 @@
     if (prState !== "open") {
       tasks.push(fetchPrPage(repo, prState, null, false));
     }
+    if (prSearch) tasks.push(searchPrs());
     await Promise.all(tasks);
   }
 
@@ -928,7 +996,7 @@
   // Judged against the fetched list, not the filtered one: narrowing the list
   // hides a row without forgetting which detail the reader had open.
   $effect(() => {
-    const current = activePrs;
+    const current = listedPrs;
     untrack(() => {
       if (expandedPr !== null && !current.some((p) => p.number === expandedPr)) expandedPr = null;
     });
@@ -940,6 +1008,7 @@
       workflowsInflight?.cancel();
       ciInflight?.cancel();
       prPageInflight?.cancel();
+      prSearchInflight?.cancel();
     };
   });
 
@@ -1263,6 +1332,7 @@
       prsPageLoading = false;
       prsStateLoading = false;
       prsPageError = null;
+      dropPrSearch();
       expandedPr = null;
       pinnedPrNumber = null;
       failureNotice = null;
@@ -1554,7 +1624,7 @@
           <div class="flex items-center justify-between gap-3 mb-2">
             <h3 class="gp-label">{PR_STATE_HEADINGS[prState]}</h3>
             <div class="flex items-center gap-2">
-              {#if prFilterOn}
+              {#if prFilterOn && !prSearch}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {activePrs.length}
                 </span>
@@ -1573,6 +1643,7 @@
               repoPath={$currentRepoPath}
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
+              unpublished={currentUnpublished}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
@@ -1635,7 +1706,7 @@
             <!-- The queue's own counts, as the way into it. "4 awaiting
                  review" used to be a number the reader then had to go find.
                  They describe a queue, so only the open listing has them. -->
-            {#if prState === "open" && activePrs.length > 0}
+            {#if prState === "open" && activePrs.length > 0 && !prSearch}
               <div
                 class="gp-segmented"
                 class:gp-liquid-tabs={macos}
@@ -1696,6 +1767,9 @@
                   if (e.key === "Enter" && directLookupAvailable) {
                     e.preventDefault();
                     openDirectPrLookup();
+                  } else if (e.key === "Enter" && prSearchOffered) {
+                    e.preventDefault();
+                    void searchPrs();
                   }
                 }}
               />
@@ -1708,6 +1782,22 @@
                 onclick={openDirectPrLookup}
               >
                 Open PR #{directLookupNumber}
+              </button>
+            {/if}
+            {#if prSearchOffered}
+              <button
+                type="button"
+                class="gp-btn flex items-center gap-1"
+                data-size="sm"
+                disabled={prSearching}
+                title={`Search all ${prState} pull requests on GitHub. Qualifiers such as author:, label:, review-requested:@me and is:merged work.`}
+                onclick={() => void searchPrs()}
+              >
+                {#if prSearching}
+                  <LoaderCircle size={12} class="animate-spin" /> Searching…
+                {:else}
+                  <Search size={12} /> Search GitHub
+                {/if}
               </button>
             {/if}
             {#if prFilterOn}
@@ -1754,22 +1844,42 @@
             </div>
           {/if}
 
-          {#if prsStateLoading && activePrs.length === 0}
+          {#if prSearchError && prQuery.trim() !== ""}
+            <div class="gp-notice mb-2" data-tone="danger" role="status">{prSearchError}</div>
+          {/if}
+          {#if prSearch && listedPrs.length > 0}
+            <p class="mb-2 text-meta text-textMuted" role="status">
+              {#if prSearch.truncated}
+                GitHub found more than {listedPrs.length} {prState} pull requests. The first {listedPrs.length} are shown; narrow the search to see others.
+              {:else}
+                GitHub found {listedPrs.length} {prState} pull request{listedPrs.length === 1 ? "" : "s"}.
+              {/if}
+            </p>
+          {/if}
+
+          {#if prSearch && listedPrs.length === 0}
+            <EmptyState
+              icon={Search}
+              title="No {prState} pull request on GitHub matches this search"
+              compact
+              action={{ label: "Clear search", onClick: clearPrFilter }}
+            />
+          {:else if prsStateLoading && listedPrs.length === 0}
             <div class="space-y-2" aria-busy="true">
               <Skeleton class="h-16 w-full" />
               <Skeleton class="h-16 w-full" />
             </div>
-          {:else if prState === "open" && ctx.prs_error && activePrs.length === 0}
+          {:else if prState === "open" && ctx.prs_error && listedPrs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
               Pull request listing unavailable: {ctx.prs_error}
             </div>
-          {:else if prsPageError && activePrs.length === 0}
+          {:else if prsPageError && listedPrs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
               {prsPageError}
             </div>
-          {:else if activePrs.length === 0 && !prsHasNext}
+          {:else if listedPrs.length === 0 && !prsHasNext}
             <EmptyState icon={GitPullRequest} title="No {prState} pull requests" compact />
-          {:else if activePrs.length === 0}
+          {:else if listedPrs.length === 0}
             <EmptyState icon={GitPullRequest} title="No {prState} pull requests shown" compact />
           {:else}
             {#if prsNarrowedToNothing}
@@ -1778,7 +1888,7 @@
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{activePrs.length} {prState} pull requests are loaded.{directLookupAvailable && directLookupNumber !== null ? ` Open PR #${directLookupNumber} directly to inspect it.` : ''}"
+                hint="{activePrs.length} {prState} pull requests are loaded.{directLookupAvailable && directLookupNumber !== null ? ` Open PR #${directLookupNumber} directly to inspect it.` : ''}{prSearchOffered && !directLookupAvailable ? ' Search GitHub to look past them.' : ''}"
                 compact
                 action={directLookupAvailable && directLookupNumber !== null
                   ? { label: `Open PR #${directLookupNumber}`, onClick: openDirectPrLookup }
@@ -1853,9 +1963,12 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if isForkPr(pr)}
+                          <span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>
+                        {/if}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
+                        {prHeadLabel(pr)} → {pr.base_ref}
                         <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
                         <span class="ml-2" title="{prState === "open" ? "Open for" : "Opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}">
                           {prState === "open" ? "open" : "opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}
@@ -1932,7 +2045,7 @@
                 {/each}
               </div>
             {/if}
-            {#if prsHasNext || prsExtraPagesLoaded}
+            {#if !prSearch && (prsHasNext || prsExtraPagesLoaded)}
               <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted">
                 <span>
                   {#if prsTotalCount !== null}
@@ -2219,7 +2332,8 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card transition-colors hover:border-accent/35">
+                  <div class="flex items-start justify-between gap-3">
                   <div class="min-w-0">
                     <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
                       <Play size={14} class="text-accent shrink-0" />
@@ -2237,6 +2351,17 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
+                    {#if run.outcome === "failed"}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid="run-failure-toggle"
+                        aria-expanded={openFailedRunId === run.id}
+                        aria-label={`${openFailedRunId === run.id ? "Hide" : "Show"} what failed in ${run.title || run.name}`}
+                        onclick={() => (openFailedRunId = openFailedRunId === run.id ? null : run.id)}
+                      >{openFailedRunId === run.id ? "Hide" : "What failed"}</button>
+                    {/if}
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -2270,6 +2395,16 @@
                       <ExternalLink size={14} />
                     </button>
                   </div>
+                  </div>
+                  {#if run.outcome === "failed" && openFailedRunId === run.id && $currentRepoPath}
+                    <RunFailureDetail
+                      repoPath={$currentRepoPath}
+                      runId={run.id}
+                      workflowName={run.name}
+                      branch={run.head_branch}
+                      headSha={run.head_sha}
+                    />
+                  {/if}
                 </div>
               {/each}
             </div>

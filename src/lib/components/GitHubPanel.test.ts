@@ -279,3 +279,30 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
     );
   });
 });
+
+describe("GitHubPanel pull request search on GitHub", () => {
+  it("asks GitHub only when a person submits the search", () => {
+    expect(source.split('"cmd_github_pr_search"')).toHaveLength(2);
+    // Enter, the button, and the reload of a search already on screen.
+    expect(source.match(/searchPrs\(\)/g)).toHaveLength(4);
+    expect(source).toContain("if (prSearch) tasks.push(searchPrs());");
+  });
+
+  it("shows a search's rows only while the box and the picker still say that search", () => {
+    expect(source).toContain("prSearchRead.query === prQuery.trim() && prSearchRead.state === prState ? prSearchRead : null");
+    expect(source).toContain("const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));");
+  });
+
+  it("never pages or counts a search as the queue, and says when it was cut", () => {
+    expect(source).toContain("{#if !prSearch && (prsHasNext || prsExtraPagesLoaded)}");
+    expect(source).toContain('{#if prState === "open" && activePrs.length > 0 && !prSearch}');
+    expect(source).toContain("{#if prSearch.truncated}");
+    expect(source).toContain("pull request on GitHub matches this search");
+  });
+
+  it("drops a search with the repository or remote it was made in", () => {
+    const clear = source.slice(source.indexOf("function clearPrFilter"), source.indexOf("function openDirectPrLookup"));
+    expect(clear).toContain("dropPrSearch();");
+    expect(source.match(/dropPrSearch\(\);/g)!.length).toBeGreaterThanOrEqual(2);
+  });
+});

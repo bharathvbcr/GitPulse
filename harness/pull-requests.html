@@ -29,10 +29,12 @@
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
         url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
+        is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : "Adds repository search.",
         body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        checks: number === 7 ? [{ name: "build", status: "COMPLETED", conclusion: "FAILURE", check_run_id: 11, details_url: "", workflow_name: "CI", bucket: "fail" }] : [],
       });
       const renderMockMarkdown = (text) => {
         const lines = String(text ?? "").split(/\r?\n/);
@@ -89,6 +91,9 @@
         },
       ];
       /** #7's review threads; thread actions edit them, as GitHub would. */
+      /** The reader's viewed marks, and whether GitHub can be asked for them. */
+      const viewedMarks = [{ path: "src/search.ts", state: "DISMISSED" }];
+      let viewedOffline = true;
       const reviewThreads = [
         {
           id: "PRRT_1", path: "src/search.ts", line: 2, original_line: 2, start_line: null, diff_side: "RIGHT",
@@ -167,6 +172,9 @@
           case "cmd_github_pr_threads":
             threadReads += 1;
             return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
+          case "cmd_github_pr_viewed_files":
+            if (viewedOffline) throw new Error("error connecting to api.github.com");
+            return { number: args.number, pull_request_id: "PR_1", truncated: false, files: structuredClone(viewedMarks) };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -181,6 +189,9 @@
             if (args.action.kind === "reply_thread") {
               const thread = reviewThreads.find(t => t.id === args.action.thread_id);
               thread.comments.push({ ...thread.comments[0], id: `PRRC_NEW_${sent.length}`, author: "reviewer", body: args.action.body });
+            }
+            if (args.action.kind === "set_file_viewed") {
+              viewedMarks.find(file => file.path === args.action.path).state = args.action.viewed ? "VIEWED" : "UNVIEWED";
             }
             if (args.action.kind === "resolve_thread") {
               reviewThreads.find(t => t.id === args.action.thread_id).is_resolved = args.action.resolved;
@@ -248,7 +259,14 @@
               warnings: [],
               from_cache: true,
             };
+          case "cmd_github_pr_check_annotations":
+            return { available: true, check_run_id: args.checkRunId, annotations: [], truncated: false, error: null };
           case "cmd_github_pr_check_logs":
+            if (args.checkRunId === 11) return {
+              available: true, check_run_id: 11, head_oid: args.headOid, cached: false,
+              failed_steps: [{ name: "Run tests", error_lines: ["assertion failed"] }],
+              log_tail: "running 3 tests\n@src/secret.ts", truncated: false, total_bytes: 40, error: null,
+            };
             return {
               available: false,
               check_run_id: args.checkRunId ?? 0,
@@ -364,6 +382,11 @@
           button(pane(10), "Try again").click();
           await until(() => pane(10).textContent.includes("by ada"));
           check("and Try again reads it again and draws it", () => !pane(10).textContent.includes("Couldn't load"));
+          check("a fork's branch is named with its owner and marked", () =>
+            pane(10).textContent.includes("contributor:feat/search → main") && !!button(pane(10), "Close…") &&
+            [...pane(10).querySelectorAll(".gp-chip")].some(chip => chip.textContent.trim() === "fork"));
+          check("and a branch of this repository is not", () =>
+            open.textContent.includes("feat/search → main") && !open.textContent.includes("acme:feat/search"));
 
           // --- review --------------------------------------------------------
           button(open, "Approve…").click();
@@ -409,6 +432,47 @@
             sent[3].kind === "create" && sent[3].base === "main" && sent[3].title === "Add search");
           check("a detached HEAD cannot open one", () =>
             detachedCreate().textContent.includes("HEAD is detached") && !button(detachedCreate(), "Open pull request…"));
+
+          // --- ready, edit, update, close, reopen ------------------------------
+          check("a draft offers to be marked ready, an open one to become a draft", () =>
+            !!button(pane(8), "Mark ready for review…") && !button(pane(8), "Convert to draft…") &&
+            !!button(open, "Convert to draft…") && !button(open, "Mark ready for review…"));
+          check("only a closed pull request can be reopened", () => !!button(pane(9), "Reopen…") && !button(open, "Reopen…"));
+          let sentBefore = sent.length;
+          await set(open.querySelector('textarea[aria-label="Review comment for #7"]'), "A review not sent yet");
+          button(open, "Close…").click();
+          await until(() => !!prompt());
+          check("closing asks first and says the branch is kept", () =>
+            sent.length === sentBefore && prompt().options.destructive === true && prompt().options.message.includes("is kept"));
+          completePrompt(false); await wait(); await tick();
+          check("a cancelled close sends nothing", () => sent.length === sentBefore);
+          button(open, "Close…").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.length === sentBefore + 1 && !button(open, "Close…").disabled);
+          check("a confirmed close names only the pull request", () =>
+            JSON.stringify(sent.at(-1)) === '{"kind":"close","number":7}');
+          check("and keeps a review that was not sent", () =>
+            open.querySelector('textarea[aria-label="Review comment for #7"]').value === "A review not sent yet");
+          await set(open.querySelector('textarea[aria-label="Review comment for #7"]'), "");
+          button(pane(9), "Reopen…").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.at(-1).kind === "reopen" && sent.at(-1).number === 9);
+          button(open, "Edit").click(); await tick();
+          const editForm = open.querySelector('[data-testid="pr-edit-form"]');
+          check("an edit that changes nothing can't be saved", () => button(editForm, "Save changes…").disabled);
+          await set(editForm.querySelector('input[aria-label="Base branch of #7"]'), "develop");
+          button(editForm, "Save changes…").click();
+          await until(() => !!prompt());
+          check("a new base branch is named before it is sent", () => prompt().options.message.includes("main → develop"));
+          completePrompt(true);
+          await until(() => sent.at(-1).kind === "edit" && !open.querySelector('[data-testid="pr-edit-form"]'));
+          check("and only the base is sent", () => JSON.stringify(sent.at(-1)) === '{"kind":"edit","number":7,"base":"develop"}');
+          button(pane(8), "Edit").click(); await tick();
+          check("a description that was cut can't be edited here", () =>
+            pane(8).textContent.includes("can only be edited on GitHub") && !pane(8).querySelector('textarea[aria-label="Description of #8"]'));
+          button(pane(8), "Cancel").click(); await tick();
 
           // --- checkout stays in place; a worktree is a separate action ------
           const sentBeforeCheckout = sent.length;
@@ -458,6 +522,23 @@
             open.textContent.includes("Showing 4 of 4 entries"));
 
           // --- review threads on the diff: read, reply, resolve ----------------
+          const sentBeforeHandoff = sent.length;
+          [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Overview")).click();
+          await tick();
+          open.querySelector('[data-testid="pr-check-annotations-toggle"]').click();
+          const sendCheck = () => open.querySelector('[data-testid="pr-check-send-to-agent"]');
+          await until(() => sendCheck() && !sendCheck().disabled);
+          check("a failed check can be handed to an agent or the board once its log is read", () =>
+            open.querySelector('[data-testid="pr-check-log-tail"]').textContent.includes("running 3 tests") &&
+            !open.querySelector('[data-testid="pr-check-add-task"]').disabled);
+          const { maviStore } = await import("../src/lib/mavi/store.svelte");
+          button(open, "Send to Mavi").click();
+          await tick();
+          check("Send to Mavi drafts the framed failure and sends nothing", () => {
+            const draft = maviStore.composeRequest?.message ?? "";
+            return draft.includes("the check CI / build fails on pull request #7") && draft.includes("Step failed: Run tests") &&
+              draft.includes("(at)src/secret.ts") && draft.trimEnd().endsWith("<<<UNTRUSTED_GITHUB_TEXT_END>>>") && sent.length === sentBeforeHandoff;
+          });
           check("review threads are read only when the Files tab is opened", () => threadReads === 0);
           [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
           const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
@@ -466,6 +547,9 @@
             !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
             open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
             card("PRRT_2").textContent.includes("src/search.ts:40"));
+          check("the open threads can be handed over from the Files tab", () =>
+            open.querySelector('[data-testid="pr-open-threads-bar"]').textContent.includes("2 open review threads") &&
+            !open.querySelector('[data-testid="pr-threads-send-to-agent"]').disabled);
           check("and the header counts the unresolved ones", () =>
             open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "2 unresolved threads");
           card("PRRT_1").querySelector('[data-testid="review-thread-reply-open"]').click();
@@ -494,6 +578,32 @@
             sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
             card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
             open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
+
+          // --- which files were read: kept here offline, on GitHub otherwise ----
+          const viewedBox = () => open.querySelector('[data-testid="unified-file-viewed"]');
+          const viewedNotice = () => open.querySelector('[data-testid="pr-viewed-notice"]');
+          await until(() => !!viewedNotice());
+          check("without GitHub's marks the notice says where marks are kept", () =>
+            viewedNotice().textContent.includes("kept on this computer") && !!button(viewedNotice(), "Try again"));
+          const sentBeforeViewed = sent.length;
+          viewedBox().click();
+          await until(() => viewedBox().checked);
+          check("a file marked viewed offline folds, is counted and sends nothing", () =>
+            open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed && !card("PRRT_1") &&
+            viewedNotice().textContent.includes("only on this computer"));
+          viewedOffline = false;
+          button(viewedNotice(), "Try again").click();
+          await until(() => !!button(viewedNotice(), "Mark on GitHub"));
+          check("GitHub's marks are read again without sending anything", () => sent.length === sentBeforeViewed && viewedBox().checked);
+          button(viewedNotice(), "Mark on GitHub").click();
+          await until(() => !viewedNotice());
+          check("the kept mark goes to GitHub when asked, with no question", () =>
+            !prompt() && sent.length === sentBeforeViewed + 1 &&
+            JSON.stringify(sent.at(-1)) === '{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"src/search.ts","viewed":true}');
+          viewedBox().click();
+          await until(() => sent.length === sentBeforeViewed + 2);
+          check("taking the mark back opens the file and tells GitHub", () =>
+            sent.at(-1).viewed === false && !viewedBox().checked && !!card("PRRT_1"));
 
           // --- a row closed while its comment is on the way ---------------------
           const openRow = async () => {

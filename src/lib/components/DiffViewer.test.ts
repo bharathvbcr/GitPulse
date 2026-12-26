@@ -35,7 +35,7 @@ describe("DiffViewer source contracts", () => {
     expect(reads.length).toBe(1);
     // Each read's argument object ends at the first `});` after it opens.
     for (const read of reads) expect(read.slice(0, read.indexOf("});"))).toContain("withDigest: false");
-    expect(source.split("readImageSide(").length - 1).toBe(3); // the definition and the two sides
+    expect(source.split("readImageSide(").length - 1).toBe(4); // the definition, the two sides and a stash's untracked file
   });
 
   it("reads the two image sides separately, so one failing does not discard the other", () => {

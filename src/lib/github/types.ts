@@ -259,6 +259,25 @@ export interface CheckRunLogsReport {
   error: string | null;
 }
 
+/** Mirrors `FailedRunJob` in src-tauri/src/github/actions.rs. */
+export interface FailedRunJob {
+  /** Also the job's check run id, which its log is read by. */
+  id: number;
+  name: string;
+  conclusion: string;
+  failed_steps: string[];
+}
+
+/** Mirrors `FailedRunJobsReport` in src-tauri/src/github/actions.rs. */
+export interface FailedRunJobsReport {
+  available: boolean;
+  run_id: number;
+  jobs: FailedRunJob[];
+  /** Failed jobs in the run; `jobs` holds the first of them. */
+  failed_total: number;
+  error: string | null;
+}
+
 /** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightCiNote {
   status: string;
@@ -395,6 +414,11 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** True when the head branch lives in a fork: `head_ref` then names a
+   *  branch of the contributor's repository, not of this one. */
+  is_cross_repository?: boolean;
+  /** Login of the head repository's owner; empty when gh did not report it. */
+  head_owner?: string;
   /** Individual Check Runs and Status Contexts from `statusCheckRollup`. */
   checks?: PullRequestCheckRun[];
 }
@@ -699,6 +723,14 @@ export interface PrReviewComment {
 /** Mirrors `PrState` in src-tauri/src/github/mod.rs. */
 export type PrState = "open" | "closed" | "merged";
 
+/** Mirrors `IssueTextInfo` in src-tauri/src/github/mod.rs (`cmd_github_issue_texts`). */
+export interface IssueTextInfo {
+  number: number;
+  /** Written by whoever filed the issue: untrusted text. */
+  body: string;
+  body_truncated: boolean;
+}
+
 /** Mirrors `PullRequestPage` in src-tauri/src/github/mod.rs (`cmd_github_pr_page`). */
 export interface PullRequestPage {
   pull_requests: PullRequestInfo[];
@@ -706,6 +738,38 @@ export interface PullRequestPage {
   end_cursor?: string;
   total_count?: number;
   state: PrState;
+}
+
+/** Mirrors `PullRequestSearch` in src-tauri/src/github/mod.rs (`cmd_github_pr_search`). */
+export interface PullRequestSearch {
+  pull_requests: PullRequestInfo[];
+  /** More matched than were read. */
+  truncated: boolean;
+}
+
+/** Mirrors `ReviewRequest` in src-tauri/src/github/inbox_sync.rs. */
+export interface ReviewRequest {
+  /** `owner/name` of the repository it is in. */
+  repo_slug: string;
+  number: number;
+  title: string;
+  url: string;
+  /** Empty when the account that opened it is gone. */
+  author: string;
+  is_draft: boolean;
+  /** `success` | `failure` | `pending` | `unknown` | `none`. */
+  ci_status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Mirrors `ReviewRequestInbox` in src-tauri/src/github/inbox_sync.rs (`cmd_github_review_requests`). */
+export interface ReviewRequestInbox {
+  pull_requests: ReviewRequest[];
+  /** Every match on GitHub, including those past the ones listed. */
+  total_count: number;
+  /** Set when GitHub left something out: the list is then not the whole answer. */
+  warning?: string | null;
 }
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
@@ -746,7 +810,32 @@ export type PrAction =
       item_label: string;
     }
   | { kind: "reply_thread"; number: number; thread_id: string; body: string }
-  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean };
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
+  /** Out of draft, or back into it with `undo`. */
+  | { kind: "ready"; number: number; undo?: boolean }
+  /** Only the fields that are set change. `body` needs the `expected_body` it was edited from. */
+  | { kind: "edit"; number: number; title?: string; body?: string; expected_body?: string; base?: string }
+  | { kind: "close"; number: number }
+  | { kind: "reopen"; number: number }
+  | { kind: "update_branch"; number: number; rebase?: boolean }
+  /** The reader's own mark, which only they see: the one action that is not confirmed. */
+  | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
+
+/** Mirrors `PullRequestFileViewed` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileViewed {
+  path: string;
+  /** "VIEWED", "UNVIEWED", or "DISMISSED": viewed, and changed since. */
+  state: string;
+}
+
+/** Mirrors `PullRequestViewedFiles` in src-tauri/src/github/mod.rs. */
+export interface PullRequestViewedFiles {
+  number: number;
+  /** GraphQL node ID, which `set_file_viewed` needs. */
+  pull_request_id: string;
+  files: PullRequestFileViewed[];
+  truncated: boolean;
+}
 
 /** Mirrors `GitHubRemoteOption` in src-tauri/src/github/remote_choice.rs. */
 export interface GitHubRemoteOption {

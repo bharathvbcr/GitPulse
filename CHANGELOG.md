@@ -13,6 +13,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Review requests from every repository in one list.** **Fleet → Review requests**
+  lists the open pull requests that ask for your review, or a team's you are in,
+  grouped by repository, with their checks and a link. It makes one GitHub read when
+  you open it and one per **Refresh**, and nothing in the background.
+- **Search pull requests on GitHub.** The pull request filter in Work → Remote only
+  matched the rows already loaded. **Search GitHub**, or Enter, now asks GitHub for
+  up to 50 matches in the chosen state, with its qualifiers: `author:`, `label:`,
+  `review-requested:@me`, `is:merged` and the others.
+- **An imported GitHub issue brings its description.** A task made from an issue held
+  only its title, link, labels and dates. It now holds the issue's own text too, up
+  to 16 KB, inside a code fence and named as untrusted, because anyone can file an
+  issue and an agent reads the task. When the text can't be read the task is still
+  created and says so.
 - **Coverage of the lines you changed.** Insights → Coverage → **Changed files**
   marks each tracked file with uncommitted edits as covered, partial, stale
   (edited after its report was written) or unmeasured. Untracked files are not

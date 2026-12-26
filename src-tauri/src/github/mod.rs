@@ -13,6 +13,7 @@ pub mod ast_dedup;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod inbox_sync;
 pub mod orchestrate;
 pub mod outcome;
 pub mod pr_coordinator;
@@ -103,6 +104,15 @@ impl PrState {
             Self::Merged => "MERGED",
         }
     }
+
+    /// `gh pr list --state` value.
+    fn gh_state(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
 }
 
 /// One cursor-addressed page of pull requests returned by `cmd_github_pr_page`.
@@ -115,6 +125,14 @@ pub struct PullRequestPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_count: Option<u64>,
     pub state: PrState,
+}
+
+/// Pull requests GitHub found for a search (`cmd_github_pr_search`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestSearch {
+    pub pull_requests: Vec<PullRequestInfo>,
+    /// More matched than were read, so the list must not read as complete.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,6 +187,18 @@ pub struct IssueDetail {
     pub url: String,
     pub labels: Vec<String>,
     pub updated_at: String,
+}
+
+/// One issue's own text, read when the issue is added to the task board. The
+/// listing leaves it out, so a poll never carries fifty bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueTextInfo {
+    pub number: u64,
+    /// Written by whoever filed the issue: untrusted, and cleaned of hidden and
+    /// control characters only.
+    pub body: String,
+    /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
+    pub body_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1340,6 +1370,89 @@ pub fn view_issue(
     parse_issue_view(&stdout).map_err(CommandError::from)
 }
 
+/// Most issues [`read_issue_texts`] reads in one call: a whole issue listing.
+const MAX_ISSUE_TEXTS: usize = 50;
+
+/// Builds the GraphQL query for the text of `numbers`, one alias per issue, so
+/// importing a whole listing is one `gh` call. The numbers are integers, so they
+/// are safe to embed; `$owner` and `$name` travel as raw variables.
+fn issue_texts_graphql_query(numbers: &[u64]) -> String {
+    let issues: String = numbers
+        .iter()
+        .map(|n| format!(" i{n}: issue(number: {n}) {{ number body }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ \
+         repository(owner: $owner, name: $name) {{{issues} }} }}"
+    )
+}
+
+/// Parses the answer to [`issue_texts_graphql_query`]. An issue GitHub could not
+/// give is left out of the result, so the caller can tell it from an empty body.
+fn parse_issue_texts(numbers: &[u64], stdout: &str) -> Result<Vec<IssueTextInfo>, String> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("GitHub returned invalid issue data: {error}"))?;
+    let Some(repository) = value.pointer("/data/repository").and_then(Value::as_object) else {
+        let message = value
+            .pointer("/errors/0/message")
+            .and_then(Value::as_str)
+            .unwrap_or("GitHub returned no issue text");
+        return Err(bounded_error(message.to_string()));
+    };
+    Ok(numbers
+        .iter()
+        .filter_map(|&number| {
+            let raw = repository
+                .get(&format!("i{number}"))?
+                .get("body")
+                .and_then(Value::as_str)?;
+            let (body, body_truncated) = cap_gh_body(&strip_outbox_marker(raw));
+            Some(IssueTextInfo {
+                number,
+                body,
+                body_truncated,
+            })
+        })
+        .collect())
+}
+
+/// Reads the text of up to [`MAX_ISSUE_TEXTS`] issues in one `gh` call.
+/// Read-only. An issue missing from the result could not be read.
+pub fn read_issue_texts(
+    repo_path: &str,
+    numbers: &[u64],
+) -> Result<Vec<IssueTextInfo>, CommandError> {
+    let mut wanted = numbers.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.first() == Some(&0) {
+        return Err("Invalid issue number".into());
+    }
+    if wanted.len() > MAX_ISSUE_TEXTS {
+        return Err(format!("At most {MAX_ISSUE_TEXTS} issues can be read at once").into());
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_graphql(
+        &remote,
+        &issue_texts_graphql_query(&wanted),
+        Duration::from_secs(30),
+    )?;
+    // gh exits non-zero when one issue is gone but still prints the others.
+    match parse_issue_texts(&wanted, &out.stdout_text()) {
+        Ok(texts) => Ok(texts),
+        Err(_) if !out.success => Err(bounded_error(gh_api_error_message(&out)).into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn find_issue_by_marker(
     repo_path: &str,
     remote: &GitHubRepoRef,
@@ -1398,6 +1511,82 @@ pub fn list_pull_requests_for_repo(
         "open" | "closed" | "merged" | "all" => state,
         _ => return Err("state must be one of: open, closed, merged, all".into()),
     };
+    list_pull_requests_matching(repo_path, valid_state, None, limit)
+}
+
+/// Longest pull request search accepted. GitHub's own limit is 256 characters.
+const MAX_PR_SEARCH_CHARS: usize = 256;
+
+/// Judges what a person typed as a search before it reaches `gh`. GitHub reads
+/// the qualifiers in it (`author:`, `label:`, `review-requested:@me`, ...).
+fn validate_pr_search(search: &str) -> Result<&str, String> {
+    let search = search.trim();
+    if search.is_empty() {
+        return Err("The search is empty".into());
+    }
+    if search.chars().count() > MAX_PR_SEARCH_CHARS {
+        return Err(format!(
+            "The search is longer than {MAX_PR_SEARCH_CHARS} characters"
+        ));
+    }
+    if search
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err("The search contains hidden or control characters".into());
+    }
+    if names_search_scope(search) {
+        return Err(
+            "The search already looks in this repository only; leave out repo:, org:, user: and owner:"
+                .into(),
+        );
+    }
+    Ok(search)
+}
+
+/// Whether `search` names a repository or an owner. GitHub adds that scope to
+/// the one `gh` sends, and a row from another repository would be opened and
+/// merged by its number in this one. A leading `-` only narrows, so it is fine.
+fn names_search_scope(search: &str) -> bool {
+    search
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .map(|word| word.trim_start_matches('"').to_ascii_lowercase())
+        .any(|word| {
+            ["repo:", "org:", "user:", "owner:"]
+                .iter()
+                .any(|scope| word.len() > scope.len() && word.starts_with(scope))
+        })
+}
+
+/// Asks GitHub for the pull requests of `state` that match `search`, so one no
+/// loaded page holds can be found. One bounded, read-only `gh` call, made only
+/// when a person asks.
+pub fn search_pull_requests(
+    repo_path: &str,
+    state: PrState,
+    search: &str,
+) -> Result<PullRequestSearch, CommandError> {
+    let search = validate_pr_search(search)?;
+    // gh counts a merged pull request as closed; the Closed listing does not.
+    let query = match state {
+        PrState::Closed => format!("{search} is:unmerged"),
+        PrState::Open | PrState::Merged => search.to_string(),
+    };
+    let (pull_requests, truncated) =
+        list_pull_requests_matching(repo_path, state.gh_state(), Some(&query), PR_DISPLAY_LIMIT)?;
+    Ok(PullRequestSearch {
+        pull_requests,
+        truncated,
+    })
+}
+
+/// The one `gh pr list` call: a listing, or with `search` what GitHub finds.
+fn list_pull_requests_matching(
+    repo_path: &str,
+    state: &str,
+    search: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
     let clamped = limit.clamp(1, PR_DISPLAY_LIMIT);
     let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
@@ -1408,20 +1597,34 @@ pub fn list_pull_requests_for_repo(
     let fetch_limit = (clamped + 1).to_string();
     let stdout = run_gh(
         &remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            valid_state,
-            "--limit",
-            &fetch_limit,
-            "--json",
-            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
+        &pr_list_leading_args(state, search, &fetch_limit),
         Duration::from_secs(45),
         Some(&repo),
     )?;
     parse_pr_list(&stdout, clamped).map_err(CommandError::from)
+}
+
+/// The `gh pr list` arguments. `search` is one argument whatever it holds, so
+/// nothing in it can become a flag.
+fn pr_list_leading_args<'a>(
+    state: &'a str,
+    search: Option<&'a str>,
+    fetch_limit: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "pr",
+        "list",
+        "--state",
+        state,
+        "--limit",
+        fetch_limit,
+        "--json",
+        "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+    ];
+    if let Some(search) = search {
+        args.extend(["--search", search]);
+    }
+    args
 }
 
 /// Bounds a requested PR page size to `1..=PR_PAGE_MAX_SIZE`, defaulting to
@@ -3755,6 +3958,13 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// The head branch lives in a fork. `head_ref` then names a branch of the
+    /// contributor's repository, not the same-named one here.
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    /// Login of the head repository's owner; empty when gh did not say.
+    #[serde(default)]
+    pub head_owner: String,
     /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
     #[serde(default)]
     pub checks: Vec<PullRequestCheckRun>,
@@ -3795,6 +4005,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner", default)]
+    head_repository_owner: Option<GhOwner>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -3806,7 +4020,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner",
     ]
 }
 
@@ -3848,6 +4062,11 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        is_cross_repository: pr.is_cross_repository,
+        head_owner: pr
+            .head_repository_owner
+            .map(|owner| owner.login)
+            .unwrap_or_default(),
         checks: parse_check_runs(&pr.status_check_rollup),
     })
 }
@@ -4765,8 +4984,9 @@ pub struct PrReviewComment {
     pub start_side: Option<PrReviewCommentSide>,
 }
 
-/// An outward-facing pull-request action. Every variant publishes something
-/// on GitHub, so the frontend confirms each one before sending it.
+/// An outward-facing pull-request action. Every variant but
+/// [`PrAction::SetFileViewed`] publishes something on GitHub, so the frontend
+/// confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
@@ -4813,7 +5033,10 @@ pub enum PrAction {
         override_reason: Option<String>,
     },
     /// Posts a standalone discussion comment on the pull request (`gh pr comment`).
-    Comment { number: u64, body: String },
+    Comment {
+        number: u64,
+        body: String,
+    },
     /// Toggles one Markdown task-list checkbox in the pull request description
     /// after re-fetching the body: one that is no longer `expected_body` is
     /// refused rather than overwritten.
@@ -4837,11 +5060,55 @@ pub enum PrAction {
         thread_id: String,
         resolved: bool,
     },
+    /// Takes a pull request out of draft, or back into it with `undo`.
+    Ready {
+        number: u64,
+        #[serde(default)]
+        undo: bool,
+    },
+    /// Changes the title, description or base branch: only the fields that are
+    /// set. A description goes with the `expected_body` it was edited from, and
+    /// is refused when GitHub no longer has that one.
+    Edit {
+        number: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        expected_body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+    },
+    /// Closes without merging. The branch is always kept.
+    Close {
+        number: u64,
+    },
+    Reopen {
+        number: u64,
+    },
+    /// Brings the head branch up to its base on GitHub, with a merge commit or
+    /// with `rebase`, which rewrites the head branch.
+    UpdateBranch {
+        number: u64,
+        #[serde(default)]
+        rebase: bool,
+    },
+    /// Sets the reader's own "Viewed" mark on one changed file. Only they see
+    /// it. GitHub finds the pull request by `pull_request_id` alone.
+    SetFileViewed {
+        number: u64,
+        pull_request_id: String,
+        path: String,
+        viewed: bool,
+    },
 }
 
 const REPLY_THREAD_MUTATION: &str = "mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }";
 const RESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id } } }";
 const UNRESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { id } } }";
+const MARK_FILE_VIEWED_MUTATION: &str = "mutation($pullRequestId: ID!, $path: String!) { markFileAsViewed(input: {pullRequestId: $pullRequestId, path: $path}) { pullRequest { id } } }";
+const UNMARK_FILE_VIEWED_MUTATION: &str = "mutation($pullRequestId: ID!, $path: String!) { unmarkFileAsViewed(input: {pullRequestId: $pullRequestId, path: $path}) { pullRequest { id } } }";
 
 /// One inline review comment: in a review on the timeline, or in a review thread.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5318,6 +5585,32 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
     })
 }
 
+/// One page of a paged `gh api graphql` read; `after` is bound when there is a cursor.
+fn capture_pr_graphql_page(
+    remote: &GitHubRepoRef,
+    query: &str,
+    after: Option<&str>,
+) -> Result<String, CommandError> {
+    let out = match after {
+        Some(after) => capture_gh_graphql_with_vars(
+            remote,
+            query,
+            &[("after", after)],
+            Duration::from_secs(30),
+        )?,
+        None => capture_gh_graphql(remote, query, Duration::from_secs(30))?,
+    };
+    let stdout = out.stdout_text();
+    // gh exits non-zero on a GraphQL error but still prints the body that says why.
+    if !out.success
+        && !serde_json::from_str::<Value>(stdout.trim())
+            .is_ok_and(|v| v.get("errors").is_some() || v.get("data").is_some())
+    {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    Ok(stdout)
+}
+
 /// Fetches a pull request's review threads via `gh api graphql`, up to
 /// [`MAX_PR_THREAD_PAGES`]. Read-only and lazily requested by the UI.
 pub fn fetch_pull_request_threads(
@@ -5342,23 +5635,7 @@ pub fn fetch_pull_request_threads(
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PR_THREAD_PAGES {
         let query = pr_threads_graphql_query(number, cursor.is_some());
-        let out = match cursor.as_deref() {
-            Some(after) => capture_gh_graphql_with_vars(
-                &remote,
-                &query,
-                &[("after", after)],
-                Duration::from_secs(30),
-            )?,
-            None => capture_gh_graphql(&remote, &query, Duration::from_secs(30))?,
-        };
-        let stdout = out.stdout_text();
-        // gh exits non-zero on a GraphQL error but still prints the body that says why.
-        if !out.success
-            && !serde_json::from_str::<Value>(stdout.trim())
-                .is_ok_and(|v| v.get("errors").is_some() || v.get("data").is_some())
-        {
-            return Err(bounded_error(gh_api_error_message(&out)).into());
-        }
+        let stdout = capture_pr_graphql_page(&remote, &query, cursor.as_deref())?;
         let page = parse_pr_threads_page(number, &stdout)?;
         report.total_count = page.total_count;
         for thread in page.threads {
@@ -5372,6 +5649,127 @@ pub fn fetch_pull_request_threads(
             break;
         }
         cursor = page.end_cursor;
+    }
+    Ok(report)
+}
+
+/// One changed file and the reader's own mark on it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileViewed {
+    pub path: String,
+    /// `"VIEWED"`, `"UNVIEWED"`, or `"DISMISSED"`: viewed, and changed since.
+    pub state: String,
+}
+
+/// Which files of a pull request the signed-in reader has marked viewed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestViewedFiles {
+    pub number: u64,
+    /// GraphQL node ID, which [`PrAction::SetFileViewed`] needs.
+    pub pull_request_id: String,
+    pub files: Vec<PullRequestFileViewed>,
+    /// True when GitHub has files that are not in `files`.
+    pub truncated: bool,
+}
+
+/// Pages of viewed marks read for one pull request, 100 files each: GitHub
+/// lists no more than 3,000 files of a pull request.
+const MAX_PR_VIEWED_PAGES: usize = 30;
+
+/// Builds the GraphQL query for one page of a pull request's viewed marks.
+/// `owner`, `name` and (with `has_cursor`) `after` are bound as raw variables.
+fn pr_viewed_files_graphql_query(number: u64, has_cursor: bool) -> String {
+    let (after_var, after_arg) = if has_cursor {
+        (", $after: String!", ", after: $after")
+    } else {
+        ("", "")
+    };
+    format!(
+        r#"query($owner: String!, $name: String!{after_var}) {{
+repository(owner: $owner, name: $name) {{
+  pullRequest(number: {number}) {{
+    id
+    files(first: 100{after_arg}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ path viewerViewedState }}
+    }}
+  }}
+}}
+}}"#
+    )
+}
+
+/// Adds one `gh api graphql` response for [`pr_viewed_files_graphql_query`] to
+/// `report` and returns the cursor of the next page.
+fn append_pr_viewed_page(
+    report: &mut PullRequestViewedFiles,
+    stdout: &str,
+) -> Result<Option<String>, CommandError> {
+    let pr = graphql_pull_request(report.number, stdout, "viewed files")?;
+    // GitHub answers `files: null` when it can't compute the diff.
+    let files = pr
+        .get("files")
+        .filter(|files| !files.is_null())
+        .ok_or_else(|| "GitHub did not list the files of this pull request".to_string())?;
+    report.pull_request_id = graphql_text(&pr, "id");
+    for node in files
+        .get("nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let path = graphql_text(node, "path");
+        if path.is_empty() {
+            continue;
+        }
+        report.files.push(PullRequestFileViewed {
+            path,
+            state: match node.get("viewerViewedState").and_then(Value::as_str) {
+                Some(state @ ("VIEWED" | "DISMISSED")) => state.to_string(),
+                _ => "UNVIEWED".to_string(),
+            },
+        });
+    }
+    report.truncated = files
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(files
+        .pointer("/pageInfo/endCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| report.truncated && !cursor.is_empty())
+        .map(String::from))
+}
+
+/// Reads the reader's viewed marks via `gh api graphql`, up to
+/// [`MAX_PR_VIEWED_PAGES`]. Read-only and lazily requested by the UI.
+pub fn fetch_pull_request_viewed_files(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestViewedFiles, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let mut report = PullRequestViewedFiles {
+        number,
+        pull_request_id: String::new(),
+        files: Vec::new(),
+        truncated: false,
+    };
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PR_VIEWED_PAGES {
+        let query = pr_viewed_files_graphql_query(number, cursor.is_some());
+        let stdout = capture_pr_graphql_page(&remote, &query, cursor.as_deref())?;
+        cursor = append_pr_viewed_page(&mut report, &stdout)?;
+        if cursor.is_none() {
+            break;
+        }
     }
     Ok(report)
 }
@@ -5442,6 +5840,74 @@ fn checkbox_state_offsets(body: &str, checked: bool) -> Vec<usize> {
 /// one render of the description.
 const MAX_CHECKBOX_CANDIDATES: usize = 256;
 
+/// Refuses to overwrite a description that is no longer the one the reader was
+/// shown. `expected_body` is that shown text, with hidden characters stripped.
+pub fn ensure_pr_body_unchanged(
+    remote_body: &str,
+    expected_body: &str,
+) -> Result<(), CommandError> {
+    if sanitize_gh_body(remote_body) == expected_body {
+        return Ok(());
+    }
+    Err(
+        "Conflict: the pull request description changed on GitHub since you loaded it. Reload the pull request and try again."
+            .into(),
+    )
+}
+
+/// The description to save for an edit of `expected_body` into `edited`,
+/// refusing when GitHub no longer has `expected_body`.
+///
+/// The reader edits a copy without the hidden characters, among them the
+/// joiners that hold an emoji together. Those outside the changed part are put
+/// back; bidirectional overrides and control characters stay out.
+pub fn merge_edited_pr_body(
+    remote_body: &str,
+    expected_body: &str,
+    edited: &str,
+) -> Result<String, CommandError> {
+    ensure_pr_body_unchanged(remote_body, expected_body)?;
+    let before: Vec<char> = expected_body.chars().collect();
+    let after: Vec<char> = edited.chars().collect();
+    let head = before
+        .iter()
+        .zip(&after)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let tail = before[head..]
+        .iter()
+        .rev()
+        .zip(after[head..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let tail_start = before.len() - tail;
+    let (mut start, mut end) = (String::new(), String::new());
+    // Characters of `expected_body` passed so far.
+    let mut shown = 0;
+    for c in remote_body.chars() {
+        if is_unsafe_gh_control_or_bidi(c, true) {
+            if c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c) {
+                continue;
+            }
+            if shown < head {
+                start.push(c);
+            } else if shown > tail_start {
+                end.push(c);
+            }
+            continue;
+        }
+        if shown < head {
+            start.push(c);
+        } else if shown >= tail_start {
+            end.push(c);
+        }
+        shown += 1;
+    }
+    start.extend(&after[head..after.len() - tail]);
+    start.push_str(&end);
+    Ok(start)
+}
+
 /// Toggles the `item_index`-th task checkbox of `remote_body`, refusing when
 /// the description is no longer the `expected_body` the reader was looking at.
 ///
@@ -5458,13 +5924,8 @@ pub fn patch_checklist_item_body(
     item_index: usize,
     expected_checked: bool,
 ) -> Result<String, CommandError> {
+    ensure_pr_body_unchanged(remote_body, expected_body)?;
     let shown = sanitize_gh_body(remote_body);
-    if shown != expected_body {
-        return Err(
-            "Conflict: the pull request description changed on GitHub since you loaded it. Reload the pull request and try again."
-                .into(),
-        );
-    }
     let mut wanted = rendered_task_states(&shown)?;
     match wanted.get_mut(item_index) {
         Some(state) if *state == expected_checked => *state = !expected_checked,
@@ -5552,6 +6013,21 @@ fn thread_mutation_argv(
     }
     args.extend(api_host_flags(remote));
     args
+}
+
+/// A changed file's path, as GitHub listed it.
+fn validate_viewed_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+        return Err("The file to mark is not a path GitHub can be asked about".into());
+    }
+    Ok(())
+}
+
+fn pr_number_arg(number: u64) -> Result<String, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    Ok(number.to_string())
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -5744,6 +6220,82 @@ pub fn pr_action_argv(
             };
             return Ok(thread_mutation_argv(remote, mutation, thread_id, None));
         }
+        PrAction::Ready { number, undo } => {
+            args.extend(["ready".to_string(), pr_number_arg(*number)?]);
+            if *undo {
+                args.push("--undo".into());
+            }
+        }
+        PrAction::Edit {
+            number,
+            title,
+            body,
+            expected_body,
+            base,
+        } => {
+            args.extend(["edit".to_string(), pr_number_arg(*number)?]);
+            if title.is_none() && body.is_none() && base.is_none() {
+                return Err("The edit changes nothing".into());
+            }
+            if let Some(title) = title {
+                validate_gh_title("Pull request", title)?;
+                args.extend(["--title".to_string(), title.trim().to_string()]);
+            }
+            if let Some(body) = body {
+                if expected_body.is_none() {
+                    return Err("A new description needs the one it was edited from".into());
+                }
+                validate_gh_body("Pull request", body)?;
+                args.extend(["--body".to_string(), body.clone()]);
+            }
+            if let Some(base) = base {
+                crate::engine::git_writer::validate_ref_name(base)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), base.clone()]);
+            }
+        }
+        PrAction::Close { number } => {
+            args.extend(["close".to_string(), pr_number_arg(*number)?]);
+        }
+        PrAction::Reopen { number } => {
+            args.extend(["reopen".to_string(), pr_number_arg(*number)?]);
+        }
+        PrAction::UpdateBranch { number, rebase } => {
+            args.extend(["update-branch".to_string(), pr_number_arg(*number)?]);
+            if *rebase {
+                args.push("--rebase".into());
+            }
+        }
+        PrAction::SetFileViewed {
+            number,
+            pull_request_id,
+            path,
+            viewed,
+        } => {
+            pr_number_arg(*number)?;
+            validate_gh_node_id("Pull request", pull_request_id)?;
+            validate_viewed_path(path)?;
+            let mutation = if *viewed {
+                MARK_FILE_VIEWED_MUTATION
+            } else {
+                UNMARK_FILE_VIEWED_MUTATION
+            };
+            let mut args: Vec<String> = [
+                "gh",
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={mutation}"),
+                "-f",
+                &format!("pullRequestId={pull_request_id}"),
+                "-f",
+                &format!("path={path}"),
+            ]
+            .map(String::from)
+            .to_vec();
+            args.extend(api_host_flags(remote));
+            return Ok(args);
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
@@ -5872,16 +6424,39 @@ fn is_pr_reviews_endpoint(endpoint: &str) -> bool {
         && parts[5] == "reviews"
 }
 
-/// Whether `argv` is one of the three review-thread mutations exactly as
-/// [`thread_mutation_argv`] builds them. Any other GraphQL document is not.
-fn is_thread_mutation_argv(argv: &[String]) -> bool {
-    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let words = match words.as_slice() {
+/// `words` without the trailing `--hostname <host>` of [`api_host_flags`].
+fn without_hostname<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    match words {
         [command @ .., "--hostname", host] if !host.trim().is_empty() && !host.starts_with('-') => {
             command
         }
         command => command,
+    }
+}
+
+/// Whether `argv` sets one viewed mark exactly as [`pr_action_argv`] builds it.
+fn is_file_viewed_argv(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let ["gh", "api", "graphql", "-f", query, "-f", id, "-f", path] = without_hostname(&words)
+    else {
+        return false;
     };
+    matches!(
+        query.strip_prefix("query="),
+        Some(MARK_FILE_VIEWED_MUTATION | UNMARK_FILE_VIEWED_MUTATION)
+    ) && id
+        .strip_prefix("pullRequestId=")
+        .is_some_and(|id| validate_gh_node_id("Pull request", id).is_ok())
+        && path
+            .strip_prefix("path=")
+            .is_some_and(|path| validate_viewed_path(path).is_ok())
+}
+
+/// Whether `argv` is one of the three review-thread mutations exactly as
+/// [`thread_mutation_argv`] builds them. Any other GraphQL document is not.
+fn is_thread_mutation_argv(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let words = without_hostname(&words);
     let (query, thread, has_body) = match words {
         ["gh", "api", "graphql", "-f", query, "-f", thread] => (*query, *thread, false),
         ["gh", "api", "graphql", "-f", query, "-f", thread, "-f", body]
@@ -5910,7 +6485,11 @@ fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, Com
     }
     match argv.get(1).map(String::as_str) {
         Some("pr") => Ok(false),
-        Some("api") if !has_stdin && is_thread_mutation_argv(argv) => Ok(false),
+        Some("api")
+            if !has_stdin && (is_thread_mutation_argv(argv) || is_file_viewed_argv(argv)) =>
+        {
+            Ok(false)
+        }
         Some("api") => {
             let mut saw_method_post = false;
             let mut saw_input_stdin = false;
@@ -5977,7 +6556,8 @@ fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, Com
 
 /// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
 /// never a rebuild of it. Accepts `gh pr ...`, a scoped `gh api` pull-request
-/// reviews POST with JSON stdin bytes, or a review-thread GraphQL mutation.
+/// reviews POST with JSON stdin bytes, or a review-thread or viewed-mark
+/// GraphQL mutation.
 pub fn run_pr_action(
     repo_path: &str,
     argv: &[String],
@@ -6016,7 +6596,7 @@ pub fn run_pr_action(
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     if argv.get(1).map(String::as_str) == Some("api") {
-        // A thread mutation prints the response document, which is not a message
+        // These mutations print the response document, which is not a message
         // to show. gh exits non-zero when it carries GraphQL errors.
         return Ok(String::new());
     }
@@ -7295,6 +7875,135 @@ mod tests {
     }
 
     #[test]
+    fn pr_action_argv_renders_the_lifecycle_actions_exactly() {
+        let edit = |title: Option<&str>, body: Option<&str>, base: Option<&str>| PrAction::Edit {
+            number: 12,
+            title: title.map(String::from),
+            body: body.map(String::from),
+            expected_body: body.map(|_| "Before".to_string()),
+            base: base.map(String::from),
+        };
+        for (action, expected) in [
+            (
+                PrAction::Ready {
+                    number: 12,
+                    undo: false,
+                },
+                vec!["ready", "12"],
+            ),
+            (
+                PrAction::Ready {
+                    number: 12,
+                    undo: true,
+                },
+                vec!["ready", "12", "--undo"],
+            ),
+            (PrAction::Close { number: 12 }, vec!["close", "12"]),
+            (PrAction::Reopen { number: 12 }, vec!["reopen", "12"]),
+            (
+                PrAction::UpdateBranch {
+                    number: 12,
+                    rebase: false,
+                },
+                vec!["update-branch", "12"],
+            ),
+            (
+                PrAction::UpdateBranch {
+                    number: 12,
+                    rebase: true,
+                },
+                vec!["update-branch", "12", "--rebase"],
+            ),
+            (
+                edit(None, None, Some("feat/base")),
+                vec!["edit", "12", "--base", "feat/base"],
+            ),
+            (
+                edit(Some(" New title "), Some("-- not a flag"), None),
+                vec![
+                    "edit",
+                    "12",
+                    "--title",
+                    "New title",
+                    "--body",
+                    "-- not a flag",
+                ],
+            ),
+        ] {
+            let mut wanted = vec!["gh", "pr"];
+            wanted.extend(expected);
+            wanted.extend(["--repo", "acme/gitpulse"]);
+            let argv = pr_action_argv(&acme(), &action, None).unwrap();
+            assert_eq!(argv, wanted);
+            assert!(!validate_pr_action_argv(&argv, false).unwrap());
+            assert!(pr_action_stdin(&action).unwrap().is_none());
+        }
+        for refused in [
+            edit(None, None, None),
+            edit(Some("  "), None, None),
+            edit(None, Some("x\u{0007}"), None),
+            edit(None, None, Some("-evil")),
+            PrAction::Edit {
+                number: 12,
+                title: None,
+                body: Some("After".into()),
+                expected_body: None,
+                base: None,
+            },
+            PrAction::Ready {
+                number: 0,
+                undo: false,
+            },
+            PrAction::Close { number: 0 },
+            PrAction::Reopen { number: 0 },
+            PrAction::UpdateBranch {
+                number: 0,
+                rebase: false,
+            },
+        ] {
+            assert!(
+                pr_action_argv(&acme(), &refused, None).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_pull_request_body_is_not_overwritten() {
+        assert!(ensure_pr_body_unchanged("\u{202E}Before", "Before").is_ok());
+        assert!(ensure_pr_body_unchanged("Edited meanwhile", "Before")
+            .unwrap_err()
+            .contains("Conflict"));
+    }
+
+    #[test]
+    fn an_edited_pull_request_body_keeps_the_hidden_characters_around_the_edit() {
+        // A joined emoji on each side of the edit, and an override that stays out.
+        let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+        let remote = format!("{coder} one\u{202E}\ntwo\nthree {coder}");
+        let shown = sanitize_gh_body(&remote);
+        assert_ne!(shown, remote);
+        for (old, new) in [("two", "2"), ("two\n", ""), ("two", "two and a half")] {
+            assert_eq!(
+                merge_edited_pr_body(&remote, &shown, &shown.replace(old, new)).unwrap(),
+                format!("{coder} one\ntwo\nthree {coder}").replace(old, new)
+            );
+        }
+        // Half of an emoji taken away leaves no joiner behind.
+        assert_eq!(
+            merge_edited_pr_body(coder, &sanitize_gh_body(coder), "\u{1F469}").unwrap(),
+            "\u{1F469}"
+        );
+        assert_eq!(
+            merge_edited_pr_body(coder, &sanitize_gh_body(coder), "").unwrap(),
+            ""
+        );
+        assert!(merge_edited_pr_body("Edited meanwhile", "Before", "After")
+            .unwrap_err()
+            .contains("Conflict"));
+    }
+
+    #[test]
     fn pr_action_argv_refuses_what_would_prompt_or_mislead() {
         let create = |title: &str, base: &str| PrAction::Create {
             title: title.into(),
@@ -7639,7 +8348,126 @@ mod tests {
     }
 
     #[test]
+    fn a_viewed_mark_renders_one_exact_mutation() {
+        let set = |id: &str, path: &str, viewed: bool| PrAction::SetFileViewed {
+            number: 7,
+            pull_request_id: id.into(),
+            path: path.into(),
+            viewed,
+        };
+        for (viewed, mutation) in [
+            (true, MARK_FILE_VIEWED_MUTATION),
+            (false, UNMARK_FILE_VIEWED_MUTATION),
+        ] {
+            let action = set("PR_kwDO123", "@src/a b.ts", viewed);
+            let argv = pr_action_argv(&acme(), &action, None).unwrap();
+            assert_eq!(
+                argv,
+                [
+                    "gh",
+                    "api",
+                    "graphql",
+                    "-f",
+                    &format!("query={mutation}"),
+                    "-f",
+                    "pullRequestId=PR_kwDO123",
+                    "-f",
+                    "path=@src/a b.ts",
+                ]
+            );
+            assert!(!validate_pr_action_argv(&argv, false).unwrap());
+            assert!(validate_pr_action_argv(&argv, true).is_err());
+            assert!(pr_action_stdin(&action).unwrap().is_none());
+        }
+        for refused in [
+            set("", "a.ts", true),
+            set("-evil", "a.ts", true),
+            set("PR_1", "", true),
+            set("PR_1", "a\nb", true),
+        ] {
+            assert!(
+                pr_action_argv(&acme(), &refused, None).is_err(),
+                "{refused:?}"
+            );
+        }
+        let parsed: PrAction = serde_json::from_str(
+            r#"{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"a.ts","viewed":true}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, set("PR_1", "a.ts", true));
+    }
+
+    #[test]
+    fn viewed_files_query_and_parser_read_states_and_pages() {
+        assert!(!pr_viewed_files_graphql_query(7, false).contains("$after"));
+        let next = pr_viewed_files_graphql_query(7, true);
+        assert!(next.contains("$after: String!"));
+        assert!(next.contains("files(first: 100, after: $after)"));
+
+        let mut report = PullRequestViewedFiles {
+            number: 7,
+            pull_request_id: String::new(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        let page = |nodes: Value, more: bool| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "id": "PR_1",
+                "files": {
+                    "pageInfo": { "hasNextPage": more, "endCursor": "c1" },
+                    "nodes": nodes,
+                },
+            } } } })
+            .to_string()
+        };
+        let first = page(
+            serde_json::json!([
+                { "path": "a.ts", "viewerViewedState": "VIEWED" },
+                { "path": "b.ts", "viewerViewedState": "DISMISSED" },
+                null,
+            ]),
+            true,
+        );
+        assert_eq!(
+            append_pr_viewed_page(&mut report, &first)
+                .unwrap()
+                .as_deref(),
+            Some("c1")
+        );
+        assert!(report.truncated);
+        let last = page(
+            serde_json::json!([{ "path": "c.ts", "viewerViewedState": "SOMETHING_NEW" }]),
+            false,
+        );
+        assert_eq!(append_pr_viewed_page(&mut report, &last).unwrap(), None);
+        assert!(!report.truncated);
+        assert_eq!(report.pull_request_id, "PR_1");
+        let states: Vec<(&str, &str)> = report
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.state.as_str()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("a.ts", "VIEWED"),
+                ("b.ts", "DISMISSED"),
+                ("c.ts", "UNVIEWED")
+            ]
+        );
+
+        // No file list is an error, not "nothing viewed yet".
+        let unknown = r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":null}}}}"#;
+        assert!(append_pr_viewed_page(&mut report, unknown).is_err());
+        let refused = r#"{"data":null,"errors":[{"message":"API rate limit exceeded"}]}"#;
+        assert!(append_pr_viewed_page(&mut report, refused)
+            .unwrap_err()
+            .contains("rate limit"));
+    }
+
+    #[test]
     fn run_pr_action_refuses_any_other_graphql_document() {
+        let mark = format!("query={MARK_FILE_VIEWED_MUTATION}");
         let resolve = format!("query={RESOLVE_THREAD_MUTATION}");
         let reply = format!("query={REPLY_THREAD_MUTATION}");
         let cases: &[&[&str]] = &[
@@ -7657,6 +8485,17 @@ mod tests {
             &["-f", &reply, "-f", "threadId=PRRT_1"],
             &["-f", &resolve, "-f", "threadId=PRRT_1", "--hostname", "-x"],
             &["-f", &resolve, "-f", "threadId=PRRT_1", "--paginate"],
+            &["-f", &mark, "-f", "pullRequestId=PR_1"],
+            &["-f", &mark, "-f", "pullRequestId=-x", "-f", "path=a.ts"],
+            &["-f", &mark, "-f", "pullRequestId=PR_1", "-F", "path=@a.ts"],
+            &[
+                "-f",
+                &resolve,
+                "-f",
+                "pullRequestId=PR_1",
+                "-f",
+                "path=a.ts",
+            ],
         ];
         for case in cases {
             let argv: Vec<String> = ["gh", "api", "graphql"]
@@ -7815,6 +8654,42 @@ mod tests {
             resolve,
             PrAction::ResolveThread { resolved: true, .. }
         ));
+        for (json, expected) in [
+            (
+                r#"{"kind":"ready","number":4}"#,
+                PrAction::Ready {
+                    number: 4,
+                    undo: false,
+                },
+            ),
+            (
+                r#"{"kind":"edit","number":4,"base":"main"}"#,
+                PrAction::Edit {
+                    number: 4,
+                    title: None,
+                    body: None,
+                    expected_body: None,
+                    base: Some("main".into()),
+                },
+            ),
+            (
+                r#"{"kind":"close","number":4}"#,
+                PrAction::Close { number: 4 },
+            ),
+            (
+                r#"{"kind":"reopen","number":4}"#,
+                PrAction::Reopen { number: 4 },
+            ),
+            (
+                r#"{"kind":"update_branch","number":4,"rebase":true}"#,
+                PrAction::UpdateBranch {
+                    number: 4,
+                    rebase: true,
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<PrAction>(json).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -8001,7 +8876,31 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert!(!detail.is_cross_repository);
+        assert_eq!(detail.head_owner, "");
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    /// A fork's `main` must not read as this repository's `main`.
+    #[test]
+    fn parse_pr_view_says_whose_branch_a_fork_offers() {
+        for (owner, expected) in [
+            (
+                serde_json::json!({ "id": "X", "login": "contrib" }),
+                "contrib",
+            ),
+            // The fork was deleted.
+            (Value::Null, ""),
+        ] {
+            let json = serde_json::json!({
+                "number": 6, "title": "T", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/6",
+                "headRefName": "main", "baseRefName": "main",
+                "isCrossRepository": true, "headRepositoryOwner": owner,
+            });
+            let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+            assert!(detail.is_cross_repository);
+            assert_eq!(detail.head_owner, expected);
+        }
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
@@ -9456,6 +10355,61 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_search_is_one_bounded_argument() {
+        let search = "crash --repo other/repo author:alice";
+        let args = pr_list_leading_args("merged", Some(search), "51");
+        assert_eq!(
+            args[..7],
+            ["pr", "list", "--state", "merged", "--limit", "51", "--json"]
+        );
+        assert_eq!(args[8..], ["--search", search]);
+        // The plain listing sends no search at all.
+        assert_eq!(pr_list_leading_args("open", None, "51").len(), 8);
+        for (state, word) in [
+            (PrState::Open, "open"),
+            (PrState::Closed, "closed"),
+            (PrState::Merged, "merged"),
+        ] {
+            assert_eq!(state.gh_state(), word);
+        }
+    }
+
+    #[test]
+    fn a_pull_request_search_is_judged_before_gh_runs() {
+        assert_eq!(
+            validate_pr_search("  author:@me label:\"good first issue\" ").unwrap(),
+            "author:@me label:\"good first issue\""
+        );
+        let longest = "é".repeat(MAX_PR_SEARCH_CHARS);
+        assert!(validate_pr_search(&longest).is_ok());
+        assert!(validate_pr_search(&format!("{longest}x")).is_err());
+        for bad in ["", "   ", "a\nb", "a\0b", "a\u{202E}b"] {
+            assert!(validate_pr_search(bad).is_err());
+            assert!(search_pull_requests("/nope", PrState::Open, bad).is_err());
+        }
+        // Another repository's pull request would be acted on by number in this one.
+        for scoped in [
+            "repo:other/app crash",
+            "crash REPO:\"other/app\"",
+            "(org:other OR user:ada) crash",
+            "crash owner:other",
+            "(owner:other) crash",
+        ] {
+            let refusal = validate_pr_search(scoped).unwrap_err();
+            assert!(refusal.contains("this repository only"), "{scoped}");
+        }
+        for fine in [
+            "-repo:other/app x",
+            "-owner:other x",
+            "code owner: missing",
+            "user-review-requested:@me",
+            "fix user: login",
+        ] {
+            assert_eq!(validate_pr_search(fine), Ok(fine));
+        }
+    }
+
+    #[test]
     fn graphql_pr_page_bounds_page_size_and_validates_cursor() {
         assert_eq!(bounded_pr_page_size(None), 50);
         assert_eq!(bounded_pr_page_size(Some(0)), 1);
@@ -9997,6 +10951,51 @@ mod non_ascii_tail_tests {
         assert_eq!(detail.labels, vec!["bug", "ui"]);
         assert_eq!(strip_outbox_marker(&detail.body), "Body text");
         assert!(outbox_marker("key-1").contains("gitpulse-outbox-idempotency: key-1"));
+    }
+
+    #[test]
+    fn issue_texts_are_read_in_one_query_and_a_missing_issue_stays_missing() {
+        let query = issue_texts_graphql_query(&[7, 12]);
+        assert!(query.contains("i7: issue(number: 7) { number body }"));
+        assert!(query.contains("i12: issue(number: 12) { number body }"));
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+
+        let long = "é".repeat(PR_BODY_DISPLAY_BYTES);
+        let payload = serde_json::json!({
+            "data": { "repository": {
+                "i7": { "number": 7, "body": format!("Steps\u{202E}\n1. open\n\n{}", outbox_marker("k-1")) },
+                "i8": { "number": 8, "body": "" },
+                "i9": { "number": 9, "body": long },
+                "i12": null,
+            }},
+            "errors": [{ "message": "Could not resolve to an Issue with the number of 12." }],
+        });
+        let texts = parse_issue_texts(&[7, 8, 9, 12], &payload.to_string()).expect("parses");
+        let numbers: Vec<u64> = texts.iter().map(|t| t.number).collect();
+        // 12 could not be read, which is not the same as 8's empty body.
+        assert_eq!(numbers, vec![7, 8, 9]);
+        assert_eq!(texts[0].body, "Steps\n1. open");
+        assert_eq!(texts[1].body, "");
+        assert!(texts[2].body_truncated);
+        assert!(texts[2].body.len() <= PR_BODY_DISPLAY_BYTES);
+        assert!(!texts[0].body_truncated && !texts[1].body_truncated);
+    }
+
+    #[test]
+    fn issue_texts_report_githubs_reason_and_refuse_bad_requests() {
+        let denied = r#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#;
+        assert!(parse_issue_texts(&[1], denied)
+            .unwrap_err()
+            .contains("Could not resolve to a Repository"));
+        assert!(parse_issue_texts(&[1], "<html>").is_err());
+        // Judged before any repository or `gh` is looked at.
+        assert_eq!(read_issue_texts("/nope", &[]).unwrap(), Vec::new());
+        assert!(read_issue_texts("/nope", &[3, 0]).is_err());
+        let many: Vec<u64> = (1..=(MAX_ISSUE_TEXTS as u64 + 1)).collect();
+        assert!(read_issue_texts("/nope", &many)
+            .unwrap_err()
+            .message()
+            .contains("At most 50"));
     }
 
     #[test]

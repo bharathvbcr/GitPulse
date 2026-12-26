@@ -3270,6 +3270,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv that makes local `branch_name` track `upstream`, a full
+    /// `refs/remotes/…` ref, or stop tracking anything when it is `None`.
+    ///
+    /// The full ref is required because a short `origin/x` would name a local
+    /// branch literally called `origin/x` before the remote-tracking one.
+    pub fn set_upstream_argv(
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        let option = match upstream {
+            Some(full_ref) => {
+                let Some(short) = full_ref.strip_prefix("refs/remotes/") else {
+                    return Err(format!("'{full_ref}' is not a remote branch").into());
+                };
+                validate_short_ref_name(short)?;
+                format!("--set-upstream-to={full_ref}")
+            }
+            None => "--unset-upstream".into(),
+        };
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            option,
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
     ///
     /// Shared by the command gate and [`Self::create_orphan_branch`] so the
@@ -3398,6 +3426,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "git".into(),
             "push".into(),
             remote.into(),
+            format!("refs/tags/{tag}"),
+        ])
+    }
+
+    /// Git's argv for deleting exactly one tag on a remote, by its
+    /// fully-qualified ref so a branch of the same name is never the one that
+    /// goes. Validated like [`Self::push_tag_argv`].
+    pub fn delete_remote_tag_argv(remote: &str, tag: &str) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(tag)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
             format!("refs/tags/{tag}"),
         ])
     }
@@ -3929,6 +3972,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Self::clear_stack_metadata(&repo, old_name)?;
         }
+        Ok(())
+    }
+
+    /// Sets or clears the remote branch `branch_name` tracks. Only the branch's
+    /// configuration changes: no ref moves and nothing is fetched.
+    pub fn set_upstream(
+        repo_path: &str,
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        let argv = Self::set_upstream_argv(branch_name, upstream)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
     }
 
@@ -5326,6 +5384,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
+    }
+
+    /// Deletes exactly one tag on a configured remote. The local tag stays.
+    pub fn delete_remote_tag(
+        repo_path: &str,
+        remote: &str,
+        tag: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        let argv = Self::delete_remote_tag_argv(remote, tag)?;
         git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
     }
 
@@ -13725,6 +13797,12 @@ mod tests {
                     "push_tag",
                     forced("push", &|| GitWriter::push_tag(&path, target, "v1")),
                 ),
+                (
+                    "delete_remote_tag",
+                    forced("push", &|| {
+                        GitWriter::delete_remote_tag(&path, target, "v1")
+                    }),
+                ),
             ];
             for (what, result) in results {
                 let err = result.expect_err(what);
@@ -13739,6 +13817,54 @@ mod tests {
         }
         assert_eq!(refs_snapshot(repo.path()), before);
         assert_eq!(refs_snapshot(other.path()), other_before);
+    }
+
+    #[test]
+    fn delete_remote_tag_argv_validates_remote_and_tag() {
+        assert_eq!(
+            GitWriter::delete_remote_tag_argv("origin", "v1.2.3").unwrap(),
+            vec!["git", "push", "origin", "--delete", "refs/tags/v1.2.3"]
+        );
+        for (remote, tag) in [
+            ("origin", "refs/heads/v1"),
+            ("origin", "-f"),
+            ("origin", ""),
+            ("-origin", "v1"),
+        ] {
+            assert!(
+                GitWriter::delete_remote_tag_argv(remote, tag).is_err(),
+                "{remote:?} {tag:?}"
+            );
+        }
+    }
+
+    /// The remote also holds a branch named like the tag, and the local tag
+    /// exists: only the remote's tag goes.
+    #[test]
+    fn delete_remote_tag_removes_only_the_remote_tag() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "v1"]);
+        git_in(
+            repo.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/v1", "refs/tags/v1"],
+        );
+        let refs = |dir: &std::path::Path| {
+            git_stdout(dir, &["for-each-ref", "--format=%(refname)"])
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(refs(origin.path()).contains(&"refs/tags/v1".to_string()));
+
+        GitWriter::delete_remote_tag(&repo_path(&repo), "origin", "v1").expect("delete remote tag");
+
+        assert_eq!(refs(origin.path()), vec!["refs/heads/v1".to_string()]);
+        assert!(refs(repo.path()).contains(&"refs/tags/v1".to_string()));
     }
 
     #[test]
@@ -18548,6 +18674,68 @@ mod move_path_leftovers {
                 "force_move_branch_argv must reject target '{bad_target}'"
             );
         }
+    }
+
+    #[test]
+    fn set_upstream_argv_takes_only_a_full_remote_ref() {
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", Some("refs/remotes/origin/feat/x")).unwrap(),
+            vec![
+                "git",
+                "branch",
+                "--set-upstream-to=refs/remotes/origin/feat/x",
+                "feat/x"
+            ]
+        );
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", None).unwrap(),
+            vec!["git", "branch", "--unset-upstream", "feat/x"]
+        );
+        for bad in [
+            "",
+            "origin/feat/x",
+            "refs/heads/main",
+            "refs/remotes/",
+            "refs/remotes/bad..name",
+        ] {
+            assert!(
+                GitWriter::set_upstream_argv("feat/x", Some(bad)).is_err(),
+                "upstream '{bad}' must be refused"
+            );
+        }
+        for bad in ["", "-D", "refs/heads/main"] {
+            assert!(GitWriter::set_upstream_argv(bad, None).is_err());
+        }
+    }
+
+    /// A local branch literally named `origin/feat` must not be picked over the
+    /// remote-tracking branch of that name.
+    #[test]
+    fn set_upstream_tracks_the_remote_branch_and_unsets_it_again() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        git_text(repo, &["remote", "add", "origin", "/nonexistent"]).unwrap();
+        git_text(repo, &["update-ref", "refs/remotes/origin/feat", "HEAD"]).unwrap();
+        git_text(repo, &["branch", "origin/feat"]).unwrap();
+        git_text(repo, &["branch", "topic"]).unwrap();
+        let tracked = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(upstream)", "refs/heads/topic"],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/feat")).unwrap();
+        assert_eq!(tracked(), "refs/remotes/origin/feat");
+        GitWriter::set_upstream(repo_str, "topic", None).unwrap();
+        assert_eq!(tracked(), "");
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/absent"))
+            .expect_err("a remote branch nobody fetched cannot be tracked");
+        assert_eq!(tracked(), "");
     }
 
     fn init_branch_test_repo() -> tempfile::TempDir {

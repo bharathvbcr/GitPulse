@@ -48,7 +48,7 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { parseStashList, type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import { parseStashList, type StashAction, type StashActionOptions, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -1224,6 +1224,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
         { target, facet: "branches" },
       ),
+    /** `upstream` is a full `refs/remotes/…` ref; null stops tracking. */
+    setUpstream: async (branchName: string, upstream: string | null, target?: MutationTarget | null) =>
+      runMutating(
+        "branch-set-upstream",
+        upstream ? `${branchName} → ${upstream}` : branchName,
+        (path) => invokeFn("cmd_set_upstream", { repoPath: path, branchName, upstream }),
+        { target, facet: "branches" },
+      ),
     forceMoveBranch: async (
       branchName: string,
       targetRef: string,
@@ -1248,13 +1256,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
       ),
-    stashAction: async (action: StashAction, entry: StashEntry) =>
+    stashAction: async (action: StashAction, entry: StashEntry, options: StashActionOptions = {}) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
           repoPath: path,
           action,
           index: entry.index,
           expectedOid: entry.oid,
+          ...options,
         }),
       ),
     /** Clears the list exactly as `entries` showed it, after a backup. */
@@ -1994,6 +2003,52 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
+    pushTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> => {
+      const session = target === undefined ? activeSession() : undefined;
+      const refused: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const run = async (
+        shown: ShownFindings | null,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = await runMutating(
+          "tag-push",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_push_tag", {
+              repoPath: path,
+              remote,
+              tagName,
+              ...(shown ? { shownFindings: shown } : {}),
+            }).then(dropGitHubContext(path)),
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || secretScanRefused(err),
+          },
+        );
+        return offerPushPastSecretScan(noteRemoteCancelled("Push", outcome), (seen) => run(seen, refused));
+      };
+      return run(null, target);
+    },
+    deleteRemoteTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> =>
+      noteRemoteCancelled(
+        "Delete",
+        await runMutating(
+          "tag-delete-remote",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_delete_remote_tag", { repoPath: path, remote, tagName }).then(dropGitHubContext(path)),
+          { target, expected: remoteCancelled },
+        ),
+      ),
     // `shown` only from the release pane's "Publish anyway" button, under the
     // `secret_scan_blocked` refusal of this tag's push it is taken from.
     publishRelease: async (

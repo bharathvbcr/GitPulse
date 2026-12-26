@@ -19,6 +19,7 @@ import {
   prFacetCounts,
   prInFacet,
   prIsFailing,
+  prSearchRequest,
   prSearchText,
   relativeAge,
   runsOnBranch,
@@ -126,6 +127,8 @@ describe("filterPullRequests", () => {
     expect(filterPullRequests(rows, "all", "fix-login")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "main")).toHaveLength(2);
     expect(prSearchText(rows[0])).toContain("#1");
+    const fork = pr(3, { head_ref: "main", is_cross_repository: true, head_owner: "octocat" });
+    expect(filterPullRequests([...rows, fork], "all", "octocat:main")).toEqual([fork]);
   });
 
   it("applies facet and query together, and keeps payload order", () => {
@@ -166,6 +169,29 @@ describe("sortPullRequestsByRisk", () => {
     expect(sorted.map((p) => p.number)).toEqual([3, 5, 4, 1, 2]);
     // Input array is not mutated.
     expect(rows.map((p) => p.number)).toEqual([1, 2, 3, 4, 5]);
+  });
+});
+
+describe("prSearchRequest", () => {
+  it("sends qualifiers to GitHub as typed, in the state the picker holds", () => {
+    expect(prSearchRequest('  author:@me label:"good first issue" crash ', "open")).toEqual({
+      state: "open",
+      search: 'author:@me label:"good first issue" crash',
+    });
+    expect(prSearchRequest("old fix", "merged")).toEqual({ state: "merged", search: "old fix" });
+  });
+
+  it("takes the state out of the query, whichever way it is spelled", () => {
+    expect(prSearchRequest("is:merged author:alice", "open")).toEqual({ state: "merged", search: "author:alice" });
+    expect(prSearchRequest("author:alice STATE:Closed", "open")).toEqual({ state: "closed", search: "author:alice" });
+    expect(prSearchRequest("is:merged is:open x", "closed")).toEqual({ state: "open", search: "x" });
+    expect(prSearchRequest("is:merged", "open")).toEqual({ state: "merged", search: "" });
+  });
+
+  it("leaves other qualifiers, negations and quoted text alone", () => {
+    for (const query of ["is:draft", "-is:merged x", "is:mergedish", '"why is:closed wins"', "this:open"]) {
+      expect(prSearchRequest(query, "open")).toEqual({ state: "open", search: query });
+    }
   });
 });
 

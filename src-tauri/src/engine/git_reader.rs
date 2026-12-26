@@ -281,9 +281,14 @@ pub const MAX_NOTES_BATCH: usize = 200;
 /// What a patch is read from: one commit against its first parent, or the
 /// direct change between two commits.
 #[derive(Debug, Clone, Copy)]
-enum PatchSource<'a> {
+pub(crate) enum PatchSource<'a> {
     Commit(&'a str),
-    Between { from: &'a str, to: &'a str },
+    Between {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// A `from...to` spec: what `to` changed since its merge base with `from`.
+    Range(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1932,6 +1937,14 @@ impl GitReader {
                 args.extend(diff_filter);
                 args.extend([from, to]);
             }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--unified=3"]);
+                if ignore_whitespace {
+                    args.push("-w");
+                }
+                args.extend(diff_filter);
+                args.push(spec);
+            }
         }
         if !pathspecs.is_empty() {
             args.push("--");
@@ -1965,6 +1978,9 @@ impl GitReader {
             }
             PatchSource::Between { from, to } => {
                 args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", from, to]);
+            }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", spec]);
             }
         }
         let (stdout, cut) = git_text_capped(repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
@@ -2263,7 +2279,7 @@ impl GitReader {
 
     /// One path of a patch from `source`, with renames and copies paired to
     /// their sources so the file reads as the rename it is.
-    fn file_diff_paired(
+    pub(crate) fn file_diff_paired(
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
@@ -2329,6 +2345,7 @@ impl GitReader {
             let whose = match source {
                 PatchSource::Commit(_) => "the commit's",
                 PatchSource::Between { .. } => "the comparison's",
+                PatchSource::Range(_) => "the range's",
             };
             payload.truncated = true;
             payload.truncation_reason.get_or_insert(format!(
@@ -2354,15 +2371,56 @@ impl GitReader {
         ignore_whitespace: bool,
     ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        Self::capped_diff(
+            &repo,
+            &Self::patch_args(PatchSource::Range(&spec), &[], None, ignore_whitespace),
+        )
+    }
+
+    /// The `from...to` argument of the range reads, once both ends are names
+    /// git cannot take for an option or a range of their own.
+    fn range_spec(from: &str, to: &str) -> Result<String, CommandError> {
         validate_ref_name(from)?;
         validate_ref_name(to)?;
-        let spec = format!("{}...{}", from, to);
-        let mut args = vec!["-c", "core.quotepath=off", "diff", "--unified=3"];
-        if ignore_whitespace {
-            args.push("-w");
-        }
-        args.push(&spec);
-        Self::capped_diff(&repo, &args)
+        Ok(format!("{from}...{to}"))
+    }
+
+    /// One file of [`Self::get_range_diff_with_options`], with a rename paired
+    /// to its source exactly as a commit's file is.
+    pub fn get_range_file_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Range(&spec),
+            file_path,
+            ignore_whitespace,
+        )
+    }
+
+    /// The files [`Self::get_range_diff`] changes, with their counts, capped
+    /// like a commit's list and saying so when it was cut.
+    pub fn get_range_files(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<CompareFiles, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        let args = ["diff", "--numstat", "-z", spec.as_str()];
+        let (stdout, cut) = git_text_capped(&repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
+        Ok(CompareFiles {
+            files: parse_numstat_files(&stdout),
+            truncated: cut.is_some(),
+            truncation_reason: cut.map(|reason| reason.describe()),
+        })
     }
 
     pub fn get_commit_files(
@@ -7938,7 +7996,7 @@ fn parse_numstat_with_issues(stdout: &str) -> NumstatParse {
 /// Same wire format as [`parse_numstat`], but every record becomes a
 /// [`CommitFileChange`]; renames are reported once under their post-image
 /// path with status "R", binary files keep status "B".
-fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
+pub(crate) fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
     parse_numstat_records(stdout)
         .records
         .into_iter()
@@ -13858,6 +13916,121 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             );
         }
         assert!(GitReader::get_compare_file_diff(path, &head, &head, "../escape").is_err());
+    }
+
+    /// The range file list and one-file read keep the merge-base meaning of the
+    /// range diff: work the base branch gained later is in neither.
+    #[test]
+    fn range_files_and_file_diff_start_at_the_merge_base() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "base"]);
+        git_in(dir.path(), &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(dir.path().join("feat.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "  base\nfeat edit\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "feat work"]);
+        git_in(dir.path(), &["checkout", "-q", "main"]);
+        std::fs::write(dir.path().join("upstream.txt"), "upstream\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "main work"]);
+
+        let files = GitReader::get_range_files(path, "main", "feat").expect("range files");
+        let mut names: Vec<&str> = files.files.iter().map(|f| f.path.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["feat.txt", "shared.txt"]);
+        assert!(!files.truncated && files.truncation_reason.is_none());
+        let added = files.files.iter().find(|f| f.path == "feat.txt").unwrap();
+        assert_eq!((added.additions, added.deletions), (2, 0));
+
+        let one =
+            GitReader::get_range_file_diff_with_options(path, "main", "feat", "shared.txt", false)
+                .expect("one file")
+                .text;
+        assert!(one.contains("+feat edit") && one.contains("-base"), "{one}");
+        assert!(
+            !one.contains("feat.txt") && !one.contains("upstream.txt"),
+            "{one}"
+        );
+        let ignoring =
+            GitReader::get_range_file_diff_with_options(path, "main", "feat", "shared.txt", true)
+                .expect("one file, whitespace ignored")
+                .text;
+        assert!(
+            ignoring.contains("+feat edit") && !ignoring.contains("-base"),
+            "{ignoring}"
+        );
+    }
+
+    /// A file renamed on the branch reads as the rename it is, through the same
+    /// pairing a commit's file uses.
+    #[test]
+    fn range_file_diff_pairs_a_rename_with_its_source() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "old"]);
+        git_in(dir.path(), &["checkout", "-q", "-b", "feat"]);
+        git_in(dir.path(), &["mv", "old.txt", "new name.txt"]);
+        std::fs::write(dir.path().join("other.txt"), "o\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "rename"]);
+
+        let one = GitReader::get_range_file_diff_with_options(
+            path,
+            "main",
+            "feat",
+            "new name.txt",
+            false,
+        )
+        .expect("renamed file")
+        .text;
+        assert!(one.contains("rename from old.txt"), "{one}");
+        assert!(!one.contains("new file mode"), "{one}");
+        assert!(!one.contains("other.txt"), "{one}");
+
+        let files = GitReader::get_range_files(path, "main", "feat").expect("files");
+        let renamed = files
+            .files
+            .iter()
+            .find(|f| f.path == "new name.txt")
+            .expect("listed");
+        assert_eq!(renamed.status_code, "R");
+    }
+
+    /// An option-shaped end, a range as an end and a path outside the
+    /// repository are refused before git runs.
+    #[test]
+    fn range_file_reads_refuse_bad_ends_and_paths() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "a"]);
+        for bad in ["--output=x", "a..b", ""] {
+            for (from, to) in [(bad, "main"), ("main", bad)] {
+                assert!(
+                    GitReader::get_range_files(path, from, to).is_err(),
+                    "{bad:?}"
+                );
+                assert!(
+                    GitReader::get_range_file_diff_with_options(path, from, to, "a.txt", false)
+                        .is_err(),
+                    "{bad:?}"
+                );
+            }
+        }
+        assert!(GitReader::get_range_file_diff_with_options(
+            path,
+            "main",
+            "main",
+            "../escape",
+            false
+        )
+        .is_err());
     }
 
     /// Notes come back in input order, one row per id, `None` where a commit

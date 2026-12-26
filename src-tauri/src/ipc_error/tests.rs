@@ -166,7 +166,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::GraphSessionEvicted
             | IpcErrorKind::RestoreWouldOverwrite
             | IpcErrorKind::RemoteCancelled
-            | IpcErrorKind::NotAGitRepository => {}
+            | IpcErrorKind::NotAGitRepository
+            | IpcErrorKind::PreRemoveHookFailed => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
@@ -429,6 +430,7 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_get_file_diff",
             "cmd_get_head_id",
             "cmd_get_range_diff",
+            "cmd_get_range_files",
             "cmd_get_reflog",
             "cmd_get_status",
             "cmd_last_fetch_at",
@@ -439,6 +441,8 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_list_tags",
             "cmd_repo_operation",
             "cmd_reset_preview",
+            "cmd_stash_file_diff",
+            "cmd_stash_files",
             "cmd_stash_list",
             "cmd_stash_show",
         ]

@@ -85,3 +85,31 @@ describe("a sign-in, sign-out or token change", () => {
     expect(contextReads()).toBe(2);
   });
 });
+
+describe("a create that publishes its branch first", () => {
+  const create = { kind: "create", title: "t", body: "", base: "main", draft: false } as const;
+  const sent = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_pr_action").length;
+
+  it("pushes only after the confirmation, and before the pull request is sent", async () => {
+    let sentAtPush = -1;
+    const publish = vi.fn(async () => {
+      sentAtPush = sent();
+      return true;
+    });
+    await confirmAndRunPrAction("/repo", create, "o/r", { headBranch: "feat/x", publish });
+    expect(sentAtPush).toBe(0);
+    expect(sent()).toBe(1);
+
+    publish.mockClear();
+    confirmed.value = false;
+    await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish })).resolves.toBeNull();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("opens nothing when the push did not happen", async () => {
+    await expect(
+      confirmAndRunPrAction("/repo", create, "o/r", { publish: async () => false }),
+    ).resolves.toBeNull();
+    expect(sent()).toBe(0);
+  });
+});

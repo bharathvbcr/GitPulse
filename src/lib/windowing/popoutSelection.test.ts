@@ -17,6 +17,9 @@ const nothing: DiffSelectionState = {
   selectedCommitId: null,
   selectedCommitParentIndex: null,
   selectedCompareBase: null,
+  selectedRangeFrom: null,
+  selectedRangeTo: null,
+  selectedStash: null,
   selectedIsStaged: false,
 };
 
@@ -27,6 +30,9 @@ function fakeStore() {
     selectCommitDiff: vi.fn(async () => {}),
     selectCommitFileDiff: vi.fn(async () => {}),
     selectRangeDiff: vi.fn(async () => {}),
+    selectRangeFileDiff: vi.fn(async () => {}),
+    selectStashDiff: vi.fn(async () => {}),
+    selectStashFileDiff: vi.fn(async () => {}),
     selectCompareDiff: vi.fn(async () => {}),
     selectCompareFileDiff: vi.fn(async () => {}),
   };
@@ -44,7 +50,25 @@ const SELECTIONS: Array<[string, Partial<DiffSelectionState>, Call, unknown[]]> 
     "selectCommitFileDiff",
     ["abc", "a.ts", 2],
   ],
-  ["a range", { selectionKind: "range", selectedFilePath: "main...feat/x" }, "selectRangeDiff", ["main", "feat/x"]],
+  [
+    "a range",
+    { selectionKind: "range", selectedRangeFrom: "main", selectedRangeTo: "feat/x" },
+    "selectRangeDiff",
+    ["main", "feat/x"],
+  ],
+  [
+    "one file of a range",
+    { selectionKind: "range", selectedRangeFrom: "main", selectedRangeTo: "feat/x", selectedFilePath: "a.ts" },
+    "selectRangeFileDiff",
+    ["main", "feat/x", "a.ts"],
+  ],
+  ["a stash entry", { selectionKind: "stash", selectedStash: "abc" }, "selectStashDiff", ["abc"]],
+  [
+    "one file of a stash entry",
+    { selectionKind: "stash", selectedStash: "abc", selectedFilePath: "a.ts" },
+    "selectStashFileDiff",
+    ["abc", "a.ts"],
+  ],
   [
     "a comparison",
     { selectionKind: "compare", selectedCompareBase: "old", selectedCommitId: "new" },
@@ -79,10 +103,11 @@ describe("the diff a detached window opens on", () => {
       "select=elsewhere&file=a.ts",
       "select=file",
       "select=commit&file=a.ts",
-      "select=range&file=main",
-      "select=range&file=main...",
-      "select=range&file=...feat",
+      "select=range&file=a.ts",
+      "select=range&base=main",
+      "select=range&commit=feat",
       "select=compare&commit=new",
+      "select=stash&file=a.ts",
     ]) {
       expect(readSelectionParams(new URLSearchParams(query)), query).toBeNull();
     }

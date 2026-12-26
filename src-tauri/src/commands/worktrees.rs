@@ -313,7 +313,13 @@ pub(crate) fn remove_worktree_guarded(
     workbench.refuse_if_in_use(target_path)?;
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
     let policy = gate(repo_path, &argv_owned.line())?;
-    let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+    // Asked again last: a `pre_remove` hook can run for minutes in between.
+    let output = crate::engine::worktree::remove_worktree_after_check(
+        repo_path,
+        target_path,
+        force,
+        &mut |at| workbench.refuse_if_in_use(at).map_err(CommandError::from),
+    )?;
     Ok(Guarded { policy, output })
 }
 
@@ -1264,6 +1270,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                             match crate::engine::worktree::remove_worktree_after_check(
                                 repo_path,
                                 wt_path,
+                                false,
                                 &mut |at| {
                                     workbench.refuse_if_in_use(at).map_err(CommandError::from)
                                 },

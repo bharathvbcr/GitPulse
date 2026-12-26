@@ -40,7 +40,7 @@ describe("pull-request timing contract", () => {
     // the entire panel into an error.
     // Scope to the pull-request listing: other gh calls have their own field
     // sets, and matching the first one found tested the issue listing instead.
-    const listing = block(rust, "fn list_pull_requests");
+    const listing = block(rust, "fn pr_list_leading_args");
     const requested = /"number,title,[^"]*"/.exec(listing)?.[0] ?? "";
     expect(requested).toContain("createdAt");
     expect(requested).toContain("updatedAt");

@@ -200,7 +200,7 @@ describe("DiffViewer wiring", () => {
 
   it("reads a range selection's kind from the store, not from which ids are set", () => {
     // The regression: `commitId ? "commit" : filePath ? "file" : "range"` read
-    // a range selection (filePath `from...to`, no commit) as a worktree file,
+    // a range selection (no commit) as a worktree file,
     // and offered the working tree's files beside a branch comparison.
     // Through a strictly-equal derived of the store's own field, so the rail
     // is not rebuilt on every keystroke-driven repoStore publish.
@@ -213,6 +213,30 @@ describe("DiffViewer wiring", () => {
   it("lists a comparison's files from the comparison, not from either commit", () => {
     expect(source).toContain('"cmd_get_compare_files"');
     expect(source).toContain("selectCompareFileDiff(compareBase, commitId, entry.path)");
+  });
+
+  it("lists a range's files from the range, and opens them in it", () => {
+    expect(source).toContain('"cmd_get_range_files"');
+    expect(source).toContain("selectRangeFileDiff(rangeFrom, rangeTo, entry.path)");
+  });
+
+  it("lists a stash entry's files from the entry, and opens them in it", () => {
+    expect(source).toContain('"cmd_stash_files"');
+    expect(source).toContain("selectStashFileDiff(stashOid, entry.path)");
+    // Untracked files are in the entry's third parent, so their pictures are too.
+    expect(source).toContain("`${request.commitId}^3`");
+  });
+
+  it("keeps a range's or stash's viewed marks and review comments apart from the working tree's", () => {
+    expect(source).toContain("const pairLabel = $derived(rangeLabel ?? (stashOid ? `stash ${stashOid}` : null));");
+    const scopes = source.match(/compareBase \?\? pairLabel \?\? ""/g) ?? [];
+    expect(scopes).toHaveLength(3); // viewed marks, review comments, the scroll reset
+  });
+
+  it("reads a range's old picture at the merge base, not at the base branch's tip", () => {
+    const load = source.slice(source.indexOf("async function loadImageBlobs"), source.indexOf("function retryImage"));
+    expect(load).toContain("await rangeStart(request.repo, request.rangeFrom, request.commitId)");
+    expect(source).toContain("const commitId = currentCommitId ?? rangeTo ?? stashOid;");
   });
 
   it("toggles the History tab with ⌥H by physical key", () => {

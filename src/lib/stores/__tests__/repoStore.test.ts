@@ -3271,8 +3271,17 @@ describe("repoStore ignore-whitespace preference", () => {
     await flushMicro();
     expect(recorded.at(-1)).toEqual([
       "cmd_get_range_diff",
-      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", ignoreWhitespace: true },
+      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", filePath: null, ignoreWhitespace: true },
     ]);
+    await store.selectRangeFileDiff("main", "feat/ws", "src/r.ts");
+    await store.setIgnoreWhitespace(false);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_range_diff",
+      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", filePath: "src/r.ts", ignoreWhitespace: false },
+    ]);
+    await store.setIgnoreWhitespace(true);
+    await flushMicro();
 
     // 4. Compare diff (whole and single-file)
     await store.selectCompareDiff("base1", "head2");
@@ -4531,6 +4540,28 @@ describe("repoStore stash actions", () => {
     });
   });
 
+  it("sends the staged-state option and the branch name, and neither unasked", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_action: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "ok" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.stashAction("apply", entry);
+    await store.stashAction("pop", entry, { restoreIndex: true });
+    await store.stashAction("branch", entry, { branchName: "feat/from-stash" });
+    const sent = { repoPath: "/r/a", index: 2, expectedOid: "deadbeef" };
+    expect(calls).toEqual([
+      { ...sent, action: "apply" },
+      { ...sent, action: "pop", restoreIndex: true },
+      { ...sent, action: "branch", branchName: "feat/from-stash" },
+    ]);
+  });
+
   it("pops the listed top entry by object id, never stash@{0} sight-unseen", async () => {
     const calls: Record<string, unknown>[] = [];
     const { store } = makeStore(
@@ -5341,8 +5372,11 @@ describe("repoStore mutation targets", () => {
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
       cmd_rename_branch: track("cmd_rename_branch"),
+      cmd_set_upstream: track("cmd_set_upstream"),
       cmd_create_tag: track("cmd_create_tag"),
       cmd_delete_tag: track("cmd_delete_tag"),
+      cmd_push_tag: track("cmd_push_tag"),
+      cmd_delete_remote_tag: track("cmd_delete_remote_tag"),
       ...extra,
     });
     return { calls, ...makeStore(invoke) };
@@ -5470,8 +5504,11 @@ describe("repoStore mutation targets", () => {
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],
+    ["setUpstream", (s: Mutating, t: never) => s.setUpstream("x", null, t), "cmd_set_upstream"],
     ["createTag", (s: Mutating, t: never) => s.createTag("v1", undefined, undefined, t), "cmd_create_tag"],
     ["deleteTag", (s: Mutating, t: never) => s.deleteTag("v1", t), "cmd_delete_tag"],
+    ["pushTag", (s: Mutating, t: never) => s.pushTag("origin", "v1", t), "cmd_push_tag"],
+    ["deleteRemoteTag", (s: Mutating, t: never) => s.deleteRemoteTag("origin", "v1", t), "cmd_delete_remote_tag"],
   ])("%s after a pending prompt and a tab switch hits the captured repo", async (_n, run, cmd) => {
     const { store, calls } = recording();
     await store.openRepo("/r/a");
@@ -6440,6 +6477,28 @@ describe("a push the secret scan refused", () => {
     expect(await toast!.action!.onClick()).toBe(true);
     expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, shownFindings: detail });
     expect(pushes).toHaveLength(2);
+  });
+
+  it("offers the same for a pushed tag, to the same remote and repository", async () => {
+    const pushes: Record<string, unknown>[] = [];
+    const detail = { gate: "push", hits_total: 1 };
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push_tag: async (_cmd, args) => {
+          pushes.push({ ...(args ?? {}) });
+          if (!args?.shownFindings) throw new IpcError("secret_scan_blocked", "Push blocked by the secret scan.", detail);
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.pushTag("origin", "v1");
+    expect(outcome).toMatchObject({ ok: false, surfaced: true });
+    expect(pushes).toEqual([{ repoPath: "/r/a", remote: "origin", tagName: "v1" }]);
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    await store.openRepo("/r/b");
+    expect(await toast!.action!.onClick()).toBe(true);
+    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: "origin", tagName: "v1", shownFindings: detail });
   });
 
   it("offers the override again when the scan finds what the first refusal did not show", async () => {

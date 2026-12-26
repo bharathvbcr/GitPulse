@@ -198,7 +198,7 @@ async function baseAncestry(cwd: string, base: string, head: string): Promise<An
  * the checkout is brought forward and awaited first: selecting at once would
  * diff whatever is in front. False when the checkout never became ready.
  */
-async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
+export async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
   const opts = options();
   const here = get(repoStore);
   if (here.currentPath && identityKey(here.currentPath, opts) === identityKey(cwd, opts) && !here.isLoading && !here.error) {
@@ -236,7 +236,7 @@ export async function openAttemptDiff(
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedRangeFrom === from && view.selectedRangeTo === to;
     if (!here) {
       notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
     } else if (view.selectedDiffError) {
@@ -799,6 +799,8 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
   if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
+  if (removed.output?.hook_error) parts.push(`Its pre-remove hook did not finish: ${removed.output.hook_error}`);
+  if (removed.output?.hook_notice) parts.push(removed.output.hook_notice);
   if (own.branch?.startsWith(ATTEMPT_BRANCH_PREFIX)) {
     const deleted = await repoStore.deleteBranch(own.branch, false, mutationTarget, true);
     parts.push(deleted.ok ? `Its branch ${own.branch} was deleted.` : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`);

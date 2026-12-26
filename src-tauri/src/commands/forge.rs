@@ -140,6 +140,16 @@ pub async fn cmd_github_create_issue(
     .await
 }
 
+/// The text of the given issues, for adding them to the task board. Read-only
+/// and ungated, like the listings in [`cmd_github_context`].
+#[tauri::command(async)]
+pub async fn cmd_github_issue_texts(
+    repo_path: String,
+    numbers: Vec<u64>,
+) -> Result<Vec<crate::github::IssueTextInfo>, IpcError> {
+    off_thread(move || crate::github::read_issue_texts(&repo_path, &numbers)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_checkout_pr(
     repo_path: String,
@@ -217,6 +227,26 @@ pub async fn cmd_github_pr_page(
         crate::github::load_pull_request_page(&repo_path, pr_state, cursor.as_deref(), page_size)
     })
     .await
+}
+
+/// The open pull requests that ask for the signed-in person's review, in every
+/// repository. Read-only and ungated, and run only when the list is opened or
+/// refreshed.
+#[tauri::command(async)]
+pub async fn cmd_github_review_requests(
+) -> Result<crate::github::inbox_sync::ReviewRequestInbox, IpcError> {
+    off_thread(crate::github::inbox_sync::load_review_requests).await
+}
+
+/// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
+/// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_search(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    search: String,
+) -> Result<crate::github::PullRequestSearch, IpcError> {
+    off_thread(move || crate::github::search_pull_requests(&repo_path, pr_state, &search)).await
 }
 
 #[tauri::command(async)]
@@ -508,9 +538,20 @@ pub async fn cmd_github_pr_threads(
     off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
 }
 
-/// Creates, reviews, comments on, edits checklist items in, answers review
-/// threads of, or merges a pull request through gh. Each is published on
-/// GitHub, so the frontend confirms first. The argv is built once, judged, and
+/// Which files of a pull request the reader has marked viewed on GitHub.
+/// Read-only and lazily loaded with the review threads.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_viewed_files(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestViewedFiles, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_viewed_files(&repo_path, number)).await
+}
+
+/// Creates, reviews, comments on, edits, answers review threads of, closes,
+/// reopens, updates or merges a pull request through gh. Each is published on
+/// GitHub, so the frontend confirms first; the reader's own viewed mark on a
+/// file is the one that is not. The argv is built once, judged, and
 /// that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
@@ -536,6 +577,24 @@ pub async fn cmd_github_pr_action(
                     *expected_checked,
                 )?;
                 crate::github::pr_edit_body_argv(&remote, *number, &patched)?
+            }
+            crate::github::PrAction::Edit {
+                number,
+                title,
+                body: Some(body),
+                expected_body: Some(expected_body),
+                base,
+            } => {
+                let current = crate::github::fetch_pr_body(&repo_path, &remote, *number)?;
+                let merged = crate::github::merge_edited_pr_body(&current, expected_body, body)?;
+                let edit = crate::github::PrAction::Edit {
+                    number: *number,
+                    title: title.clone(),
+                    body: Some(merged),
+                    expected_body: Some(expected_body.clone()),
+                    base: base.clone(),
+                };
+                crate::github::pr_action_argv(&remote, &edit, None)?
             }
             crate::github::PrAction::Create { .. } => {
                 let head = GitReader::current_branch(&repo_path)?
@@ -582,7 +641,13 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Comment { .. }
             | crate::github::PrAction::ToggleChecklistItem { .. }
             | crate::github::PrAction::ReplyThread { .. }
-            | crate::github::PrAction::ResolveThread { .. } => {}
+            | crate::github::PrAction::ResolveThread { .. }
+            | crate::github::PrAction::Ready { .. }
+            | crate::github::PrAction::Edit { .. }
+            | crate::github::PrAction::Close { .. }
+            | crate::github::PrAction::Reopen { .. }
+            | crate::github::PrAction::UpdateBranch { .. }
+            | crate::github::PrAction::SetFileViewed { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -623,6 +688,24 @@ pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
+}
+
+/// The failed jobs of one workflow run and the steps that failed in them.
+/// Read-only and ungated; an unavailable report says why.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> crate::github::actions::FailedRunJobsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::actions::load_failed_run_jobs(
+            &repo_path, run_id,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::actions::FailedRunJobsReport::unavailable(run_id, e))
 }
 
 /// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after

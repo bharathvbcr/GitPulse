@@ -23,14 +23,9 @@ export function contextSourceFor(selection: PopoutDiffSelection | null): Context
       return { commitId: null, fromIndex: selection.staged };
     case "commit":
     case "compare":
+    case "range":
+    case "stash":
       return selection.commitId ? { commitId: selection.commitId, fromIndex: false } : null;
-    case "range": {
-      // The store keeps a range as `from...to` in the file field.
-      const path = selection.filePath ?? "";
-      const sep = path.indexOf("...");
-      const target = sep > 0 ? path.slice(sep + 3) : "";
-      return target ? { commitId: target, fromIndex: false } : null;
-    }
   }
 }
 

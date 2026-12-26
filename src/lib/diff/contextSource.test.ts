@@ -24,11 +24,12 @@ describe("contextSourceFor", () => {
   });
 
   it("reads a branch range at its target, not from the working tree", () => {
-    expect(contextSourceFor(pick({ kind: "range", filePath: "main...feature/x" }))).toEqual({
+    expect(contextSourceFor(pick({ kind: "range", compareBase: "main", commitId: "feature/x" }))).toEqual({
       commitId: "feature/x",
       fromIndex: false,
     });
-    expect(contextSourceFor(pick({ kind: "range", filePath: "main..." }))).toBeNull();
+    expect(contextSourceFor(pick({ kind: "range", compareBase: "main" }))).toBeNull();
+    expect(contextSourceFor(pick({ kind: "stash", commitId: "abc" }))).toEqual({ commitId: "abc", fromIndex: false });
   });
 
   it("reads a commit and a comparison at the commit on screen", () => {

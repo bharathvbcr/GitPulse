@@ -163,25 +163,39 @@ pub async fn cmd_get_commit_file_diff(
     .await
 }
 
+/// What `to` changed since its merge base with `from` (`from...to`); with
+/// `file_path`, that one file of it.
 #[tauri::command(async)]
 pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    file_path: Option<String>,
     ignore_whitespace: Option<bool>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff_with_options(
-            &repo_path,
-            &from,
-            &to,
-            ignore_whitespace.unwrap_or(false),
-        )
+        let ignore_ws = ignore_whitespace.unwrap_or(false);
+        match file_path {
+            Some(path) => GitReader::get_range_file_diff_with_options(
+                &repo_path, &from, &to, &path, ignore_ws,
+            ),
+            None => GitReader::get_range_diff_with_options(&repo_path, &from, &to, ignore_ws),
+        }
     })
     .await
+}
+
+/// The files [`cmd_get_range_diff`] changes, with their counts.
+#[tauri::command(async)]
+pub async fn cmd_get_range_files(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<CompareFiles, IpcError> {
+    off_thread(move || GitReader::get_range_files(&repo_path, &from, &to)).await
 }
 
 /// The direct change between two commits, `from..to` (see

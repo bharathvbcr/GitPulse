@@ -16,6 +16,7 @@
 
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 import type { PrState, PullRequestInfo, WorkflowRunInfo } from "./types";
+import { prHeadLabel } from "../provenance/pullRequests";
 import { isAwaitingFirstReview, parseTimestamp } from "./prVelocity";
 import { triageRiskRank } from "../stores/lappiStore";
 
@@ -101,7 +102,7 @@ export function prFacetCounts(
 
 /** Text a pull request query is matched against: number, title and both refs. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+  return `#${pr.number} ${pr.title} ${prHeadLabel(pr)} ${pr.base_ref}`.toLowerCase();
 }
 
 /** Open pull requests narrowed by facet and query, in payload order. */
@@ -140,6 +141,31 @@ export function parseDirectPrNumber(query: string): number | null {
   const parsed = Number(match[1]);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
   return parsed;
+}
+
+/**
+ * What a query asks GitHub: which state to look in, and the search itself.
+ *
+ * GitHub reads the qualifiers (`author:`, `label:`, `review-requested:@me`, ...).
+ * Only `is:open`, `is:closed`, `is:merged` and their `state:` spelling are taken
+ * out, because the state picker owns that choice and two answers would find
+ * nothing. The last one written wins; quoted text is left alone.
+ */
+export function prSearchRequest(query: string, picked: PrState): { state: PrState; search: string } {
+  let state = picked;
+  const search = query
+    .split('"')
+    .map((part, index) =>
+      index % 2 === 1
+        ? part
+        : part.replace(/(^|\s)(?:is|state):(open|closed|merged)(?=\s|$)/gi, (_match, before: string, named: string) => {
+            state = named.toLowerCase() as PrState;
+            return before;
+          }),
+    )
+    .join('"')
+    .trim();
+  return { state, search };
 }
 
 /**

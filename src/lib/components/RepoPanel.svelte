@@ -79,9 +79,11 @@
     blockedInitializeReason,
     describeSubmodules,
     initializableSubmodules,
+    canUpdateFromRemote,
     isDestructiveSubmoduleChange,
     needsAttention,
     sortSubmodules,
+    submoduleAddProblem,
     submoduleChangeConsequence,
     submoduleStateExplanation,
     submoduleStateLabel,
@@ -136,6 +138,11 @@
   /** Stash only the ticked paths instead of the whole working tree. */
   let stashSelectedOnly = $state(false);
   let stashPaths = $state<string[]>([]);
+  /** Bring staged changes back staged on Apply and Pop. Off is what Git does. */
+  let restoreIndex = $state(false);
+  /** The entry whose new-branch form is open. */
+  let branchingKey = $state<string | null>(null);
+  let stashBranchName = $state("");
   /** Selection lists past this are not rendered; stash the whole tree instead. */
   const STASH_PICKER_LIMIT = 500;
   type PullStrategy = "config" | "merge" | "rebase";
@@ -189,6 +196,10 @@
   let addName = $state("");
   let addUrl = $state("");
   let addError = $state<string | null>(null);
+  let addSubUrl = $state("");
+  let addSubPath = $state("");
+  let addSubBranch = $state("");
+  let addSubError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
   let editPush = $state(false);
@@ -219,12 +230,19 @@
     previewKey = null;
     preview = null;
     previewError = null;
+    addSubUrl = "";
+    addSubPath = "";
+    addSubBranch = "";
+    addSubError = null;
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
     stagedOnly = false;
     stashSelectedOnly = false;
     stashPaths = [];
+    restoreIndex = false;
+    branchingKey = null;
+    stashBranchName = "";
     stashBackups = { backups: [], truncated: false };
     stashBackupsError = null;
     pullStrategy = "config";
@@ -528,7 +546,25 @@
       armed = { kind: "stash", key, action, entryKey };
       return;
     }
-    void run(key, () => repoStore.stashAction(action, entry));
+    void run(key, () => repoStore.stashAction(action, entry, restoreIndex && action !== "drop" ? { restoreIndex } : {}));
+  }
+
+  function toggleStashBranch(entry: StashEntry) {
+    const entryKey = stashEntryKey(entry);
+    armed = null;
+    branchingKey = branchingKey === entryKey ? null : entryKey;
+    stashBranchName = "";
+  }
+
+  async function branchFromStash(entry: StashEntry) {
+    const branchName = stashBranchName.trim();
+    const entryKey = stashEntryKey(entry);
+    if (!branchName) return;
+    await run(`stash-branch-${entryKey}`, async () => {
+      const outcome = await repoStore.stashAction("branch", entry, { branchName });
+      if (outcome.ok && branchingKey === entryKey) branchingKey = null;
+      return outcome;
+    });
   }
 
   function remoteActionKey(change: RemoteChange): string {
@@ -548,12 +584,30 @@
 
   function activateSubmodule(change: SubmoduleChange) {
     const ident = "path" in change ? (change.path ?? "all") : "all";
-    const key = `submodule-${change.kind}-${ident}`;
+    const verb = change.kind === "update" && change.remote ? "remote" : change.kind;
+    const key = `submodule-${verb}-${ident}`;
     if (isDestructiveSubmoduleChange(change) && armed?.key !== key) {
       armed = { kind: "submodule", key, change };
       return;
     }
     void run(key, () => repoStore.submoduleChange(change));
+  }
+
+  function submitAddSubmodule() {
+    addSubError = submoduleAddProblem(addSubUrl, addSubPath);
+    if (addSubError) return;
+    const url = addSubUrl.trim();
+    const path = addSubPath.trim();
+    const branch = addSubBranch.trim() || null;
+    void run("submodule-add", async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "add", url, path, branch });
+      if (outcome.ok && addSubUrl.trim() === url) {
+        addSubUrl = "";
+        addSubPath = "";
+        addSubBranch = "";
+      }
+      return outcome;
+    });
   }
 
   function submitAddRemote() {
@@ -1181,6 +1235,21 @@
                     Sync URL
                   </button>
                 {/if}
+                {#if canUpdateFromRemote(sub)}
+                  {@const remoteKey = `submodule-remote-${sub.path}`}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant={armed?.key === remoteKey ? "danger" : undefined}
+                    disabled={busy !== null}
+                    onclick={() =>
+                      activateSubmodule({ kind: "update", path: sub.path, recursive: false, remote: true })}
+                  >
+                    {#if busy === remoteKey}<Loader2 size={11} class="animate-spin" />{/if}
+                    {armed?.key === remoteKey ? "Confirm update" : "Update from remote"}
+                  </button>
+                {/if}
                 {#if canDeinit(sub)}
                   {@const deinitKey = `submodule-deinit-${sub.path}`}
                   <button
@@ -1195,13 +1264,13 @@
                     {armed?.key === deinitKey ? "Confirm deinit" : "Remove working copy"}
                   </button>
                 {/if}
-                {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
+                {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
                   </button>
                 {/if}
               </div>
-              {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
+              {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {submoduleChangeConsequence(armed.change)}
                 </p>
@@ -1210,6 +1279,47 @@
           {/each}
         </ul>
       {/if}
+
+      <form
+        class="mt-3 flex flex-col gap-1.5"
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitAddSubmodule();
+        }}
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          <input
+            class="gp-field min-w-40 flex-1 font-mono text-meta!"
+            bind:value={addSubUrl}
+            aria-label="Submodule URL"
+            placeholder="https://github.com/owner/repo.git"
+          />
+          <input
+            class="gp-field w-28 font-mono text-meta!"
+            bind:value={addSubPath}
+            aria-label="Submodule folder"
+            placeholder="vendor/lib"
+          />
+          <input
+            class="gp-field w-28 font-mono text-meta!"
+            bind:value={addSubBranch}
+            aria-label="Submodule branch, optional"
+            placeholder="Branch (optional)"
+          />
+          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null || $repoStore.isBare}>
+            {#if busy === "submodule-add"}<Loader2 size={11} class="animate-spin" />{/if}
+            <Plus size={11} />
+            Add submodule
+          </button>
+        </div>
+        {#if addSubError}
+          <p role="alert" class="text-meta text-danger">{addSubError}</p>
+        {:else if addSubUrl.trim() && addSubPath.trim()}
+          <p class="text-meta leading-relaxed text-textMuted">
+            {submoduleChangeConsequence({ kind: "add", url: addSubUrl.trim(), path: addSubPath.trim(), branch: null })}
+          </p>
+        {/if}
+      </form>
     </section>
 
     <!-- Stash -->
@@ -1267,7 +1377,7 @@
         {/if}
         <p class="text-meta text-textMuted">
           {#if stagedOnly}
-            Unstaged and untracked changes stay. Apply or Pop brings the stashed changes back unstaged; new files stay staged.
+            Unstaged and untracked changes stay. Apply or Pop brings the stashed changes back unstaged; new files stay staged. "Restore staged state" brings them back staged.
           {:else}
             {keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.
           {/if}
@@ -1287,6 +1397,9 @@
       {:else if stashEntries.length === 0}
         <EmptyState icon={Archive} title="No stashed changes" compact />
       {:else}
+        <div class="mb-2 text-meta text-textMuted">
+          <Checkbox label="Restore staged state (--index)" checked={restoreIndex} disabled={busy !== null} onchange={(next) => (restoreIndex = next)} />
+        </div>
         <ul class="space-y-2">
           {#each stashEntries as entry (stashEntryKey(entry))}
             <li class="rounded-xl border border-edgeSoft px-3 py-2">
@@ -1294,6 +1407,7 @@
               <p class="mt-0.5 font-mono text-meta text-textMuted">{stashSubtitle(entry)}</p>
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
                 <button type="button" class="gp-btn" data-size="sm" aria-expanded={previewKey === stashEntryKey(entry)} onclick={() => void previewStash(entry)}>{previewKey === stashEntryKey(entry) ? "Close preview" : "Preview"}</button>
+                <button type="button" class="gp-btn" data-size="sm" title="Opens this stash in History's Diff, with every file listed" onclick={() => void repoStore.selectStashDiff(entry.oid)}>Open in Diff</button>
                 {#each STASH_ACTIONS as action (action)}
                   {@const key = `stash-${action}-${stashEntryKey(entry)}`}
                   {@const isArmed = armed?.kind === "stash" && armed.key === key}
@@ -1313,6 +1427,7 @@
                     <span>{isArmed ? `Confirm: ${stashActionLabel(action)}` : stashActionLabel(action)}</span>
                   </button>
                 {/each}
+                <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} aria-expanded={branchingKey === stashEntryKey(entry)} title={stashActionConsequence("branch")} onclick={() => toggleStashBranch(entry)}>{stashActionLabel("branch")}</button>
                 {#if armed?.kind === "stash" && armed.entryKey === stashEntryKey(entry)}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
@@ -1324,11 +1439,24 @@
                   {stashActionConsequence(armed.action)}
                 </p>
               {/if}
+              {#if branchingKey === stashEntryKey(entry)}
+                <form class="mt-2 space-y-1.5" onsubmit={(event) => { event.preventDefault(); void branchFromStash(entry); }}>
+                  <p class="text-meta leading-relaxed text-textMuted">{stashActionConsequence("branch")}</p>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <input class="gp-field min-w-40 flex-1" bind:value={stashBranchName} maxlength={256} placeholder="New branch name" aria-label="New branch name" disabled={busy !== null} />
+                    <button type="submit" class="gp-btn" data-size="sm" data-variant="primary" disabled={busy !== null || !stashBranchName.trim()}>
+                      {#if busy === `stash-branch-${stashEntryKey(entry)}`}<Loader2 size={11} class="animate-spin" />{/if}
+                      <span>Create</span>
+                    </button>
+                    <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} onclick={() => toggleStashBranch(entry)}>Cancel</button>
+                  </div>
+                </form>
+              {/if}
               {#if previewKey === stashEntryKey(entry)}
                 <div class="mt-3" aria-label="Stash preview">
                   {#if previewError}<p role="alert" class="text-meta text-danger">{previewError}</p>
                   {:else if preview}
-                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."}</p>{/if}
+                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."} Open in Diff lists every file, and reads each on its own.</p>{/if}
                     <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft"><LazyView load={loadCodeViewer} name="Stash preview" props={{ filePath: `stash-${entry.index}.diff`, content: preview.text, readOnly: true }} /></div>
                   {:else}<Skeleton variant="rect" height="20rem" />{/if}
                 </div>

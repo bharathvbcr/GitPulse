@@ -29,6 +29,25 @@ describe("UnifiedPatchView", () => {
     expect(body).not.toContain("const line401");
   });
 
+  it("folds the files marked viewed, counts them, and marks one that changed since", () => {
+    const patch = ["a", "b", "c"]
+      .map((name) => `diff --git a/${name}.ts b/${name}.ts\n--- a/${name}.ts\n+++ b/${name}.ts\n@@ -1,1 +1,2 @@\n const one = 1;\n+const in_${name} = 2;`)
+      .join("\n");
+    const { body } = render(UnifiedPatchView, {
+      props: { patch, viewedPaths: new Set(["a.ts"]), changedSinceViewed: new Set(["c.ts"]), onToggleViewed: () => {} },
+    });
+    expect(body).toContain("1/3 viewed");
+    expect(body).toContain('aria-label="Viewed: b.ts"');
+    expect(body).not.toContain("const in_a");
+    expect(body).toContain("const in_b");
+    expect(body.match(/data-testid="unified-file-changed-since"/g)).toHaveLength(1);
+    // The checkpoint panel passes none of these and draws none of it.
+    const plain = render(UnifiedPatchView, { props: { patch } }).body;
+    expect(plain).not.toContain("unified-file-viewed");
+    expect(plain).not.toContain("unified-viewed-count");
+    expect(plain).toContain("const in_a");
+  });
+
   it("shows a file list with lines not loaded, a failed load and a cut file", () => {
     const file = (path: string, hunks: UnifiedPatchFile["hunks"] = []): UnifiedPatchFile => ({
       path, oldPath: null, status: "modified", additions: 3200, deletions: 0, binary: false, hunks,

@@ -53,13 +53,14 @@
   import X from "@lucide/svelte/icons/x";
   import {
     buildStackNavigationTable,
+    createdPullRequest,
+    fillStackTables,
     planStackPrChain,
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
-  import type { GitHubContext, PrAction } from "../github/types";
-  import { copyText } from "../desktop/clipboard";
+  import type { GitHubContext, PrAction, PullRequestDetail } from "../github/types";
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
@@ -140,6 +141,8 @@
   let submitProgress = $state<string | null>(null);
   let submitNotice = $state<string | null>(null);
   let stackPrPlan = $state<StackPrPlan | null>(null);
+  /** The pull requests this preview has opened, so that running it again after a failure doesn't open them twice. */
+  let stackPrCreated = new Map<string, { number: number; url: string }>();
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
@@ -172,6 +175,7 @@
         $repoStore.currentBranch || null,
       );
       stackPrPlan = plan;
+      stackPrCreated = new Map();
       const titles: Record<string, string> = {};
       for (const item of plan.items) {
         titles[item.branch] = item.suggestedTitle;
@@ -179,6 +183,20 @@
       stackPrTitles = titles;
     } finally {
       submitLoading = false;
+    }
+  }
+
+  /** Sends one pull-request action of a sync. The preview the person ran it from named it. */
+  async function sendPrAction(repoPath: string, action: PrAction, label: string): Promise<string> {
+    const kind = `pr-${action.kind}`;
+    try {
+      const res = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+      harnessStore.recordVerdict(res.policy, repoPath);
+      harnessStore.recordAction({ repoPath, kind, label, ok: true, verdict: res.policy });
+      return res.output;
+    } catch (error) {
+      harnessStore.recordAction({ repoPath, kind, label, ok: false });
+      throw error;
     }
   }
 
@@ -193,7 +211,8 @@
     submitNotice = null;
     let createdCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    let retargetedCount = 0;
+    const created = stackPrCreated;
 
     try {
       for (const item of plan.items) {
@@ -205,7 +224,7 @@
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
-        if (item.action === "create") {
+        if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
           if ($repoStore.currentBranch !== item.branch) {
             const outcome = await repoStore.checkoutBranch(item.branch);
@@ -221,37 +240,45 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
-          harnessStore.recordVerdict(res.policy, repoPath);
-          harnessStore.recordAction({
-            repoPath,
-            kind: "pr-create",
-            label: `pr create ${item.branch} -> ${item.baseBranch}`,
-            ok: true,
-            verdict: res.policy,
-          });
+          const output = await sendPrAction(repoPath, action, `pr create ${item.branch} -> ${item.baseBranch}`);
+          const pr = createdPullRequest(output);
+          if (pr) created.set(item.branch, pr);
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
+          const { number } = item.existingPr;
+          submitProgress = `Retargeting #${number} to ${item.baseBranch}…`;
+          await sendPrAction(
+            repoPath,
+            { kind: "edit", number, base: item.baseBranch },
+            `pr edit #${number} base ${item.baseBranch}`,
           );
+          retargetedCount += 1;
         }
       }
+      submitProgress = "Updating the stack tables…";
+      const tables = await fillStackTables(plan, created, {
+        read: (number) => invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number }),
+        edit: (action) => sendPrAction(repoPath, action, `pr edit #${action.number} stack table`),
+      });
       invalidateGitHubContext(repoPath);
       await repoStore.refresh();
       await loadStack(repoPath);
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} PR(s)` : null,
+        tables.updated > 0 ? `Updated ${tables.updated} stack table(s)` : null,
       ]
         .filter(Boolean)
         .join(" · ");
-      submitNotice = summary || "Stack is already in sync.";
-      toastStore.info(submitNotice);
+      submitNotice = summary || (tables.failed.length > 0 ? null : "Stack is already in sync.");
+      if (submitNotice) toastStore.info(submitNotice);
+      if (tables.failed.length > 0) {
+        throw new Error(`Couldn't update the stack table of ${tables.failed.join("; ")}`);
+      }
     } catch (err) {
+      // What went through before the failure is on GitHub.
+      invalidateGitHubContext(repoPath);
       submitError = reportPanelError("stack", err);
     } finally {
       submitSyncing = false;
@@ -787,18 +814,6 @@
                   aria-label="PR title for {item.branch}"
                   bind:value={stackPrTitles[item.branch]}
                 />
-              {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
-                  <button
-                    type="button"
-                    class="gp-btn shrink-0"
-                    data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
-                  >
-                    Copy cmd
-                  </button>
-                </div>
               {/if}
             </div>
           {/each}
@@ -816,6 +831,10 @@
             label="Create new PRs as draft"
           />
         </div>
+
+        <p class="text-meta text-textMuted">
+          Pull requests are opened and retargeted on GitHub under your account. The stack table in a description is brought up to date; one that lists branches above this chain, or a description without one, is left as it is.
+        </p>
 
         {#if submitProgress}
           <div class="gp-notice" data-tone="info" role="status">{submitProgress}</div>

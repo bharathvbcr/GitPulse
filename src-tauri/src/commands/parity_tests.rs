@@ -293,6 +293,12 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("rename branch");
     seen.assert_run_as_judged("rename branch", 1);
 
+    for upstream in [Some("refs/remotes/origin/main".to_string()), None] {
+        let (result, seen) = fx.observe(cmd_set_upstream(repo.clone(), "feat/c".into(), upstream));
+        result.expect("set upstream");
+        seen.assert_run_as_judged("set upstream", 1);
+    }
+
     let (result, seen) = fx.observe(cmd_force_move_branch(
         repo.clone(),
         "feat/b".into(),
@@ -335,6 +341,23 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     let (result, seen) = fx.observe(cmd_delete_tag(repo.clone(), "light".into()));
     result.expect("delete tag");
     seen.assert_run_as_judged("delete tag", 1);
+
+    let (result, seen) = fx.observe(cmd_push_tag(
+        repo.clone(),
+        "origin".into(),
+        "noted".into(),
+        None,
+    ));
+    result.expect("push tag");
+    seen.assert_run_as_judged("push tag", 1);
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(
+        repo.clone(),
+        "origin".into(),
+        "noted".into(),
+    ));
+    result.expect("delete remote tag");
+    seen.assert_run_as_judged("delete remote tag", 1);
 
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),
@@ -463,6 +486,14 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     assert_blocked(result);
     seen.assert_nothing_mutated("rename branch");
 
+    let (result, seen) = fx.observe(cmd_set_upstream(
+        repo.clone(),
+        "keep".into(),
+        Some("refs/remotes/origin/main".into()),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("set upstream");
+
     let (result, seen) = fx.observe(cmd_force_move_branch(
         repo.clone(),
         "keep".into(),
@@ -492,6 +523,23 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     let (result, seen) = fx.observe(cmd_delete_tag(repo.clone(), "keep-tag".into()));
     assert_blocked(result);
     seen.assert_nothing_mutated("delete tag");
+
+    let (result, seen) = fx.observe(cmd_push_tag(
+        repo.clone(),
+        "origin".into(),
+        "keep-tag".into(),
+        None,
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("push tag");
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(
+        repo.clone(),
+        "origin".into(),
+        "keep-tag".into(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("delete remote tag");
 
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),

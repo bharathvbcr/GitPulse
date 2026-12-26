@@ -690,7 +690,13 @@ fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> 
         | PrAction::Comment { .. }
         | PrAction::ToggleChecklistItem { .. }
         | PrAction::ReplyThread { .. }
-        | PrAction::ResolveThread { .. } => None,
+        | PrAction::ResolveThread { .. }
+        | PrAction::Ready { .. }
+        | PrAction::Edit { .. }
+        | PrAction::Close { .. }
+        | PrAction::Reopen { .. }
+        | PrAction::UpdateBranch { .. }
+        | PrAction::SetFileViewed { .. } => None,
     }
 }
 

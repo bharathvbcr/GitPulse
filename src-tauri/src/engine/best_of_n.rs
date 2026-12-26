@@ -2044,7 +2044,7 @@ impl BestOfNCoordinator {
             branch_deleted: teardown.branch_deleted,
             branch_error: teardown.branch_error,
             hook_error: None,
-            hook_notice: None,
+            hook_notice: teardown.left.hook_error.or(teardown.left.hook_notice),
             cleanup_error: teardown.left.cleanup_error,
             sweep_problems: teardown.left.sweep_problems,
             candidate_oid: Some(landed.batch_tip),
