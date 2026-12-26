@@ -1947,7 +1947,7 @@
       {#if landedProposal}
         <div class="source-notice" role="status" data-testid="proposal-landed-outcome">
           Landed commit <code>{landedProposal.landed_oid}</code> onto <code>{landedProposal.target_branch}</code> ·
-          {landedProposal.green_ref_advanced ? "green ref advanced" : "green ref not advanced"}{#if landedProposal.green_ref_note} ({landedProposal.green_ref_note}){/if}.
+          {landedProposal.green_ref_advanced ? "green ref advanced" : "green ref not advanced"}{#if landedProposal.green_ref_note} ({landedProposal.green_ref_note}){/if}.{#if landedProposal.scan_note} <span class="text-warn">{landedProposal.scan_note}</span>{/if}
         </div>
       {/if}
     </div>

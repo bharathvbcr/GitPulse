@@ -100,6 +100,8 @@ export interface ResolvedProposalLandOutcome {
   green_ref_note: string | null;
   checkout_advanced: boolean;
   checkout_note: string | null;
+  /** Set when the secret scan did not read everything the landing added. */
+  scan_note?: string;
   proposal_dropped: boolean;
   proposes: boolean;
 }

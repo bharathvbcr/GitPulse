@@ -28,6 +28,7 @@ use crate::harness::host_command::Allowed;
 use crate::harness::removal::Absent;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
+use crate::leak_scan::range::LandScan;
 use crate::sysload::{free_bytes, FreeSpace, Reading, LOW_DISK_FLOOR};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -207,9 +208,12 @@ pub(crate) fn integrate(
     squash: bool,
     checkout: &CheckoutTouch,
     verify: Option<&mut CandidateVerifier<'_>>,
+    scan: &mut Option<LandScan>,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
-    let candidate = prepare(repo, branch, target, target_sha, branch_sha, squash, gate)?;
+    let candidate = prepare(
+        repo, branch, target, target_sha, branch_sha, squash, scan, gate,
+    )?;
     let mut verified = false;
     if let Some(verify) = verify {
         verify_in_scratch(repo, &candidate, verify, gate)?;
@@ -225,6 +229,7 @@ pub(crate) fn integrate(
 /// The candidate is the branch tip on a fast-forward, the target tip when a
 /// squash would be empty, and a new commit otherwise. A conflict returns the
 /// merged tree and writes no commit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     repo: &Path,
     branch: &str,
@@ -232,14 +237,17 @@ pub(crate) fn prepare(
     target_sha: &str,
     branch_sha: &str,
     squash: bool,
+    scan: &mut Option<LandScan>,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     prepare_with_message(
-        repo, branch, target, target_sha, branch_sha, squash, None, gate,
+        repo, branch, target, target_sha, branch_sha, squash, None, scan, gate,
     )
 }
 
 /// Like [`prepare`], using `commit_message` when supplied and non-blank.
+/// `scan` is filled as soon as the secret scan has answered, and so is there
+/// whatever this returns afterwards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_with_message(
     repo: &Path,
@@ -249,10 +257,14 @@ pub(crate) fn prepare_with_message(
     branch_sha: &str,
     squash: bool,
     commit_message: Option<&str>,
+    scan: &mut Option<LandScan>,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
-    crate::leak_scan::range::guard_land(repo, branch_sha, target_sha, squash).map_err(refused)?;
+    *scan = Some(
+        crate::leak_scan::range::guard_land(repo, branch_sha, target_sha, squash)
+            .map_err(refused)?,
+    );
     let fast_forward = is_ancestor(repo, target_sha, branch_sha)?;
     // A squash always records a commit, and a non-fast-forward records a merge
     // commit. Both need an identity before any object is written, matching the

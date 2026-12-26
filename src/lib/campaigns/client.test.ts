@@ -243,6 +243,13 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(formattedClean.notice).toContain("3 commits merged into main");
     expect(formattedClean.warning).toBeNull();
 
+    const said = "This landing was not scanned for secrets: git could not list the commits.";
+    const unscanned = formatPromotionOutcome("Fix bug", {
+      ...cleanReport,
+      merge: { ...cleanReport.merge, scan_note: said },
+    });
+    expect(unscanned.warning).toBe(said);
+
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
     await verifyBestOfNCandidate("/repo", "race-1", "cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_verify", {

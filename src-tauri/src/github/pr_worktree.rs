@@ -558,19 +558,38 @@ fn update_in_worktree(
         &GateArgv::plain_args(&["fetch", "--no-tags", "--", remote_name, &pull]),
         gate,
     ) {
-        Err(StepError::Gate(message)) => Err(PrWorktreeError::Command(CommandError::plain(message))),
+        Err(StepError::Gate(message)) => {
+            Err(PrWorktreeError::Command(CommandError::plain(message)))
+        }
         Err(StepError::Git(error)) => Ok(Some(format!(
             "Could not fetch the pull request head, so the branch was not updated: {}",
             bounded_error(error.message().to_string())
         ))),
-        Ok(_) => match judged_git(cwd, repo_key, &GateArgv::plain_args(&["merge", "--ff-only", "FETCH_HEAD"]), gate) {
+        Ok(_) => match judged_git(
+            cwd,
+            repo_key,
+            &GateArgv::plain_args(&["merge", "--ff-only", "FETCH_HEAD"]),
+            gate,
+        ) {
             Err(StepError::Gate(message)) => {
                 Err(PrWorktreeError::Command(CommandError::plain(message)))
             }
-            Err(StepError::Git(error)) => Ok(Some(format!(
-                "The local branch cannot fast-forward to the pull request head and was left as it is: {}",
-                bounded_error(error.message().to_string())
-            ))),
+            Err(StepError::Git(error)) => {
+                // Stopped in a hook, the fast-forward has already happened and
+                // an autostash has not come back.
+                let error = crate::engine::stash::keep_autostash(cwd, error);
+                let at = |name| git_text(cwd, &["rev-parse", "--verify", name]).ok();
+                let said = match (at("HEAD"), at("FETCH_HEAD")) {
+                    (Some(head), Some(fetched)) if head == fetched => {
+                        "The local branch was moved to the pull request head, but Git did not finish"
+                    }
+                    _ => "The local branch cannot fast-forward to the pull request head and was left as it is",
+                };
+                Ok(Some(format!(
+                    "{said}: {}",
+                    bounded_error(error.message().to_string())
+                )))
+            }
             Ok(_) => Ok(None),
         },
     }
@@ -966,6 +985,56 @@ mod tests {
             "nowhere else\n"
         );
     }
+    /// Stopped in `post-merge`, the fast-forward has happened and the
+    /// autostash has not come back.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_stopped_in_a_hook_keeps_the_autostash_and_says_that_the_branch_moved() {
+        use crate::test_support::{git_in, git_repo, write_git_script};
+        let origin = git_repo();
+        std::fs::write(origin.path().join("f"), "base\n").unwrap();
+        git_in(origin.path(), &["add", "f"]);
+        git_in(origin.path(), &["commit", "-q", "-m", "base"]);
+        let dir = git_repo();
+        let root = dir.path();
+        git_in(
+            root,
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(root, &["fetch", "-q", "origin"]);
+        git_in(root, &["reset", "-q", "--hard", "FETCH_HEAD"]);
+        git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::write(origin.path().join("theirs"), "theirs\n").unwrap();
+        git_in(origin.path(), &["add", "theirs"]);
+        git_in(origin.path(), &["commit", "-q", "-m", "theirs"]);
+        git_in(origin.path(), &["update-ref", "refs/pull/1/head", "HEAD"]);
+        std::fs::write(root.join("f"), "not committed\n").unwrap();
+        write_git_script(
+            &root.join(".git/hooks/post-merge"),
+            "#!/bin/sh\nsleep 30\n",
+            true,
+        );
+
+        let gate = |_: &str, _: &GateArgv<'_>| -> Result<(), String> { Ok(()) };
+        let reason = crate::engine::git_cli::hooks::with_hook_timeout(
+            std::time::Duration::from_secs(5),
+            || update_in_worktree(root, "unused", "origin", 1, &gate),
+        )
+        .unwrap_or_else(|_| panic!("a stopped update is a reason, not an error"))
+        .expect("the update did not finish");
+
+        assert!(
+            reason.contains("was moved to the pull request head"),
+            "{reason}"
+        );
+        assert!(reason.contains("on the stash list"), "{reason}");
+        git_in(root, &["stash", "pop", "-q"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("f")).unwrap(),
+            "not committed\n"
+        );
+    }
+
     #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};

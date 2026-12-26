@@ -64,6 +64,7 @@ use crate::engine::provenance::{
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::harness::{GateArgv, HostRoute};
 use crate::ipc_error::CommandError;
+use crate::leak_scan::range::LandScan;
 use crate::ledger::land_identity::{
     abort_land_intent, check_already_landed, confirm_land_intent, record_land_intent,
 };
@@ -1096,6 +1097,8 @@ pub struct LandOutcome {
     /// verification command ran for it (`<code>: <reason>`). Phase A records
     /// it and refuses nothing.
     pub would_refuse: Option<String>,
+    /// Set when the secret scan did not read everything this landing added.
+    pub scan_note: Option<String>,
     pub telemetry: LandTelemetry,
 }
 
@@ -1137,6 +1140,9 @@ pub struct ResolvedProposalLandOutcome {
     pub checkout_note: Option<String>,
     pub proposal_dropped: bool,
     pub proposes: bool,
+    /// As [`LandOutcome::scan_note`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_note: Option<String>,
 }
 
 /// Failure outcome of a [`LandRequest`].
@@ -1457,9 +1463,9 @@ struct QueueEntry {
     state: Mutex<EntryState>,
     outcome: Mutex<Option<Result<LandOutcome, LandError>>>,
     plan_meta: Mutex<LandPlanMeta>,
-    /// Why the secret scan refuses this request, if it does. Scanned once, not
-    /// again for every retry and bisection step.
-    secret_refusal: OnceLock<Option<String>>,
+    /// What the secret scan said: its answer, or why it refuses this request.
+    /// Scanned once, not again for every retry and bisection step.
+    secret_refusal: OnceLock<Result<LandScan, String>>,
     done_cv: Condvar,
 }
 
@@ -1475,10 +1481,21 @@ impl QueueEntry {
                     &format!("refs/heads/{target_branch}"),
                     self.req.squash,
                 )
-                .err()
-                .map(crate::ipc_error::CommandError::into_message)
+                .map_err(crate::ipc_error::CommandError::into_message)
             })
-            .as_deref()
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    /// The sentence this landing carries about its secret scan. A landing with
+    /// no recorded scan was not scanned.
+    fn scan_note(&self) -> Option<String> {
+        match self.secret_refusal.get() {
+            Some(Ok(scan)) => scan.note(),
+            Some(Err(why)) => LandScan::NotScanned(why.clone()).note(),
+            None => LandScan::NotScanned("no scan was recorded".into()).note(),
+        }
     }
 
     fn is_canceled(&self) -> bool {
@@ -1488,12 +1505,30 @@ impl QueueEntry {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
-    fn deliver(&self, res: Result<LandOutcome, LandError>, meta: LandPlanMeta) {
+    fn deliver(&self, mut res: Result<LandOutcome, LandError>, meta: LandPlanMeta) {
         let mut out = self
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if out.is_none() {
+            // Every outcome passes here once, so this is where a landing gets
+            // what its scan has to say, and the ledger with it.
+            if let Ok(landed) = res.as_mut() {
+                if !landed.already_landed {
+                    landed.scan_note = self.scan_note();
+                }
+                if let Some(note) = &landed.scan_note {
+                    crate::ledger::record_land_unscanned(
+                        &self.req.repo.to_string_lossy(),
+                        &landed.target_branch,
+                        &landed.branch,
+                        &landed.source_oid,
+                        &landed.landed_oid,
+                        note,
+                        crate::ledger::ids::now_millis(),
+                    );
+                }
+            }
             *self
                 .plan_meta
                 .lock()
@@ -2668,10 +2703,16 @@ impl LandQueueRegistry {
         drop(quarantine);
 
         // The source's commits and what the resolution added to them.
-        crate::leak_scan::range::guard_land(&req.repo, &candidate_commit_oid, &actual_tip, false)
-            .map_err(|e| LandError::Rejected {
+        let scan_note = crate::leak_scan::range::guard_land(
+            &req.repo,
+            &candidate_commit_oid,
+            &actual_tip,
+            false,
+        )
+        .map_err(|e| LandError::Rejected {
             message: e.into_message(),
-        })?;
+        })?
+        .note();
 
         // Fail-closed scratch verification on the merge commit.
         let policy = self
@@ -2797,7 +2838,19 @@ impl LandQueueRegistry {
                     &target_branch,
                     &pkg.summary.source_commit_oid,
                 );
+                if let Some(note) = &scan_note {
+                    crate::ledger::record_land_unscanned(
+                        &req.repo.to_string_lossy(),
+                        &target_branch,
+                        &pkg.summary.ref_name,
+                        &pkg.summary.source_commit_oid,
+                        &candidate_commit_oid,
+                        note,
+                        crate::ledger::ids::now_millis(),
+                    );
+                }
                 Ok(ResolvedProposalLandOutcome {
+                    scan_note,
                     proposal_ref: pkg.summary.ref_name,
                     target_branch,
                     source_commit_oid: pkg.summary.source_commit_oid,
@@ -6628,7 +6681,7 @@ impl LandQueueRegistry {
             );
         for entry in unscanned {
             if all_clean {
-                let _ = entry.secret_refusal.set(None);
+                let _ = entry.secret_refusal.set(Ok(LandScan::Clean));
             } else {
                 entry.secret_refusal(target_branch);
             }
@@ -7570,6 +7623,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                scan_note: None,
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -7587,6 +7641,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                scan_note: None,
                 telemetry,
             }),
             Self::Conflict {
@@ -11827,6 +11882,46 @@ mod tests {
             "a refused candidate must not advance refs/gitpulse/green/main"
         );
         assert!(would_refuse_events(repo).is_empty());
+    }
+
+    /// A lane the scan could only partly read lands, and says so in its result
+    /// and in the ledger.
+    #[test]
+    fn a_lane_the_scan_could_not_fully_read_lands_and_says_so() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "scratch/dev", &base]);
+        make_branch_commit(repo, "lane-o", "o.txt", "o\n", &base);
+        git(repo, &["checkout", "-q", "lane-o"]);
+        crate::test_support::add_octopus_commit(repo);
+        let oid = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-q", "main"]);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = app_request(repo.to_path_buf(), "lane-o", "scratch/dev", oid);
+        req.verify_in_scratch = false;
+        let outcome = registry.submit(req).expect("the landing goes on");
+
+        let note = outcome.scan_note.expect("it was not all read");
+        assert!(note.contains("could not read 1 input"), "{note}");
+        let rows = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .expect("a ledger")
+        .events;
+        assert!(rows.iter().any(|row| row.action == "land.unscanned"
+            && row
+                .detail_json
+                .as_deref()
+                .is_some_and(|detail| detail.contains("could not read 1 input"))));
     }
 
     fn would_refuse_events(repo: &Path) -> Vec<String> {

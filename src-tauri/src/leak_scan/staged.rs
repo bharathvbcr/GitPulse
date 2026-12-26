@@ -104,6 +104,22 @@ pub(super) fn scan_diff(
     pathspec: &[String],
 ) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
+    let mut tally = Tally::default();
+    scan_diff_into(repo, what, pathspec, &mut tally)?;
+    Ok(StagedScan {
+        tally,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// [`scan_diff`] adding to `tally`, so that what was found before a failure is
+/// still there for the caller.
+pub(super) fn scan_diff_into(
+    repo: &Path,
+    what: &str,
+    pathspec: &[String],
+    tally: &mut Tally,
+) -> Result<(), ScanFailure> {
     let raw = git(
         repo,
         &diff_args(what, &["--raw", "-z", "--no-abbrev"], pathspec),
@@ -119,7 +135,6 @@ pub(super) fn scan_diff(
     // they are matched, and refuses what it cannot explain.
     let pairs = pair_sections(&sections, &entries).map_err(|m| ScanFailure(m.describe()))?;
 
-    let mut tally = Tally::default();
     let mut blobs: Vec<&RawEntry> = Vec::new();
     for Paired {
         section,
@@ -144,13 +159,10 @@ pub(super) fn scan_diff(
         }
     }
     if !blobs.is_empty() {
-        scan_blobs(repo, &blobs, &mut tally)?;
+        scan_blobs(repo, &blobs, tally)?;
     }
     note_scan_completed();
-    Ok(StagedScan {
-        tally,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    Ok(())
 }
 
 /// Read and scan staged binary blobs by object id, within the per-blob cap

@@ -266,6 +266,7 @@ export interface PromotionMergeResult {
   checkout_advanced?: boolean;
   checkout_fallback?: boolean;
   checkout_note?: string | null;
+  scan_note?: string | null;
 }
 
 /** Mirrors Rust engine::best_of_n::RetiredCandidateOutcome. */
@@ -318,6 +319,8 @@ export function formatPromotionOutcome(
   if (branchError) {
     warnings.push(`Branch cleanup warning: ${branchError}`);
   }
+  const scanNote = report.merge.scan_note?.trim();
+  if (scanNote) warnings.push(scanNote);
   for (const lane of report.retired) {
     if (lane.error) {
       warnings.push(`${lane.candidate_id}: ${lane.error}`);

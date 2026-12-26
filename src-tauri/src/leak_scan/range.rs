@@ -63,7 +63,8 @@
 //! fails the scan.
 
 use super::staged::{
-    refusal, refuse_unless_shown, scan_blobs, scan_diff, scan_message, Gate, Policy, ScanFailure,
+    refusal, refuse_unless_shown, scan_blobs, scan_diff_into, scan_message, Gate, Policy,
+    ScanFailure,
 };
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
@@ -703,8 +704,24 @@ pub fn scan_range(
     limits: RangeLimits,
 ) -> Result<RangeScan, ScanFailure> {
     let started = Instant::now();
-    let deadline = started + limits.time;
     let mut tally = Tally::default();
+    let commits_scanned = scan_range_into(repo, range, limits, &mut tally)?;
+    Ok(RangeScan {
+        tally,
+        commits_scanned,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// [`scan_range`] adding to `tally`, so that what was found before a failure
+/// is still there for the caller. Returns how many commits' diffs were read.
+fn scan_range_into(
+    repo: &Path,
+    range: &PushRange,
+    limits: RangeLimits,
+    tally: &mut Tally,
+) -> Result<u64, ScanFailure> {
+    let deadline = Instant::now() + limits.time;
     for name in &range.non_commits {
         tally.skip(name, SkipReason::Unsupported, None);
     }
@@ -863,19 +880,15 @@ pub fn scan_range(
     }
     // Out of time, the skip counted above already refuses the push.
     if !timed_out {
-        scan_commit_messages(repo, &commits, deadline, &mut tally)?;
+        scan_commit_messages(repo, &commits, deadline, tally)?;
     }
-    scan_tag_messages(repo, &range.tags, &mut tally)?;
+    scan_tag_messages(repo, &range.tags, tally)?;
     if !blobs.is_empty() {
         let refs: Vec<&RawEntry> = blobs.iter().collect();
-        without_lazy_fetch(|| scan_blobs(repo, &refs, &mut tally))?;
+        without_lazy_fetch(|| scan_blobs(repo, &refs, tally))?;
     }
     note_scan_completed();
-    Ok(RangeScan {
-        tally,
-        commits_scanned,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    Ok(commits_scanned)
 }
 
 /// The push gate. `Ok` means every commit the push would send, and every tag
@@ -935,16 +948,55 @@ pub fn lands_clean(repo: &Path, sources: &[&str], onto: &str) -> bool {
     scan_range(repo, &range, RangeLimits::LAND).is_ok_and(|scan| scan.tally.is_clean())
 }
 
+/// What the landing gate could say about a landing it did not refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a landing that was not scanned must not look like a clean one"]
+pub enum LandScan {
+    /// Everything the landing adds was read and holds no credential.
+    Clean,
+    /// This many inputs were not read; the rest holds no credential.
+    PartlyUnscanned(u64),
+    /// The scan reached no verdict, for this reason.
+    NotScanned(String),
+}
+
+impl LandScan {
+    /// The sentence a landing carries, `None` for a clean scan.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Clean => None,
+            Self::PartlyUnscanned(1) => Some(
+                "The secret scan could not read 1 input of this landing; it found no \
+                 credential in the rest."
+                    .to_string(),
+            ),
+            Self::PartlyUnscanned(inputs) => Some(format!(
+                "The secret scan could not read {inputs} inputs of this landing; it found no \
+                 credential in the rest."
+            )),
+            Self::NotScanned(why) => Some(format!(
+                "This landing was not scanned for secrets: {}.",
+                why.trim_end_matches('.')
+            )),
+        }
+    }
+}
+
 /// The landing gate, for merges built in the object database, where no commit
 /// hook runs. Refuses when what `source` adds to `onto` (a commit or a full
 /// ref name) holds a credential: in any of its commits, or for a squash,
 /// which leaves those commits out of the target's history, in the net change.
 ///
 /// Unlike the commit and push gates, only a finding refuses. Input that could
-/// not be read is logged and the landing goes on: a landing stays in this
-/// repository, no one can override it here, and [`guard_push`] still refuses
-/// to send what it cannot read.
-pub fn guard_land(repo: &Path, source: &str, onto: &str, squash: bool) -> Result<(), CommandError> {
+/// not be read does not stop the landing: a landing stays in this repository,
+/// no one can override it here, and [`guard_push`] still refuses to send what
+/// it cannot read. The [`LandScan`] says so, and the landing has to carry it.
+pub fn guard_land(
+    repo: &Path,
+    source: &str,
+    onto: &str,
+    squash: bool,
+) -> Result<LandScan, CommandError> {
     guard_land_within(repo, source, onto, squash, RangeLimits::LAND)
 }
 
@@ -955,10 +1007,10 @@ fn guard_land_within(
     onto: &str,
     squash: bool,
     limits: RangeLimits,
-) -> Result<(), CommandError> {
-    let scan = if squash {
-        without_lazy_fetch(|| scan_diff(repo, &format!("{onto}...{source}"), &[]))
-            .map(|scan| scan.tally)
+) -> Result<LandScan, CommandError> {
+    let mut tally = Tally::default();
+    let scanned = if squash {
+        without_lazy_fetch(|| scan_diff_into(repo, &format!("{onto}...{source}"), &[], &mut tally))
     } else {
         let range = PushRange {
             remote: String::new(),
@@ -967,33 +1019,28 @@ fn guard_land_within(
             non_commits: Vec::new(),
             tags: Vec::new(),
         };
-        scan_range(repo, &range, limits).map(|scan| scan.tally)
+        scan_range_into(repo, &range, limits, &mut tally).map(drop)
     };
-    match scan {
-        Ok(tally) if tally.hits_total > 0 => Err(refusal(Gate::Land, Some(&tally), None)),
-        Ok(tally) if tally.is_clean() => {
-            log::info!(
-                target: "leak_scan",
-                "landing scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes",
-                tally.inputs_scanned,
-                tally.lines_scanned,
-                tally.bytes_scanned
-            );
-            Ok(())
-        }
-        Ok(tally) => {
-            log::warn!(
-                target: "leak_scan",
-                "landing goes on with {} inputs unscanned; no credential in the rest",
-                tally.skipped_total
-            );
-            Ok(())
-        }
-        Err(failure) => {
-            log::warn!(target: "leak_scan", "landing goes on unscanned: {}", failure.0);
-            Ok(())
-        }
+    // A finding refuses whatever else went wrong, before or after it.
+    if tally.hits_total > 0 {
+        return Err(refusal(Gate::Land, Some(&tally), scanned.err().as_ref()));
     }
+    let found = match scanned {
+        Err(failure) => LandScan::NotScanned(failure.0),
+        Ok(()) if tally.skipped_total > 0 => LandScan::PartlyUnscanned(tally.skipped_total),
+        Ok(()) => LandScan::Clean,
+    };
+    match found.note() {
+        Some(note) => log::warn!(target: "leak_scan", "{note}"),
+        None => log::info!(
+            target: "leak_scan",
+            "landing scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes",
+            tally.inputs_scanned,
+            tally.lines_scanned,
+            tally.bytes_scanned
+        ),
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

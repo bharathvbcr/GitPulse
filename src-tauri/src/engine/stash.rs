@@ -261,6 +261,253 @@ pub(crate) fn tip(repo: &Path) -> Result<Option<String>, CommandError> {
     }
 }
 
+/// What a kept autostash is called on the stash list.
+pub(crate) const AUTOSTASH_ENTRY: &str = "Autostash kept by Waylode";
+
+/// Git puts autostashed changes back only when its merge or rebase ends, after
+/// the hooks that run on the way. A command that failed, was cancelled or ran
+/// out of time can leave them in a marker file and nowhere else: not in the
+/// stash list, and the working tree reads clean. This looks for them after such
+/// a command and puts where they are in front of `error`, so that a screen
+/// which cuts a long message still shows it.
+///
+/// With no merge or rebase under way they are put on the stash list and the
+/// marker is removed, in that order. Otherwise, or when anything fails, the
+/// marker stays. Nothing is applied. The caller holds the mutation locks.
+pub(crate) fn keep_autostash(repo: &Path, error: CommandError) -> CommandError {
+    match autostash_note(repo) {
+        Some(note) => error.map_message(|message| format!("{note}\n\n{message}")),
+        None => error,
+    }
+}
+
+/// [`keep_autostash`] for a caller that puts the sentences somewhere else than
+/// in front of an error. `None` when there is no autostash to speak of.
+pub(crate) fn autostash_note(repo: &Path) -> Option<String> {
+    // The request may be the thing that was cancelled; this must still run.
+    let _own = crate::engine::process::read_cancel::enter(None);
+    let notes = autostash_left(repo);
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// One sentence or two for every autostash found, after keeping those that no
+/// unfinished operation owns. A check that could not run says so.
+fn autostash_left(repo: &Path) -> Vec<String> {
+    let unchecked = |why: &str| {
+        format!(
+            "Waylode could not check whether your uncommitted changes were left in an \
+             autostash ({why}). Look in `git stash list` and for MERGE_AUTOSTASH before \
+             going on."
+        )
+    };
+    let git_dir = match resolve_git_dir(repo) {
+        Ok(dir) => dir,
+        Err(e) => return vec![unchecked(e.message())],
+    };
+    // A rebase stopped before it began leaves its directory with only the
+    // autostash in it and HEAD still on the branch. Anything more, or a
+    // detached HEAD, is one that is under way.
+    // Both can be true at once: a rebase that replays a merge stops with
+    // MERGE_HEAD inside the rebase.
+    let under_way = || -> Result<UnderWay, CommandError> {
+        let io = |e: std::io::Error| CommandError::plain(e.to_string());
+        let mut found = UnderWay {
+            merge: git_dir.join("MERGE_HEAD").try_exists().map_err(io)?,
+            rebase: false,
+        };
+        for dir in ["rebase-merge", "rebase-apply"] {
+            let entries = match std::fs::read_dir(git_dir.join(dir)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            };
+            for entry in entries {
+                found.rebase |= entry.map_err(io)?.file_name() != "autostash";
+            }
+            found.rebase |= git_captured(repo, &["symbolic-ref", "-q", "HEAD"])?.status_code != 0;
+        }
+        Ok(found)
+    };
+    let under_way = match under_way() {
+        Ok(found) => found,
+        Err(e) => return vec![unchecked(e.message())],
+    };
+    let mut notes = Vec::new();
+
+    match merge_autostash(repo, &git_dir) {
+        Ok(Some(oid)) => {
+            let held = match under_way {
+                UnderWay {
+                    merge: false,
+                    rebase: false,
+                } => None,
+                // `git merge --quit` would also delete the MERGE_HEAD the
+                // rebase is stopped on, so no command is named here.
+                UnderWay { rebase: true, .. } => Some(Held {
+                    by: "rebase",
+                    quit: false,
+                }),
+                UnderWay { rebase: false, .. } => Some(Held {
+                    by: "merge",
+                    quit: true,
+                }),
+            };
+            let remove =
+                || git_text(repo, &["update-ref", "-d", "MERGE_AUTOSTASH", &oid]).map(drop);
+            let gone = || matches!(merge_autostash(repo, &git_dir), Ok(None));
+            notes.push(keep_one(
+                repo,
+                &git_dir,
+                held,
+                &oid,
+                "MERGE_AUTOSTASH",
+                remove,
+                gone,
+            ));
+        }
+        Ok(None) => {}
+        Err(e) => notes.push(unchecked(e.message())),
+    }
+
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let marker = git_dir.join(dir).join("autostash");
+        let oid = match recorded_commit(&marker) {
+            Ok(Some(oid)) => oid,
+            Ok(None) => continue,
+            Err(e) => {
+                notes.push(unchecked(e.message()));
+                continue;
+            }
+        };
+        let held = (under_way.merge || under_way.rebase).then_some(Held {
+            by: "rebase",
+            quit: under_way.rebase,
+        });
+        let name = format!("{dir}/autostash");
+        let remove = || {
+            std::fs::remove_file(&marker).map_err(|e| CommandError::plain(e.to_string()))?;
+            // Left empty, the directory would refuse the next rebase. Anything
+            // else in it keeps it.
+            if let Err(e) = std::fs::remove_dir(git_dir.join(dir)) {
+                log::warn!(target: "stash", "{dir} was left in place: {e}");
+            }
+            Ok(())
+        };
+        let gone = || matches!(marker.try_exists(), Ok(false));
+        notes.push(keep_one(repo, &git_dir, held, &oid, &name, remove, gone));
+    }
+    notes
+}
+
+/// What is unfinished in a checkout.
+#[derive(Clone, Copy)]
+struct UnderWay {
+    merge: bool,
+    rebase: bool,
+}
+
+/// The unfinished operation an autostash is left with, and whether its
+/// `--quit` is safe to name.
+struct Held {
+    by: &'static str,
+    quit: bool,
+}
+
+/// The commit id an autostash file holds, `None` without the file.
+fn recorded_commit(file: &Path) -> Result<Option<String>, CommandError> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CommandError::plain(e.to_string())),
+    };
+    let oid = text.trim();
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CommandError::plain(format!(
+            "{} does not hold a commit id",
+            file.display()
+        )));
+    }
+    Ok(Some(oid.to_string()))
+}
+
+/// The commit MERGE_AUTOSTASH names. The file is read first: Git before 2.45
+/// refuses `show-ref --verify` for a name outside `refs/`. Git is asked only
+/// without the file, where reftable keeps the ref; `rev-parse` would answer
+/// with a branch of that name.
+fn merge_autostash(repo: &Path, git_dir: &Path) -> Result<Option<String>, CommandError> {
+    if let Some(oid) = recorded_commit(&git_dir.join("MERGE_AUTOSTASH"))? {
+        return Ok(Some(oid));
+    }
+    let run = git_captured(repo, &["show-ref", "--verify", "--hash", "MERGE_AUTOSTASH"])?;
+    Ok((run.status_code == 0).then(|| String::from_utf8_lossy(&run.stdout).trim().to_string()))
+}
+
+/// Keeps the autostash `oid` that `marker` holds, and says what became of it.
+/// `gone` says whether the marker is known to be absent.
+fn keep_one(
+    repo: &Path,
+    git_dir: &Path,
+    held: Option<Held>,
+    oid: &str,
+    marker: &str,
+    remove: impl FnOnce() -> Result<(), CommandError>,
+    gone: impl Fn() -> bool,
+) -> String {
+    // A Git that was killed leaves its lock, and applying a stash needs it.
+    let locked = |note: String| {
+        let lock = git_dir.join("index.lock");
+        if matches!(lock.try_exists(), Ok(false)) {
+            note
+        } else {
+            format!("{note} First {} has to go.", lock.display())
+        }
+    };
+    if let Some(Held { by, quit }) = held {
+        return if quit {
+            format!(
+                "Your uncommitted changes may not be back: the unfinished {by} holds them in \
+                 commit {oid}. They come back when it is finished or aborted; if Git can do \
+                 neither, `git {by} --quit` moves them to the stash list."
+            )
+        } else {
+            locked(format!(
+                "Your uncommitted changes may not be back: {marker} holds them in commit {oid}; \
+                 `git stash apply {oid}` brings them back."
+            ))
+        };
+    }
+    let stored = refuse_symbolic_list(repo)
+        .and_then(|()| stash_once(repo, &["stash", "store", "-m", AUTOSTASH_ENTRY, oid]))
+        .and_then(|_| match tip(repo)? {
+            Some(top) if top == oid => Ok(()),
+            _ => Err("the stash list does not show it".into()),
+        });
+    if let Err(why) = stored {
+        return locked(format!(
+            "Your uncommitted changes may not be back and are not on the stash list. \
+             `git stash apply {oid}` brings them back; {marker} still names that commit. \
+             Waylode could not store it: {}.",
+            why.message().trim().trim_end_matches('.')
+        ));
+    }
+    let short = &oid[..oid.len().min(12)];
+    let kept = format!(
+        "Your uncommitted changes may not be back. They are on the stash list as \
+         \"{AUTOSTASH_ENTRY}\" (commit {short}): apply or pop that entry to get them back."
+    );
+    locked(match remove() {
+        Ok(()) => kept,
+        Err(_) if gone() => format!(
+            "{kept} Git removed its marker meanwhile, so your changes may already be back; \
+             the entry is a copy."
+        ),
+        Err(why) => format!(
+            "{kept} {marker} could not be removed ({}), so Git may apply them again by itself.",
+            why.message().trim()
+        ),
+    })
+}
+
 /// What the stash list held, and where this checkout stood, before a push.
 pub(crate) struct Before {
     entries: HashSet<String>,
@@ -2765,3 +3012,7 @@ mod push_tests;
 #[cfg(test)]
 #[path = "stash_staged_tests.rs"]
 mod staged_tests;
+
+#[cfg(all(test, unix))]
+#[path = "stash_autostash_tests.rs"]
+mod autostash_tests;

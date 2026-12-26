@@ -2,12 +2,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { worktreeSetupNotices } from "./types";
+import { squashNotice, worktreeSetupNotices } from "./types";
+
+describe("what a squash has to say", () => {
+  it("is shown when the backend put something in front of its result", () => {
+    const said = "Your uncommitted changes may not be back.\n\nNothing to squash: side is already merged";
+    expect(squashNotice(said)).toBe(said);
+    expect(squashNotice("Squashed side into one commit")).toBeNull();
+    expect(squashNotice(null)).toBeNull();
+  });
+});
 
 describe("what a worktree operation left undone", () => {
   it("says nothing when every step ran", () => {
     expect(worktreeSetupNotices({ cache_error: null, hook_error: null }, "create")).toEqual([]);
     expect(worktreeSetupNotices({ hook_error: null }, "merge")).toEqual([]);
+  });
+
+  it("says after a merge that the secret scan did not read everything", () => {
+    const said = "This landing was not scanned for secrets: git could not list the commits.";
+    expect(worktreeSetupNotices({ scan_note: said }, "merge")).toEqual([said]);
   });
 
   it("names each skipped step, and that the worktree itself exists", () => {

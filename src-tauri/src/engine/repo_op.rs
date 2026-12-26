@@ -1017,7 +1017,10 @@ where
     // the editor and accept no `--no-edit`. They are only non-blocking because
     // `git_command` pins GIT_EDITOR to `true`; without that this call would
     // hang until the command timeout. See git_cli::git_command.
-    let output = git_text(&repo, &args)?;
+    // Going on with a merge concludes it, and an autostash comes back only
+    // after that commit's hooks.
+    let output =
+        git_text(&repo, &args).map_err(|e| crate::engine::stash::keep_autostash(&repo, e))?;
     Ok((verdict, output))
 }
 

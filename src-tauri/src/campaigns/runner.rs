@@ -1141,7 +1141,7 @@ impl CampaignRunner {
 
         // Landed from here on: what follows is reported, never an error that
         // reads as "not landed".
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = landed.scan_note.iter().cloned().collect();
         if let Err(why) = record_commit_session_note(&root, &commit, Some(&session)) {
             notes.push(format!(
                 "The session note couldn't be written: {}",

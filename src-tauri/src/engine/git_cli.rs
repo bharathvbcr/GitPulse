@@ -1997,7 +1997,11 @@ pub fn git_text_with_timeout(
 
 /// Runs network-bound git plumbing in `repo` under [`NETWORK_TIMEOUT`].
 pub fn git_text_network(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
-    git_text_with_timeout(repo, args, NETWORK_TIMEOUT)
+    let timeout = NETWORK_TIMEOUT;
+    // A test that shortens the hook budget reaches a pull's deadline with it.
+    #[cfg(test)]
+    let timeout = hooks::forced_timeout().unwrap_or(timeout);
+    git_text_with_timeout(repo, args, timeout)
 }
 
 /// The git command `args` runs, past any global options before it, for the

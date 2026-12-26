@@ -6596,39 +6596,42 @@ describe("repoStore.pull options", () => {
 describe("a fetch, pull or push the person stopped", () => {
   afterEach(() => toastStore.clear());
 
+  const STOPPED =
+    "Your uncommitted changes were not put back.\n\ngit pull was cancelled while running its post-merge hook.";
+
   it.each([
     ["Fetch", "cmd_fetch", (s: ReturnType<typeof makeStore>["store"]) => s.fetch()],
     ["Pull", "cmd_pull", (s: ReturnType<typeof makeStore>["store"]) => s.pull()],
     ["Push", "cmd_push", (s: ReturnType<typeof makeStore>["store"]) => s.push()],
-  ])("says %s cancelled, and files no error", async (what, cmd, act) => {
+  ])("shows what the backend said about a stopped %s, and files no error", async (_what, cmd, act) => {
     const { store } = makeStore(
       makeInvoke({
         [cmd]: async () => {
-          throw new IpcError("remote_cancelled", "git was cancelled.");
+          throw new IpcError("remote_cancelled", STOPPED);
         },
       }),
     );
     await store.openRepo("/r/a");
     expect(await act(store)).toMatchObject({ ok: false, surfaced: true });
     expect(get(store).error).toBeNull();
-    expect(get(toastStore).map((t) => [t.kind, t.message])).toEqual([["info", `${what} cancelled.`]]);
+    expect(get(toastStore).map((t) => [t.kind, t.message, t.duration])).toEqual([["info", STOPPED, 0]]);
   });
 
   it.each([
-    ["fetch", "cmd_fetch", "Fetch cancelled."],
-    ["pull", "cmd_pull", "Pull cancelled."],
-  ] as const)("a stopped %s in a sweep is skipped, and files no error", async (kind, cmd, reason) => {
+    ["fetch", "cmd_fetch"],
+    ["pull", "cmd_pull"],
+  ] as const)("a stopped %s in a sweep is skipped with the backend's reason", async (kind, cmd) => {
     const { store } = makeStore(
       makeInvoke({
         [cmd]: async () => {
-          throw new IpcError("remote_cancelled", "git was cancelled.");
+          throw new IpcError("remote_cancelled", STOPPED);
         },
       }),
     );
     await store.openRepo("/r/a");
     const report = await store.runAcrossOpenRepos(kind);
     expect(report).toMatchObject({ succeeded: 0, failed: 0, skipped: 1 });
-    expect(report.results[0]).toMatchObject({ status: "skipped", reason });
+    expect(report.results[0]).toMatchObject({ status: "skipped", reason: STOPPED });
     expect(get(store).error).toBeNull();
   });
 

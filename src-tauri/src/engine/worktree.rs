@@ -28,6 +28,7 @@ use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeW
 use crate::harness::removal::{remove_unchanged, Absent};
 use crate::harness::{GateArgv, HostCommand, HostRoute};
 use crate::ipc_error::{CommandError, IpcErrorKind};
+use crate::leak_scan::range::LandScan;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -6294,6 +6295,10 @@ pub struct MergeTeardownResult {
     /// moved and the files did not.
     #[serde(default)]
     pub checkout_note: Option<String>,
+    /// Set when the secret scan did not read everything the merge added.
+    /// Shown to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_note: Option<String>,
 }
 
 /// Why a merge and teardown did not merge. It crosses the IPC boundary as
@@ -6812,6 +6817,7 @@ pub(crate) fn merge_and_teardown_configured(
     let commits_merged = integrated.commits_merged;
     let candidate_oid = integrated.candidate_oid;
     let checkout_note = integrated.checkout_note;
+    let scan_note = integrated.scan_note;
     let checkout_advanced = integrated.checkout_advanced;
     let checkout_fallback = integrated.checkout_fallback;
     let branch_ref = format!("refs/heads/{branch}");
@@ -6992,6 +6998,7 @@ pub(crate) fn merge_and_teardown_configured(
         checkout_advanced,
         checkout_fallback,
         checkout_note,
+        scan_note,
     })
 }
 
@@ -7033,6 +7040,8 @@ struct IntegrateBranchOutcome {
     checkout_advanced: bool,
     checkout_fallback: bool,
     checkout_note: Option<String>,
+    /// What the secret scan has to say about a landing made here.
+    scan_note: Option<String>,
 }
 
 /// Canonical locked branch integration path backed by `merge_tree`
@@ -7294,6 +7303,7 @@ fn integrate_branch_locked<'a>(
                     "AlreadyLanded: {branch} already landed on {target} as {}",
                     matched.landed_oid
                 )),
+                scan_note: None,
             },
             guard,
         ));
@@ -7314,6 +7324,7 @@ fn integrate_branch_locked<'a>(
                     checkout_advanced: false,
                     checkout_fallback: false,
                     checkout_note: None,
+                    scan_note: None,
                 },
                 guard,
             ));
@@ -7324,6 +7335,7 @@ fn integrate_branch_locked<'a>(
     let checkout_note: Option<String>;
     let checkout_advanced: bool;
     let mut checkout_fallback = false;
+    let mut scan = None;
     if object_db {
         let integrate_result = if verify.is_none() && req.commit_message.is_none() {
             let touch = checkout_holders(repo, target)?;
@@ -7336,6 +7348,7 @@ fn integrate_branch_locked<'a>(
                 req.squash,
                 &touch,
                 None,
+                &mut scan,
                 gate,
             )
         } else {
@@ -7348,6 +7361,7 @@ fn integrate_branch_locked<'a>(
                     &merged_tip,
                     req.squash,
                     req.commit_message,
+                    &mut scan,
                     gate,
                 )
             } else {
@@ -7358,6 +7372,7 @@ fn integrate_branch_locked<'a>(
                     &before_oid,
                     &merged_tip,
                     req.squash,
+                    &mut scan,
                     gate,
                 )
             };
@@ -7415,7 +7430,7 @@ fn integrate_branch_locked<'a>(
                 if !req.config.require_write_tree =>
             {
                 ensure_main_is_on_target(repo, target)?;
-                in_checkout_merge(
+                let kept = in_checkout_merge(
                     gate,
                     repo,
                     branch,
@@ -7426,7 +7441,7 @@ fn integrate_branch_locked<'a>(
                 )?;
                 checkout_fallback = true;
                 checkout_advanced = true;
-                checkout_note = Some(crate::engine::merge_tree::fallback_note());
+                checkout_note = Some(with_kept(kept, crate::engine::merge_tree::fallback_note()));
             }
             // The hooks the object-database commit would skip run in the
             // in-checkout merge when the primary checkout is cleanly on target.
@@ -7449,7 +7464,7 @@ fn integrate_branch_locked<'a>(
                         });
                     }
                 }
-                in_checkout_merge(
+                let kept = in_checkout_merge(
                     gate,
                     repo,
                     branch,
@@ -7460,12 +7475,15 @@ fn integrate_branch_locked<'a>(
                 )?;
                 checkout_fallback = true;
                 checkout_advanced = true;
-                checkout_note = Some(crate::engine::merge_tree::hooks_fallback_note(&hooks));
+                checkout_note = Some(with_kept(
+                    kept,
+                    crate::engine::merge_tree::hooks_fallback_note(&hooks),
+                ));
             }
             Err(failure) => return Err(map_integrate_failure(failure)),
         }
     } else {
-        in_checkout_merge(
+        let kept = in_checkout_merge(
             gate,
             repo,
             branch,
@@ -7476,7 +7494,7 @@ fn integrate_branch_locked<'a>(
         )?;
         checkout_fallback = true;
         checkout_advanced = true;
-        checkout_note = Some(crate::engine::merge_tree::fallback_note());
+        checkout_note = Some(with_kept(kept, crate::engine::merge_tree::fallback_note()));
     }
 
     let landed_oid = candidate_oid.clone().or_else(|| {
@@ -7509,6 +7527,28 @@ fn integrate_branch_locked<'a>(
         );
     }
 
+    // Only the object-database path asks the landing scan. Without it the
+    // merge ran in the checkout, and that has to be said, not left to read as
+    // a clean scan.
+    let scan_note = match scan {
+        Some(scan) => scan.note(),
+        None => LandScan::NotScanned(
+            "the merge ran in the checkout, where the landing scan does not run".into(),
+        )
+        .note(),
+    };
+    if let (Some(note), Some(oid)) = (&scan_note, &landed_oid) {
+        crate::ledger::record_land_unscanned(
+            &repo.to_string_lossy(),
+            target,
+            branch,
+            &merged_tip,
+            oid,
+            note,
+            crate::ledger::ids::now_millis(),
+        );
+    }
+
     let squashed_commit = if req.squash {
         landed_oid.filter(|tip| tip != &before_oid)
     } else {
@@ -7526,6 +7566,7 @@ fn integrate_branch_locked<'a>(
             checkout_advanced,
             checkout_fallback,
             checkout_note,
+            scan_note,
         },
         guard,
     ))
@@ -7732,7 +7773,8 @@ fn in_checkout_merge(
     merged_tip: &str,
     squash: bool,
     commit_message: Option<&str>,
-) -> Result<(), MergeTeardownError> {
+) -> Result<Option<String>, MergeTeardownError> {
+    let mut kept = None;
     let custom_msg = commit_message.map(str::trim).filter(|m| !m.is_empty());
     if squash {
         let squash_res = if let Some(custom) = custom_msg {
@@ -7749,16 +7791,39 @@ fn in_checkout_merge(
             SquashFailure::Merge(e) => MergeTeardownError::Refused {
                 message: e.into_message(),
             },
-            SquashFailure::Conflict(e) => {
-                failed_merge_error(gate, repo, branch, target, merged_tip, e.into_message())
-            }
+            SquashFailure::Conflict(e) => failed_merge_error(
+                gate,
+                repo,
+                branch,
+                target,
+                merged_tip,
+                None,
+                e.into_message(),
+            ),
             // Staged, not rolled back: `git reset --merge` is the user's call.
-            SquashFailure::Commit(e) => MergeTeardownError::SquashParked {
-                message: format!(
-                    "{} The worktree and the branch {branch} were kept on {target}.",
+            SquashFailure::Commit(e) => {
+                let kept = crate::engine::stash::autostash_note(repo)
+                    .map(|note| format!("{note}\n\n"))
+                    .unwrap_or_default();
+                let message = format!(
+                    "{kept}{} The worktree and the branch {branch} were kept on {target}.",
                     e.message()
-                ),
-            },
+                );
+                let staged = git_text(
+                    repo,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--name-only",
+                        "--ignore-submodules=none",
+                    ],
+                );
+                if staged.is_ok_and(|staged| staged.trim().is_empty()) {
+                    MergeTeardownError::Refused { message }
+                } else {
+                    MergeTeardownError::SquashParked { message }
+                }
+            }
         })?;
     } else {
         GitWriter::refuse_autostash_loss(repo, Autostash::Merge, "Nothing was merged")?;
@@ -7766,6 +7831,16 @@ fn in_checkout_merge(
         let fast_forward: Vec<&str> = fast_forward.iter().map(String::as_str).collect();
         gate(&GateArgv::plain_args(&fast_forward))?;
         if let Err(ff_err) = git_text(repo, &fast_forward) {
+            // Stopped in a hook, the fast-forward has happened, the merge below
+            // finds nothing to do and succeeds, and nobody would hear of this.
+            kept = crate::engine::stash::autostash_note(repo);
+            let merged = crate::engine::git_cli::git_captured(
+                repo,
+                &["merge-base", "--is-ancestor", merged_tip, "HEAD"],
+            )?;
+            if merged.status_code == 0 {
+                return Ok(kept);
+            }
             // The same two guards the squash runs, before the commit a merge
             // commit is.
             GitWriter::require_commit_identity(repo)?;
@@ -7781,6 +7856,7 @@ fn in_checkout_merge(
                     branch,
                     target,
                     merged_tip,
+                    kept,
                     format!(
                         "Merge failed (ff error: {}): {}",
                         ff_err.message(),
@@ -7790,7 +7866,9 @@ fn in_checkout_merge(
             }
         }
     }
-    Ok(())
+    // A merge that succeeds can still hold the autostash for a commit that
+    // will not come: a squash with nothing to commit.
+    Ok(kept.or_else(|| crate::engine::stash::autostash_note(repo)))
 }
 
 fn squash_merge_with_message_locked(
@@ -7843,20 +7921,30 @@ fn squash_merge_with_message_locked(
         return Ok(());
     }
     let commit = ["commit", "-m", message];
-    gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
-    git_text(repo, &commit).map_err(staged_note)?;
+    let unfinished = |e| GitWriter::unfinished_squash_commit(repo, branch, e);
+    gate(&GateArgv::plain_args(&commit)).map_err(unfinished)?;
+    git_text(repo, &commit).map_err(unfinished)?;
     Ok(())
 }
 
 /// What a merge that failed after it started leaves the caller: a conflict,
 /// with the checkout restored, or, when git failed for a reason that changed
 /// nothing, a plain refusal. Runs under the repository lock.
+/// `note` after whatever an autostash has to say.
+fn with_kept(kept: Option<String>, note: String) -> String {
+    match kept {
+        Some(kept) => format!("{kept} {note}"),
+        None => note,
+    }
+}
+
 fn failed_merge_error(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     repo: &Path,
     branch: &str,
     target: &str,
     merged_tip: &str,
+    earlier: Option<String>,
     cause: String,
 ) -> MergeTeardownError {
     let (paths, total, listing_error) = match crate::engine::repo_op::conflicted_paths(repo) {
@@ -7869,10 +7957,50 @@ fn failed_merge_error(
     let started = listing_error.is_some()
         || total > 0
         || !matches!(crate::engine::repo_op::detect_kind(repo), Ok(None));
+    // A hook that stops Git after the merge commit leaves the commit in place,
+    // and rolling back the rest does not take it away.
+    let landed = crate::engine::git_cli::git_captured(
+        repo,
+        &["merge-base", "--is-ancestor", merged_tip, "HEAD"],
+    )
+    .is_ok_and(|run| run.status_code == 0);
+    // Without MERGE_HEAD the rollback is a reset, which would move an autostash
+    // to the stash list without a word, so it is kept and named first. With
+    // MERGE_HEAD the abort puts it back, and only what stays behind is told.
+    let squashed = crate::engine::git_cli::resolve_git_dir(repo)
+        .is_ok_and(|dir| !dir.join("MERGE_HEAD").exists());
+    let before = squashed
+        .then(|| crate::engine::stash::autostash_note(repo))
+        .flatten();
     let rollback = GitWriter::rollback_failed_merge_gated(repo, merged_tip, gate);
+    // The cause is not always in the message below, so these go in front of it.
+    let kept = before.or_else(|| crate::engine::stash::autostash_note(repo));
+    let kept = [earlier, kept].into_iter().flatten().collect::<Vec<_>>();
+    let told = |message: String| match kept.is_empty() {
+        true => message,
+        false => format!("{}\n\n{message}", kept.join(" ")),
+    };
+    if landed {
+        let left = match &rollback {
+            Ok(()) => String::new(),
+            Err(e) => format!(
+                " The main checkout could not be tidied up ({}).",
+                e.message()
+            ),
+        };
+        return MergeTeardownError::Refused {
+            message: told(format!(
+                "Git did not finish merging {branch} into {target}, but the merge commit is made: \
+                 {branch} is on {target}. The worktree and the branch were kept: {cause}{left}"
+            )),
+        };
+    }
     if !started && rollback.is_ok() {
         return MergeTeardownError::Refused {
-            message: format!("Merging {branch} into {target} failed; nothing was changed: {cause}"),
+            message: told(format!(
+                "Merging {branch} into {target} failed; nothing was merged. Look at \
+                 `git status` there before trying again: {cause}"
+            )),
         };
     }
     let what = if total > 0 {
@@ -7907,7 +8035,9 @@ fn failed_merge_error(
         })
         .unwrap_or_default();
     MergeTeardownError::Conflict {
-        message: format!("Merging {branch} into {target} {what}. {outcome}{listing_note}"),
+        message: told(format!(
+            "Merging {branch} into {target} {what}. {outcome}{listing_note}"
+        )),
         paths,
         total,
         rolled_back,
@@ -8722,7 +8852,13 @@ fn try_rename_aside_with(
         // and has none of the traces below. In place, the removal says why it stays.
         let may = submodules_may_hold_work(target, &record)
             .map_err(|e| kept(format!("it could not be checked for submodules: {e}")))?;
-        if may {
+        // Nor does an unfinished operation, whose autostash only the record names.
+        let parked = crate::engine::repo_op::parked_in(&record).map_err(|e| {
+            kept(format!(
+                "it could not be checked for a merge or rebase: {e}"
+            ))
+        })?;
+        if may || parked.is_some() {
             return left(LeftToGit::Unsaved);
         }
     }
@@ -9730,10 +9866,12 @@ fn remove_worktree_inner(
 }
 
 /// Refuses while commits may exist only in the submodules of the worktree at
-/// `worktree_text`: a removal deletes their repositories with it.
+/// `worktree_text`: a removal deletes their repositories with it. Refuses too
+/// while something is unfinished there ([`refuse_unfinished`]).
 fn refuse_submodule_work(repo: &Path, worktree_text: &str) -> Result<(), CommandError> {
     let record = find_own_worktree_record(repo, worktree_text)?
         .ok_or_else(|| format!("Git has no record of {worktree_text}"))?;
+    refuse_unfinished(&record, true)?;
     if submodules_may_hold_work(Path::new(worktree_text), &record)? {
         return Err(format!(
             "it has submodules, and commits made in them may be nowhere else. {}",
@@ -9744,8 +9882,93 @@ fn refuse_submodule_work(repo: &Path, worktree_text: &str) -> Result<(), Command
     Ok(())
 }
 
-/// The same for a worktree whose directory is gone: its record still holds the
-/// repositories of its submodules.
+/// The first file in a worktree's record that names set-aside changes. Nothing
+/// else names them, and removing the record deletes it.
+fn set_aside_file(record: &Path) -> std::io::Result<Option<PathBuf>> {
+    for name in [
+        "MERGE_AUTOSTASH",
+        "rebase-merge/autostash",
+        "rebase-apply/autostash",
+    ] {
+        let file = record.join(name);
+        if file.try_exists()? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// What to say of `file` where `git merge --quit` cannot be named.
+fn store_by_hand(file: &Path) -> String {
+    format!(
+        "it holds changes set aside by an autostash, which are nowhere else. Run \
+         `git stash store` with the commit id in {0}, delete that file, then try again. If there \
+         is no commit id to store, the file is damaged and can be deleted",
+        file.display()
+    )
+}
+
+/// Refuses a worktree whose record holds something a removal would lose. With
+/// its folder there, that is anything unfinished; with the folder gone nothing
+/// can be finished, and only set-aside changes hold it.
+fn refuse_unfinished(record: &Path, folder_is_there: bool) -> Result<(), CommandError> {
+    let unchecked = |e: std::io::Error| {
+        CommandError::plain(format!(
+            "whether a merge or rebase is under way in it could not be checked: {e}"
+        ))
+    };
+    if !folder_is_there {
+        return match set_aside_file(record).map_err(unchecked)? {
+            Some(file) => Err(store_by_hand(&file).into()),
+            None => Ok(()),
+        };
+    }
+    let Some(operation) = crate::engine::repo_op::parked_in(record).map_err(unchecked)? else {
+        return Ok(());
+    };
+    let rebasing = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|dir| record.join(dir).exists());
+    let merge_aside = record.join("MERGE_AUTOSTASH");
+    if merge_aside.try_exists().map_err(unchecked)? {
+        if rebasing {
+            return Err(store_by_hand(&merge_aside).into());
+        }
+        return Err(format!(
+            "it holds changes set aside by an autostash, which are nowhere else. Run \
+             `git merge --quit` in it to put them on the stash list, then remove it. If that \
+             leaves {0} in place, the file is damaged and can be deleted",
+            merge_aside.display()
+        )
+        .into());
+    }
+    // Each `--quit` is for one of them. Git refuses `rebase --quit` during an
+    // `am`, and `am --quit` on a rebase that uses the same directory would drop
+    // its autostash, so `am` is named only where its own file is.
+    if record
+        .join("rebase-apply/applying")
+        .try_exists()
+        .map_err(unchecked)?
+    {
+        return Err(
+            "a `git am` is under way in it; finish or abort that first, or leave it with \
+             `git am --quit`"
+                .into(),
+        );
+    }
+    if rebasing {
+        return Err(format!(
+            "a {operation} is under way in it; finish or abort that first, or leave it with \
+             `git rebase --quit`"
+        )
+        .into());
+    }
+    Err(format!("a {operation} is under way in it; finish or abort that first").into())
+}
+
+/// The same as [`refuse_submodule_work`] for a worktree whose directory is
+/// gone: its record still holds the repositories of its submodules, and what is
+/// unfinished there.
 fn refuse_vanished_submodules(repo: &Path, target_path: &str) -> Result<(), CommandError> {
     let text = plain_path_text(target_path);
     if !path_is_gone(Path::new(&text)) {
@@ -9754,6 +9977,7 @@ fn refuse_vanished_submodules(repo: &Path, target_path: &str) -> Result<(), Comm
     let Some(record) = find_own_worktree_record(repo, &text)? else {
         return Ok(());
     };
+    refuse_unfinished(&record, false)?;
     if has_submodule_repositories(&record)? {
         return Err(format!(
             "The folder of this worktree is gone, but commits made in its submodules may be only in {}. \
@@ -10703,6 +10927,9 @@ pub struct WorktreeMergeResult {
     #[serde(default)]
     pub worktree_kept_reason: Option<String>,
     pub error: Option<String>,
+    /// As [`MergeTeardownResult::scan_note`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_note: Option<String>,
 }
 
 /// Returns `true` when `rel_path` names a machine-generated runtime state file
@@ -11092,7 +11319,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
     crate::harness::guard_command(anchor_str, &["git", "merge", merge_flag, source_branch])
         .map_err(CommandError::from)?;
 
-    let (source_sha, source_wt_path, squashed_sha, final_sha) = {
+    let (source_sha, source_wt_path, squashed_sha, final_sha, scan_note) = {
         let repo_lock = repo_mutation_lock(&anchor);
         let guard = repo_lock.lock()?;
 
@@ -11149,6 +11376,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
             swt_path,
             integrated.squashed_commit,
             final_sha,
+            integrated.scan_note,
         )
     };
 
@@ -11279,6 +11507,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
         worktree_removed: wt_removed,
         worktree_kept_reason: kept_reason,
         error: None,
+        scan_note,
     })
 }
 
@@ -14685,6 +14914,319 @@ some-future-field whatever
         Ok(())
     }
 
+    /// The in-checkout merge of `feature-x` with an edit set aside by an
+    /// autostash, stopped in `post-merge`. `diverged` makes it a merge commit.
+    #[cfg(unix)]
+    fn stopped_in_checkout_merge(
+        squash: bool,
+        message: Option<&str>,
+        diverged: bool,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Result<Option<String>, MergeTeardownError>,
+    ) {
+        let (dir, wt) = teardown_fixture(None);
+        let root = dir.path();
+        if diverged {
+            std::fs::write(root.join("own.txt"), "own\n").unwrap();
+            crate::test_support::git_in(root, &["add", "own.txt"]);
+            crate::test_support::git_in(root, &["commit", "-q", "-m", "own"]);
+        }
+        crate::test_support::git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::write(root.join("README.md"), "not committed\n").unwrap();
+        crate::test_support::write_git_script(
+            &root.join(".git/hooks/post-merge"),
+            "#!/bin/sh\nsleep 30\n",
+            true,
+        );
+        let tip = git_text(root, &["rev-parse", "feature-x"]).unwrap();
+        let merged = crate::engine::git_cli::hooks::with_hook_timeout(
+            std::time::Duration::from_secs(5),
+            || {
+                in_checkout_merge(
+                    &mut allow_all,
+                    root,
+                    "feature-x",
+                    "main",
+                    tip.trim(),
+                    squash,
+                    message,
+                )
+            },
+        );
+        (dir, wt, merged)
+    }
+
+    /// What was said is true of `dir`: the edit is on the stash list and comes back.
+    #[cfg(unix)]
+    fn assert_edit_kept(dir: &Path, said: &str) {
+        assert!(said.contains("on the stash list"), "{said}");
+        crate::test_support::git_in(dir, &["stash", "pop", "-q"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("README.md")).unwrap(),
+            "not committed\n"
+        );
+    }
+
+    /// `teardown_fixture` with a commit of its own on `main`, merge.autostash
+    /// on and an uncommitted edit to the main checkout's README.
+    #[cfg(unix)]
+    fn diverged_with_an_edit(own: (&str, &str)) -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let (dir, wt) = teardown_fixture(None);
+        let root = dir.path();
+        std::fs::write(root.join(own.0), own.1).unwrap();
+        crate::test_support::git_in(root, &["add", own.0]);
+        crate::test_support::git_in(root, &["commit", "-q", "-m", "own"]);
+        crate::test_support::git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::write(root.join("README.md"), "not committed\n").unwrap();
+        let tip = git_text(root, &["rev-parse", "feature-x"]).unwrap();
+        (dir, wt, tip.trim().to_string())
+    }
+
+    /// `main` already has what the branch adds, so nothing is left to commit.
+    #[cfg(unix)]
+    #[test]
+    fn a_squash_with_nothing_to_commit_in_the_checkout_still_tells_of_the_autostash() {
+        let (dir, _wt, tip) = diverged_with_an_edit(("feature.txt", "lane work\n"));
+        let said = in_checkout_merge(
+            &mut allow_all,
+            dir.path(),
+            "feature-x",
+            "main",
+            &tip,
+            true,
+            None,
+        )
+        .expect("nothing to commit is not a failure")
+        .expect("something to tell");
+        assert_edit_kept(dir.path(), &said);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_squash_whose_commit_fails_says_where_the_autostash_is_and_what_was_committed() {
+        for (hook, body, committed) in [
+            ("pre-commit", "exit 1", false),
+            ("post-commit", "sleep 30", true),
+        ] {
+            for message in [None, Some("move it")] {
+                let (dir, _wt, tip) = diverged_with_an_edit(("own.txt", "own\n"));
+                crate::test_support::write_git_script(
+                    &dir.path().join(".git/hooks").join(hook),
+                    &format!("#!/bin/sh\n{body}\n"),
+                    true,
+                );
+                let error = crate::engine::git_cli::hooks::with_hook_timeout(
+                    std::time::Duration::from_secs(5),
+                    || {
+                        in_checkout_merge(
+                            &mut allow_all,
+                            dir.path(),
+                            "feature-x",
+                            "main",
+                            &tip,
+                            true,
+                            message,
+                        )
+                    },
+                )
+                .expect_err("the commit did not finish");
+                let said = error.to_string();
+                assert_eq!(
+                    matches!(error, MergeTeardownError::SquashParked { .. }),
+                    !committed,
+                    "{hook}: {said}"
+                );
+                assert_eq!(
+                    said.contains("staged but could not be committed"),
+                    !committed,
+                    "{hook}: {said}"
+                );
+                assert_edit_kept(dir.path(), &said);
+            }
+        }
+    }
+
+    /// Nothing is left to merge after the stopped fast-forward, so a refusal of
+    /// the merge that would follow it must not turn a merge into a failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_fast_forward_asks_for_nothing_more() {
+        let (dir, _wt) = teardown_fixture(None);
+        let root = dir.path();
+        crate::test_support::git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::write(root.join("README.md"), "not committed\n").unwrap();
+        crate::test_support::write_git_script(
+            &root.join(".git/hooks/post-merge"),
+            "#!/bin/sh\nsleep 30\n",
+            true,
+        );
+        let tip = git_text(root, &["rev-parse", "feature-x"]).unwrap();
+        let mut no_merge_commit = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+            if args.as_line().contains(" -m ") {
+                return Err("no merge commit".into());
+            }
+            Ok(())
+        };
+        let said = crate::engine::git_cli::hooks::with_hook_timeout(
+            std::time::Duration::from_secs(5),
+            || {
+                in_checkout_merge(
+                    &mut no_merge_commit,
+                    root,
+                    "feature-x",
+                    "main",
+                    tip.trim(),
+                    false,
+                    None,
+                )
+            },
+        )
+        .expect("the branch is merged")
+        .expect("something to tell");
+        assert_edit_kept(root, &said);
+    }
+
+    /// A lane whose record names set-aside changes looks clean.
+    #[test]
+    fn a_lane_that_holds_an_autostash_is_not_removed() {
+        for folder_gone in [false, true] {
+            let (dir, wt) = teardown_fixture(None);
+            let lane = wt.path();
+            std::fs::write(lane.join("feature.txt"), "not committed\n").unwrap();
+            let aside = git_text(lane, &["stash", "create"]).unwrap();
+            crate::test_support::git_in(lane, &["update-ref", "MERGE_AUTOSTASH", aside.trim()]);
+            crate::test_support::git_in(lane, &["checkout", "-q", "--", "feature.txt"]);
+            if folder_gone {
+                std::fs::remove_dir_all(lane).unwrap();
+            }
+
+            let refused =
+                remove_worktree(dir.path().to_str().unwrap(), lane.to_str().unwrap(), false)
+                    .expect_err("the changes are nowhere else");
+
+            let way_back = if folder_gone {
+                "git stash store"
+            } else {
+                "git merge --quit"
+            };
+            let why = refused.message();
+            assert!(why.contains(way_back), "{why}");
+            let listed = git_text(dir.path(), &["worktree", "list", "--porcelain"]).unwrap();
+            assert!(listed.contains("feature-x"), "{listed}");
+            if !folder_gone {
+                crate::test_support::git_in(lane, &["merge", "--quit"]);
+                let stashes = git_text(lane, &["stash", "list"]).unwrap();
+                assert!(!stashes.is_empty(), "the way back works");
+            }
+        }
+    }
+
+    /// With the folder gone nothing can be finished: only set-aside changes
+    /// hold the record.
+    #[test]
+    fn a_lane_whose_folder_is_gone_in_mid_merge_is_removed_without_set_aside_changes() {
+        let (dir, wt) = teardown_fixture(None);
+        let tip = git_text(wt.path(), &["rev-parse", "HEAD"]).unwrap();
+        let record = git_text(wt.path(), &["rev-parse", "--absolute-git-dir"]).unwrap();
+        // Git refuses to write MERGE_HEAD through `update-ref`.
+        std::fs::write(Path::new(record.trim()).join("MERGE_HEAD"), tip).unwrap();
+        std::fs::remove_dir_all(wt.path()).unwrap();
+        remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            false,
+        )
+        .expect("nothing would be lost");
+    }
+
+    #[test]
+    fn a_lane_in_an_unfinished_rebase_or_am_is_told_the_quit_git_accepts() {
+        for (file, way_out) in [
+            ("rebase-merge/head-name", "git rebase --quit"),
+            ("rebase-apply/rebasing", "git rebase --quit"),
+            ("rebase-apply/applying", "git am --quit"),
+        ] {
+            let (dir, wt) = teardown_fixture(None);
+            let record = git_text(wt.path(), &["rev-parse", "--absolute-git-dir"]).unwrap();
+            let state = Path::new(record.trim()).join(file);
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, "").unwrap();
+            let why = remove_worktree(
+                dir.path().to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                false,
+            )
+            .expect_err("something is under way")
+            .message()
+            .to_string();
+            assert!(why.contains(way_out), "{file}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_marker_can_be_deleted_and_the_message_says_so() {
+        let (dir, wt) = teardown_fixture(None);
+        let record = git_text(wt.path(), &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let marker = Path::new(record.trim()).join("MERGE_AUTOSTASH");
+        std::fs::write(&marker, "not a commit id").unwrap();
+        let remove = || {
+            remove_worktree(
+                dir.path().to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                false,
+            )
+        };
+        let why = remove()
+            .expect_err("a marker is there")
+            .message()
+            .to_string();
+        assert!(
+            why.contains("the file is damaged and can be deleted"),
+            "{why}"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        remove().expect("nothing holds it now");
+    }
+
+    /// Both squash merges: with git's default message and with one given.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_squash_in_the_checkout_says_where_the_autostash_is() {
+        for message in [None, Some("move it")] {
+            let (dir, _wt, merged) = stopped_in_checkout_merge(true, message, false);
+            let error = merged.expect_err("the squash was stopped").to_string();
+            assert_edit_kept(dir.path(), &error);
+        }
+    }
+
+    /// The plain merge after a stopped fast-forward finds nothing to do, so
+    /// the merge succeeds and what was set aside has to travel with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_fast_forward_in_the_checkout_still_tells_of_the_autostash() {
+        let (dir, _wt, merged) = stopped_in_checkout_merge(false, None, false);
+        let said = merged
+            .expect("the branch is merged")
+            .expect("something to tell");
+        assert_edit_kept(dir.path(), &said);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_commit_that_was_made_is_not_said_to_have_changed_nothing() {
+        let (dir, _wt, merged) = stopped_in_checkout_merge(false, None, true);
+        let said = merged.expect_err("the merge was stopped").to_string();
+        assert!(!said.contains("nothing was"), "{said}");
+        assert!(said.contains("feature-x is on main"), "{said}");
+        // The abort that tidies up puts the edit back.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+            "not committed\n"
+        );
+    }
+
     pub(super) fn branch_exists(repo: &Path, branch: &str) -> bool {
         git_text(
             repo,
@@ -14907,6 +15449,23 @@ some-future-field whatever
         assert_eq!(refresh_back, refresh);
         assert!(read.starts_with("read-tree -m -u "), "{read}");
         assert_eq!(*read_back, swapped(read));
+    }
+
+    #[test]
+    fn a_teardown_merge_the_scan_could_not_fully_read_says_so() {
+        let (dir, wt) = teardown_fixture(None);
+        crate::test_support::add_octopus_commit(wt.path());
+        let merged = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("the merge goes on");
+        let note = merged.scan_note.expect("it was not all read");
+        assert!(note.contains("could not read 1 input"), "{note}");
     }
 
     /// The gate is asked about what runs, in order, with the worktree's own
@@ -16553,6 +17112,7 @@ some-future-field whatever
             checkout_advanced: true,
             checkout_fallback: false,
             checkout_note: Some("checkout not advanced".into()),
+            scan_note: None,
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(

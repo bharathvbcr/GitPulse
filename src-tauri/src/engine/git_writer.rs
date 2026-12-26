@@ -2844,7 +2844,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             options,
         )?;
         Self::refuse_fixture_identity(repo, amend)?;
+        // A commit that concludes an autostashed merge puts the changes back
+        // only after its hooks.
         git_text(repo, &Self::argv_refs(&argv)[1..])
+            .map_err(|e| crate::engine::stash::keep_autostash(repo, e))
     }
 
     /// The add argv [`GitWriter::quick_commit`] runs. The command layer must
@@ -4869,7 +4872,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         } else {
             None
         };
-        let mut output = git_text_network(&repo, &args).map_err(explain_remote_failure)?;
+        let mut output = git_text_network(&repo, &args)
+            .map_err(explain_remote_failure)
+            // Whatever the arguments say: the configuration can ask for an
+            // autostash too.
+            .map_err(|e| {
+                if pulls {
+                    crate::engine::stash::keep_autostash(&repo, e)
+                } else {
+                    e
+                }
+            })?;
         // An autostash that applied cleanly leaves no entry behind.
         if autostash && crate::engine::stash::tip(&repo).is_ok_and(|now| now != stashed_before) {
             if !output.is_empty() && !output.ends_with('\n') {
@@ -5440,12 +5453,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Self::squash_merge_locked(&repo, branch_name, gate)
                 .map(|committed| {
                     if committed {
-                        format!("Squashed {branch_name} into one commit")
-                    } else {
-                        format!("Nothing to squash: {branch_name} is already merged")
+                        return format!("Squashed {branch_name} into one commit");
+                    }
+                    // Git keeps an autostash for a commit that will not come.
+                    let nothing = format!("Nothing to squash: {branch_name} is already merged");
+                    match crate::engine::stash::autostash_note(&repo) {
+                        Some(note) => format!("{note}\n\n{nothing}"),
+                        None => nothing,
                     }
                 })
-                .map_err(SquashFailure::into_error);
+                .map_err(SquashFailure::into_error)
+                .map_err(|e| crate::engine::stash::keep_autostash(&repo, e));
         }
         // Only a fast-forward-only merge is guaranteed to write no commit.
         if mode != MergeMode::FfOnly {
@@ -5454,7 +5472,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::refuse_autostash_loss(&repo, Autostash::Merge, "Nothing was merged")?;
         let argv = Self::merge_argv(branch_name, mode);
         gate(&GateArgv::plain_args(&argv))?;
-        git_text(&repo, &argv)
+        git_text(&repo, &argv).map_err(|e| crate::engine::stash::keep_autostash(&repo, e))
     }
 
     /// Squash-merges `branch` into the checkout at `repo` and commits it.
@@ -5509,9 +5527,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let commit = Self::squash_commit_argv(branch);
         let commit: Vec<&str> = commit.iter().map(String::as_str).collect();
-        gate(&GateArgv::plain_args(&commit)).map_err(staged_note)?;
-        git_text(repo, &commit).map_err(staged_note)?;
+        let unfinished = |e| Self::unfinished_squash_commit(repo, branch, e);
+        gate(&GateArgv::plain_args(&commit)).map_err(unfinished)?;
+        git_text(repo, &commit).map_err(unfinished)?;
         Ok(true)
+    }
+
+    /// The failure of a squash's commit step. Stopped in `post-commit`, the
+    /// commit is made and nothing is left staged.
+    pub(crate) fn unfinished_squash_commit(
+        repo: &Path,
+        branch: &str,
+        error: CommandError,
+    ) -> SquashFailure {
+        let staged = git_text(
+            repo,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--ignore-submodules=none",
+            ],
+        );
+        SquashFailure::Commit(error.wrap(|e| match staged.as_deref().map(str::trim) {
+            Ok("") => format!(
+                "The squashed changes of {branch} are committed, but Git did not finish: {e}"
+            ),
+            _ => format!(
+                "The squashed changes of {branch} are staged but could not be committed: {e}. \
+                 Commit the staged changes, or undo them with `git reset --merge`."
+            ),
+        }))
     }
 
     /// Resolves the upstream for a restack of `branch` onto `onto`: where

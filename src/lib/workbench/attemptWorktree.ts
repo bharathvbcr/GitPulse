@@ -374,7 +374,7 @@ function mergedSentence(merged: MergeTeardownResult, squash: boolean): string {
   const landed = squash
     ? `Squashed ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch} as one commit`
     : `Merged ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch}`;
-  const note = merged.checkout_note ? ` ${merged.checkout_note}` : "";
+  const note = [merged.checkout_note, merged.scan_note].map((said) => (said ? ` ${said}` : "")).join("");
   if (!merged.worktree_removed) return `${landed}; cleanup pending: ${merged.removal_error ?? "the worktree was not removed"}.${note}`;
   return `${landed}. The worktree was removed.${note}`;
 }
@@ -454,6 +454,8 @@ export interface WorktreeMergeBatchOutcome {
   green_ref_note: string | null;
   /** Set when the landing ran no verification and would be refused once landing fails closed. */
   would_refuse?: string | null;
+  /** Set when the secret scan did not read everything the lane added. */
+  scan_note?: string;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -595,7 +597,7 @@ function formatBatchOutcomeSentence(outcome: WorktreeMergeBatchOutcome, targetBr
   const landed = outcome.already_landed
     ? `${outcome.branch} was already landed into ${targetBranch}`
     : `Merged ${outcome.branch} into ${targetBranch}`;
-  const note = outcome.checkout_note ? ` ${outcome.checkout_note}` : "";
+  const note = [outcome.checkout_note, outcome.scan_note].map((said) => (said ? ` ${said}` : "")).join("");
   if (!outcome.worktree_removed) {
     return `${landed}; cleanup pending: ${outcome.removal_error ?? "the worktree was not removed"}.${note}`;
   }

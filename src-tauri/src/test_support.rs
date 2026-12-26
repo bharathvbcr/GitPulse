@@ -411,6 +411,36 @@ pub(crate) fn git_in(dir: &Path, args: &[&str]) {
     }
 }
 
+/// Adds a commit with three parents on top of HEAD, leaving the tree as it
+/// was: history the secret scan cannot read, and so counts as skipped.
+#[cfg(test)]
+pub(crate) fn add_octopus_commit(dir: &Path) {
+    let tree = git_stdout(dir, &["rev-parse", "HEAD^{tree}"]);
+    let child = |message: &str| {
+        git_stdout(
+            dir,
+            &["commit-tree", tree.trim(), "-p", "HEAD", "-m", message],
+        )
+    };
+    let (one, two) = (child("one"), child("two"));
+    let merged = git_stdout(
+        dir,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            "HEAD",
+            "-p",
+            one.trim(),
+            "-p",
+            two.trim(),
+            "-m",
+            "three parents",
+        ],
+    );
+    git_in(dir, &["reset", "-q", "--hard", merged.trim()]);
+}
+
 /// Runs `git` in `dir` the way [`git_in`] does and returns its stdout, for
 /// fixtures that need an answer back (`rev-parse HEAD`). Panics on failure.
 #[cfg(test)]

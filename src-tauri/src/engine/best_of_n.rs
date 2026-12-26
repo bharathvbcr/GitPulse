@@ -2051,6 +2051,7 @@ impl BestOfNCoordinator {
             checkout_advanced: landed.checkout_advanced,
             checkout_fallback: false,
             checkout_note: landed.checkout_note,
+            scan_note: landed.scan_note,
         };
 
         let promoted_sha = merge

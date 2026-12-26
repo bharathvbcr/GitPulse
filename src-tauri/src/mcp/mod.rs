@@ -4304,6 +4304,7 @@ fn build_tools() -> Vec<Value> {
                     "merged_sha": { "type": ["string", "null"] },
                     "worktree_removed": { "type": "boolean" },
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
+                    "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]
@@ -5637,6 +5638,7 @@ fn build_tools() -> Vec<Value> {
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
+                                "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
                                 "error": { "type": ["string", "null"] },
                                 "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
                                 "plan_degraded_reason": { "type": ["string", "null"] }
@@ -7693,6 +7695,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "merged_sha": res.merged_sha,
                 "worktree_removed": res.worktree_removed,
                 "worktree_kept_reason": res.worktree_kept_reason,
+                "scan_note": res.scan_note,
                 "error": res.error
             }))
         }
@@ -10270,6 +10273,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
+                        "scan_note": landed.scan_note,
                         "error": note,
                     })
                 }

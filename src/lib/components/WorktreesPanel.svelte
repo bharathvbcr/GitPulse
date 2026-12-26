@@ -1882,6 +1882,11 @@
                 hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
               </div>
             {/if}
+            {#if out.ok && out.scan_note}
+              <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-scan">
+                {out.scan_note}
+              </div>
+            {/if}
             {#if out.ok && !out.worktree_removed && out.removal_error}
               <div class="text-micro text-textMuted" data-testid="worktrees-outcome-kept">
                 Landed; the worktree was kept: {out.removal_error}

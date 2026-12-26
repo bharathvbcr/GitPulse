@@ -318,6 +318,8 @@ export interface MergeTeardownResult {
   checkout_fallback?: boolean;
   /** Why the checkout was left where it was, or that the fallback ran. */
   checkout_note?: string | null;
+  /** Set when the secret scan did not read everything the merge added. */
+  scan_note?: string;
 }
 
 /**
@@ -427,6 +429,14 @@ export interface WorktreeCreated {
 }
 
 /**
+ * What a squash has to say beyond that it squashed: the backend puts it in its
+ * own paragraph, such as where Git left uncommitted changes.
+ */
+export function squashNotice(output: string | null | undefined): string | null {
+  return output?.includes("\n\n") ? output : null;
+}
+
+/**
  * What to tell the reader after a worktree operation succeeded with a step
  * left undone: one sentence per step, empty when there is nothing to say.
  */
@@ -443,6 +453,7 @@ export function worktreeSetupNotices(
     cleanup_error?: string | null;
     sweep_problems?: string[];
     checkout_note?: string | null;
+    scan_note?: string | null;
   },
   when: "create" | "merge" | "remove",
 ): string[] {
@@ -467,6 +478,7 @@ export function worktreeSetupNotices(
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);
+  if (when === "merge" && done.scan_note) notices.push(done.scan_note);
   return notices;
 }
 

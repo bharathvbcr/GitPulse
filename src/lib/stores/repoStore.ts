@@ -816,7 +816,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   function noteRemoteCancelled<T>(what: string, outcome: MutationOutcome<T>): MutationOutcome<T> {
     if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
-    toastStore.info(`${what} cancelled.`);
+    // The backend says what the stopped command left behind. It stays up until
+    // read: it can name where uncommitted changes went.
+    toastStore.info(outcome.error || `${what} cancelled.`, undefined, 0);
     return { ...outcome, surfaced: true };
   }
 
@@ -1761,7 +1763,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
             if (!outcome.ok && remoteCancelled(outcome.cause)) {
-              return { skip: `${kind === "fetch" ? "Fetch" : "Pull"} cancelled.` };
+              return { skip: outcome.error || `${kind === "fetch" ? "Fetch" : "Pull"} cancelled.` };
             }
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
           },

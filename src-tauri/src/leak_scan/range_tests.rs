@@ -10,7 +10,7 @@ use super::super::tests::{aws_key_id, github_pat, go_on_past};
 use super::super::{scans_completed, SkipReason};
 use super::{
     guard_land, guard_land_within, guard_push_within, lands_clean, resolve_push, scan_range,
-    PushRefs, RangeLimits,
+    LandScan, PushRefs, RangeLimits,
 };
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
@@ -851,17 +851,80 @@ fn a_landing_is_refused_for_a_finding_and_not_for_what_was_not_read() {
         assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
         assert!(!err.message().contains(&aws_key_id()));
     }
-    guard_land(repo, &gone, &onto, true).expect("a squash lands the net change only");
-    guard_land(repo, &gone, &secret, false).expect("the target already has the key");
+    let squashed =
+        guard_land(repo, &gone, &onto, true).expect("a squash lands the net change only");
+    assert_eq!(squashed, LandScan::Clean);
+    let known = guard_land(repo, &gone, &secret, false).expect("the target already has the key");
+    assert_eq!(known, LandScan::Clean);
 
     let newest_only = RangeLimits {
         commits: 1,
         ..RangeLimits::LAND
     };
-    guard_land_within(repo, &gone, &onto, false, newest_only)
+    let bounded = guard_land_within(repo, &gone, &onto, false, newest_only)
         .expect("a bound that is reached does not refuse a landing");
-    guard_land(repo, &"0".repeat(40), &onto, false)
+    assert_eq!(bounded, LandScan::PartlyUnscanned(1));
+    let failed = guard_land(repo, &"0".repeat(40), &onto, false)
         .expect("a scan that fails does not refuse a landing");
+    assert!(matches!(failed, LandScan::NotScanned(_)), "{failed:?}");
+}
+
+#[test]
+fn a_landing_says_what_its_scan_did_not_read() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    let lane = pair.commit("a.txt", "a\n", "a");
+
+    let clean = guard_land(repo, &lane, &onto, false).unwrap();
+    assert_eq!(clean.note(), None);
+
+    for limits in [
+        RangeLimits {
+            time: Duration::ZERO,
+            ..RangeLimits::LAND
+        },
+        RangeLimits {
+            patch_bytes: 0,
+            ..RangeLimits::LAND
+        },
+    ] {
+        let partial = guard_land_within(repo, &lane, &onto, false, limits).unwrap();
+        assert_eq!(partial, LandScan::PartlyUnscanned(1), "{limits:?}");
+        assert!(partial.note().unwrap().contains("could not read 1 input"));
+    }
+
+    for squash in [false, true] {
+        let failed = guard_land(repo, &"0".repeat(40), &onto, squash).unwrap();
+        assert!(
+            failed
+                .note()
+                .is_some_and(|note| note.starts_with("This landing was not scanned for secrets: ")),
+            "{failed:?}"
+        );
+    }
+}
+
+/// The finding is in the first batch read and the failure in the second.
+#[test]
+fn a_finding_refuses_a_landing_even_when_reading_fails_after_it() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    pair.commit("lost.txt", "lost\n", "lost");
+    let lost = out(repo, &["rev-parse", "HEAD:lost.txt"]);
+    for n in 0..super::BATCH_COMMITS - 1 {
+        git_in(
+            repo,
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{n}")],
+        );
+    }
+    let lane = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let (dir, file) = lost.split_at(2);
+    std::fs::remove_file(repo.join(".git/objects").join(dir).join(file)).unwrap();
+
+    let err = guard_land(repo, &lane, &onto, false).expect_err("a finding refuses");
+    assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
 }
 
 #[test]

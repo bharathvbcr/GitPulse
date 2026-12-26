@@ -334,6 +334,7 @@ fn prepare_with_message_records_custom_commit_message() {
         &branch_sha,
         true,
         Some("Custom squash landing message"),
+        &mut None,
         &mut allow_all,
     )
     .unwrap();
@@ -361,6 +362,7 @@ fn prepare_refuses_a_branch_that_adds_a_credential() {
             &target_sha,
             &branch_sha,
             squash,
+            &mut None,
             &mut allow_all,
         )
         .unwrap_err();
@@ -785,6 +787,7 @@ fn land_advances_green_ref_after_verify_in_scratch_and_stays_nonfatal_on_rewind(
         &target_sha,
         &branch_sha,
         false,
+        &mut None,
         &mut allow_all,
     )
     .unwrap();
@@ -843,6 +846,7 @@ fn land_advances_green_ref_after_verify_in_scratch_and_stays_nonfatal_on_rewind(
         &target_sha2,
         &branch_sha2,
         false,
+        &mut None,
         &mut allow_all,
     )
     .unwrap();

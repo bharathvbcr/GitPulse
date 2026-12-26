@@ -62,6 +62,9 @@ pub(crate) fn hooks_run_by(sub: &str) -> Option<&'static [&'static str]> {
             "commit-msg",
             "post-merge",
             "post-rewrite",
+            // A pull that rebases runs these two as well.
+            "pre-rebase",
+            "post-checkout",
         ],
         "rebase" => &[
             "pre-rebase",
@@ -122,6 +125,12 @@ fn hook_timeout() -> Duration {
 thread_local! {
     static HOOK_TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// The budget [`with_hook_timeout`] put in force on this thread, if any.
+#[cfg(test)]
+pub(crate) fn forced_timeout() -> Option<Duration> {
+    HOOK_TIMEOUT_OVERRIDE.get()
 }
 
 /// Runs `body` with this thread's hook budget shortened to `budget`, so a
