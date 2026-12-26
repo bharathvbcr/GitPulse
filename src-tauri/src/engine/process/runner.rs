@@ -341,24 +341,70 @@ fn run_captured_as(
     tail_cap: usize,
     ownership: Ownership,
 ) -> Result<RunOutcome, CommandError> {
+    let mut options = RunOptions::new(timeout);
+    options.ownership = ownership;
+    let cmd = capture_command_for(program, args, cwd, extra_env);
+    run_captured_with(cmd, program, options, tail_cap, &mut ())
+}
+
+/// [`run_captured`] for a command a person can stop. Once `cancel` is set the
+/// runner asks the child's whole process group to stop and then kills it, the
+/// way it does at a timeout, and the run returns the typed cancellation
+/// ([`super::read_cancel::is_cancelled_error`]). A cancel that is already set
+/// starts nothing; one that arrives after the child has exited changes nothing.
+pub(crate) fn run_captured_cancellable(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    tail_cap: usize,
+    cancel: &super::read_cancel::ReadCancel,
+) -> Result<RunOutcome, CommandError> {
+    if cancel.is_cancelled() {
+        return Err(super::read_cancel::cancelled());
+    }
+    run_captured_with(
+        capture_command_for(program, args, cwd, &[]),
+        program,
+        RunOptions::new(timeout),
+        tail_cap,
+        &mut super::read_cancel::OwnCancel(cancel),
+    )
+}
+
+fn capture_command_for(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Command {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = build_capture_command(
+    build_capture_command(
         program,
         args,
         cwd,
         extra_env,
         path_var.as_deref(),
         home.as_deref(),
-    );
-    let mut options = RunOptions::new(timeout);
-    options.ownership = ownership;
+    )
+}
+
+fn run_captured_with(
+    mut cmd: Command,
+    program: &str,
+    options: RunOptions,
+    tail_cap: usize,
+    observer: &mut dyn ProcessObserver,
+) -> Result<RunOutcome, CommandError> {
+    let timeout = options.timeout;
     // Spawn/wait failures stay errors. The timeout is detected from the error
     // the bounded runner formats for exactly that case (see TIMEOUT_MARKER);
     // the regression test below pins this contract so a rewording cannot
     // silently turn timeouts into spawn errors again. This is `run_bounded`
-    // with the ownership carried.
-    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, &mut ()) {
+    // with the ownership and the observer carried.
+    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, observer) {
+        Ok(out) if out.cancelled => Err(super::read_cancel::cancelled()),
         Ok(out) => {
             // The drain's own reason wins: it describes the whole stream. The
             // display cap only says this VIEW is a tail, which is a weaker and

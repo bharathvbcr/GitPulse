@@ -586,3 +586,51 @@ describe("a Codex or ACP thread, whose deltas come without block starts", () => 
     expect(state.items).toHaveLength(0);
   });
 });
+
+describe("an SSH connection that drops and comes back", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  function dropped(): ThreadState {
+    const state = emptyThread();
+    apply(state, { type: "mavi_user", text: "deploy", turn: 1 });
+    apply(state, { type: "assistant", message: { id: "m0", content: [{ type: "tool_use", id: "bg", name: "Bash", input: { command: "serve" } }] } });
+    apply(state, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "bg", content: "started" }] }, tool_use_result: { backgroundTaskId: "b1" } });
+    apply(state, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash", description: "serve" }] });
+    expect(state.backgroundTasks).toHaveLength(1);
+    apply(state, { type: "stream_event", event: { type: "message_start", message: { id: "m1" } } });
+    apply(state, { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "Working" } } });
+    apply(state, {
+      type: "control_request",
+      request_id: "r1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "ls" } },
+    });
+    apply(state, { type: "system", subtype: "task_summary", detail: "Listing files" });
+    expect(openApprovals(state)).toHaveLength(1);
+    apply(state, { type: "mavi_reconnecting", attempt: 1, max: 3 });
+    return state;
+  }
+
+  it("closes the request nobody can answer, and stops what looked live", () => {
+    const state = dropped();
+    expect(openApprovals(state)).toEqual([]);
+    expect(tools(state).map((t) => [t.id, t.status, t.approval?.state ?? null])).toEqual([
+      ["bg", "ok", null],
+      ["t1", "interrupted", "void"],
+    ]);
+    expect(state.items.find((i) => i.kind === "assistant")).toMatchObject({ text: "Working", streaming: false, final: true });
+    expect(state.activity).toBeNull();
+    // The strip above the composer must not go on saying these run.
+    expect(state.backgroundTasks).toEqual([]);
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "The SSH connection dropped. Reconnecting (attempt 1 of 3)…" });
+  });
+
+  it("says when the agent runs again, and shows what it writes next as new", () => {
+    const state = dropped();
+    apply(state, { type: "mavi_reconnected", attempt: 1 });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info" });
+    // A delta for the block the drop cut off belongs to nothing now.
+    apply(state, { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " late" } } });
+    apply(state, { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Back" }] } });
+    expect(state.items.flatMap((i) => (i.kind === "assistant" ? [i.text] : []))).toEqual(["Working", "Back"]);
+  });
+});

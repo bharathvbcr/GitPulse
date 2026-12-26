@@ -564,7 +564,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
         .plugin(desktop::navigation_guard())

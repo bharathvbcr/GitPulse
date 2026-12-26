@@ -9,8 +9,10 @@ use crate::coverage_toolchain::{
     VENV_DIR_NAMES,
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
+use crate::engine::process::read_cancel::{is_cancelled_error, ReadCancel};
 use crate::engine::process::{
-    extended_child_path, resolve_spawn_program_with, run_captured, RunOutcome,
+    extended_child_path, resolve_spawn_program_with, run_captured, run_captured_cancellable,
+    RunOutcome,
 };
 use crate::harness::{guard_command, is_git_program, normalized_program, PolicyVerdict};
 use crate::ipc_error::CommandError;
@@ -221,6 +223,9 @@ pub struct TerminalRunResult {
     pub gated: bool,
     pub policy: Option<PolicyVerdict>,
     pub timed_out: bool,
+    /// Stopped by the person before it finished: neither a pass nor a failure.
+    #[serde(default)]
+    pub cancelled: bool,
     pub exit_code: Option<i32>,
     pub stdout_tail: String,
     pub stderr_tail: String,
@@ -9228,7 +9233,7 @@ pub fn run_terminal(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
-    run_terminal_inner(repo_path, args, timeout_secs, None)
+    run_terminal_inner(repo_path, args, timeout_secs, None, None)
 }
 
 /// Executes one command proposed by MANVI's local-model plane.
@@ -9244,10 +9249,22 @@ pub fn run_manvi_action(
     action_kind: ManviActionKind,
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
+    run_manvi_action_cancellable(repo_path, args, action_kind, timeout_secs, None)
+}
+
+/// [`run_manvi_action`] that stops, with every process it started, once
+/// `cancel` is set.
+pub(crate) fn run_manvi_action_cancellable(
+    repo_path: &str,
+    args: &[String],
+    action_kind: ManviActionKind,
+    timeout_secs: Option<u64>,
+    cancel: Option<&ReadCancel>,
+) -> Result<TerminalRunResult, CommandError> {
     validate_manvi_action(args, action_kind)?;
     let repo = validate_repo(repo_path)?;
     validate_manvi_paths(&repo, args, action_kind)?;
-    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind))
+    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind), cancel)
 }
 
 fn run_terminal_inner(
@@ -9255,6 +9272,7 @@ fn run_terminal_inner(
     args: &[String],
     timeout_secs: Option<u64>,
     manvi_action: Option<ManviActionKind>,
+    cancel: Option<&ReadCancel>,
 ) -> Result<TerminalRunResult, CommandError> {
     if args.is_empty() {
         return Err("No command provided".into());
@@ -9303,14 +9321,24 @@ fn run_terminal_inner(
         .unwrap_or(DEFAULT_RUN_TIMEOUT);
 
     let started = Instant::now();
-    let outcome = run_captured(
-        program,
-        &arg_refs[1..],
-        Some(&repo),
-        timeout,
-        &[],
-        TERMINAL_TAIL_CAP_BYTES,
-    );
+    let outcome = match cancel {
+        Some(cancel) => run_captured_cancellable(
+            program,
+            &arg_refs[1..],
+            Some(&repo),
+            timeout,
+            TERMINAL_TAIL_CAP_BYTES,
+            cancel,
+        ),
+        None => run_captured(
+            program,
+            &arg_refs[1..],
+            Some(&repo),
+            timeout,
+            &[],
+            TERMINAL_TAIL_CAP_BYTES,
+        ),
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match outcome {
@@ -9319,6 +9347,7 @@ fn run_terminal_inner(
             gated,
             policy: policy_verdict,
             timed_out: false,
+            cancelled: false,
             exit_code: Some(run.status_code),
             stdout_tail: run.stdout_tail,
             stderr_tail: run.stderr_tail,
@@ -9331,9 +9360,23 @@ fn run_terminal_inner(
             gated,
             policy: policy_verdict,
             timed_out: true,
+            cancelled: false,
             exit_code: None,
             stdout_tail: String::new(),
             stderr_tail: format!("Command timed out after {}s", dur.as_secs()),
+            truncated: false,
+            truncation_reason: None,
+            duration_ms,
+        }),
+        Err(e) if cancel.is_some() && is_cancelled_error(&e) => Ok(TerminalRunResult {
+            command: command_rendered,
+            gated,
+            policy: policy_verdict,
+            timed_out: false,
+            cancelled: true,
+            exit_code: None,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
             truncated: false,
             truncation_reason: None,
             duration_ms,
@@ -14262,6 +14305,92 @@ mod tests {
             ManviActionKind::Coverage,
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_run_stopped_before_it_starts_runs_nothing() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let cancel = ReadCancel::new();
+        cancel.cancel();
+        // A program that does not exist, so that starting it would be an error
+        // on every host rather than a stopped run.
+        let result = run_terminal_inner(
+            dir.path().to_str().unwrap(),
+            &["waylode-no-such-program".into()],
+            Some(5),
+            None,
+            Some(&cancel),
+        )
+        .expect("a stopped run is a result, not an error");
+        assert!(result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, None);
+    }
+
+    /// The point of Stop: a test runner's own children go with it, not only the
+    /// process the app started.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_run_ends_the_processes_it_started() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "sleep 300 & echo $! > '{p}.part'; mv '{p}.part' '{p}'; wait",
+            p = pid_file.display()
+        );
+        let cancel = ReadCancel::new();
+        let (result, child) = thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_terminal_inner(
+                    dir.path().to_str().unwrap(),
+                    &["sh".into(), "-c".into(), script],
+                    Some(60),
+                    None,
+                    Some(&cancel),
+                )
+            });
+            let started =
+                crate::test_support::wait_until(Duration::from_secs(20), || pid_file.exists());
+            // Set whatever happened, so a failure ends the run instead of
+            // holding the scope open to the run's own limit.
+            cancel.cancel();
+            let result = run.join().unwrap();
+            assert!(started, "the run never started its child");
+            let child: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            (result, child)
+        });
+        let result = result.expect("a stopped run is a result, not an error");
+        assert!(result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(20), || {
+                crate::sysload::procscan::probe_one(child).is_none()
+            }),
+            "the run's child outlived the stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stoppable_run_that_is_not_stopped_reports_its_own_exit() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let result = run_terminal_inner(
+            dir.path().to_str().unwrap(),
+            &["sh".into(), "-c".into(), "echo out; exit 3".into()],
+            Some(30),
+            None,
+            Some(&ReadCancel::new()),
+        )
+        .expect("runs");
+        assert!(!result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, Some(3));
+        assert_eq!(result.stdout_tail.trim(), "out");
     }
 
     #[test]

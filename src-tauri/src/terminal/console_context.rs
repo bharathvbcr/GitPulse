@@ -276,21 +276,16 @@ fn detect_manifests(repo: &Path) -> (Vec<String>, Option<String>, Vec<ConsoleScr
 }
 
 fn parse_package_json_manifest(repo: &Path) -> (String, Vec<ConsoleScriptSuggestion>) {
-    let lockfile_pm = detect_js_lockfile_pm(repo);
     let Some(text) = read_manifest_capped(repo, "package.json") else {
-        return (lockfile_pm.unwrap_or("npm").to_string(), Vec::new());
+        return (js_package_manager(repo, None).to_string(), Vec::new());
     };
     let parsed: serde_json::Value = match serde_json::from_str(text.trim_start_matches('\u{feff}'))
     {
         Ok(val) => val,
-        Err(_) => return (lockfile_pm.unwrap_or("npm").to_string(), Vec::new()),
+        Err(_) => return (js_package_manager(repo, None).to_string(), Vec::new()),
     };
 
-    let declared_pm = parsed
-        .get("packageManager")
-        .and_then(|v| v.as_str())
-        .and_then(parse_package_manager_field);
-    let pm = declared_pm.or(lockfile_pm).unwrap_or("npm").to_string();
+    let pm = js_package_manager(repo, Some(&parsed)).to_string();
 
     let Some(scripts_obj) = parsed.get("scripts").and_then(|v| v.as_object()) else {
         return (pm, Vec::new());
@@ -329,6 +324,20 @@ fn parse_package_json_manifest(repo: &Path) -> (String, Vec<ConsoleScriptSuggest
         .map(|(_, _, suggestion)| suggestion)
         .collect();
     (pm, scripts)
+}
+
+/// The package manager a JavaScript checkout uses: the one `package.json`
+/// declares, then the one its lockfile belongs to, then npm.
+pub(crate) fn js_package_manager(
+    repo: &Path,
+    manifest: Option<&serde_json::Value>,
+) -> &'static str {
+    manifest
+        .and_then(|pkg| pkg.get("packageManager"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_package_manager_field)
+        .or_else(|| detect_js_lockfile_pm(repo))
+        .unwrap_or("npm")
 }
 
 fn parse_package_manager_field(raw: &str) -> Option<&'static str> {

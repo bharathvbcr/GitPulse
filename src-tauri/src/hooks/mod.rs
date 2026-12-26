@@ -11865,7 +11865,7 @@ done
         let own = insights::snapshot(&farm.repo);
         let alone = spawn_cost(&farm.dirs, &marks);
 
-        eprintln!("git children per gitpulse_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
+        eprintln!("git children per waylode_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
         // The one `worktree list` left is the ledger's own address resolution,
         // which the asker still makes (`complete_snapshot`); no status read, and
         // nothing else, is started for the three git facets.

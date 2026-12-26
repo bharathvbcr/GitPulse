@@ -11,7 +11,7 @@ import { render } from "svelte/server";
 import MaviView from "./MaviView.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
-import { emptyThread } from "../../mavi/reduce";
+import { applyLine, emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
 import type { MaviSummary } from "../../mavi/types";
 
@@ -62,6 +62,77 @@ beforeEach(() => {
   maviStore.summaries = { "mavi-a": live("mavi-a"), "mavi-b": live("mavi-b") };
   maviStore.timelines = { a: emptyThread(), b: emptyThread() };
   maviStore.sharedContext = {};
+  maviStore.errors = {};
+  maviStore.replayErrors = {};
+});
+
+describe("a pane's errors", () => {
+  it("offers to load a conversation again, without calling it empty or taking the composer away", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    maviStore.replayErrors = { a: "The host is busy." };
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-replay-error"');
+    expect(html).toContain("The host is busy.");
+    expect(html).toContain("Try again");
+    expect(html).toContain("Earlier messages in this conversation couldn't be loaded.");
+    expect(html).not.toContain("The conversation starts with your first message.");
+    expect(html).toContain("<textarea");
+  });
+
+  it("can be dismissed when they are about a message", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    maviStore.errors = { a: "The agent has ended." };
+    const html = render(MaviView).body;
+    expect(html).toMatch(/data-testid="mavi-pane-error"[\s\S]*?The agent has ended\.[\s\S]*?aria-label="Dismiss"/);
+    expect(html).not.toContain('data-testid="mavi-replay-error"');
+  });
+});
+
+describe("a turn that waits", () => {
+  it("says so beside a running call, and how long the call has run", () => {
+    const thread = emptyThread();
+    const at = Date.now() - 65_000;
+    applyLine(thread, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }), 1, at);
+    applyLine(
+      thread,
+      JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: "make" } }] } }),
+      2,
+      at,
+    );
+    maviStore.timelines = { a: thread };
+    maviStore.summaries = { "mavi-a": { ...live("mavi-a"), phase: "working" } };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    let html = render(MaviView).body;
+    expect(html).not.toContain('data-testid="mavi-working"');
+    expect(html).toMatch(/Bash: make<\/span>[\s\S]{0,80}>1m 0\ds</);
+
+    applyLine(thread, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }));
+    html = render(MaviView).body;
+    expect(html).toMatch(/data-testid="mavi-working"[\s\S]*?Compacting the conversation…[\s\S]*?aria-hidden="true">1m 0\ds</);
+  });
+});
+
+describe("the agent's plan", () => {
+  it("lists what is next above the composer, and offers the whole list", () => {
+    const thread = emptyThread();
+    const entries = Array.from({ length: 8 }, (_, i) => ({ content: `Step ${i + 1}`, status: i < 2 ? "completed" : i === 2 ? "in_progress" : "pending" }));
+    applyLine(thread, JSON.stringify({ type: "mavi_acp_plan", entries }));
+    maviStore.timelines = { a: thread };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    const html = render(MaviView).body;
+    expect(html).toContain("Plan: 2 of 8 steps done");
+    expect(html).not.toContain(">Step 2<");
+    expect(html).toMatch(/aria-label="In progress"[\s\S]*?>Step 3</);
+    expect(html).toContain(">Step 7<");
+    expect(html).not.toContain(">Step 8<");
+    expect(html).toContain("Show all 8 steps");
+    // Nothing runs, so nothing says it does.
+    expect(html).not.toContain('aria-label="Running now"');
+  });
 });
 
 describe("MaviView split panes", () => {

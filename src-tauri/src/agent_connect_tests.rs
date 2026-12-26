@@ -341,6 +341,125 @@ fn hard_link_or_copy_links_without_cmd_shims() {
     assert!(!fx.home.join(".local/bin/waylode-mcp.cmd").exists());
 }
 
+/// An installer replaces the app's binary with a new file; the copy Connect made
+/// keeps the old bytes. Windows installs copies, so this is its everyday update.
+fn release(source: &Path, bytes: &[u8]) {
+    let next = source.with_extension("next");
+    std::fs::write(&next, bytes).unwrap();
+    std::fs::rename(&next, source).unwrap();
+}
+
+#[test]
+fn a_copy_connect_installed_is_replaced_after_an_update() {
+    let fx = fixture();
+    let src = fx.bundle.join("waylode-mcp");
+    let dst = fx.home.join(".local/bin/waylode-mcp.exe");
+    release(&src, b"release one");
+    install_copy(&src, &dst).expect("first install");
+    assert!(is_own_copy(&dst));
+
+    release(&src, b"release two");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"release one");
+    let (state, detail) = inspect_other_copy(&dst, &src);
+    assert_eq!(state, ConnectActionState::Todo, "{detail}");
+
+    install_copy(&src, &dst).expect("update");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"release two");
+    assert!(is_own_copy(&dst));
+    let mut left: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["waylode-mcp.exe", "waylode-mcp.exe.waylode-receipt"]);
+}
+
+#[test]
+fn a_file_connect_did_not_install_is_not_its_own_copy() {
+    let fx = fixture();
+    let src = fx.bundle.join("waylode-mcp");
+    let dst = fx.home.join(".local/bin/waylode-mcp.exe");
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+
+    // No receipt: a file the person put there.
+    std::fs::write(&dst, b"mine").unwrap();
+    assert_eq!(
+        inspect_other_copy(&dst, &src).0,
+        ConnectActionState::Blocked
+    );
+
+    // A receipt for other bytes: Connect's copy was replaced by the person's.
+    std::fs::remove_file(&dst).unwrap();
+    install_copy(&src, &dst).expect("install");
+    release(&dst, b"mine");
+    assert!(!is_own_copy(&dst));
+    assert_eq!(
+        inspect_other_copy(&dst, &src).0,
+        ConnectActionState::Blocked
+    );
+}
+
+#[test]
+fn installing_a_copy_never_moves_a_directory_aside() {
+    let fx = fixture();
+    let src = fx.bundle.join("waylode-mcp");
+    let dst = fx.home.join(".local/bin/waylode-mcp.exe");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("keep"), b"mine").unwrap();
+    install_copy(&src, &dst).unwrap_err();
+    assert_eq!(std::fs::read(dst.join("keep")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read_dir(dst.parent().unwrap()).unwrap().count(),
+        1,
+        "the staged copy is removed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn connect_replaces_its_own_stale_copies_and_keeps_other_files() {
+    let fx = fixture();
+    let src = fx.bundle.join("waylode-mcp");
+    let bin = fx.home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("waylode-hook.exe"), b"mine").unwrap();
+    let runner = FakeRunner::new(vec![]);
+
+    let first = apply(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&first.plan, "link:waylode-mcp").state,
+        ConnectActionState::Done
+    );
+
+    // An earlier release left no receipt; applying records the current copy.
+    std::fs::remove_file(copy_receipt_path(&bin.join("waylode-mcp.exe"))).unwrap();
+    apply(&env(&fx, &runner, &none));
+
+    release(&src, b"release two");
+    let stale = build_plan(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&stale, "link:waylode-mcp").state,
+        ConnectActionState::Todo
+    );
+    let second = apply(&env(&fx, &runner, &none));
+    assert_eq!(
+        action(&second.plan, "link:waylode-mcp").state,
+        ConnectActionState::Done
+    );
+    assert_eq!(
+        std::fs::read(bin.join("waylode-mcp.exe")).unwrap(),
+        b"release two"
+    );
+    assert_eq!(
+        action(&second.plan, "link:waylode-hook").state,
+        ConnectActionState::Blocked
+    );
+    assert_eq!(
+        std::fs::read(bin.join("waylode-hook.exe")).unwrap(),
+        b"mine"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn never_overwrites_a_file_or_a_link_pointing_elsewhere() {

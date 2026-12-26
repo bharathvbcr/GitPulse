@@ -27,6 +27,13 @@ describe("HealthPanel rendering", () => {
     expect(body).toContain("Open a repository to scan dependency health");
   });
 
+  it("keeps the machine-wide sections when there is no scan report to show", () => {
+    const { body } = render(HealthPanel);
+    expect(body).not.toContain('data-health-section="vulnerabilities"');
+    expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain('data-health-section="host-load"');
+  });
+
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
     const freshness = dependabotFreshness(Date.UTC(2026, 8, 3, 12, 34, 56));
     expect(freshness.iso).toBe("2026-09-03T12:34:56.000Z");
@@ -178,5 +185,35 @@ describe("HealthPanel missing-code-map notice", () => {
 
   it("rebuilds the scan after a successful Build index", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
+  });
+});
+
+describe("HealthPanel report text", () => {
+  const body = (name: string) => {
+    const start = source.indexOf(`async function ${name}() {`);
+    expect(start).toBeGreaterThan(-1);
+    return source.slice(start, source.indexOf("\n  }", start));
+  };
+
+  it("puts the secrets scan on screen in the copied report and the one Manvi is sent", () => {
+    expect(body("copyReport")).toContain("renderedReport(secretsReport)");
+    expect(body("fixWithManvi")).toContain("renderedReport(secretsReport)");
+  });
+
+  it("dates the secrets scan, which can be an earlier one kept after a failed rescan", () => {
+    const start = source.indexOf("function renderedReport(");
+    const rendered = source.slice(start, source.indexOf("\n  }", start));
+    expect(rendered).toContain("Working-tree secrets scanned at: ${new Date(secrets.scanned_at_ms).toISOString()}");
+  });
+
+  it("keeps the dependency task's prompt to dependencies", () => {
+    expect(source).toContain('agentAction === "deps" ? renderedReport() : null');
+  });
+});
+
+describe("HealthPanel AI plan text", () => {
+  it("renders a plan without steps as Markdown, never as its source", () => {
+    expect(source).toContain("<MarkdownBody source={plan.text}");
+    expect(source).not.toContain(">{plan.text}<");
   });
 });

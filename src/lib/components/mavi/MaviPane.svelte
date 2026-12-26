@@ -24,6 +24,7 @@
    */
   import { onMount, tick, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import Columns2 from "@lucide/svelte/icons/columns-2";
   import Laptop from "@lucide/svelte/icons/laptop";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
@@ -122,6 +123,8 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  /** The thread whose failed replay is being tried again. */
+  let reloading = $state<string | null>(null);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -465,6 +468,7 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -548,6 +552,17 @@
       paneEl.querySelector<HTMLElement>(PENDING_PROMPT);
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
+  }
+
+  async function reload(key: string) {
+    // Another thread's retry may still be under way: it does not hold this one up.
+    if (reloading === key) return;
+    reloading = key;
+    try {
+      await maviStore.reload(key);
+    } finally {
+      if (reloading === key) reloading = null;
+    }
   }
 
   async function resume() {
@@ -793,8 +808,10 @@
           {thread}
           {root}
           {working}
-          readOnly={!running}
-          historyStatus={maviStore.historyStatus[record.key] ?? null}
+          readOnly={!running || replayError !== null}
+          historyStatus={replayError !== null
+            ? { status: "unavailable", reason: "Earlier messages in this conversation couldn't be loaded." }
+            : (maviStore.historyStatus[record.key] ?? null)}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -816,8 +833,27 @@
           onOpenAttachment={openAttachmentFile}
         />
       {/key}
+      {#if replayError !== null}
+        <div class="mavi-lane w-full pt-2">
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="mavi-replay-error">
+            <CircleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <div class="min-w-0 flex-1 break-words">Couldn't load the conversation so far: {replayError}</div>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={reloading === record.key} onclick={() => void reload(record.key)}>
+              {reloading === record.key ? "Trying…" : "Try again"}
+            </button>
+          </div>
+        </div>
+      {/if}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        <div class="mavi-lane w-full pt-2">
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="mavi-pane-error">
+            <CircleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <div class="min-w-0 flex-1 break-words">{maviStore.errors[record.key]}</div>
+            <button type="button" class="gp-icon-btn shrink-0" aria-label="Dismiss" title="Dismiss" onclick={() => maviStore.clearError(record.key)}>
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />

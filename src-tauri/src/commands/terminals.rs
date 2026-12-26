@@ -830,15 +830,26 @@ pub async fn cmd_terminal_policy_preview(
 /// Keeping this separate from `cmd_terminal_run` makes the authority boundary
 /// structural: plan text cannot reach the user-owned arbitrary argv console by
 /// accidentally omitting a flag or spoofing an origin string.
+///
+/// `run_id` names the run so that `cmd_cancel_read` can stop it, and the
+/// processes it started, before its timeout. Without one it cannot be stopped.
 #[tauri::command(async)]
 pub async fn cmd_manvi_run_action(
     repo_path: String,
     args: Vec<String>,
     action_kind: crate::terminal::ManviActionKind,
     timeout_secs: Option<u64>,
+    run_id: Option<String>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
+    let run = crate::engine::process::read_cancel::ReadScope::open(run_id.as_deref());
     off_thread(move || {
-        crate::terminal::run_manvi_action(&repo_path, &args, action_kind, timeout_secs)
+        crate::terminal::run_manvi_action_cancellable(
+            &repo_path,
+            &args,
+            action_kind,
+            timeout_secs,
+            run.flag(),
+        )
     })
     .await
 }

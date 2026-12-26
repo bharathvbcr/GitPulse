@@ -116,4 +116,10 @@ describe("CoverageViewer source contracts", () => {
     // this hint needs `!contentError`, and a failed content read always sets it.
     expect(source).toContain("this file's absence may be incomplete rather than a real zero");
   });
+
+  it("renders the AI analysis as Markdown, never as its source", () => {
+    // The harness checks the rendered page; it runs outside this suite.
+    expect(source).toContain("<MarkdownBody source={aiGeneration.text}");
+    expect(source).not.toContain(">{aiGeneration.text}<");
+  });
 });

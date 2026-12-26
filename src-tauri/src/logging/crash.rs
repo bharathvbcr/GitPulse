@@ -6,7 +6,7 @@
 //! Files in `<log dir>/crash/`, and who writes them:
 //!
 //! * `current.json` — a marker this session wrote about itself: the panic hook
-//!   writes one (kind `panic`), the macOS web-content handler writes one
+//!   writes one (kind `panic`), the web-content handler writes one
 //!   (`web_content`). It is never shown to the session that wrote it, and it
 //!   can never replace a report the dialog is showing.
 //! * `pending.json` — the report offered at this launch, always about a
@@ -936,10 +936,10 @@ fn record_panic_for(
     record_in(&armed.dir, &marker, true)
 }
 
-/// The macOS web-content handler's call: the window's renderer died and the app
+/// The web-content handler's call: the window's renderer died and the app
 /// lived. Not a panic, so it never replaces one. Gated like its only caller,
-/// `desktop::webcrash`, which exists on macOS alone.
-#[cfg(target_os = "macos")]
+/// `desktop::webcrash`, which exists on macOS and in the Linux app.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui")))]
 pub(crate) fn record_web_content(label: &str) {
     let Some(armed) = armed() else { return };
     let mut marker = CrashMarker::for_this_build(

@@ -185,6 +185,9 @@ function readUnsent(store: Storage | null): Record<string, string> {
 
 const PANES_KEY = "gitpulse.mavi.panes";
 
+/** The longest live lines wait for a frame: a hidden window draws none. */
+const FRAME_FALLBACK_MS = 100;
+
 /** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
 export const MAX_MAVI_PANES = 4;
 
@@ -291,12 +294,21 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<MaviComposeRequest | null>(null);
   errors = $state<Record<string, string>>({});
+  /**
+   * Why a thread's session could not be replayed. Its timeline then holds only
+   * the lines that arrived live, so it does not count as loaded: opening the
+   * thread, or `reload`, replays the session again.
+   */
+  replayErrors = $state<Record<string, string>>({});
   /** How reading each stopped thread's saved transcript went; absent for a thread whose timeline came from a session. */
   historyStatus = $state<Record<string, { status: MaviHistoryStatus; reason: string | null }>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
+  /** Live lines waiting for the next frame, by session id. */
+  #unapplied = new Map<string, MaviEntry[]>();
+  #cancelFrame: (() => void) | null = null;
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
@@ -521,6 +533,8 @@ class MaviStore {
   }
 
   #onSummary(summary: MaviSummary): void {
+    // The host sends a status after the lines it sums up: keep that order.
+    if (this.#unapplied.has(summary.id)) this.#applyWaiting();
     this.summaries[summary.id] = summary;
     const record = this.recordFor(summary.id);
     if (record) {
@@ -604,9 +618,44 @@ class MaviStore {
       this.#buffer.set(record.key, pending);
       return;
     }
-    const timeline = this.timelines[record.key];
-    if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    if (!this.timelines[record.key]) return;
+    const waiting = this.#unapplied.get(sessionId);
+    if (waiting) waiting.push(...entries);
+    else this.#unapplied.set(sessionId, [...entries]);
+    this.#applyOnFrame();
+  }
+
+  /**
+   * Applies waiting lines once per frame: several threads streaming at once,
+   * or batches that piled up while the page was busy, cost one update.
+   */
+  #applyOnFrame(): void {
+    if (this.#cancelFrame) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this.#applyWaiting();
+      return;
+    }
+    const apply = () => this.#applyWaiting();
+    const frame = requestAnimationFrame(apply);
+    const timer = setTimeout(apply, FRAME_FALLBACK_MS);
+    this.#cancelFrame = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }
+
+  /** Applies waiting lines now. Call before reading a timeline outside the page, or moving its thread to another session. */
+  #applyWaiting(): void {
+    this.#cancelFrame?.();
+    this.#cancelFrame = null;
+    const waiting = [...this.#unapplied];
+    this.#unapplied.clear();
+    for (const [sessionId, entries] of waiting) {
+      const record = this.recordFor(sessionId);
+      const timeline = record && this.timelines[record.key];
+      if (!timeline) continue;
+      for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    }
   }
 
   /**
@@ -627,11 +676,12 @@ class MaviStore {
   /**
    * Fills a thread's timeline once: live events reach only timelines that
    * exist. A thread with no session reads Claude Code's saved transcript,
-   * without starting an agent; one that could not be read is tried again.
+   * without starting an agent; one that could not be read is tried again, and
+   * so is a session whose replay failed.
    */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    const retry = !record.sessionId && this.historyStatus[key]?.status === "unavailable";
+    const retry = record.sessionId ? this.replayErrors[key] !== undefined : this.historyStatus[key]?.status === "unavailable";
     if (this.timelines[key] && !retry) return;
     if (record.sessionId) {
       await this.#load(record);
@@ -646,6 +696,17 @@ class MaviStore {
     if (record.conversationId) {
       this.historyStatus[key] = { status: "absent", reason: "Saved transcripts can be read only for Claude Code threads." };
     }
+  }
+
+  /** Tries again to load a thread whose replay or saved transcript could not be read. */
+  async reload(key: string): Promise<void> {
+    const record = this.record(key);
+    if (record) await this.#ensureLoaded(record);
+  }
+
+  /** The reader has read a thread's error. */
+  clearError(key: string): void {
+    delete this.errors[key];
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -673,6 +734,7 @@ class MaviStore {
   /** The thread has a session now: `#load` must replay it, not join a transcript read still on its way. */
   #leaveHistory(key: string): void {
     delete this.historyStatus[key];
+    delete this.replayErrors[key];
     this.#loads.delete(key);
   }
 
@@ -705,8 +767,13 @@ class MaviStore {
 
   async #replay(record: ThreadRecord): Promise<void> {
     if (!record.sessionId) return;
+    this.#applyWaiting();
     this.#loading.add(record.key);
-    const timeline = this.timelines[record.key] ?? emptyThread();
+    // After a failed replay the timeline holds only later lines: it is built
+    // again from the first one, and stays on screen until that works.
+    const again = this.replayErrors[record.key] !== undefined;
+    const timeline = (again ? undefined : this.timelines[record.key]) ?? emptyThread();
+    let filled = false;
     try {
       const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
       // Forgotten while the replay was on its way: nothing to fill.
@@ -714,11 +781,17 @@ class MaviStore {
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      delete this.replayErrors[record.key];
+      filled = true;
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      // A timeline that goes on from an earlier session has its history already;
+      // building it again would lose that.
+      if (!filled && (again || timeline.items.length === 0)) this.replayErrors[record.key] = message;
+      else this.errors[record.key] = message;
+      this.timelines[record.key] ??= timeline;
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -801,6 +874,8 @@ class MaviStore {
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
+    // The ended session's last lines, before its id is replaced.
+    this.#applyWaiting();
     record.sessionId = summary.id;
     this.#leaveHistory(key);
     this.summaries[summary.id] = summary;
@@ -926,6 +1001,7 @@ class MaviStore {
     const inputs = toAttachmentInputs(items);
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
+    delete this.errors[key];
     this.#dropDelivered(key, shared);
   }
 
@@ -965,6 +1041,7 @@ class MaviStore {
     } else {
       // A thread never opened this run has no timeline: fill it first.
       await this.#ensureLoaded(from);
+      this.#applyWaiting();
       text = buildClientTranscript(this.timelines[fromKey]);
       if (!text.trim()) {
         const why = this.historyStatus[fromKey]?.reason;
@@ -1092,6 +1169,7 @@ class MaviStore {
     try {
       // A thread never opened this run has no timeline: fill it first.
       await this.#ensureLoaded(record);
+      this.#applyWaiting();
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
       const touched = new Set<string>(summary?.touched ?? []);
@@ -1163,6 +1241,7 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.replayErrors[key];
     delete this.historyStatus[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
@@ -1188,6 +1267,7 @@ class MaviStore {
     this.#persist();
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
+    this.#applyWaiting();
     const timeline = this.timelines[key];
     timeline?.items.push({
       kind: "notice",

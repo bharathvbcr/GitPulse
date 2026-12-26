@@ -32,6 +32,7 @@
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { findMatchingRows, stepMatchIndex } from "../../mavi/find";
+  import { elapsed, turnWait } from "../../mavi/progress";
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
@@ -51,6 +52,7 @@
     syncMetrics,
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { LAYERS } from "../../ui/layers";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
@@ -115,6 +117,18 @@
   let findOpen = $state(false);
   let findQuery = $state("");
   let activeMatchIdx = $state(0);
+  /** Ticks once a second while a turn runs and the page is visible. */
+  let now = $state(Date.now());
+
+  $effect(() => {
+    if (!working) return;
+    now = Date.now();
+    return createAdaptiveTimer(() => {
+      now = Date.now();
+    }, 1000);
+  });
+
+  let wait = $derived(turnWait(thread, now));
 
   let rows = $derived(toRows(thread.items, root));
   /** Hidden thinking is not on screen, so a match in it could not be shown. */
@@ -487,6 +501,7 @@
               editedFiles={row.editedFiles}
               {root}
               activity={row.running ? thread.activity : null}
+              runningFor={row.running && working ? elapsed(row.running.startedAt, now) : ""}
               defaultExpanded={expandTools}
               {onOpenFile}
             />
@@ -623,11 +638,13 @@
         {/if}
         </div>
       {/each}
-      {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
+      {#if working && (wait.held || thread.items[thread.items.length - 1]?.kind !== "tool")}
         <div class="mavi-row">
-          <span class="gp-chip" data-tone="accent" role="status">
+          <span class="gp-chip" data-tone={wait.limited ? "warn" : "accent"} role="status" data-testid="mavi-working">
             <LoaderCircle size={11} class="shrink-0 animate-spin" aria-hidden="true" />
-            <span class="truncate">{thread.activity ?? "Working…"}</span>
+            <span class="truncate">{wait.label}</span>
+            <!-- Hidden from screen readers: this status would be read out every second. -->
+            {#if wait.timer}<span class="shrink-0 tabular-nums" aria-hidden="true">{wait.timer}</span>{/if}
           </span>
         </div>
       {/if}

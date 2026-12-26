@@ -10340,7 +10340,7 @@ fn claim_hold(
         .map(|c| {
             format!(
                 "agent {} holds a lane claim on it (branch {}); the agent releases it with \
-                 gitpulse_worktree_release, or the person removes the worktree in the app",
+                 waylode_worktree_release, or the person removes the worktree in the app",
                 c.agent_id, c.branch
             )
         })
@@ -11653,7 +11653,7 @@ mod tests {
         let by_path = [lane("a1", "feat/x", wt.to_str())];
         let hold = claim_hold(&by_path, &wt, Some("other")).expect("the directory is claimed");
         assert!(
-            hold.contains("a1") && hold.contains("gitpulse_worktree_release"),
+            hold.contains("a1") && hold.contains("waylode_worktree_release"),
             "{hold}"
         );
         // The same directory through a symlink is the same worktree.

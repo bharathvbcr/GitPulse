@@ -27,12 +27,14 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  PlanStep,
   ThinkingItem,
   ThreadState,
   TimelineItem,
   ToolItem,
   TurnEndItem,
   TurnSummary,
+  UsageLimit,
 } from "./types";
 
 export const MAX_ITEMS = 4000;
@@ -49,8 +51,12 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     activity: null,
+    compacting: false,
+    usageLimit: null,
+    turnStartedAt: null,
     costUsd: 0,
     backgroundTasks: [],
+    plan: [],
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -157,8 +163,9 @@ export function continueInNewSession(state: ThreadState): void {
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
-  // The old process's background tasks went with it.
+  // The old process's background tasks and plan went with it.
   state.backgroundTasks = [];
+  state.plan = [];
 }
 
 function find<T extends TimelineItem["kind"]>(
@@ -218,6 +225,58 @@ function backgroundTasks(state: ThreadState, raw: unknown): BackgroundTask[] {
   return out;
 }
 
+function planStatus(value: unknown): PlanStep["status"] {
+  return value === "completed" || value === "in_progress" ? value : "pending";
+}
+
+/** A whole plan as one list: `TodoWrite`'s todos, or an ACP agent's plan entries. */
+function planFrom(raw: unknown): PlanStep[] {
+  const out: PlanStep[] = [];
+  for (const [index, value] of arr(raw).entries()) {
+    const entry = obj(value);
+    const text = str(entry?.content)?.trim();
+    if (!entry || !text) continue;
+    out.push({ id: `step:${index}`, text, activeText: str(entry.activeForm)?.trim() || null, status: planStatus(entry.status) });
+  }
+  return out;
+}
+
+/**
+ * Follows the plan through the call that changed it, once its result says it
+ * did. Claude Code numbers a created task only in the result, and names it by
+ * that number from then on.
+ */
+function onPlanCall(state: ThreadState, tool: ToolItem, text: string, meta: Json | null): void {
+  const { input } = tool;
+  if (tool.name === "TodoWrite") {
+    // A subagent keeps a todo list of its own; the task list is shared.
+    if (!tool.parentId) state.plan = planFrom(input.todos);
+  } else if (tool.name === "TaskCreate") {
+    const id = str(obj(meta?.task)?.id) ?? /^Task #(\S+) created/.exec(text)?.[1];
+    const subject = str(input.subject)?.trim();
+    if (!id || !subject) return;
+    // A first task after everything was done starts a new plan.
+    const kept = state.plan.some((step) => step.status !== "completed") ? state.plan.filter((step) => step.id !== `task:${id}`) : [];
+    state.plan = [...kept, { id: `task:${id}`, text: subject, activeText: str(input.activeForm)?.trim() || null, status: "pending" }];
+  } else if (tool.name === "TaskUpdate") {
+    const id = `task:${str(input.taskId) ?? num(input.taskId) ?? ""}`;
+    if (input.status === "deleted") {
+      state.plan = state.plan.filter((step) => step.id !== id);
+      return;
+    }
+    state.plan = state.plan.map((step) =>
+      step.id !== id
+        ? step
+        : {
+            id,
+            text: str(input.subject)?.trim() || step.text,
+            activeText: str(input.activeForm)?.trim() || step.activeText,
+            status: input.status === undefined ? step.status : planStatus(input.status),
+          },
+    );
+  }
+}
+
 function resultText(content: unknown): string {
   if (typeof content === "string") return content;
   return arr(content)
@@ -238,6 +297,27 @@ function hunks(value: unknown): MaviHunk[] | null {
       lines: arr(h.lines).filter((l): l is string => typeof l === "string"),
     }));
   return list.length ? list : null;
+}
+
+/** Nothing keeps the agent waiting any more: it wrote something, or its turn is over. */
+function stopWaiting(state: ThreadState, line?: Json): void {
+  // A subagent writing says nothing about the agent that started it.
+  if (line && str(line.parent_tool_use_id)) return;
+  state.compacting = false;
+  state.usageLimit = null;
+}
+
+/** "5-hour " or "weekly " for a limit the reader knows by that name, else "". */
+export function limitName(type: string | null): string {
+  if (type === "five_hour") return "5-hour ";
+  return type === "seven_day" ? "weekly " : "";
+}
+
+function limitNotice(limit: UsageLimit): string {
+  const text = `The agent hit its ${limitName(limit.type)}usage limit.`;
+  if (limit.resetsAt === null) return text;
+  const at = new Date(limit.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  return `${text} It resets ${at}.`;
 }
 
 /** The text and thinking items of one API message, in arrival order. */
@@ -422,6 +502,7 @@ function onUser(state: ThreadState, line: Json): void {
         if (patch) tool.patch = patch;
         if (str(meta.backgroundTaskId)) tool.background = true;
       }
+      if (!isError) onPlanCall(state, tool, text, meta);
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (/^\[Request interrupted/.test(text)) {
@@ -496,6 +577,8 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   };
   s.summary = null;
   state.activity = null;
+  state.turnStartedAt = null;
+  stopWaiting(state);
   push(state, end);
 }
 
@@ -507,6 +590,12 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
+      break;
+    case "status":
+      // `status` also reports a mode change (null) and each request
+      // ("requesting"); only its own end, or output, ends a compaction.
+      if (line.status === "compacting") state.compacting = true;
+      else if (line.status === null) state.compacting = false;
       break;
     case "task_summary":
       state.activity = str(line.detail);
@@ -538,6 +627,7 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       }
       break;
     case "compact_boundary":
+      state.compacting = false;
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "The agent compacted its context." });
       break;
     default:
@@ -590,6 +680,8 @@ function onMavi(state: ThreadState, line: Json): void {
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
+      state.turnStartedAt = state.lineAt;
+      stopWaiting(state);
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.
@@ -654,6 +746,51 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_reconnecting": {
+      // The SSH connection took the agent down with it: its requests can no
+      // longer be answered, and nothing it was writing or running will finish.
+      const s = scratchOf(state);
+      s.streams.clear();
+      s.summary = null;
+      state.activity = null;
+      state.turnStartedAt = null;
+      stopWaiting(state);
+      // Children of the agent that is gone: the one started next lists its own.
+      state.backgroundTasks = [];
+      for (const item of state.items) {
+        if (item.kind === "tool") {
+          if (item.approval?.state === "open") item.approval.state = "void";
+          if (item.status === "running" && !item.background) item.status = "interrupted";
+        } else if ((item.kind === "assistant" || item.kind === "thinking") && !item.final) {
+          item.streaming = false;
+          item.final = true;
+        }
+      }
+      const attempt = num(line.attempt);
+      const max = num(line.max);
+      const progress = attempt !== null && max !== null ? ` (attempt ${attempt} of ${max})` : "";
+      push(state, {
+        kind: "notice",
+        id: `reconnect:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `The SSH connection dropped. Reconnecting${progress}…`,
+      });
+      break;
+    }
+    case "mavi_reconnected":
+      // The host says this once `ssh` runs again, before the far side answers.
+      push(state, {
+        kind: "notice",
+        id: `reconnect:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "Started the agent again over SSH. A request or turn the drop cut off has to be sent again.",
+      });
+      break;
+    case "mavi_acp_plan":
+      state.plan = planFrom(line.entries);
+      break;
     case "mavi_codex_diff": {
       // Codex reports a file change as an `Edit` call with no result of its
       // own; this line is what says the change was made. A diff of the whole
@@ -706,6 +843,8 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.turnStartedAt = null;
+      stopWaiting(state);
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -796,8 +935,10 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
   if (type.startsWith("mavi_")) return onMavi(state, json);
   switch (type) {
     case "stream_event":
+      stopWaiting(state, json);
       return onStreamEvent(state, json, s);
     case "assistant":
+      stopWaiting(state, json);
       return onAssistant(state, json, s);
     case "user":
       return onUser(state, json);
@@ -810,9 +951,14 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
+      if (status === "allowed" || status === "allowed_warning") state.usageLimit = null;
+      else if (status) {
+        // Claude Code sends `resetsAt` in Unix seconds.
+        const resets = num(info?.resetsAt);
+        state.usageLimit = { type: str(info?.rateLimitType), resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
+        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
       }
       return;
     }

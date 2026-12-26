@@ -308,7 +308,7 @@ impl WatchedDirs {
     /// Registers the directories of `locations` that exist, with every
     /// directory above them, so one that is created later is noticed.
     fn sync(&mut self, locations: &ArtifactLocations) {
-        let wanted = existing_dirs(&self.root, locations.dirs());
+        let wanted = wanted_dirs(&self.root, locations);
         let gone: Vec<String> = self.watched.difference(&wanted).cloned().collect();
         for dir in gone {
             let _ = self.watcher.unwatch(&self.root.join(&dir));
@@ -358,6 +358,25 @@ impl Drop for WatchedDirs {
     fn drop(&mut self) {
         self.release(self.watched.len());
     }
+}
+
+/// The at most [`MAX_WATCHED_DIRS`] directories to watch. Those of nested
+/// packages get the places the others leave, one package after another: taken
+/// nearest the root first, many packages would fill every place with folders
+/// that hold no report.
+fn wanted_dirs(root: &Path, locations: &ArtifactLocations) -> BTreeSet<String> {
+    let others = locations
+        .dirs()
+        .filter(|dir| !locations.packages.contains(*dir));
+    let mut wanted = existing_dirs(root, others);
+    for dir in locations.packages.iter().map(String::as_str) {
+        let way = existing_dirs(root, std::iter::once(dir));
+        if wanted.union(&way).count() > MAX_WATCHED_DIRS {
+            break;
+        }
+        wanted.extend(way);
+    }
+    wanted
 }
 
 /// The real directories on the way to each of `dirs`, nearest the root first
@@ -532,6 +551,31 @@ mod tests {
             std::os::unix::fs::symlink("/", root.join("coverage")).unwrap();
             assert!(!existing_dirs(root, ["coverage"].into_iter()).contains("coverage"));
         }
+    }
+
+    /// The reports of many packages must not push out the watch of one that was
+    /// looked for before packages were.
+    #[test]
+    fn nested_packages_take_only_the_places_the_other_folders_leave() {
+        let (_dir, root) = rust_repo();
+        write(
+            &root,
+            "native/core/Cargo.toml",
+            "[package]\nname = \"core\"\n",
+        );
+        std::fs::create_dir_all(root.join("native/core/target/llvm-cov")).unwrap();
+        for n in 0..MAX_WATCHED_DIRS {
+            write(&root, &format!("apps/p{n:02}/package.json"), "{}");
+            write(&root, &format!("apps/p{n:02}/index.js"), "x\n");
+            std::fs::create_dir_all(root.join(format!("apps/p{n:02}/coverage"))).unwrap();
+        }
+        let found = locations(&root);
+        assert!(found.packages.contains("apps/p00/coverage"));
+        assert!(!found.packages.contains("native/core/target/llvm-cov"));
+        let wanted = wanted_dirs(&root, &found);
+        assert!(wanted.contains("native/core/target/llvm-cov"), "{wanted:?}");
+        assert!(wanted.contains("apps/p00/coverage"), "{wanted:?}");
+        assert_eq!(wanted.len(), MAX_WATCHED_DIRS);
     }
 
     #[cfg(target_os = "linux")]
