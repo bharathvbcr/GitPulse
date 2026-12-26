@@ -505,6 +505,8 @@ export interface PullRequestThreadsReport {
   total_count: number;
   /** GitHub has threads that are not in `threads`. */
   truncated: boolean;
+  /** The head the threads' lines are placed on, read with them. */
+  head_oid: string;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

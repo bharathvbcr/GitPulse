@@ -309,5 +309,11 @@ describe("review threads sent to an agent", () => {
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
     expect(source).toContain("reviewThreadPrompt({ number, head_oid: threadsHead }, slug, thread)");
     expect(source).toContain("headOid: threadsHead }, threads.threads, threads.truncated)");
+    expect(source).toContain("const threadsHead = $derived(threads?.head_oid ?? \"\");");
+  });
+
+  it("put the same commit on a task made from them", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).toContain('headOid: subject.kind === "threads" ? threadsHead : detail.head_oid');
   });
 });

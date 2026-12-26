@@ -123,6 +123,8 @@
         },
       ];
       const threadReads = {};
+      /** The head GitHub places the threads on; a push moves it under the detail. */
+      let threadsHeadOid = "c".repeat(40);
       /** Comments sent from here; they follow the last page. */
       const posted = [];
       const entry = (id, kind, author, body, more = {}) => ({
@@ -235,8 +237,8 @@
             return { number: args.number, file_path: args.filePath, patch: filePatch(args.filePath, "huge file"), truncated: false, total_bytes: 90, found: true };
           case "cmd_github_pr_threads":
             threadReads[args.number] = (threadReads[args.number] ?? 0) + 1;
-            if (args.number >= 11 && args.number !== 13) return { number: args.number, threads: [], total_count: 0, truncated: false };
-            return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
+            if (args.number >= 11 && args.number !== 13) return { number: args.number, threads: [], total_count: 0, truncated: false, head_oid: "c".repeat(40) };
+            return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false, head_oid: threadsHeadOid };
           case "cmd_github_pr_viewed_files":
             if (viewedOffline) throw new Error("error connecting to api.github.com");
             return { number: args.number, pull_request_id: "PR_1", truncated: false, files: structuredClone(viewedMarks) };
@@ -812,10 +814,18 @@
             completePrompt(false); await wait(); await tick();
             check("a cancelled reply sends nothing and keeps its text", () =>
               !sent.some(a => a.kind === "reply_thread") && card("PRRT_1").querySelector("textarea").value === "Bounded now");
+            // A push lands while the detail on screen stays; the reply re-reads the threads.
+            threadsHeadOid = "e".repeat(40);
             card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
             await until(() => !!prompt());
             completePrompt(true);
             await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
+            button(open, "Send to Mavi").click();
+            await tick();
+            check("after a push and a reply, the threads go to an agent with the commit they were read at", () => {
+              const draft = maviStore.composeRequest?.message ?? "";
+              return draft.includes("open review threads") && draft.includes("e".repeat(40)) && !draft.includes("c".repeat(40));
+            });
             check("a confirmed reply goes to its thread and is shown there", () => {
               const reply = sent.find(a => a.kind === "reply_thread");
               return reply.number === 7 && reply.thread_id === "PRRT_1" && reply.body === "Bounded now" && card("PRRT_1").textContent.includes("Bounded now");

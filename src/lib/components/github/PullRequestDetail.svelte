@@ -764,8 +764,11 @@
   let threadsError = $state<string | null>(null);
   let threadsGuard: AsyncGuard | null = null;
   let loadedThreadsKey = $state("");
-  /** The head the threads on screen were read at; `detail` may have moved on since. */
-  const threadsHead = $derived(loadedThreadsKey.slice(loadedThreadsKey.lastIndexOf(":") + 1));
+  /**
+   * The head the threads on screen were read at, as GitHub said with them: it
+   * can be newer than `detail` after a reply, or older before a re-read.
+   */
+  const threadsHead = $derived(threads?.head_oid ?? "");
   const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
   const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
   /** Which files the reader has viewed; null until the Files tab first asks. */
@@ -907,7 +910,7 @@
     addingTask = true;
     actionError = null;
     const from = detailKey;
-    const target = { number, title: detail.title, url: detail.url, headRef: prHeadLabel(detail), headOid: detail.head_oid };
+    const target = { number, title: detail.title, url: detail.url, headRef: prHeadLabel(detail), headOid: subject.kind === "threads" ? threadsHead : detail.head_oid };
     try {
       const { created } = await addPullRequestTask(repoPath, target, subject);
       toastStore.add({

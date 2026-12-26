@@ -212,7 +212,7 @@
           truncated: false,
         }),
         cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
-        cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false }),
+        cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false, head_oid: "" }),
         cmd_github_pr_page: (a) => {
           if (a.prState === "open" && a.cursor === "cursor-open-1") {
             return {

@@ -5892,6 +5892,9 @@ pub struct PullRequestThreadsReport {
     pub total_count: u64,
     /// True when GitHub has threads that are not in `threads`.
     pub truncated: bool,
+    /// The head these threads' lines are placed on, read with them: a push
+    /// can land between the detail on screen and this read.
+    pub head_oid: String,
 }
 
 /// Pages of review threads read for one pull request, 50 threads each.
@@ -5909,6 +5912,7 @@ fn pr_threads_graphql_query(number: u64, has_cursor: bool) -> String {
         r#"query($owner: String!, $name: String!{after_var}) {{
 repository(owner: $owner, name: $name) {{
   pullRequest(number: {number}) {{
+    headRefOid
     reviewThreads(first: 50{after_arg}) {{
       totalCount
       pageInfo {{ hasNextPage endCursor }}
@@ -5967,6 +5971,7 @@ fn hunk_tail(hunk: &str) -> String {
 }
 
 struct ReviewThreadsPage {
+    head_oid: String,
     threads: Vec<PullRequestReviewThread>,
     total_count: u64,
     has_next_page: bool,
@@ -6031,6 +6036,7 @@ fn parse_pr_threads_page(number: u64, stdout: &str) -> Result<ReviewThreadsPage,
         })
         .collect();
     Ok(ReviewThreadsPage {
+        head_oid: graphql_text(&pr, "headRefOid"),
         threads,
         total_count: connection
             .get("totalCount")
@@ -6086,18 +6092,29 @@ pub fn fetch_pull_request_threads(
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    read_thread_pages(number, |cursor| {
+        let query = pr_threads_graphql_query(number, cursor.is_some());
+        capture_pr_graphql_page(&remote, &query, cursor)
+    })
+}
+
+/// The pages of one read, joined into its report.
+fn read_thread_pages(
+    number: u64,
+    mut read: impl FnMut(Option<&str>) -> Result<String, CommandError>,
+) -> Result<PullRequestThreadsReport, CommandError> {
     let mut report = PullRequestThreadsReport {
         number,
         threads: Vec::new(),
         total_count: 0,
         truncated: false,
+        head_oid: String::new(),
     };
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PR_THREAD_PAGES {
-        let query = pr_threads_graphql_query(number, cursor.is_some());
-        let stdout = capture_pr_graphql_page(&remote, &query, cursor.as_deref())?;
-        let page = parse_pr_threads_page(number, &stdout)?;
+        let page = parse_pr_threads_page(number, &read(cursor.as_deref())?)?;
         report.total_count = page.total_count;
+        report.head_oid = page.head_oid;
         for thread in page.threads {
             // A thread that moved between two page reads is listed once.
             if !report.threads.iter().any(|seen| seen.id == thread.id) {
@@ -6110,6 +6127,8 @@ pub fn fetch_pull_request_threads(
         }
         cursor = page.end_cursor;
     }
+    // GitHub can withhold a thread it counts, with no further page to ask for.
+    report.truncated |= (report.threads.len() as u64) < report.total_count;
     Ok(report)
 }
 
@@ -10002,6 +10021,37 @@ mod tests {
         let page = parse_pr_threads_page(7, &answer.to_string()).unwrap();
         assert_eq!(page.threads.len(), 1);
         assert!(page.threads[0].comments.is_empty());
+    }
+
+    #[test]
+    fn a_thread_read_says_which_head_it_saw_and_counts_what_github_withheld() {
+        assert!(pr_threads_graphql_query(7, false).contains("headRefOid"));
+        let answer = |nodes: serde_json::Value| {
+            serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "headRefOid": "abc1234",
+                "reviewThreads": {
+                    "totalCount": 2,
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": nodes
+                }
+            } } } })
+            .to_string()
+        };
+        let one = answer(serde_json::json!([{ "id": "T1", "path": "a.rs" }, null]));
+        let report = read_thread_pages(7, |_| Ok(one.clone())).unwrap();
+        assert_eq!(report.head_oid, "abc1234");
+        assert_eq!((report.threads.len(), report.total_count), (1, 2));
+        assert!(report.truncated);
+
+        let both = answer(serde_json::json!([
+            { "id": "T1", "path": "a.rs" },
+            { "id": "T2", "path": "b.rs" }
+        ]));
+        assert!(
+            !read_thread_pages(7, |_| Ok(both.clone()))
+                .unwrap()
+                .truncated
+        );
     }
 
     #[test]
