@@ -8,7 +8,7 @@ import { clearPin } from "../files/pinRequests";
 import { revealRequest } from "../files/revealRequests";
 import { repoStore } from "../stores/repoStore";
 import type { PaletteItem, Ranking } from "./model";
-import { composeMixed, composeStart, fileItems, filesFromHistory, looksLikePath, looksLikeSymbol, MIXED_LIMITS, openFile, parseFileTarget, textItems, type MixedSources } from "./results";
+import { branchItems, composeMixed, composeStart, fileItems, filesFromHistory, looksLikePath, looksLikeSymbol, MIXED_LIMITS, openFile, parseFileTarget, textItems, type MixedSources } from "./results";
 import { MAX_SUGGESTIONS, suggestedCommands, suggestionRows } from "./suggest";
 
 const row = (id: string, extra: Partial<PaletteItem> = {}): PaletteItem => ({ id, label: id, category: "Test", icon: Search, action: () => {}, ...extra });
@@ -144,5 +144,19 @@ describe("before anything is typed", () => {
     const history = new Map([["b", { count: 1, lastUsed: Date.now() }], ["a", { count: 1, lastUsed: Date.now() }], ["c", { count: 1, lastUsed: Date.now() }]]);
     const list = composeStart([commands[0]], [row("file")], commands, history);
     expect(list.map(({ id, group }) => `${group}: ${id}`)).toEqual(["Suggested now: a", "Recently used: b", "Files you are working on: file", "All commands: d", "All commands: c"]);
+  });
+});
+
+describe("branch rows", () => {
+  const branch = (name: string, current = false) => ({ name, is_current: current, is_remote: false, last_author: "Ana", last_summary: "Index files" });
+  const state = { ...get(repoStore), currentPath: "/repo", branches: [branch("feature/search"), branch("main", true)] } as unknown as Parameters<typeof branchItems>[0];
+
+  it("say which pull request a branch is the head of, and are found by its title", () => {
+    const rows = branchItems(state, ({ name }) => (name === "feature/search" ? { number: 12, title: "Faster lookup" } : null));
+    expect(rows.map(({ description, keywords }) => [description, keywords])).toEqual([
+      ["#12 · Ana · Index files", "Faster lookup"],
+      ["Current branch", undefined],
+    ]);
+    expect(branchItems(state)[0].description).toBe("Ana · Index files");
   });
 });

@@ -63,11 +63,13 @@ function egress(files: Readonly<Record<string, string>>): Record<string, number>
 }
 
 const REPO = new URL("../", import.meta.url);
+/** The helper module `lib.rs` compiles only for tests. */
+const TEST_ONLY = "src-tauri/src/test_support.rs";
 const sources = Object.fromEntries(
   ["src-tauri/src", "src-tauri/crates", "crates"].flatMap((root) =>
     readdirSync(new URL(root, REPO), { recursive: true, encoding: "utf8" })
       .map((name) => `${root}/${name.replaceAll("\\", "/")}`)
-      .filter((name) => name.endsWith(".rs") && !/\/(?:target|tests|benches|examples)\/|[/_]tests\.rs$/.test(name))
+      .filter((name) => name.endsWith(".rs") && name !== TEST_ONLY && !/\/(?:target|tests|benches|examples)\/|[/_]tests\.rs$/.test(name))
       .map((name) => [name, production(readFileSync(new URL(name, REPO), "utf8"))]),
   ),
 );
@@ -77,6 +79,7 @@ const allowed = Object.fromEntries(Object.entries(EGRESS).map(([site, [count]]) 
 describe("network egress contract", () => {
   it("opens a connection only where this list says, for the reason it gives", () => {
     expect(Object.keys(sources).length).toBeGreaterThan(200);
+    expect(readFileSync(new URL("src-tauri/src/lib.rs", REPO), "utf8")).toMatch(/#\[cfg\(test\)\]\n(?:pub(?:\(crate\))? )?mod test_support;/);
     expect(egress(sources)).toEqual(allowed);
   });
 
