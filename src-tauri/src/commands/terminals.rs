@@ -103,12 +103,14 @@ pub async fn cmd_terminal_spawn(
         // `async fn` doing either parks a Tauri async-runtime worker.
         let defaults = crate::tool_config::agent_defaults();
         let sources = defaults.claude_setting_sources_arg();
-        let hook = match program.as_deref() {
-            Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
-            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
-        };
         let collision_hook = match gated_as.as_deref() {
             Some(provider) => crate::workbench::claude_hook::for_collision_guard(provider.trim()),
+            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+        };
+        let hook = match program.as_deref() {
+            Some(provider) => {
+                crate::workbench::claude_hook::launch_from(provider.trim(), &collision_hook)
+            }
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
         let checkout_for_resume = {

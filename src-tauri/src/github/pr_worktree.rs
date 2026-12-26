@@ -477,8 +477,10 @@ fn plan(
             return Err(refused(
                 PrWorktreeRefusalCode::WorktreeMissing,
                 format!(
-                    "The worktree for {branch} is registered at {} but its directory is gone; \
-                     run `git worktree prune`, then open the pull request again",
+                    "The worktree for {branch} is registered at {} but its directory or its \
+                     .git file is missing; if it was moved, run `git worktree repair <its new \
+                     path>`, and `git worktree prune` only if it is really gone, then open the \
+                     pull request again",
                     holder.path
                 ),
             ));
@@ -2305,7 +2307,10 @@ exec "$real" "$@"
                     .expect_err("a missing worktree is not reusable");
                 let refusal = refusal(&error);
                 assert_eq!(refusal.code, PrWorktreeRefusalCode::WorktreeMissing);
-                assert!(refusal.message.contains("prune"), "{}", refusal.message);
+                let said = |what: &str| refusal.message.find(what);
+                let repair = said("git worktree repair <its new path>");
+                let prune = said("git worktree prune` only if it is really gone");
+                assert!(repair.is_some() && repair < prune, "{}", refusal.message);
                 assert!(!Path::new(&opened.path).exists());
                 assert!(staging_refs(&case.repo).is_empty());
             },

@@ -38,6 +38,22 @@ pub(super) const COMMIT_HOOKS: [(&str, &str); 2] =
 /// Set to `1`, the hook files leave the scan out and still run the person's hooks.
 pub const SKIP_SCAN_ENV: &str = "WAYLODE_SKIP_SECRET_SCAN";
 
+/// Set to `1` by the hook files. A scan then prints [`passed_line`] or
+/// [`refused_line`] on stdout.
+pub const ANSWER_ENV: &str = "WAYLODE_SCAN_ANSWER";
+
+/// What the hook files read on stdout before git goes on. Exit 0 alone is not
+/// taken for a pass.
+pub fn passed_line(mode: &str) -> String {
+    format!("waylode-secret-scan passed {mode}")
+}
+
+/// What the hook files read when the scan itself refused and has said why.
+/// Without it, or [`passed_line`], they say that the scan did not run.
+pub fn refused_line(mode: &str) -> String {
+    format!("waylode-secret-scan refused {mode}")
+}
+
 /// Most bytes read of a commit message or of git's list of pushed refs.
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 

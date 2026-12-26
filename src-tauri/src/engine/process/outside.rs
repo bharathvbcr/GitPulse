@@ -55,7 +55,7 @@ pub(super) mod disk {
         static ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// The accesses `body` made on this thread. Only the Unix cases count them.
+    /// The accesses `body` made on this thread. Only a test for Unix asks.
     #[cfg(all(test, unix))]
     pub(in crate::engine::process) fn counted<T>(body: impl FnOnce() -> T) -> (usize, T) {
         let before = ACCESSES.get();
@@ -180,12 +180,29 @@ fn os_text(bytes: Vec<u8>) -> io::Result<OsString> {
 }
 
 /// The Git directory that `git_dir` shares with the other checkouts of its repository:
-/// itself, or the one its `commondir` names.
+/// itself, or the one its `commondir` names. `None` when it should name one and does not.
 fn shared_from(git_dir: &Path) -> Option<PathBuf> {
     match read_pointer(&git_dir.join("commondir")) {
         Ok(named) => pointed_at(git_dir, &named).ok(),
-        Err(error) if missing(&error) => Some(git_dir.to_path_buf()),
+        Err(error) if missing(&error) => {
+            (!is_worktree_record(git_dir).ok()?).then(|| git_dir.to_path_buf())
+        }
         Err(_) => None,
+    }
+}
+
+/// Whether `git_dir` is what a repository keeps for one linked worktree, and so not a
+/// repository of its own: it says where that worktree is, or lies where Git puts them.
+fn is_worktree_record(git_dir: &Path) -> io::Result<bool> {
+    if exists(&git_dir.join("gitdir"))? {
+        return Ok(true);
+    }
+    let git_dir = disk::canonicalize(git_dir)?;
+    match git_dir.parent() {
+        Some(records) if records.file_name() == Some("worktrees".as_ref()) => {
+            records.parent().map_or(Ok(false), is_git_dir)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -734,11 +751,27 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
 /// all of them: one Manvi serves every repository that is open.
 static KNOWN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// What is told when a repository is noted for the first time.
+static ON_NEW_REPOSITORY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Has `tell` called whenever a repository becomes known, for what was found before and is
+/// kept outside this process. It is called on the thread that notes the repository, so it
+/// must be quick. There is one: a second is not taken.
+pub(crate) fn on_new_repository(tell: fn()) {
+    let _ = ON_NEW_REPOSITORY.set(tell);
+}
+
 /// Remembers that `path` is, or is in, a repository Waylode works on.
 pub(crate) fn note_repository(path: &Path) {
-    let mut known = lock(&KNOWN);
-    if !known.contains(path) {
+    {
+        let mut known = lock(&KNOWN);
+        if known.contains(path) {
+            return;
+        }
         known.insert(path.to_path_buf());
+    }
+    if let Some(tell) = ON_NEW_REPOSITORY.get() {
+        tell();
     }
 }
 

@@ -1932,7 +1932,8 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
-        let hook = executable("waylode-hook", "#!/bin/sh\n".into());
+        let hook = root.join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
         let given = root.join("given");
         let agent = executable(
             "agent",
@@ -2450,7 +2451,8 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
-        let hook = script("waylode-hook", "#!/bin/sh\n".to_owned());
+        let hook = root.join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
         let given = root.join("given");
         let program = script(
             "claude",

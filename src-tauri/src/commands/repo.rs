@@ -191,8 +191,8 @@ pub async fn cmd_revoke_trusted_folder(path: String) -> Result<(), IpcError> {
     off_thread(move || crate::repository_trust::folder::revoke(&path)).await
 }
 
-/// Emitted when a repository's own Git hooks cannot run because of a Waylode
-/// folder, with what the person has to do. Once per repository and launch.
+/// Emitted when a repository's Waylode hook folder leaves hooks missing or out
+/// of date until the person acts, with what to do. Once per repository and launch.
 const GIT_HOOKS_LOST_EVENT: &str = "git-hooks-lost";
 
 #[derive(Clone, serde::Serialize)]

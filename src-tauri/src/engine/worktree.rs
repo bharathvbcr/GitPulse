@@ -7655,11 +7655,9 @@ fn checkout_problem(
     path: &Path,
     prunable: bool,
 ) -> Option<crate::engine::merge_tree::HolderProblem> {
-    use crate::engine::merge_tree::HolderProblem;
+    use crate::engine::merge_tree::{HolderProblem, MISSING_DIRECTORY};
     if prunable || !path.is_dir() {
-        return Some(HolderProblem::Unreadable(
-            "its directory is missing; `git worktree prune` removes the stale entry".into(),
-        ));
+        return Some(HolderProblem::Unreadable(MISSING_DIRECTORY.into()));
     }
     match resolve_git_dir(path) {
         Ok(git_dir) => {

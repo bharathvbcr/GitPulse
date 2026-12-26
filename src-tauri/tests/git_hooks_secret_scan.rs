@@ -48,6 +48,10 @@ fn refused(repo: &Path, args: &[&str], stopped: &str, place: &str) {
     assert!(said.contains(stopped), "expected {stopped}");
     assert!(said.contains(place), "expected {place}");
     assert!(said.contains(SKIP_SCAN_ENV), "no way to go on is named");
+    assert!(
+        !said.contains("did not run"),
+        "the scan is said not to have run"
+    );
     assert!(!said.contains(&token()), "the refusal shows the token");
 }
 

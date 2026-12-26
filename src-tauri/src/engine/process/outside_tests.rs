@@ -7,18 +7,16 @@
 //! The repositories here are written as the files Git makes, so nothing is started to
 //! prepare them and no hook is written.
 
-// Used only by the Unix cases below.
-#[cfg(unix)]
-use super::env::default_child_path_with_env;
 use super::env::{
     build_capture_command_in, find_external_tool_with, not_startable, program_outside,
     program_to_start, refused_program_message, PathSource,
 };
-#[cfg(unix)]
-use super::outside::disk;
 use super::outside::{
-    is_outside, note_repository, search, with_working_folder, NotFound, Searched,
+    is_outside, known_repositories, note_repository, on_new_repository, search,
+    with_working_folder, NotFound, Searched,
 };
+#[cfg(unix)]
+use super::{env::default_child_path_with_env, outside::disk};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -222,6 +220,108 @@ fn the_worktrees_of_a_bare_repository_are_known() {
     let dirs = [inside[1].clone(), outside];
     let found = find(&disk.at("alone"), &dirs);
     assert_found(&found, &dirs[0], &dirs);
+}
+
+/// The record of a linked worktree is no repository of its own, also when it does not say
+/// whose it is.
+#[test]
+fn a_worktree_whose_record_names_no_repository_trusts_no_checkout() {
+    for (shared, lost) in [
+        ("repo/.git", &["commondir"][..]),
+        ("repo/.git", &["commondir", "gitdir"]),
+        ("bare.git", &["commondir"]),
+        ("bare.git", &["commondir", "gitdir"]),
+        ("super/.git/modules/sub", &["commondir", "gitdir"]),
+    ] {
+        let disk = Disk::new();
+        let shared = disk.at(shared);
+        git_dir(&shared);
+        for name in ["linked", "sibling"] {
+            let own = disk.at(name).join(".git").display().to_string();
+            linked_checkout(&shared, &disk.at(name), Some(&own), None);
+        }
+        let record = shared.join("worktrees/linked");
+        write(&record.join("HEAD"), "ref: refs/heads/linked\n");
+        for file in lost {
+            std::fs::remove_file(record.join(file)).unwrap();
+        }
+        let outside = disk.at("usr/bin");
+        tool_in(&outside);
+        // The first is the main checkout, where there is one.
+        let main = shared.parent().unwrap().join("bin");
+        for (root, inside) in [
+            ("linked", main.clone()),
+            ("linked", disk.at("sibling/bin")),
+            ("linked", disk.at("linked/bin")),
+            // From the others, the damaged one still counts as theirs.
+            ("sibling", disk.at("linked/bin")),
+        ] {
+            if inside == main && !shared.ends_with(".git") {
+                continue;
+            }
+            tool_in(&inside);
+            let case = format!("{} from {root} without {lost:?}", inside.display());
+            let found = find(&disk.at(root), &[inside.clone(), outside.clone()]);
+            assert_eq!(found.program, Ok(outside.join(tool_file())), "{case}");
+            assert_eq!(found.folders, std::slice::from_ref(&outside), "{case}");
+            let found = find(&disk.at(root), std::slice::from_ref(&inside));
+            assert_eq!(found.program, Err(NotFound::OnlyInside(inside)), "{case}");
+        }
+    }
+}
+
+/// These have no `commondir` either, and are whole: another repository beside them is an
+/// installation like any other.
+#[test]
+fn a_repository_of_its_own_needs_no_other_to_name() {
+    let disk = Disk::new();
+    for dir in [
+        "main/.git",
+        "bare.git",
+        "apart.git",
+        "super/.git",
+        "super/.git/modules/sub",
+        // A submodule of a linked worktree, and one whose name looks like a record.
+        "super/.git/worktrees/tree/modules/sub",
+        "super/.git/modules/worktrees/sub",
+        "worktrees/plain/.git",
+        "foreign/.git",
+    ] {
+        git_dir(&disk.at(dir));
+    }
+    let own = disk.at("tree/.git").display().to_string();
+    linked_checkout(&disk.at("super/.git"), &disk.at("tree"), Some(&own), None);
+    for (checkout, git_dir) in [
+        ("apart", "apart.git"),
+        ("super/sub", "super/.git/modules/sub"),
+        ("super/worktrees/sub", "super/.git/modules/worktrees/sub"),
+        ("tree/sub", "super/.git/worktrees/tree/modules/sub"),
+    ] {
+        let says = format!("gitdir: {}\n", disk.at(git_dir).display());
+        write(&disk.at(checkout).join(".git"), &says);
+    }
+    let foreign = disk.at("foreign/bin");
+    tool_in(&foreign);
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    for root in [
+        "main",
+        "bare.git",
+        "apart",
+        "apart.git",
+        "super",
+        "super/sub",
+        "super/worktrees/sub",
+        "tree",
+        "tree/sub",
+        "worktrees/plain",
+    ] {
+        let local = disk.at(root).join("bin");
+        tool_in(&local);
+        let found = find(&disk.at(root), &[local, foreign.clone(), outside.clone()]);
+        assert_eq!(found.program, Ok(foreign.join(tool_file())), "{root}");
+        assert_eq!(found.folders, [foreign.clone(), outside.clone()], "{root}");
+    }
 }
 
 /// The Git directory of a checkout can lie apart from it, and a submodule's in its
@@ -590,6 +690,26 @@ fn a_noted_repository_counts_from_then_on() {
         with_working_folder(vec![std::env::current_dir().unwrap()]).len(),
         1
     );
+}
+
+/// Told once for each repository, and after it is known.
+#[test]
+fn a_repository_that_becomes_known_is_told_of_once() {
+    std::thread_local! {
+        static TOLD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+        static NEW: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    }
+    on_new_repository(|| {
+        // Other tests note repositories on threads of their own.
+        let known = NEW.with_borrow(|new| known_repositories().contains(new));
+        TOLD.with_borrow_mut(|told| told.push(known));
+    });
+    let disk = Disk::with_repositories();
+    for name in ["repo", "repo", "foreign", "repo"] {
+        NEW.set(disk.at(name));
+        note_repository(&disk.at(name));
+    }
+    assert_eq!(TOLD.take(), [true, true]);
 }
 
 /// What a question costs, in file accesses. The first about a repository reads it; the

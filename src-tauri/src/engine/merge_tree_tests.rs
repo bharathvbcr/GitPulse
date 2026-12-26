@@ -6,7 +6,7 @@
 //! never ends up with HEAD, index and files disagreeing.
 
 use crate::engine::git_cli::git_text;
-use crate::engine::merge_tree::HeldReason;
+use crate::engine::merge_tree::{HeldReason, MISSING_DIRECTORY};
 use crate::engine::worktree::merge_and_teardown_requiring;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, MergeTeardownError, MergeTeardownResult,
@@ -381,10 +381,17 @@ fn a_sibling_checkout_that_cannot_be_read_refuses() {
     let before = git(dir.path(), &["rev-parse", "refs/heads/integ"]);
     let refused = merge(dir.path(), &lane, "integ", false, &mut allow_all).unwrap_err();
     drop(sibling_dir);
-    let MergeTeardownError::Held { reason, .. } = refused else {
+    let MergeTeardownError::Held {
+        reason, message, ..
+    } = refused
+    else {
         panic!("{refused:?}");
     };
     assert_eq!(reason, HeldReason::CheckoutUnreadable);
+    assert!(message.contains(MISSING_DIRECTORY), "{message}");
+    let said = |what: &str| message.find(what);
+    let repair = said("git worktree repair <its new path>");
+    assert!(repair.is_some() && repair < said("git worktree prune"));
     assert_eq!(git(dir.path(), &["rev-parse", "refs/heads/integ"]), before);
     assert!(lane.exists() && branch_exists(dir.path(), "feature-y"));
 }

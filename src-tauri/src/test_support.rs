@@ -78,6 +78,19 @@ pub(crate) fn write_path_stub(
     }
 }
 
+/// Writes a stand-in `waylode-hook` at `path` that says what it is, as the real
+/// one must before it counts, and does nothing else. Only tests for Unix start one.
+#[cfg(all(test, unix))]
+pub(crate) fn write_hook_stand_in(path: &Path) {
+    let (dir, name) = (path.parent().unwrap(), path.file_name().unwrap());
+    write_path_stub(
+        dir,
+        name.to_str().unwrap(),
+        "#!/bin/sh\nprintf 'waylode-hook 0.0.0\\nsubcommands: collision-guard, command-gate\\n'\n",
+        "",
+    );
+}
+
 /// Prepends `dir` to the inherited `PATH` using the OS path separator (`:` on
 /// Unix, `;` on Windows) so tests that inject a fake binary keep `git` and
 /// system utilities reachable on every platform.

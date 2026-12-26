@@ -219,9 +219,18 @@ fn decide() -> i32 {
     }
 
     if hooks::git_hooks::is_mode(&subcommand) {
+        let asked = std::env::var_os(hooks::git_hooks::ANSWER_ENV).is_some_and(|set| set == "1");
         return match hooks::git_hooks::run(&subcommand, &args[1..], io::stdin()) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if asked {
+                    emit(format!("{}\n", hooks::git_hooks::passed_line(&subcommand)));
+                }
+                0
+            }
             Err(refusal) => {
+                if asked {
+                    emit(format!("{}\n", hooks::git_hooks::refused_line(&subcommand)));
+                }
                 emit_stderr(format!(
                     "{refusal}\nTo run one git command without this scan, set {}=1 for it.\n",
                     hooks::git_hooks::SKIP_SCAN_ENV

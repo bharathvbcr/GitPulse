@@ -121,6 +121,12 @@ pub enum HeldReason {
     CommitHooks,
 }
 
+/// Why a checkout that is not where Git has it on record cannot be looked at, and what
+/// helps. Prune comes last: it forgets a worktree that was only moved.
+pub(crate) const MISSING_DIRECTORY: &str =
+    "its directory or its .git file is missing; if it was moved, run `git worktree repair \
+     <its new path>`, and `git worktree prune` only if it is really gone";
+
 /// What stops one checkout from being moved.
 pub(crate) enum HolderProblem {
     Dirty,
@@ -1899,9 +1905,7 @@ pub(crate) fn checkout_holders_for_target(
     {
         let path = PathBuf::from(&entry.path);
         let problem = if entry.is_prunable || !path.is_dir() {
-            Some(HolderProblem::Unreadable(
-                "its directory is missing; `git worktree prune` removes the stale entry".into(),
-            ))
+            Some(HolderProblem::Unreadable(MISSING_DIRECTORY.into()))
         } else {
             match resolve_git_dir(&path) {
                 Ok(git_dir) => {

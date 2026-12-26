@@ -847,8 +847,17 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - `pre-commit` reads what the commit adds, from the index Git names, so
   `git commit -a` and `git commit <file>` are read too. `commit-msg` reads the
   message. `pre-push` reads every commit and annotated tag the remote does not
-  have. It runs on this computer and sends nothing. What cannot be read, or a
-  `waylode-hook` that is missing, stops the commit or push.
+  have. It runs on this computer and sends nothing. What cannot be read stops
+  the commit or push. So does a hook file whose `waylode-hook` is missing, or
+  does not answer that the scan passed (an older build, for one): the hook files
+  run only the program they name, never one found on `PATH`, and the refusal
+  says how to repair or remove them. Waylode writes stale hook files again when
+  it starts or the repository is opened, and says so when the repository is
+  opened if it cannot. The program the files name stays while it runs and
+  identifies itself; only `install-pre-push` changes it otherwise. One too old
+  for the current files gives way to an installed app's, not to a build's. The collision
+  check before a push also runs only the named program; where it cannot run it
+  says so and the push goes on.
 - It uses the collision check's installer and folder: `core.hooksPath` is set in
   the repository's local config, no hook file of yours is changed, and your own
   hooks run after the scan. `waylode-hook uninstall-pre-push` ends both.

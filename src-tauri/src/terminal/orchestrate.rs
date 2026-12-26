@@ -4169,6 +4169,7 @@ fn build_agent_child_args(
     options: &AgentLaunchOptions,
     resolved_resume_id: Option<&str>,
     repo_root: &Path,
+    found: &crate::workbench::claude_hook::HookInjection,
 ) -> Result<Option<Vec<String>>, String> {
     // The mode is validated against the shared table here, and `bypass` is not
     // in the list a spawn may pick from, so it stays unreachable: it would also
@@ -4222,7 +4223,7 @@ fn build_agent_child_args(
         None => (!leading.is_empty()).then_some(leading),
     };
     let sources = defaults.claude_setting_sources_arg();
-    let hook = crate::workbench::claude_hook::for_launch(launcher);
+    let hook = crate::workbench::claude_hook::launch_from(launcher, found);
     let with_flags = crate::workbench::terminal_command::with_launch_flags(
         Some(launcher),
         &crate::workbench::terminal_command::LaunchOptions {
@@ -5035,6 +5036,8 @@ fn spawn_child_internal(
 
     let agent_mode = params.agent.as_ref().and_then(|a| a.mode.clone());
     let mut resumes = None;
+    // Looked for once per start: a program slow to answer is waited for once.
+    let mut found_hook = crate::workbench::claude_hook::HookInjection::NotApplicable;
     let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
         if params.prompt.is_some() {
             return Err("prompt applies only to agent launchers; pass command for shell".into());
@@ -5104,12 +5107,14 @@ fn spawn_child_internal(
                     .map(|id| id.trim().to_owned()),
                 acknowledged: false,
             });
+        found_hook = crate::workbench::claude_hook::for_collision_guard(&launcher);
         let agent_args = build_agent_child_args(
             &launcher,
             params.prompt.as_deref(),
             &agent_opts,
             resolved_resume_id.as_deref(),
             &target_wt_root,
+            &found_hook,
         )?;
         (Some(launcher.clone()), agent_args, None, false, None)
     };
@@ -5174,11 +5179,10 @@ fn spawn_child_internal(
             crate::repository_trust::TrustedRepoRoot::require(&target_wt_root)
                 .map_err(|e| e.into_message())?
         };
-        let collision_hook = crate::workbench::claude_hook::for_collision_guard(&launcher);
         let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
             &launcher,
             &target_trusted,
-            collision_hook.binary(),
+            found_hook.binary(),
         );
         crate::workbench::terminal_command::merge_env_overrides(None, collision_env)
     } else {
@@ -12168,6 +12172,7 @@ pub(crate) mod tests {
             &options,
             options.resume_conversation_id.as_deref(),
             repo,
+            &crate::workbench::claude_hook::HookInjection::NotApplicable,
         )
         .map(Option::unwrap_or_default)
     }
@@ -12204,6 +12209,7 @@ pub(crate) mod tests {
                 &opts(None, None, None),
                 None,
                 dir.path(),
+                &crate::workbench::claude_hook::HookInjection::NotApplicable,
             )
         };
         for prompt in ["--add-dir=/x", "-c key=value", "  --add-dir=/x"] {
@@ -12236,10 +12242,15 @@ pub(crate) mod tests {
         }
         assert!(build("manvi", "fix - the build").is_err());
         // Without a prompt manvi still launches.
-        assert!(
-            build_agent_child_args("manvi", None, &opts(None, None, None), None, dir.path())
-                .is_ok()
-        );
+        assert!(build_agent_child_args(
+            "manvi",
+            None,
+            &opts(None, None, None),
+            None,
+            dir.path(),
+            &crate::workbench::claude_hook::HookInjection::NotApplicable
+        )
+        .is_ok());
     }
 
     /// Before: every agent child started in `ask` whatever the caller asked
@@ -12307,11 +12318,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_claude_child_is_launched_with_the_collision_guard() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let hook = dir.path().join("waylode-hook");
-        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_hook_stand_in(&hook);
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .remove("GITPULSE_HOOK_PATH")
@@ -14444,6 +14453,7 @@ pub(crate) mod tests {
             &AgentLaunchOptions::default(),
             None,
             repo_dir.path(),
+            &crate::workbench::claude_hook::HookInjection::NotApplicable,
         )
         .unwrap();
         let contained = IsolationPolicy {

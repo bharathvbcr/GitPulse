@@ -2903,12 +2903,7 @@ rl.on("line", (line) => {
 
         let stub_dir = tempfile::tempdir().unwrap();
         let stub_hook = stub_dir.path().join("waylode-hook");
-        std::fs::write(&stub_hook, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_support::write_hook_stand_in(&stub_hook);
 
         // Exercise the exact managed-run helper with an explicit hook path.
         let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &stub_hook);
@@ -2944,14 +2939,12 @@ rl.on("line", (line) => {
     #[test]
     fn launch_with_policy_forwards_git_hooks_path_when_manvi_advertises_capability() {
         use crate::isolation::policy::IsolationPolicy;
-        use std::os::unix::fs::PermissionsExt as _;
 
         let serial = crate::test_support::env::env_serial();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "codex");
         let stub_hook = dir.path().join("waylode-hook");
-        std::fs::write(&stub_hook, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_hook_stand_in(&stub_hook);
         let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &stub_hook);
 
         let expected_shim = crate::hooks::pre_push::shim_hooks_dir(&root)

@@ -1512,8 +1512,8 @@
       (err) => diagnostics.warn("boot:coverage-artifacts-changed", err),
     );
 
-    // Git is pointed at a Waylode hook folder that is gone, so none of the
-    // repository's own hooks run. It stays up until the person closes it.
+    // Git is pointed at a Waylode hook folder whose hooks stay missing or out of
+    // date until the person acts. It stays up until the person closes it.
     const gitHooksLostListenReady = listen<GitHooksLostPayload>("git-hooks-lost", (event) => {
       const { path, problem } = event.payload ?? {};
       if (problem) toastStore.error(`${path}: ${problem}`, undefined, 0);

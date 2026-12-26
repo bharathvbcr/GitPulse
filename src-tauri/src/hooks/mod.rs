@@ -6750,10 +6750,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// binary on PATH serve the manifest that ships beside it" — the drift a
 /// source-only contract test cannot see, because it reads the source rather
 /// than whatever executable a host will actually spawn.
+/// The line of [`identity`] that says the secret scans here answer the hook files
+/// ([`git_hooks::passed_line`]).
+pub const SCAN_ANSWER_LINE: &str = "answers: secret-scan";
+
 pub fn identity() -> String {
     let served: Vec<&str> = SUBCOMMANDS.iter().chain(&BINARY_MODES).copied().collect();
     format!(
-        "waylode-hook {VERSION}\nsubcommands: {}\n",
+        "waylode-hook {VERSION}\nsubcommands: {}\n{SCAN_ANSWER_LINE}\n",
         served.join(", ")
     )
 }
@@ -14850,6 +14854,7 @@ done
         let mut expected = SUBCOMMANDS.to_vec();
         expected.extend(BINARY_MODES);
         assert_eq!(served, expected);
+        assert_eq!(lines.next(), Some(SCAN_ANSWER_LINE));
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
         #[cfg(unix)]
         assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);

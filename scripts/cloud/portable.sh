@@ -54,7 +54,213 @@ STAGE_BIN=""
 say() { printf 'portable.sh: %s\n' "$*"; }
 die() { printf 'portable.sh: %s\n' "$*" >&2; exit 1; }
 usage_error() { printf 'portable.sh: %s (see --help)\n' "$*" >&2; exit 2; }
-need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
+# --- which programs run ------------------------------------------------------
+# From absolute PATH entries only, and none that lies in the repository this is about or
+# the one the caller stands in, or gets there through a link. Any checkout of one counts.
+# A folder in which one of the tools below is such a link is left out as a whole.
+# Until `settle_path` has run, which needs the arguments, only shell builtins do.
+
+GIVEN_PATH="${PATH:-/usr/bin:/bin}"
+PATH="$GIVEN_PATH"
+STANDS_IN=""  # the checkout the current folder is in
+ABOUT=""      # the checkout that is packed, or the folder that is restored
+LEFT_OUT=""   # why the first folder of PATH with a linked tool was left out
+ELSEWHERE=""  # further advice, where the repository is only the one the caller stands in
+BIN_GIVEN=1   # whether the person named the folder BIN_DIR
+TOOLS="awk basename cat chmod cp cut dirname find git grep head id ln ls mkdir mktemp mv readlink rm rmdir sed sort tar tr uname wc"
+# Not needed everywhere, or started by one of those or by an agent's script.
+MORE_TOOLS="env git-lfs gzip node sh sha256sum shasum"
+NOT_USED="is not used: programs come from absolute PATH entries outside the repository"
+
+checkout_of() { # prints the checkout that holds the folder $1, or nothing
+  at="$(cd "$1" 2>/dev/null && pwd -P && printf x)" || return 0
+  at="${at%"$NL"x}"
+  while [ ! -e "$at/.git" ]; do
+    [ -n "$at" ] || return 0
+    at="${at%/*}"
+  done
+  case "$at" in *"$NL") die "the path of this repository ends in a line break, which cannot be handled: $at" ;; esac
+  printf '%s\n' "${at:-/}"
+}
+
+shared_git() { # prints the Git folder that the checkout $1 shares with its worktrees
+  at="$1/.git"
+  if [ -f "$at" ]; then
+    IFS= read -r at < "$at" || [ -n "$at" ] || return 1
+    case "$at" in "gitdir: "?*) at="${at#gitdir: }" ;; *) return 1 ;; esac
+    case "$at" in /*) ;; *) at="$1/$at" ;; esac
+  fi
+  [ -d "$at" ] || return 1
+  if [ -f "$at/commondir" ]; then
+    up=""
+    IFS= read -r up < "$at/commondir" || :
+    [ -n "$up" ] || return 1
+    case "$up" in /*) at="$up" ;; *) at="$at/$up" ;; esac
+  elif [ -f "$at/gitdir" ]; then
+    return 1 # a worktree's record that does not say whose it is
+  else
+    case "$at" in */worktrees/*) if [ "${at%/worktrees/*}/worktrees/${at##*/}" = "$at" ] && [ -f "${at%/worktrees/*}/HEAD" ]; then return 1; fi ;; esac
+  fi
+  printf '%s\n' "$at"
+}
+
+# shellcheck disable=SC3013 # -ef: dash, bash and busybox have it, and it sees through case and mounts
+on_record() { # whether the folder $1 is a worktree that the Git folder $2 lists, whatever its own .git says
+  # $3 is not empty for a checkout: a record that cannot be read could be that one's.
+  for record in "$2"/worktrees/*/gitdir; do
+    [ -f "$record" ] || continue
+    at=""
+    IFS= read -r at < "$record" 2>/dev/null || :
+    if [ -z "$at" ]; then
+      [ -z "$3" ] || return 0
+      continue
+    fi
+    case "$at" in /*) ;; *) at="${record%/gitdir}/$at" ;; esac
+    if [ "$1" -ef "${at%/.git}" ]; then return 0; fi
+  done
+  return 1
+}
+
+find_readlink() { # sets READLINK, which reads the links that decide what PATH may hold, itself included
+  for READLINK in /usr/bin/readlink /bin/readlink; do
+    if [ -x "$READLINK" ]; then return 0; fi
+  done
+  # Some systems keep none there. Then one from PATH: a file, or a link in a folder that
+  # only the system writes, since nothing could say yet where another link leads.
+  left="$GIVEN_PATH:"
+  while [ -n "$left" ]; do
+    entry="${left%%:*}"
+    left="${left#*:}"
+    case "$entry" in /*) ;; *) continue ;; esac
+    folder="$(cd "$entry" 2>/dev/null && pwd -P && printf x)" || continue
+    folder="${folder%"$NL"x}"
+    READLINK="$folder/readlink"
+    if [ ! -f "$READLINK" ] || [ ! -x "$READLINK" ]; then continue; fi
+    if [ -L "$READLINK" ] && [ -w "$folder" ]; then continue; fi
+    if ! in_repository "$folder"; then return 0; fi
+  done
+  die "readlink is needed: in /usr/bin or /bin, or as a file in a folder of PATH outside the repository"
+}
+
+link_target() { # sets `target_of_link`
+  target_of_link="$("$READLINK" "$1" && printf x)" || return 1
+  target_of_link="${target_of_link%"$NL"x}"
+  [ -n "$target_of_link" ]
+}
+
+# shellcheck disable=SC3013
+in_repository() { # $1 = an absolute path; walks it, links and all. What cannot be told counts as in.
+  rest="$1" step="" links=0
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    case "$part" in
+      ''|.) continue ;;
+      ..) step="${step%/*}"; continue ;;
+    esac
+    if [ -L "$step/$part" ]; then
+      links=$((links + 1))
+      [ "$links" -le 40 ] || return 0
+      link_target "$step/$part" || return 0
+      case "$target_of_link" in /*) step="" ;; esac
+      rest="$target_of_link${rest:+/$rest}"
+      continue
+    fi
+    step="$step/$part"
+    [ -d "$step" ] || continue
+    git_there=""
+    if [ -e "$step/.git" ] && [ -n "$STANDS_IN$ABOUT" ]; then git_there="$(shared_git "$step")" || return 0; fi
+    for top in "$STANDS_IN" "$ABOUT"; do
+      [ -n "$top" ] || continue
+      if [ "$step" -ef "$top" ]; then return 0; fi
+      if [ "$top" = "$STANDS_IN" ]; then git_here="$STANDS_IN_GIT"; else git_here="$ABOUT_GIT"; fi
+      [ -n "$git_here" ] || continue
+      if [ "$step" -ef "$git_here" ]; then return 0; fi
+      if [ -n "$git_there" ] && [ "$git_there" -ef "$git_here" ]; then return 0; fi
+      if on_record "$step" "$git_here" "$git_there"; then return 0; fi
+    done
+  done
+  return 1
+}
+
+holds_linked_tool() { # whether a tool in the folder $1 is a link into the repository, or to nothing yet
+  for tool in $TOOLS $MORE_TOOLS; do
+    [ -L "$1/$tool" ] || continue
+    if [ ! -e "$1/$tool" ]; then
+      LEFT_OUT="${LEFT_OUT:-$1/$tool is a link to nothing}"
+      return 0
+    fi
+    if in_repository "$1/$tool"; then
+      LEFT_OUT="${LEFT_OUT:-$1/$tool is a link into the repository}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# shellcheck disable=SC3013
+settle_path() { # for everything called by name from here on, and what that starts
+  STANDS_IN="$(checkout_of .)"
+  STANDS_IN_GIT="" ABOUT_GIT=""
+  [ -z "$STANDS_IN" ] || STANDS_IN_GIT="$(shared_git "$STANDS_IN")" || die "cannot tell which repository $STANDS_IN belongs to"
+  [ ! -e "$ABOUT/.git" ] || ABOUT_GIT="$(shared_git "$ABOUT")" || die "cannot tell which repository $ABOUT belongs to"
+  if [ -n "$STANDS_IN" ] && ! [ "$STANDS_IN_GIT" -ef "$ABOUT_GIT" ]; then
+    ELSEWHERE=" Or run it from another folder: this one is in the repository $STANDS_IN."
+  fi
+  find_readlink
+  left="$GIVEN_PATH:" kept=""
+  while [ -n "$left" ]; do
+    entry="${left%%:*}"
+    left="${left#*:}"
+    case "$entry" in /*) ;; *) continue ;; esac
+    # One that is not there yet could turn up with the repository.
+    if [ ! -d "$entry" ] || in_repository "$entry" || holds_linked_tool "$entry"; then continue; fi
+    kept="${kept:+$kept:}$entry"
+  done
+  [ -n "$kept" ] || die "PATH names no folder that can be used: ${LEFT_OUT:-none is outside the repository and given as an absolute path}.$ELSEWHERE"
+  PATH="$kept"
+  export PATH
+}
+
+find_program() { # $1 = what helps, then names; prints the first one's path. 1: there is none, 2: said why not
+  help="$1" held=""
+  shift
+  for wanted in "$@"; do
+    left="$GIVEN_PATH:"
+    while [ -n "$left" ]; do
+      entry="${left%%:*}"
+      left="${left#*:}"
+      if [ ! -f "$entry/$wanted" ] || [ ! -x "$entry/$wanted" ]; then continue; fi
+      case "$entry" in
+        /*) if ! in_repository "$entry/$wanted"; then printf '%s\n' "$entry/$wanted"; return 0; fi ;;
+      esac
+      held="${held:-$entry/$wanted}"
+    done
+  done
+  [ -n "$held" ] || return 1
+  say "$held $NOT_USED. $help$ELSEWHERE" >&2
+  return 2
+}
+
+need_tools() { # what is called by name
+  for tool in $TOOLS; do
+    if command -v "$tool" >/dev/null 2>&1; then continue; fi
+    take_program "$tool is required" "Take that folder off PATH, and install $tool outside it." "$tool" >/dev/null
+    die "$tool is only in a folder of PATH that is left out, because $LEFT_OUT. Remove that link.$ELSEWHERE"
+  done
+}
+
+refuse_linked() { # dies if $1 in the default program folder leads into the repository
+  if [ "$BIN_GIVEN" = 1 ] || ! in_repository "$BIN_DIR/$1"; then return 0; fi
+  die "$BIN_DIR/$1 $NOT_USED. Remove it, or pass --bin-dir.$ELSEWHERE"
+}
+
+take_program() { # $1 = said when there is none, then as find_program; for $(...), which it ends
+  none="$1"
+  shift
+  find_program "$@" || { [ $? = 2 ] || die "$none"; exit 1; }
+}
+
 
 cleanup() {
   for path in "$TMP_DIR" "$STAGE_OUT" "$STAGE_REPO" "$STAGE_BIN"; do
@@ -64,7 +270,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+case "$0" in */*) SCRIPT_DIR="${0%/*}/" ;; *) SCRIPT_DIR=. ;; esac
+SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -133,9 +340,9 @@ unpack() { # $1 = archive, $2 = folder, $3 = z if compressed. Plain files and fo
 }
 
 find_wl() { # the CLI that has `workspace`: the headless one, else the desktop app's
-  if [ -n "${1:-}" ] && [ -x "$1/wl" ]; then printf '%s\n' "$1/wl"; return; fi
-  command -v wl 2>/dev/null || command -v waylode 2>/dev/null \
-    || die "wl (or the app's waylode command) is needed for Waylode's state, and is not installed"
+  if [ -n "${1:-}" ] && [ -x "$1/wl" ]; then refuse_linked wl; printf '%s\n' "$1/wl"; return; fi
+  take_program "wl (or the app's waylode command) is needed for Waylode's state, and is not installed" \
+    "Install Waylode outside it." wl waylode
 }
 
 # --- pack -------------------------------------------------------------------
@@ -169,7 +376,7 @@ add_suite_archive() { # $1 = archive, into the layout of a release
     cp "$published" "$release/$sums"
     [ ! -f "$published.asc" ] || cp "$published.asc" "$release/$sums.asc"
     say "$file matches its release checksums"
-  elif [ -n "$SUITES" ]; then
+  else
     say "$file is carried unverified (no $sums beside it); sha256 $sum"
   fi
   cp "$1" "$release/$file"
@@ -181,9 +388,12 @@ suite_from_host() { # an archive of the binaries installed here, named as a rele
   collected="$STAGE_OUT/host-suite"
   mkdir -p "$collected"
   for bin in $SUITE_BINS; do
-    if [ -n "$BIN_DIR" ]; then from="$BIN_DIR/$bin"; else from="$(command -v "$bin" 2>/dev/null || :)"; fi
-    if [ -z "$from" ] || [ ! -x "$from" ]; then
-      die "$bin is not installed here; run scripts/cloud/bootstrap.sh, pass --suite <archive>, or --no-suite"
+    missing="$bin is not installed here; run scripts/cloud/bootstrap.sh, pass --suite <archive>, or --no-suite"
+    if [ -n "$BIN_DIR" ]; then
+      from="$BIN_DIR/$bin"
+      [ -x "$from" ] || die "$missing"
+    else
+      from="$(take_program "$missing" "Pass --suite <archive>, or --bin-dir with the absolute path of the suite to carry." "$bin")"
     fi
     cp -L "$from" "$collected/$bin"
     chmod 0755 "$collected/$bin"
@@ -274,7 +484,7 @@ refuse_what_a_bundle_drops() { # what no ref reaches cannot travel in a Git bund
     elif [ "${line%% *}" = gone ]; then
       say "note: the worktree $tree is gone; if it still exists elsewhere, changes in it are not carried"
     else
-      printf '  %s, a worktree that cannot be reached here (git worktree prune forgets the ones that are gone)\n' "$tree" >> "$left"
+      printf '  %s, a worktree that cannot be reached here (if it was moved, run git worktree repair <its new path>; prune only if it is really gone)\n' "$tree" >> "$left"
     fi
     # Not refs/stash or Waylode's own refs: those stay behind.
     if [ "$tip" != - ] && ! git -C "$REPO" merge-base --is-ancestor "$tip" HEAD \
@@ -314,8 +524,9 @@ agent_line() { # $1 = name[@version]; prints "name version"
   case "$1" in
     *@*) version="${1#*@}" ;;
     *)
-      command -v "$name" >/dev/null 2>&1 || die "$name is not installed here; name a version: --agent $name@<version>"
-      version="$("$name" --version 2>/dev/null </dev/null | first_version || :)"
+      agent="$(take_program "$name is not installed here; name a version: --agent $name@<version>" \
+        "Name a version: --agent $name@<version>." "$name")" || exit 1
+      version="$("$agent" --version 2>/dev/null </dev/null | first_version || :)"
       ;;
   esac
   is_version "$version" || die "--agent $name needs an exact version, such as $name@1.2.3"
@@ -323,7 +534,7 @@ agent_line() { # $1 = name[@version]; prints "name version"
 }
 
 cmd_pack() {
-  OUT="" REPO="" SUITES="" BIN_DIR="" NO_SUITE=0 NO_STATE=0 LEAVE=0 AGENTS="" SUITE_VERSION=""
+  OUT="" REPO="" SUITES="" BIN_DIR="" NO_SUITE=0 NO_STATE=0 LEAVE=0 ASKED_AGENTS="" AGENTS="" SUITE_VERSION=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --out|--repo|--suite|--bin-dir|--agent)
@@ -333,7 +544,7 @@ cmd_pack() {
           --repo) REPO="$2" ;;
           --suite) SUITES="$SUITES$2$NL" ;;
           --bin-dir) BIN_DIR="$2" ;;
-          --agent) AGENTS="$AGENTS$(agent_line "$2")$NL" ;;
+          --agent) ASKED_AGENTS="$ASKED_AGENTS$2$NL" ;;
         esac
         shift 2
         ;;
@@ -348,10 +559,16 @@ cmd_pack() {
   if [ "$NO_SUITE" = 1 ] && [ -n "$SUITES$BIN_DIR" ]; then
     usage_error "--no-suite cannot be combined with --suite or --bin-dir"
   fi
-  need git
-  need tar
-
   asked="${REPO:-.}"
+  ABOUT="$(checkout_of "$asked")"
+  settle_path
+  need_tools
+  while [ -n "$ASKED_AGENTS" ]; do
+    line="$(agent_line "${ASKED_AGENTS%%"$NL"*}")" || exit 1
+    AGENTS="$AGENTS$line$NL"
+    ASKED_AGENTS="${ASKED_AGENTS#*"$NL"}"
+  done
+
   REPO="$(git -C "$asked" rev-parse --show-toplevel 2>/dev/null)" || die "not a Git checkout: $asked"
   REPO="$(cd "$REPO" && pwd -P)"
   case "$REPO" in *"$NL"*) die "a repository path with a line break cannot be packed" ;; esac
@@ -458,6 +675,7 @@ field() { sed -n "s/^$1=//p" "$BUNDLE/manifest" | head -n 1; }
 
 cmd_check() {
   [ $# -eq 1 ] || usage_error "check takes one bundle"
+  settle_path
   TMP_DIR="$(mktemp -d)"
   open_bundle "$1"
   [ -z "$FILE_SUM" ] || say "sha256 $FILE_SUM"
@@ -478,11 +696,11 @@ check_signature() { # $1 = checksum file, $2 = archive. A host set up to ask for
   fi
   if [ "$ALLOW_UNSIGNED" = 1 ]; then return 0; fi
   [ -f "$key" ] || die "release key not found: $key"
-  need gpg
+  gpg="$(take_program "gpg is required" "Install gpg outside it." gpg)"
   [ -f "$1.asc" ] || die "this host takes signed releases only, and the bundle's suite is not signed; pack a signed release with --suite, or pass --allow-unsigned-suite"
   mkdir "$TMP_DIR/gnupg"
-  GNUPGHOME="$TMP_DIR/gnupg" gpg --batch --quiet --import "$key" 2>/dev/null || die "cannot read the release key $key"
-  GNUPGHOME="$TMP_DIR/gnupg" gpg --batch --quiet --verify "$1.asc" "$1" 2>/dev/null \
+  GNUPGHOME="$TMP_DIR/gnupg" "$gpg" --batch --quiet --import "$key" 2>/dev/null || die "cannot read the release key $key"
+  GNUPGHOME="$TMP_DIR/gnupg" "$gpg" --batch --quiet --verify "$1.asc" "$1" 2>/dev/null \
     || die "the suite's checksums are not signed by the release key $key"
   [ "$(listed_sum "$1" "${2##*/}")" = "$(sha256_of "$2")" ] || die "the signed release checksums do not cover ${2##*/}"
 }
@@ -494,6 +712,7 @@ check_installed_suite() { # $1 = version, $2 = unpacked suite; refuses to replac
   for bin in $SUITE_BINS; do
     [ -e "$BIN_DIR/$bin" ] || continue
     [ "$(sha256_of "$BIN_DIR/$bin")" != "$(sha256_of "$2/$bin")" ] || continue
+    refuse_linked "$bin"
     present="$("$BIN_DIR/$bin" --version 2>/dev/null </dev/null | first_version || :)"
     die "$BIN_DIR has another $bin (${present:-unknown version}) than the bundle's Waylode $1; pass --replace-suite or --skip-suite"
   done
@@ -672,7 +891,8 @@ restore_state() {
 }
 
 agent_is_present() { # $1 name, $2 version
-  for found in "$BIN_DIR/$1" "$(command -v "$1" 2>/dev/null || :)"; do
+  [ ! -x "$BIN_DIR/$1" ] || refuse_linked "$1"
+  for found in "$BIN_DIR/$1" "$(find_program "" "$1" 2>/dev/null || :)"; do
     [ -x "$found" ] || continue
     [ "$("$found" --version 2>/dev/null </dev/null | first_version || :)" != "$2" ] || return 0
   done
@@ -680,6 +900,7 @@ agent_is_present() { # $1 name, $2 version
 }
 
 plan_agents() { # refuses before anything is installed
+  NPM=""
   : > "$TMP_DIR/agents"
   [ "$SKIP_AGENTS" = 0 ] || return 0
   sed -n 's/^agent=//p' "$BUNDLE/manifest" > "$TMP_DIR/wanted"
@@ -687,7 +908,8 @@ plan_agents() { # refuses before anything is installed
     agent_package "$name" >/dev/null || die "the bundle names an unknown agent: $name"
     is_version "$version" || die "the bundle names no exact version of $name"
     if agent_is_present "$name" "$version"; then say "$name $version is already installed"; continue; fi
-    command -v npm >/dev/null 2>&1 || die "npm is needed to install $name $version; install Node.js, or pass --skip-agents"
+    NPM="$(take_program "npm is needed to install $name $version; install Node.js, or pass --skip-agents" \
+      "Install Node.js outside it, or pass --skip-agents." npm)"
     if { [ -e "$BIN_DIR/$name" ] || [ -L "$BIN_DIR/$name" ]; } \
       && case "$(readlink "$BIN_DIR/$name" 2>/dev/null || :)" in "$AGENTS_DIR"/*) false ;; esac; then
       die "$BIN_DIR/$name was not installed by this script; remove it, or pass --skip-agents"
@@ -700,7 +922,7 @@ install_agents() { # each version in its own folder, so two bundles never share 
   while read -r name version; do
     home="$AGENTS_DIR/$name/$version"
     (umask 022 && mkdir -p "$home" "$BIN_DIR" \
-      && npm install --prefix "$home" --no-audit --no-fund --loglevel=error "$(agent_package "$name")@$version" </dev/null >/dev/null) \
+      && "$NPM" install --prefix "$home" --no-audit --no-fund --loglevel=error "$(agent_package "$name")@$version" </dev/null >/dev/null) \
       || die "could not install $name $version; run up again to retry"
     "$home/node_modules/.bin/$name" --version >/dev/null 2>&1 </dev/null || die "$name $version does not run here"
     ln -sf "$home/node_modules/.bin/$name" "$BIN_DIR/$name"
@@ -742,15 +964,23 @@ cmd_up() {
   if [ "$TRUST" = 1 ] && [ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CODEX_CI:-}${CODEX_THREAD_ID:-}${CURSOR_AGENT:-}${GEMINI_CLI:-}${WAYLODE_AGENT:-}" ]; then
     die "refusing to trust a repository inside an agent session"
   fi
-  need git
-  need tar
+  case "$DEST" in *"$NL") usage_error "--dest must not end in a line break" ;; /*) ;; *) DEST="$(pwd -P)/$DEST" ;; esac
+  ABOUT="$DEST"
+  settle_path
+  need_tools
   if [ -z "$BIN_DIR" ]; then
+    BIN_GIVEN=0
     if [ "$(id -u)" = 0 ]; then BIN_DIR=/usr/local/bin; else BIN_DIR="${HOME:?HOME is not set; pass --bin-dir}/.local/bin"; fi
   fi
   case "$BIN_DIR" in /*) ;; *) BIN_DIR="$(pwd -P)/$BIN_DIR" ;; esac
 
   SHARE_DIR="$(dirname "$BIN_DIR")/share/waylode"
   AGENTS_DIR="$SHARE_DIR/agents"
+  for folder in "$BIN_DIR" "$SHARE_DIR"; do
+    if [ "$BIN_GIVEN" = 0 ] && in_repository "$folder"; then
+      die "$folder is in the repository, so nothing is installed there or used from it. Pass --bin-dir.$ELSEWHERE"
+    fi
+  done
 
   TMP_DIR="$(mktemp -d)"
   open_bundle "$SOURCE"
@@ -764,7 +994,12 @@ cmd_up() {
 
   # A missing index only costs speed, so it does not fail the restore.
   devmap="$BIN_DIR/devmap"
-  [ -x "$devmap" ] || devmap="$(command -v devmap 2>/dev/null || :)"
+  if [ -x "$devmap" ]; then
+    refuse_linked devmap
+  else
+    devmap="$(find_program "Take that folder off PATH, or install DevCouncil outside it, and run up again." devmap)" \
+      || { [ $? = 1 ] || exit 1; }
+  fi
   if [ -n "$devmap" ]; then
     say "building the code index, which can take minutes for a large repository"
     (cd "$DEST" && "$devmap" build --manifest >/dev/null 2>"$TMP_DIR/error" </dev/null) \
@@ -772,12 +1007,16 @@ cmd_up() {
   fi
   if [ "$TRUST" = 1 ]; then
     mcp="$BIN_DIR/waylode-mcp"
-    if [ "$SKIP_SUITE" = 1 ] && [ ! -x "$mcp" ]; then mcp="$(command -v waylode-mcp || die "waylode-mcp is not installed")"; fi
+    if [ -x "$mcp" ]; then
+      refuse_linked waylode-mcp
+    elif [ "$SKIP_SUITE" = 1 ]; then
+      mcp="$(take_program "waylode-mcp is not installed" "Install Waylode outside it." waylode-mcp)"
+    fi
     "$mcp" trust --yes --folder "$DEST" >/dev/null || die "the environment is ready, but $DEST was not trusted"
   else
     say "approvals are not carried: in your own terminal, run: waylode-mcp trust $DEST"
   fi
-  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "add $BIN_DIR to PATH" ;; esac
+  case ":$GIVEN_PATH:" in *":$BIN_DIR:"*) ;; *) say "add $BIN_DIR to PATH" ;; esac
   say "ready: $DEST"
 }
 
@@ -787,6 +1026,6 @@ case "$command" in
   pack) cmd_pack "$@" ;;
   check) cmd_check "$@" ;;
   up) cmd_up "$@" ;;
-  -h|--help|"") sed -n '/^# One file/,/^# your task history/s/^# \{0,1\}//p' "$0" ;;
+  -h|--help|"") settle_path; sed -n '/^# One file/,/^# your task history/s/^# \{0,1\}//p' "$0" ;;
   *) usage_error "unknown command: $command" ;;
 esac

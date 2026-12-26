@@ -59,8 +59,9 @@ export interface CoverageArtifactsChangedPayload {
 }
 
 /**
- * Emitted once per repository and launch when a repository's own Git hooks
- * cannot run because of a Waylode folder. `GitHooksLost` in `commands/repo.rs`.
+ * Emitted once per repository and launch when a repository's Waylode hook folder
+ * leaves hooks missing or out of date until the person acts. `GitHooksLost` in
+ * `commands/repo.rs`.
  */
 export interface GitHooksLostPayload {
   path: string;

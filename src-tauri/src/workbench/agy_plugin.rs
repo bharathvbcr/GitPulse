@@ -32,11 +32,22 @@
 //!    - `mcp.json` invokes `"./bin/waylode-mcp"` (or `"./bin/waylode-mcp.cmd"`
 //!      on Windows), satisfying strict Agent Plugins 1.0.0 validation while still
 //!      resolving an unindexed app bundle.
-//!    - `bin/waylode-hook` fails closed (`exit 2` with `"decision":"block"`)
-//!      when invoked inside a Waylode PTY (`WAYLODE_SESSION_ID` /
-//!      `WAYLODE_TERMINAL_SESSION` or legacy `GITPULSE_*` set) if the binary disappears,
-//!      while exiting `0` outside Waylode so moving `Waylode.app` to Trash never bricks
-//!      standalone `agy` sessions.
+//!    - Each wrapper runs the one program it names by its absolute path, and never
+//!      looks for another. When that is gone, it says so and what helps. A program found
+//!      on `PATH` is judged again when a repository becomes known, and one that is in it is
+//!      named no longer ([`refresh_wrappers`]).
+//!    - Antigravity logs and ignores a hook that exits with anything but `0`, and has no
+//!      `"block"` decision (<https://antigravity.google/docs/hooks>). So inside a Waylode
+//!      terminal (`WAYLODE_SESSION_ID` / `WAYLODE_TERMINAL_SESSION` or legacy `GITPULSE_*`
+//!      set) `bin/waylode-hook` answers for a program that is gone or does not start: at
+//!      `SessionStart` with the message, at `PreInvocation` with the message and
+//!      `"terminationBehavior":"terminate"`, which stops before the model is called. After
+//!      a model call and everywhere else it is a failed hook, so nothing that is
+//!      under way is cut off, and moving `Waylode.app` to Trash never bricks standalone
+//!      `agy` sessions.
+//!    - A Windows script is ASCII only, because `cmd` reads it in the console's code page.
+//!      What else is in a path has to come from one of [`CMD_FOLDERS`]; where it does not,
+//!      the script says so and fails, and stops nothing.
 //! 5. No `PreToolUse` hook is registered. Antigravity IDE 2.32.1 turned every
 //!    answer from one that was not `"decision":"allow"` — `{}` included — into
 //!    "tool call denied by pre-tool hook", so the collision guard and command
@@ -44,8 +55,11 @@
 //!    own approval settings, so Antigravity runs ungated; Waylode still records
 //!    its edits through `PostToolUse`.
 
+use crate::engine::process::{self, NotFound};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const PLUGIN_JSON: &str = include_str!("../../../plugins/waylode/plugin.json");
 const HOOKS_JSON: &str = include_str!("../../../plugins/waylode/hooks.json");
@@ -277,20 +291,24 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_helper_binary_with(
+/// The helper `name`: the one the person names in the environment, the one beside this
+/// program, or the one [`process::find_companion`] finds. The plugin serves every repository
+/// Antigravity is used in, so that one comes from outside all that are known.
+fn resolve_helper_binary(
     primary_env: &str,
     legacy_env: &str,
     name: &str,
     legacy_name: &str,
     exe: Option<&Path>,
-    path_env: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, String> {
     if let Some(explicit) =
         crate::env_compat::var_os_compat(primary_env, legacy_env).filter(|v| !v.is_empty())
     {
         let candidate = PathBuf::from(explicit);
         if is_executable_file(&candidate) {
-            return Ok(candidate);
+            // The wrapper that names it runs in the agent's folder, not in this one.
+            return std::path::absolute(&candidate)
+                .map_err(|e| format!("{primary_env} could not be made absolute: {e}"));
         }
         return Err(format!(
             "{primary_env} points to {}, which is not an executable file",
@@ -302,24 +320,30 @@ fn resolve_helper_binary_with(
     } else {
         name.to_owned()
     };
-    let legacy_bin_name = if cfg!(windows) {
-        format!("{legacy_name}.exe")
-    } else {
-        legacy_name.to_owned()
-    };
     let beside = exe.and_then(Path::parent).map(|dir| dir.join(&bin_name));
     if let Some(path) = beside.as_ref().filter(|p| is_executable_file(p)) {
         return Ok(path.clone());
     }
-    if let Some(paths) = path_env {
-        for candidate_name in [&bin_name, &legacy_bin_name] {
-            for dir in std::env::split_paths(paths) {
-                let candidate = dir.join(candidate_name);
-                if is_executable_file(&candidate) {
-                    return Ok(candidate);
-                }
+    let mut not_used = None;
+    for wanted in [name, legacy_name] {
+        match process::find_companion(wanted) {
+            Ok(path) => return Ok(PathBuf::from(path)),
+            Err(NotFound::Nowhere) => {}
+            Err(NotFound::OnlyInside(folder)) => {
+                not_used.get_or_insert(format!(
+                    "{wanted} is only inside a project, in {}",
+                    folder.display()
+                ));
+            }
+            Err(NotFound::Unreadable(why)) => {
+                not_used.get_or_insert(format!(
+                    "it could not be told whether {wanted} is inside a project: {why}"
+                ));
             }
         }
+    }
+    if let Some(why) = not_used {
+        return Err(why);
     }
     match beside {
         Some(path) => Err(format!(
@@ -330,24 +354,6 @@ fn resolve_helper_binary_with(
             "current executable path could not be determined and {bin_name} is not on PATH"
         )),
     }
-}
-
-fn resolve_helper_binary(
-    primary_env: &str,
-    legacy_env: &str,
-    name: &str,
-    legacy_name: &str,
-    exe: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let path_env = std::env::var_os("PATH");
-    resolve_helper_binary_with(
-        primary_env,
-        legacy_env,
-        name,
-        legacy_name,
-        exe,
-        path_env.as_deref(),
-    )
 }
 
 pub(crate) fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
@@ -413,7 +419,6 @@ pub(crate) fn write_regular_file(
     executable: bool,
 ) -> Result<(), String> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -485,6 +490,16 @@ fn rewrite_agy_hooks_for(
         shell_single_quote(&wrapper_hook_path.to_string_lossy())
     };
     let prefix = "waylode-hook ";
+    // `peer-inbox` serves three events, and the wrapper answers differently for each. The
+    // program takes no argument there and does not look at one.
+    let command = |event: &str, rest: &str| {
+        let event = if rest.ends_with(" peer-inbox") {
+            format!(" {event}")
+        } else {
+            String::new()
+        };
+        Value::String(format!("{quoted_hook} {rest}{event}"))
+    };
 
     let root = parsed
         .get_mut("waylode")
@@ -493,7 +508,7 @@ fn rewrite_agy_hooks_for(
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
 
-    for (_event, entries) in root.iter_mut() {
+    for (event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
             continue;
         };
@@ -502,13 +517,13 @@ fn rewrite_agy_hooks_for(
                 for handler in nested.iter_mut() {
                     if let Some(cmd) = handler.get("command").and_then(Value::as_str) {
                         if let Some(rest) = cmd.strip_prefix(prefix) {
-                            handler["command"] = Value::String(format!("{quoted_hook} {rest}"));
+                            handler["command"] = command(event, rest);
                         }
                     }
                 }
             } else if let Some(cmd) = item.get("command").and_then(Value::as_str) {
                 if let Some(rest) = cmd.strip_prefix(prefix) {
-                    item["command"] = Value::String(format!("{quoted_hook} {rest}"));
+                    item["command"] = command(event, rest);
                 }
             }
         }
@@ -520,42 +535,372 @@ fn rewrite_agy_hooks_for(
     Ok(out)
 }
 
-fn build_mcp_wrapper_for(mcp_bin: &Path, windows: bool) -> String {
-    if windows {
-        let quoted = windows_double_quote(&mcp_bin.to_string_lossy());
-        return format!(
-            "@echo off\r\nif exist {quoted} (\r\n  {quoted} %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere waylode-mcp.exe >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  waylode-mcp.exe %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere gitpulse-mcp.exe >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  gitpulse-mcp.exe %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwaylode-mcp.exe %*\r\n"
-        );
-    }
-    let quoted = shell_single_quote(&mcp_bin.to_string_lossy());
+/// What a wrapper says when the program it names is gone, or it names none.
+fn missing_helper(name: &str, program: Option<&Path>, lost: &str) -> String {
+    let missing = match program {
+        Some(program) => format!("no program that can run is at {}", program.display()),
+        None => format!("no {name} is known outside your projects"),
+    };
     format!(
-        "#!/bin/sh\nif [ -x {quoted} ]; then\n  exec {quoted} \"$@\"\nfi\nif command -v waylode-mcp >/dev/null 2>&1; then\n  exec waylode-mcp \"$@\"\nfi\nif command -v gitpulse-mcp >/dev/null 2>&1; then\n  exec gitpulse-mcp \"$@\"\nfi\nexec waylode-mcp \"$@\"\n"
+        "Waylode: {missing}, so {lost}. Open Waylode, which sets this plugin up again when it \
+         starts, or reinstall it if {name} is still missing then. To use Antigravity without \
+         Waylode, turn off \"Configure agent CLIs and plugins Waylode manages\" in Waylode's \
+         settings, or delete the folder plugins/waylode in Antigravity's config folder."
     )
 }
 
-fn build_mcp_wrapper(mcp_bin: &Path) -> String {
-    build_mcp_wrapper_for(mcp_bin, cfg!(windows))
+const MCP_LOST: &str = "Waylode's tools are not available";
+const HOOK_LOST: &str = "Waylode's hook did not run";
+
+/// An answer that shows `message`, and with `stop` ends the turn before the model is called,
+/// both as Antigravity documents them for `PreInvocation`.
+fn hook_answer(message: &str, stop: bool) -> String {
+    let mut answer = json!({
+        "injectSteps": [{ "errorMessage": { "userMessage": message } }],
+    });
+    if stop {
+        answer["terminationBehavior"] = json!("terminate");
+    }
+    ascii_json(&answer)
 }
 
-fn build_hook_wrapper_for(hook_bin: &Path, windows: bool) -> String {
-    if windows {
-        let quoted = windows_double_quote(&hook_bin.to_string_lossy());
-        return format!(
-            "@echo off\r\nif exist {quoted} (\r\n  {quoted} %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere waylode-hook.exe >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  waylode-hook.exe %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere gitpulse-hook.exe >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  gitpulse-hook.exe %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif \"%WAYLODE_SESSION_ID%%WAYLODE_TERMINAL_SESSION%%{legacy}_SESSION_ID%%{legacy}_TERMINAL_SESSION%\"==\"\" exit /b 0\r\necho {{\"decision\":\"block\",\"reason\":\"Waylode safety hook binary is missing from this terminal session.\"}}\r\nexit /b 2\r\n",
-            // The legacy variable prefix is spliced in so no `%G` appears in this source: a test
-            // forbids that pair outside the one git signature format, and here it is only a
-            // Windows environment variable.
-            legacy = "GITPULSE",
-        );
+/// `value` in ASCII. A Windows script prints it in the console's code page, and an answer
+/// that is not valid JSON is ignored.
+fn ascii_json(value: &Value) -> String {
+    use std::fmt::Write as _;
+    let json = value.to_string();
+    let mut ascii = String::with_capacity(json.len());
+    for unit in json.chars() {
+        if unit.is_ascii() {
+            ascii.push(unit);
+        } else {
+            for half in unit.encode_utf16(&mut [0; 2]) {
+                let _ = write!(ascii, "\\u{half:04x}");
+            }
+        }
     }
-    let quoted = shell_single_quote(&hook_bin.to_string_lossy());
+    ascii
+}
+
+/// The language a wrapper is written in.
+#[derive(Clone, Copy)]
+enum Script<'a> {
+    Sh,
+    /// With the folders a path may start from, by the variables that name them.
+    Cmd(&'a [(&'static str, String)]),
+}
+
+/// Folders below which programs are installed and whose names come from the person or the
+/// system. `cmd` keeps the values of variables in Unicode, whatever the code page is.
+const CMD_FOLDERS: [&str; 4] = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles"];
+
+fn cmd_folders() -> Vec<(&'static str, String)> {
+    let value = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    CMD_FOLDERS
+        .into_iter()
+        .filter_map(|name| Some((name, value(name)?)))
+        .collect()
+}
+
+/// `build` with the language of the scripts of this system.
+fn in_this_script(build: impl Fn(Script<'_>) -> String) -> String {
+    if cfg!(windows) {
+        build(Script::Cmd(&cmd_folders()))
+    } else {
+        build(Script::Sh)
+    }
+}
+
+/// `text` in a Windows script, where `%` starts the name of a variable.
+fn in_cmd(text: &str) -> String {
+    text.replace('%', "%%")
+}
+
+/// `program` as a Windows script can name it, and the variable that takes. `None` when that
+/// would need a character that means something else in another code page.
+fn cmd_path(
+    program: &str,
+    folders: &[(&'static str, String)],
+) -> Option<(String, Option<&'static str>)> {
+    if program.is_ascii() {
+        return Some((in_cmd(program), None));
+    }
+    folders.iter().find_map(|(name, folder)| {
+        let (start, rest) = program.split_at_checked(folder.len())?;
+        (start.eq_ignore_ascii_case(folder) && rest.starts_with('\\') && rest.is_ascii())
+            .then(|| (format!("%{name}%{}", in_cmd(rest)), Some(*name)))
+    })
+}
+
+/// The first lines of a Windows script. The program is in them in a form that can be read
+/// back, whether the script can run it or not.
+fn cmd_head(program: Option<&Path>) -> String {
+    let named = json!(program.map(Path::to_string_lossy));
+    format!("@echo off\r\nrem names {}\r\n", in_cmd(&ascii_json(&named)))
+}
+
+/// The end of a Windows script: the message on stderr, and a failure.
+fn cmd_failure(message: &str) -> String {
+    // In quotes, where `&` and its like are only text.
+    let message: String = in_cmd(message)
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_ascii() => c,
+            _ => '?',
+        })
+        .collect();
+    format!(":failed\r\n>&2 echo \"{message}\"\r\nexit /b 1\r\n")
+}
+
+/// What a Windows script says instead of running a program it cannot name.
+fn cannot_be_written(name: &str, program: &Path, lost: &str) -> String {
     format!(
-        "#!/bin/sh\nif [ -x {quoted} ]; then\n  exec {quoted} \"$@\"\nfi\nif command -v waylode-hook >/dev/null 2>&1; then\n  exec waylode-hook \"$@\"\nfi\nif command -v gitpulse-hook >/dev/null 2>&1; then\n  exec gitpulse-hook \"$@\"\nfi\nif [ -z \"${{WAYLODE_SESSION_ID:-}}${{WAYLODE_TERMINAL_SESSION:-}}${{GITPULSE_SESSION_ID:-}}${{GITPULSE_TERMINAL_SESSION:-}}\" ]; then\n  exit 0\nfi\nprintf '%s\\n' '{{\"decision\":\"block\",\"reason\":\"Waylode safety hook binary is missing from this terminal session.\"}}'\nexit 2\n"
+        "Waylode: the path of {name}, {}, has letters that this script cannot name safely, so \
+         {lost}. Install Waylode below your own user folder, or in a folder whose path has \
+         English letters only.",
+        program.display()
     )
 }
 
-fn build_hook_wrapper(hook_bin: &Path) -> String {
-    build_hook_wrapper_for(hook_bin, cfg!(windows))
+fn sh_failure(message: &str) -> String {
+    format!(
+        "printf '%s\\n' {} >&2\nexit 1\n",
+        shell_single_quote(message)
+    )
+}
+
+/// The start of a script for `sh`: the program, or nothing where none is known.
+fn sh_head(program: Option<&Path>) -> String {
+    let program = program.map(Path::to_string_lossy).unwrap_or_default();
+    format!("#!/bin/sh\nprogram={}\n", shell_single_quote(&program))
+}
+
+/// The message where `program` is missing, and how a Windows script names it if it can.
+/// `Err` is the whole script when it cannot.
+fn cmd_program(
+    name: &str,
+    program: Option<&Path>,
+    lost: &str,
+    folders: &[(&'static str, String)],
+) -> Result<(String, Option<String>), String> {
+    let head = cmd_head(program);
+    let Some(path) = program else {
+        return Ok((head, None));
+    };
+    match cmd_path(&path.to_string_lossy(), folders) {
+        Some((path, None)) => Ok((head, Some(format!("\"{path}\"")))),
+        // Without the variable the path would be another one, and that one is not missing.
+        Some((path, Some(variable))) => Ok((
+            format!("{head}if not defined {variable} goto failed\r\n"),
+            Some(format!("\"{path}\"")),
+        )),
+        None => Err(head + &cmd_failure(&cannot_be_written(name, path, lost))),
+    }
+}
+
+fn mcp_wrapper(program: Option<&Path>, script: Script<'_>) -> String {
+    let name = "waylode-mcp";
+    let message = missing_helper(name, program, MCP_LOST);
+    // `--version` first: a program for another processor is there, and does not start.
+    let folders = match script {
+        Script::Sh => {
+            return sh_head(program)
+                + "if [ -f \"$program\" ] && [ -x \"$program\" ] && \"$program\" --version </dev/null >/dev/null 2>&1; then\n  exec \"$program\" \"$@\"\nfi\n"
+                + &sh_failure(&message);
+        }
+        Script::Cmd(folders) => folders,
+    };
+    let (head, quoted) = match cmd_program(name, program, MCP_LOST, folders) {
+        Ok(named) => named,
+        Err(script) => return script,
+    };
+    // Not in a block: there `%ERRORLEVEL%` is read before the program runs.
+    let run = quoted.map_or_else(String::new, |quoted| {
+        format!(
+            "if not exist {quoted} goto failed\r\n{quoted} --version <nul >nul 2>nul\r\nif not \"%ERRORLEVEL%\"==\"0\" goto failed\r\n{quoted} %*\r\nexit /b %ERRORLEVEL%\r\n"
+        )
+    });
+    head + &run + &cmd_failure(&message)
+}
+
+fn build_mcp_wrapper(program: Option<&Path>) -> String {
+    in_this_script(|script| mcp_wrapper(program, script))
+}
+
+fn hook_wrapper(program: Option<&Path>, script: Script<'_>) -> String {
+    let name = "waylode-hook";
+    let message = missing_helper(name, program, HOOK_LOST);
+    let (say, stop) = (hook_answer(&message, false), hook_answer(&message, true));
+    // Only where there is an answer to give is the program tried first: it is started twice
+    // then, and a hook runs after every tool.
+    let folders = match script {
+        Script::Sh => {
+            return format!(
+                "{}answer=\nif [ -n \"${{WAYLODE_SESSION_ID:-}}${{WAYLODE_TERMINAL_SESSION:-}}${{GITPULSE_SESSION_ID:-}}${{GITPULSE_TERMINAL_SESSION:-}}\" ]; then\n  case \" $* \" in\n    *\" peer-inbox SessionStart \"*) answer={} ;;\n    *\" peer-inbox PreInvocation \"*) answer={} ;;\n  esac\nfi\nif [ -f \"$program\" ] && [ -x \"$program\" ]; then\n  if [ -z \"$answer\" ] || \"$program\" --version </dev/null >/dev/null 2>&1; then\n    exec \"$program\" \"$@\"\n  fi\nfi\nif [ -n \"$answer\" ]; then\n  printf '%s\\n' \"$answer\"\n  exit 0\nfi\n{}",
+                sh_head(program),
+                shell_single_quote(&say),
+                shell_single_quote(&stop),
+                sh_failure(&message),
+            );
+        }
+        Script::Cmd(folders) => folders,
+    };
+    let (head, quoted) = match cmd_program(name, program, HOOK_LOST, folders) {
+        Ok(named) => named,
+        Err(script) => return script,
+    };
+    let answer = |label: &str, answer: &str| {
+        let starts = quoted.as_ref().map_or_else(String::new, |quoted| {
+            format!(
+                "if not exist {quoted} goto {label}_answer\r\n{quoted} --version <nul >nul 2>nul\r\nif \"%ERRORLEVEL%\"==\"0\" goto run\r\n"
+            )
+        });
+        format!(
+            ":{label}\r\n{starts}:{label}_answer\r\necho {}\r\nexit /b 0\r\n",
+            in_cmd(answer)
+        )
+    };
+    let run = quoted.as_ref().map_or_else(
+        || "goto failed\r\n".to_owned(),
+        |quoted| {
+            format!("if not exist {quoted} goto failed\r\n{quoted} %*\r\nexit /b %ERRORLEVEL%\r\n")
+        },
+    );
+    format!(
+        "{head}if \"%WAYLODE_SESSION_ID%%WAYLODE_TERMINAL_SESSION%%{legacy}_SESSION_ID%%{legacy}_TERMINAL_SESSION%\"==\"\" goto run\r\nfor %%a in (%*) do if \"%%~a\"==\"SessionStart\" goto start\r\nfor %%a in (%*) do if \"%%~a\"==\"PreInvocation\" goto model\r\n:run\r\n{run}{}{}{}",
+        answer("start", &say),
+        answer("model", &stop),
+        cmd_failure(&message),
+        // The legacy variable prefix is spliced in so no `%G` appears in this source: a test
+        // forbids that pair outside the one git signature format, and here it is only a
+        // Windows environment variable.
+        legacy = "GITPULSE",
+    )
+}
+
+fn build_hook_wrapper(program: Option<&Path>) -> String {
+    in_this_script(|script| hook_wrapper(program, script))
+}
+
+/// The program a wrapper names, this build's or an earlier one's.
+fn named_by_wrapper(text: &str, windows: bool) -> Option<PathBuf> {
+    if windows {
+        if let Some(text) = text.strip_prefix("@echo off\r\nrem names ") {
+            let named = text.split_once("\r\n")?.0.replace("%%", "%");
+            let named: Option<String> = serde_json::from_str(&named).ok()?;
+            return named.map(PathBuf::from);
+        }
+        let text = text.strip_prefix("@echo off\r\nif exist \"")?;
+        return Some(PathBuf::from(text.split_once('"')?.0));
+    }
+    let text = text.strip_prefix("#!/bin/sh\n")?;
+    let mut text = text
+        .strip_prefix("program='")
+        .or_else(|| text.strip_prefix("if [ -x '"))?;
+    // The way `shell_single_quote` wrote it.
+    let mut named = String::new();
+    loop {
+        let (part, rest) = text.split_once('\'')?;
+        named.push_str(part);
+        let Some(more) = rest.strip_prefix(r"\''") else {
+            return (!named.is_empty()).then(|| PathBuf::from(named));
+        };
+        named.push('\'');
+        text = more;
+    }
+}
+
+/// One of the two programs the plugin runs.
+struct Helper {
+    name: &'static str,
+    legacy_name: &'static str,
+    env: &'static str,
+    legacy_env: &'static str,
+    wrapper: fn(Option<&Path>) -> String,
+}
+
+const MCP: Helper = Helper {
+    name: "waylode-mcp",
+    legacy_name: "gitpulse-mcp",
+    env: "WAYLODE_MCP_PATH",
+    legacy_env: "GITPULSE_MCP_PATH",
+    wrapper: build_mcp_wrapper,
+};
+const HOOK: Helper = Helper {
+    name: "waylode-hook",
+    legacy_name: "gitpulse-hook",
+    env: "WAYLODE_HOOK_PATH",
+    legacy_env: "GITPULSE_HOOK_PATH",
+    wrapper: build_hook_wrapper,
+};
+
+impl Helper {
+    fn find(&self) -> Result<PathBuf, String> {
+        resolve_helper_binary(
+            self.env,
+            self.legacy_env,
+            self.name,
+            self.legacy_name,
+            std::env::current_exe().ok().as_deref(),
+        )
+    }
+}
+
+/// Judges the programs the staged wrappers name by what is known now, and writes a wrapper
+/// again where that changes it. A wrapper that cannot be read or written does not keep the
+/// other from being checked. One names the program `find` has for it. If there is none, it
+/// keeps the one it names unless that is inside a known repository, and otherwise names none.
+fn refresh_wrappers(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    find: impl Fn(&Helper) -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let plugins_dir = resolve_antigravity_config_dir(home_root, agy_home)?.join("plugins");
+    let plugin_dir = plugins_dir.join("waylode");
+    check_existing_ancestors_no_symlink(&plugins_dir)?;
+    if !verify_owned_or_absent(&plugin_dir)? {
+        return Ok(());
+    }
+    let bin_dir = plugin_dir.join("bin");
+    ensure_non_symlink_dir(&bin_dir)?;
+    let failures: Vec<String> = [MCP, HOOK]
+        .iter()
+        .filter_map(|helper| refresh_wrapper(&bin_dir, helper, &find).err())
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn refresh_wrapper(
+    bin_dir: &Path,
+    helper: &Helper,
+    find: impl Fn(&Helper) -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let end = if cfg!(windows) { ".cmd" } else { "" };
+    let path = bin_dir.join(format!("{}{end}", helper.name));
+    let text = match std::fs::read(&path) {
+        // Lossy, for a wrapper damaged since: it names nothing then and is written again.
+        Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let found = find(helper)
+        .ok()
+        .filter(|program| !crate::desktop::launch_agent::is_ephemeral_mount(program));
+    let program = found.or_else(|| {
+        named_by_wrapper(&text, cfg!(windows)).filter(|named| {
+            named.is_absolute() && process::none_is_inside_known_repositories(&[named])
+        })
+    });
+    let wanted = (helper.wrapper)(program.as_deref());
+    if wanted != text {
+        write_regular_file(&path, wanted.as_bytes(), true)?;
+    }
+    Ok(())
 }
 
 fn verify_owned_or_absent_with(plugin_dir: &Path, marker_name: &str) -> Result<bool, String> {
@@ -795,8 +1140,16 @@ pub(crate) fn sync_under_home_with(
     };
     let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
     let wrapper_hook = bin_dir.join(hook_wrapper_name);
-    write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)?;
-    write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)?;
+    write_regular_file(
+        &wrapper_mcp,
+        build_mcp_wrapper(Some(mcp_bin)).as_bytes(),
+        true,
+    )?;
+    write_regular_file(
+        &wrapper_hook,
+        build_hook_wrapper(Some(hook_bin)).as_bytes(),
+        true,
+    )?;
 
     write_regular_file(
         &plugin_dir.join("plugin.json"),
@@ -953,20 +1306,62 @@ pub(crate) fn should_sync_from_settings(
     settings.configure_agents
 }
 
+/// The user's home and `ANTIGRAVITY_HOME`, or `None` when there is neither.
+fn homes() -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    let set = |value: Option<std::ffi::OsString>| {
+        value.filter(|value| !value.is_empty()).map(PathBuf::from)
+    };
+    let home = set(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")));
+    let agy_home = set(std::env::var_os("ANTIGRAVITY_HOME"));
+    (home.is_some() || agy_home.is_some()).then_some((home, agy_home))
+}
+
+/// Held from looking for the helpers to writing them down, so that what was found with fewer
+/// repositories known is not written over what was found with more.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// [`refresh_wrappers`] for the current user, where the plugin is wanted.
+fn refresh_from_settings() {
+    let Some((home, agy_home)) = homes() else {
+        return;
+    };
+    if !should_sync_from_settings(&crate::tool_config::session_alerts()) {
+        return;
+    }
+    let _writing = crate::supervisor::lock_or_recover(&WRITING);
+    if let Err(error) = refresh_wrappers(home.as_deref(), agy_home.as_deref(), Helper::find) {
+        log::warn!(target: "workbench", "Antigravity plugin wrappers were not checked again: {error}");
+    }
+}
+
+/// Has the wrappers checked soon, off the thread that noted a repository. Calls that come
+/// before the check starts share it.
+fn check_wrappers_soon() {
+    static DUE: AtomicBool = AtomicBool::new(false);
+    if DUE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started =
+        crate::supervisor::spawn_one_of_many("agy-plugin-check", "antigravity plugin sync", || {
+            DUE.store(false, Ordering::Release);
+            refresh_from_settings();
+        });
+    if let Err(error) = started {
+        DUE.store(false, Ordering::Release);
+        log::warn!(target: "workbench", "Antigravity plugin check did not start: {error}");
+    }
+}
+
 /// Applies the user's `session_alerts.configure_agents` preference to
 /// `<gemini_config>/plugins/waylode` (honoring `ANTIGRAVITY_HOME`, falling back
 /// to `HOME` / `USERPROFILE`).
 pub(crate) fn apply_from_settings() {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let agy_home = std::env::var_os("ANTIGRAVITY_HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    if home.is_none() && agy_home.is_none() {
+    let Some((home, agy_home)) = homes() else {
         return;
-    }
+    };
+    // First, so that no repository is noted between looking and listening.
+    process::on_new_repository(check_wrappers_soon);
+    let writing = crate::supervisor::lock_or_recover(&WRITING);
     let settings = crate::tool_config::session_alerts();
     let enabled = should_sync_from_settings(&settings);
     if !enabled {
@@ -977,49 +1372,29 @@ pub(crate) fn apply_from_settings() {
         }
         return;
     }
-    let exe = std::env::current_exe().ok();
-    let mcp = match resolve_helper_binary(
-        "WAYLODE_MCP_PATH",
-        "GITPULSE_MCP_PATH",
-        "waylode-mcp",
-        "gitpulse-mcp",
-        exe.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(reason) => {
-            log::debug!(target: "workbench", "Antigravity plugin sync skipped ({reason})");
-            return;
-        }
-    };
-    let hook = match resolve_helper_binary(
-        "WAYLODE_HOOK_PATH",
-        "GITPULSE_HOOK_PATH",
-        "waylode-hook",
-        "gitpulse-hook",
-        exe.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(reason) => {
-            log::debug!(target: "workbench", "Antigravity plugin sync skipped ({reason})");
-            return;
-        }
-    };
-    let caps = runtime_capabilities(None, false);
-    log::debug!(
-        target: "workbench",
-        "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
-        caps.gating_label,
-        caps.idle_wake_label,
-        caps.pre_tool_use_canary.enabled
-    );
-    if let Err(error) = sync_under_home_with(
-        home.as_deref(),
-        agy_home.as_deref(),
-        true,
-        Some(&mcp),
-        Some(&hook),
-    ) {
+    let synced = MCP.find().and_then(|mcp| {
+        let hook = HOOK.find()?;
+        let caps = runtime_capabilities(None, false);
+        log::debug!(
+            target: "workbench",
+            "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
+            caps.gating_label,
+            caps.idle_wake_label,
+            caps.pre_tool_use_canary.enabled
+        );
+        sync_under_home_with(
+            home.as_deref(),
+            agy_home.as_deref(),
+            true,
+            Some(&mcp),
+            Some(&hook),
+        )
+    });
+    if let Err(error) = synced {
         log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
+        // What is staged stays, but its wrappers must not name what they should not.
+        drop(writing);
+        refresh_from_settings();
     }
 }
 
@@ -1360,8 +1735,89 @@ mod tests {
         assert!(!plugin_dir.exists());
     }
 
+    /// `folders` in front of the present `PATH`, which other tests of this process need.
+    fn path_with(folders: &[PathBuf]) -> std::ffi::OsString {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(folders.iter().cloned().chain(std::env::split_paths(&path))).unwrap()
+    }
+
+    /// The plugin outlives the session it is written in, so it names no program of a
+    /// project, and none whose place depends on the folder this process works in.
     #[test]
-    fn helper_binary_falls_back_to_path_and_mcp_wrapper_matches_hook_fallback_symmetry() {
+    fn a_helper_comes_from_outside_every_known_repository() {
+        // Names no machine has, so that the fixed folders do not answer.
+        let (name, legacy) = ("waylode-helper-under-test", "gitpulse-helper-under-test");
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = process::canonicalize_plain(tmp.path()).unwrap();
+        let folder = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (tools, usr) = (folder("repo/tools"), folder("usr"));
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        std::fs::write(base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        process::note_repository(&base.join("repo"));
+        let inside = make_dummy_bin(&tools, name);
+        let find = |folders: &[PathBuf], named: Option<&Path>| {
+            let env = crate::test_support::env::bind_env(&serial)
+                .remove("GITPULSE_HELPER_UNDER_TEST")
+                .set("PATH", path_with(folders));
+            let _env = match named {
+                Some(named) => env.set("WAYLODE_HELPER_UNDER_TEST", named),
+                None => env.remove("WAYLODE_HELPER_UNDER_TEST"),
+            };
+            resolve_helper_binary(
+                "WAYLODE_HELPER_UNDER_TEST",
+                "GITPULSE_HELPER_UNDER_TEST",
+                name,
+                legacy,
+                None,
+            )
+        };
+
+        let why = find(std::slice::from_ref(&tools), None).expect_err("only inside");
+        assert!(why.contains("only inside a project"), "{why}");
+        assert!(why.contains(&tools.display().to_string()), "{why}");
+        // One outside is used, also when it has the older name.
+        let older = make_dummy_bin(&usr, legacy);
+        assert_eq!(find(&[tools.clone(), usr.clone()], None), Ok(older));
+        let outside = make_dummy_bin(&usr, name);
+        assert_eq!(find(&[tools.clone(), usr.clone()], None), Ok(outside));
+        // The person's own choice is taken as it is.
+        assert_eq!(find(&[usr], Some(&inside)), Ok(inside.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_is_not_looked_for_in_a_relative_folder() {
+        let name = "waylode-relative-helper-under-test";
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = process::canonicalize_plain(tmp.path()).unwrap();
+        make_dummy_bin(&base, name);
+        let here = process::canonicalize_plain(&std::env::current_dir().unwrap()).unwrap();
+        let mut relative: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        relative.push(base.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join(name).is_file());
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_HELPER_UNDER_TEST")
+            .remove("GITPULSE_HELPER_UNDER_TEST")
+            .set("PATH", path_with(&[relative]));
+        let found = resolve_helper_binary(
+            "WAYLODE_HELPER_UNDER_TEST",
+            "GITPULSE_HELPER_UNDER_TEST",
+            name,
+            name,
+            None,
+        );
+        let why = found.expect_err("behind a relative entry only");
+        assert!(why.contains("is not on PATH"), "{why}");
+    }
+
+    #[test]
+    fn helper_binary_falls_back_to_path() {
         let tmp = tempfile::tempdir().unwrap();
         let empty_exe_dir = tmp.path().join("app");
         let path_bin_dir = tmp.path().join("path-bin");
@@ -1373,31 +1829,18 @@ mod tests {
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .remove("WAYLODE_MCP_PATH")
-            .remove("GITPULSE_MCP_PATH");
+            .remove("GITPULSE_MCP_PATH")
+            .set("PATH", path_with(std::slice::from_ref(&path_bin_dir)));
 
-        let found = resolve_helper_binary_with(
+        let found = resolve_helper_binary(
             "WAYLODE_MCP_PATH",
             "GITPULSE_MCP_PATH",
             "waylode-mcp",
             "gitpulse-mcp",
             Some(&fake_exe),
-            Some(path_bin_dir.as_os_str()),
         )
         .expect("PATH fallback must locate waylode-mcp");
         assert_eq!(found, path_mcp);
-
-        // Both wrapper shapes fall back to PATH for either name, whichever
-        // host builds them; the host's own shape is the one it writes.
-        let posix = build_mcp_wrapper_for(&path_mcp, false);
-        assert!(posix.contains("command -v waylode-mcp"), "{posix}");
-        assert!(posix.contains("command -v gitpulse-mcp"), "{posix}");
-        let cmd = build_mcp_wrapper_for(&path_mcp, true);
-        assert!(cmd.contains("where waylode-mcp.exe"), "{cmd}");
-        assert!(cmd.contains("where gitpulse-mcp.exe"), "{cmd}");
-        assert_eq!(
-            build_mcp_wrapper(&path_mcp),
-            build_mcp_wrapper_for(&path_mcp, cfg!(windows))
-        );
     }
 
     #[test]
@@ -1615,21 +2058,562 @@ mod tests {
         );
     }
 
+    /// What a wrapper did: its exit code, stdout and stderr. In front on `PATH` are programs
+    /// with the helpers' names; one that was started would say so on stdout.
+    #[cfg(unix)]
+    fn run_wrapper(
+        script: &Path,
+        args: &[&str],
+        session: Option<&str>,
+    ) -> (Option<i32>, String, String) {
+        use crate::procguard::LockedSpawn;
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg(script)
+            .args(args)
+            .env_clear()
+            .env("PATH", path_with(&[script.with_file_name("others")]));
+        if let Some(name) = session {
+            command.env(name, "one");
+        }
+        let output = command.output_locked().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn say_the_name(file: &Path) {
+        let text = "#!/bin/sh\n[ \"$*\" = --version ] && exit 0\necho \"started $0 $*\"\nexit 7\n";
+        std::fs::write(file, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapper_runs_only_the_program_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("others")).unwrap();
+        for name in [
+            "waylode-mcp",
+            "waylode-hook",
+            "gitpulse-mcp",
+            "gitpulse-hook",
+        ] {
+            say_the_name(&make_dummy_bin(&dir.join("others"), name));
+        }
+        // What can be in a path: a space, a quote, and letters outside ASCII.
+        let home = dir.join("it's an \"\u{e4}pp\" \u{1f33f}");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mcp, hook) = (home.join("waylode-mcp"), home.join("waylode-hook"));
+        let (mcp_script, hook_script) = (dir.join("mcp"), dir.join("hook"));
+        std::fs::write(&mcp_script, mcp_wrapper(Some(&mcp), Script::Sh)).unwrap();
+        std::fs::write(&hook_script, hook_wrapper(Some(&hook), Script::Sh)).unwrap();
+        let inbox = ["--host=agy", "peer-inbox", "PreInvocation"];
+        let session = Some("WAYLODE_SESSION_ID");
+
+        for (script, program, lost) in [
+            (&mcp_script, &mcp, MCP_LOST),
+            (&hook_script, &hook, HOOK_LOST),
+        ] {
+            // Not there, there but not a program, and a program that does not start: the
+            // interpreter it names is missing, which `sh` reports as it does another
+            // processor's program.
+            for step in ["missing", "not executable", "does not start"] {
+                match step {
+                    "missing" => {}
+                    "not executable" => std::fs::write(program, "").unwrap(),
+                    _ => {
+                        let name = program.file_name().unwrap().to_str().unwrap();
+                        let program = make_dummy_bin(&home, name);
+                        std::fs::write(program, "#!/nowhere/at/all\n").unwrap();
+                        if script == &hook_script {
+                            // Not tried first where there is no answer to give: `sh` says why.
+                            let (code, out, _) = run_wrapper(script, &inbox, None);
+                            assert_ne!(code, Some(0));
+                            assert_eq!(out, "");
+                            let (code, out, _) = run_wrapper(script, &inbox, session);
+                            assert_eq!(code, Some(0));
+                            assert!(out.contains("terminate"), "{out}");
+                            continue;
+                        }
+                    }
+                }
+                let (code, out, err) = run_wrapper(script, &inbox, None);
+                assert_eq!((code, out.as_str()), (Some(1), ""), "{step}: {err}");
+                assert!(err.contains(&program.display().to_string()), "{err}");
+                assert!(err.contains(lost) && err.contains("Open Waylode"), "{err}");
+            }
+            std::fs::remove_file(program).unwrap();
+        }
+
+        // Before the model is called, the turn stops; a hook that cannot stop it fails.
+        for name in [
+            "WAYLODE_SESSION_ID",
+            "WAYLODE_TERMINAL_SESSION",
+            "GITPULSE_SESSION_ID",
+            "GITPULSE_TERMINAL_SESSION",
+        ] {
+            let (code, out, _) = run_wrapper(&hook_script, &inbox, Some(name));
+            assert_eq!(code, Some(0), "{name}: any other code is ignored");
+            assert!(out.is_ascii(), "{out}");
+            let answer: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(answer["terminationBehavior"], "terminate", "{name}");
+            let said = answer["injectSteps"][0]["errorMessage"]["userMessage"]
+                .as_str()
+                .unwrap();
+            assert!(said.contains(&hook.display().to_string()), "{said}");
+            assert!(said.contains(HOOK_LOST), "{said}");
+        }
+        // At the start of a session only the message, and nothing after a model call.
+        let start = ["--host=agy", "peer-inbox", "SessionStart"];
+        let (code, out, _) = run_wrapper(&hook_script, &start, session);
+        assert_eq!(code, Some(0));
+        let answer: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(answer.as_object().unwrap().len(), 1, "{out}");
+        assert!(answer["injectSteps"][0]["errorMessage"]["userMessage"].is_string());
+        for args in [
+            &["--host=agy", "peer-inbox", "PostInvocation"][..],
+            &["--host=agy", "peer-inbox"],
+            &["--host=agy", "session-brief"],
+            &["--host=agy", "notify", "tool_finished"],
+            &["--host=agy", "stop-or-notify"],
+        ] {
+            let (code, out, err) = run_wrapper(&hook_script, args, session);
+            assert_eq!((code, out.as_str()), (Some(1), ""), "{args:?}: {err}");
+        }
+
+        for (script, name) in [(&mcp_script, "waylode-mcp"), (&hook_script, "waylode-hook")] {
+            let program = make_dummy_bin(&home, name);
+            say_the_name(&program);
+            let (code, out, _) = run_wrapper(script, &inbox, session);
+            let expected = format!(
+                "started {} --host=agy peer-inbox PreInvocation\n",
+                program.display()
+            );
+            assert_eq!((code, out), (Some(7), expected));
+        }
+    }
+
+    /// A wrapper as earlier builds wrote it, as far as it matters here.
+    fn searching_wrapper(program: &Path, name: &str) -> String {
+        if cfg!(windows) {
+            let quoted = windows_double_quote(&program.to_string_lossy());
+            return format!(
+                "@echo off\r\nif exist {quoted} (\r\n  {quoted} %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere {name}.exe >nul 2>nul\r\n"
+            );
+        }
+        let quoted = shell_single_quote(&program.to_string_lossy());
+        format!(
+            "#!/bin/sh\nif [ -x {quoted} ]; then\n  exec {quoted} \"$@\"\nfi\nif command -v {name} >/dev/null 2>&1; then\n  exec {name} \"$@\"\nfi\n"
+        )
+    }
+
+    #[test]
+    fn wrappers_of_an_earlier_build_are_written_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let programs = tmp.path().join("it's here");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&programs).unwrap();
+        let mcp = make_dummy_bin(&programs, "waylode-mcp");
+        let hook = make_dummy_bin(&programs, "waylode-hook");
+        let end = if cfg!(windows) { ".cmd" } else { "" };
+        let bin = home.join(".gemini/config/plugins/waylode/bin");
+        let wrapper = |name: &str| bin.join(format!("{name}{end}"));
+        let read = |name: &str| std::fs::read_to_string(wrapper(name)).unwrap();
+        let age = || {
+            for (name, program) in [("waylode-mcp", &mcp), ("waylode-hook", &hook)] {
+                std::fs::write(wrapper(name), searching_wrapper(program, name)).unwrap();
+            }
+        };
+        let current = || {
+            assert_eq!(read("waylode-mcp"), build_mcp_wrapper(Some(&mcp)));
+            assert_eq!(read("waylode-hook"), build_hook_wrapper(Some(&hook)));
+        };
+
+        let nothing = |_: &Helper| Err("not found".to_owned());
+        // No plugin: nothing to do, and nothing is made.
+        refresh_wrappers(Some(&home), None, nothing).unwrap();
+        assert!(!home.join(".gemini").exists());
+
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        current();
+        age();
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        current();
+        // Also when the helpers are not found at this start, with the programs named before.
+        age();
+        refresh_wrappers(Some(&home), None, nothing).unwrap();
+        current();
+        refresh_wrappers(Some(&home), None, nothing).unwrap();
+        current();
+
+        // A folder that is not Waylode's stays as it is.
+        age();
+        std::fs::remove_file(bin.with_file_name(PRODUCER_MARKER)).unwrap();
+        assert!(refresh_wrappers(Some(&home), None, nothing).is_err());
+        assert_eq!(
+            read("waylode-hook"),
+            searching_wrapper(&hook, "waylode-hook")
+        );
+    }
+
+    /// One wrapper that cannot be read is reported, and the other is still checked.
+    #[test]
+    fn a_wrapper_that_cannot_be_read_does_not_keep_the_other_from_its_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mcp = make_dummy_bin(tmp.path(), "waylode-mcp");
+        let hook = make_dummy_bin(tmp.path(), "waylode-hook");
+        let end = if cfg!(windows) { ".cmd" } else { "" };
+        let bin = home.join(".gemini/config/plugins/waylode/bin");
+        for (broken, checked, program) in [
+            ("waylode-mcp", "waylode-hook", &hook),
+            ("waylode-hook", "waylode-mcp", &mcp),
+        ] {
+            sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+            let broken = bin.join(format!("{broken}{end}"));
+            let checked = bin.join(format!("{checked}{end}"));
+            let wanted = std::fs::read_to_string(&checked).unwrap();
+            // A folder in its place: no system reads that as a file.
+            std::fs::remove_file(&broken).unwrap();
+            std::fs::create_dir(&broken).unwrap();
+            let name = checked.file_stem().unwrap().to_str().unwrap();
+            std::fs::write(&checked, searching_wrapper(program, name)).unwrap();
+            let nothing = |_: &Helper| Err("not found".to_owned());
+            let failure = refresh_wrappers(Some(&home), None, nothing).unwrap_err();
+            assert!(failure.contains(&broken.display().to_string()), "{failure}");
+            assert_eq!(std::fs::read_to_string(&checked).unwrap(), wanted);
+            std::fs::remove_dir(&broken).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_program_a_wrapper_names_can_be_read_back() {
+        for name in [
+            "/a b/it's' ]; then/x",
+            "/100%/%PATH%/x",
+            "/J\u{f6}rg \u{1f33f}/x",
+            "/plain",
+        ] {
+            let path = Path::new(name);
+            for script in [Script::Sh, Script::Cmd(&[])] {
+                let windows = matches!(script, Script::Cmd(_));
+                for text in [
+                    mcp_wrapper(Some(path), script),
+                    hook_wrapper(Some(path), script),
+                ] {
+                    assert_eq!(named_by_wrapper(&text, windows).as_deref(), Some(path));
+                }
+                for text in [
+                    mcp_wrapper(None, script),
+                    hook_wrapper(None, script),
+                    "#!/bin/sh\nexec something\n".to_owned(),
+                ] {
+                    assert_eq!(named_by_wrapper(&text, windows), None, "{text}");
+                }
+            }
+        }
+    }
+
+    /// A program is judged again when the repository it is in becomes known.
+    #[test]
+    fn a_wrapper_no_longer_names_a_program_of_a_repository_that_became_known() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = process::canonicalize_plain(tmp.path()).unwrap();
+        let home = base.join("home");
+        let (tools, usr) = (base.join("repo/tools"), base.join("usr"));
+        for dir in [&home, &tools, &usr, &base.join("repo/.git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // Names no machine has, so that the fixed folders do not answer.
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", path_with(&[tools.clone(), usr.clone()]));
+        let find = |helper: &Helper| {
+            process::find_companion(&format!("{}-became-known", helper.name))
+                .map(PathBuf::from)
+                .map_err(|why| format!("{why:?}"))
+        };
+        let inside = |name: &str| make_dummy_bin(&tools, &format!("{name}-became-known"));
+        let (mcp, hook) = (inside("waylode-mcp"), inside("waylode-hook"));
+        let end = if cfg!(windows) { ".cmd" } else { "" };
+        let named = |name: &str| {
+            let bin = home.join(".gemini/config/plugins/waylode/bin");
+            let text = std::fs::read_to_string(bin.join(format!("{name}{end}"))).unwrap();
+            (named_by_wrapper(&text, cfg!(windows)), text)
+        };
+
+        assert_eq!(find(&MCP).as_ref(), Ok(&mcp), "not known yet");
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        refresh_wrappers(Some(&home), None, find).unwrap();
+        assert_eq!(named("waylode-mcp").0.as_ref(), Some(&mcp));
+
+        process::note_repository(&base.join("repo"));
+        // One outside takes its place, and without one the wrapper names none and says so.
+        let outside = make_dummy_bin(&usr, "waylode-hook-became-known");
+        refresh_wrappers(Some(&home), None, find).unwrap();
+        assert_eq!(named("waylode-hook").0, Some(outside));
+        let (program, text) = named("waylode-mcp");
+        assert_eq!(program, None);
+        assert!(!text.contains(&tools.display().to_string()), "{text}");
+        assert!(text.contains("no waylode-mcp is known outside"), "{text}");
+        // A program the person names is found first, wherever it is.
+        refresh_wrappers(Some(&home), None, |_| Ok(mcp.clone())).unwrap();
+        assert_eq!(named("waylode-mcp").0, Some(mcp));
+    }
+
+    /// The same for the user's own plugin, from the check a noted repository starts.
+    #[test]
+    fn a_noted_repository_has_the_users_wrappers_checked() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = process::canonicalize_plain(tmp.path()).unwrap();
+        let (home, tools) = (base.join("home"), base.join("repo/tools"));
+        for dir in [&home, &tools, &base.join("repo/.git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let settings = base.join("tools.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let (mcp, hook) = (
+            make_dummy_bin(&tools, "waylode-mcp"),
+            make_dummy_bin(&tools, "waylode-hook"),
+        );
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .remove("ANTIGRAVITY_HOME")
+            .remove(MCP.env)
+            .remove(MCP.legacy_env)
+            .remove(HOOK.env)
+            .remove(HOOK.legacy_env)
+            .set("PATH", path_with(std::slice::from_ref(&tools)))
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &settings)
+            .invalidating(crate::tool_config::invalidate_cache);
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        let end = if cfg!(windows) { ".cmd" } else { "" };
+        let bin = home.join(".gemini/config/plugins/waylode/bin");
+        let names_one_inside = || {
+            [MCP, HOOK].iter().any(|helper| {
+                let text = std::fs::read_to_string(bin.join(format!("{}{end}", helper.name)));
+                named_by_wrapper(&text.unwrap(), cfg!(windows))
+                    .is_some_and(|named| named.starts_with(&tools))
+            })
+        };
+        assert!(names_one_inside());
+        process::note_repository(&base.join("repo"));
+        check_wrappers_soon();
+        assert!(
+            crate::test_support::env::wait_until(std::time::Duration::from_secs(30), || {
+                !names_one_inside()
+            }),
+            "the wrappers still name a program of the repository"
+        );
+    }
+
+    /// Runs the scripts with `cmd` itself, in several code pages, for a program below a
+    /// folder whose name has letters outside ASCII.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_wrapper_runs_a_program_below_a_folder_with_an_umlaut() {
+        use crate::procguard::{spawn_locked_with_flags, LockedSpawn};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // A console of its own: the code page belongs to the console, not to a process.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("J\u{f6}rg \u{1f33f}");
+        let programs = user.join("100% here");
+        std::fs::create_dir_all(&programs).unwrap();
+        let source = tmp.path().join("program.rs");
+        std::fs::write(
+            &source,
+            r#"fn main() {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                if args == ["--version"] {
+                    std::process::exit(if std::env::var_os("DOES_NOT_START").is_some() { 9 } else { 0 });
+                }
+                println!("started {}", args.join(" "));
+                std::process::exit(7);
+            }"#,
+        )
+        .unwrap();
+        let built = tmp.path().join("program.exe");
+        let rustc = Command::new("rustc")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg(&source)
+            .arg("-o")
+            .arg(&built)
+            .output_locked()
+            .unwrap();
+        assert!(rustc.status.success(), "{rustc:?}");
+
+        let folders = [("USERPROFILE", user.to_str().unwrap().to_owned())];
+        let run = |text: &str, code_page: u32, args: &str, session: bool, starts: bool| {
+            let script = user.join("script.cmd");
+            std::fs::write(&script, text).unwrap();
+            let mut command = Command::new("cmd.exe");
+            command
+                .raw_arg(format!(
+                    "/d /s /c \"chcp {code_page} >nul & \"{}\" {args}\"",
+                    script.display()
+                ))
+                .env("USERPROFILE", &user)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for name in ["WAYLODE_SESSION_ID", "WAYLODE_TERMINAL_SESSION"] {
+                command.env_remove(name);
+                command.env_remove(name.replace("WAYLODE", "GITPULSE"));
+            }
+            if session {
+                command.env("WAYLODE_SESSION_ID", "one");
+            }
+            if !starts {
+                command.env("DOES_NOT_START", "1");
+            }
+            let child = spawn_locked_with_flags(&mut command, CREATE_NO_WINDOW).unwrap();
+            let output = child.wait_with_output().unwrap();
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+
+        for (name, build) in [
+            (
+                "waylode-mcp",
+                mcp_wrapper as fn(Option<&Path>, Script<'_>) -> String,
+            ),
+            ("waylode-hook", hook_wrapper),
+        ] {
+            let program = programs.join(format!("{name}.exe"));
+            let text = build(Some(&program), Script::Cmd(&folders));
+            let args = "--host=agy peer-inbox PreInvocation";
+            for code_page in [437, 850, 1252, 65001] {
+                let _ = std::fs::remove_file(&program);
+                let (code, out, err) = run(&text, code_page, args, false, true);
+                assert_eq!((code, out.as_str()), (Some(1), ""), "{code_page}: {err}");
+                assert!(err.contains("Open Waylode"), "{err}");
+
+                std::fs::copy(&built, &program).unwrap();
+                for session in [false, true] {
+                    let (code, out, err) = run(&text, code_page, args, session, true);
+                    let expected = format!("started {args}\r\n");
+                    let out = out.replace("\r\n", "\n").replace('\n', "\r\n");
+                    assert_eq!((code, out), (Some(7), expected), "{code_page}: {err}");
+                }
+            }
+            // The path itself in the script is only read right in one of the code pages, so
+            // the runs above do tell the two apart.
+            let plain = format!(
+                "@echo off\r\nif exist \"{}\" exit /b 0\r\nexit /b 3\r\n",
+                in_cmd(program.to_str().unwrap())
+            );
+            assert_eq!(run(&plain, 437, "", false, true).0, Some(3));
+        }
+
+        // The hook's answers, for a program that is gone and for one that does not start.
+        let program = programs.join("waylode-hook.exe");
+        let text = hook_wrapper(Some(&program), Script::Cmd(&folders));
+        for gone in [false, true] {
+            if gone {
+                std::fs::remove_file(&program).unwrap();
+            }
+            for (event, stops) in [("SessionStart", false), ("PreInvocation", true)] {
+                let args = format!("--host=agy peer-inbox {event}");
+                let (code, out, err) = run(&text, 850, &args, true, false);
+                assert_eq!(code, Some(0), "{event}: {err}");
+                let answer: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(answer.get("terminationBehavior").is_some(), stops, "{out}");
+                let said = answer["injectSteps"][0]["errorMessage"]["userMessage"].as_str();
+                assert!(said.unwrap().contains(program.to_str().unwrap()), "{out}");
+            }
+        }
+        let args = "--host=agy peer-inbox PostInvocation";
+        let (code, out, _) = run(&text, 850, args, true, true);
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+
+        // A path no variable covers: a failure that says so, and never a stop.
+        let text = hook_wrapper(Some(&program), Script::Cmd(&[]));
+        let args = "--host=agy peer-inbox PreInvocation";
+        let (code, out, err) = run(&text, 850, args, true, true);
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert!(err.contains("cannot name safely"), "{err}");
+    }
+
     #[test]
     fn windows_wrappers_and_hook_rewriting_generate_valid_cmd_scripts() {
         let mcp = Path::new(r"C:\Program Files\Waylode\waylode-mcp.exe");
         let hook = Path::new(r"C:\Program Files\Waylode\waylode-hook.exe");
-        let mcp_cmd = build_mcp_wrapper_for(mcp, true);
-        assert!(mcp_cmd.starts_with("@echo off\r\n"));
+        let folders = [("USERPROFILE", "C:\\Users\\J\u{f6}rg".to_owned())];
+        let script = Script::Cmd(&folders);
+        let mcp_cmd = mcp_wrapper(Some(mcp), script);
         assert!(mcp_cmd.contains(r#""C:\Program Files\Waylode\waylode-mcp.exe" %*"#));
-        assert!(mcp_cmd.contains("waylode-mcp.exe %*"));
-        assert!(mcp_cmd.contains("gitpulse-mcp.exe %*"));
 
-        let hook_cmd = build_hook_wrapper_for(hook, true);
-        assert!(hook_cmd.starts_with("@echo off\r\n"));
+        let hook_cmd = hook_wrapper(Some(hook), script);
         assert!(hook_cmd.contains(r#""C:\Program Files\Waylode\waylode-hook.exe" %*"#));
         assert!(hook_cmd.contains("WAYLODE_SESSION_ID"));
-        assert!(hook_cmd.contains("exit /b 2"));
+        // Inside Waylode an answer takes exit 0; only the one before a model call stops.
+        for (label, stops) in [("start", false), ("model", true)] {
+            let answer = format!(":{label}_answer\r\necho ");
+            let (_, after) = hook_cmd.split_once(&answer).unwrap();
+            let (answer, rest) = after.split_once("\r\n").unwrap();
+            let answer: Value = serde_json::from_str(answer).unwrap();
+            assert_eq!(answer.get("terminationBehavior").is_some(), stops);
+            assert!(rest.starts_with("exit /b 0\r\n:"), "{rest}");
+        }
+
+        // Written with the variable that has the letters, or not run at all.
+        let below = Path::new("C:\\Users\\J\u{f6}rg\\AppData\\100% \\waylode-hook.exe");
+        let below_cmd = hook_wrapper(Some(below), script);
+        assert!(
+            below_cmd.contains(r#""%USERPROFILE%\AppData\100%% \waylode-hook.exe" %*"#),
+            "{below_cmd}"
+        );
+        let elsewhere = [
+            "D:\\J\u{f6}rg\\waylode-hook.exe",
+            "C:\\Users\\J\u{f6}rgen\\waylode-hook.exe",
+            "C:\\Users\\J\u{f6}rg\\\u{e4}\\waylode-hook.exe",
+        ];
+        let mut scripts = vec![mcp_cmd, hook_cmd, below_cmd];
+        for path in elsewhere {
+            for text in [
+                mcp_wrapper(Some(Path::new(path)), script),
+                hook_wrapper(Some(Path::new(path)), script),
+            ] {
+                assert!(
+                    !text.contains("%*") && !text.contains("terminate"),
+                    "{text}"
+                );
+                assert!(text.contains("cannot name safely"), "{text}");
+                scripts.push(text);
+            }
+        }
+        for script in &scripts {
+            assert!(script.starts_with("@echo off\r\n"), "{script}");
+            assert!(script.ends_with("exit /b 1\r\n"), "{script}");
+            assert!(script.is_ascii(), "{script}");
+            assert!(!script.contains("where "), "{script}");
+            // Every jump has its label, once.
+            for line in script.split("\r\n") {
+                if let Some((_, label)) = line.split_once("goto ") {
+                    let label = format!("\r\n:{label}\r\n");
+                    assert_eq!(script.matches(&label).count(), 1, "{label} in {script}");
+                }
+                // Read inside a block, the code would be the one from before the program ran.
+                assert!(!line.ends_with('('), "{line}");
+            }
+        }
+        let percent = mcp_wrapper(Some(Path::new(r"C:\100% sure\waylode-mcp.exe")), script);
+        assert!(percent.contains(r#""C:\100%% sure\waylode-mcp.exe" %*"#));
 
         let wrapper_hook =
             Path::new(r"C:\Users\dev\.gemini\config\plugins\waylode\bin\waylode-hook.cmd");
@@ -1643,6 +2627,15 @@ mod tests {
             session_cmd.contains(r#"waylode-hook.cmd" --host=agy session-brief"#),
             "{session_cmd}"
         );
+        // One command serves three events, and names the one it is for.
+        for event in ["SessionStart", "PreInvocation", "PostInvocation"] {
+            let named = format!(r#"waylode-hook.cmd\" --host=agy peer-inbox {event}""#);
+            assert_eq!(
+                parsed["waylode"][event].to_string().matches(&named).count(),
+                1,
+                "{event}: {rewritten}"
+            );
+        }
     }
 
     #[test]
