@@ -69,8 +69,7 @@ pub enum Contents<'a> {
         share_caches: bool,
     },
     /// Build caches when asked for, a DevMap store as `devmap` says, and the
-    /// repository's approved `post_create` hooks. What the `waylode-worktree`
-    /// command line makes.
+    /// repository's approved `post_create` hooks.
     Seeded {
         share_caches: bool,
         devmap: DevmapMode,
