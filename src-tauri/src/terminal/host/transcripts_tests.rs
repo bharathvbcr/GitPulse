@@ -1628,7 +1628,13 @@ fn a_keychain_that_never_answers_a_later_try_holds_nothing_up() {
         let (got, _) = tail(store.read(&session, 4096, false, None));
         assert_eq!(got, b"printed\r\n");
     }
-    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The later try runs on a thread of its own, which may only now begin.
+    let asked = || tries.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || asked() >= 2),
+        "the keychain was never asked again"
+    );
+    assert_eq!(asked(), 2);
     drop(release);
 }
 
