@@ -5917,8 +5917,10 @@ fn close_child_internal(
 /// What an `exec` answers when its command did not go into the shell it had just
 /// started, and what becomes of that shell. It is closed, since the caller never
 /// learned its id, unless a person has typed in it or it cannot be closed; then
-/// the answer names it. `refused` is whether nothing was typed for certain; a
-/// failed write may have typed part of the command.
+/// the answer says where to find that id. The id itself, and a close error that
+/// repeats it, stay out of the text: callers log their errors. `refused` is
+/// whether nothing was typed for certain; a failed write may have typed part of
+/// the command.
 fn give_up_new_shell(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -5940,7 +5942,7 @@ fn give_up_new_shell(
         .get(child_session_id)
         .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
     if typed_in {
-        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with child_session_id {child_session_id}");
+        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with the child_session_id waylode_terminal_list gives for it");
     }
     let closed = close_child_internal(
         state,
@@ -5951,7 +5953,7 @@ fn give_up_new_shell(
         KillOrigin::AgentExecCleanup,
     );
     match closed {
-        Err(error) => format!("{why}. {ran}, and the new shell, child_session_id {child_session_id}, could not be closed: {error}"),
+        Err(_) => format!("{why}. {ran}, and the new shell could not be closed: waylode_terminal_list gives its child_session_id"),
         Ok(_) if refused && why.starts_with("child_state_unseen") => NEW_SHELL_NO_PROMPT.into(),
         Ok(_) => format!("{why}. {ran}, and the new shell was closed"),
     }
@@ -8567,7 +8569,7 @@ pub(crate) mod tests {
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > src/ran");
             assert_eq!(
                 call.reply_deadline(),
                 Duration::from_secs(12) + NEW_SHELL_WAIT
@@ -8590,40 +8592,40 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shell_that_ends_before_its_prompt_is_not_said_to_be_open() {
-        with_start_up_file("exit 3\n", |home| {
+        with_start_up_file("exit 3\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > src/ran");
             let spawned = execute(&state, &ui, call).expect("the shell was started");
             assert_eq!(spawned["command_sent"], false, "{spawned}");
             let why = spawned["command_error"].as_str().unwrap_or_default();
             assert!(why.contains("the shell ended"), "{spawned}");
             assert!(!why.contains("left open"), "{spawned}");
-            assert!(!home.join("ran").exists());
+            assert!(!Path::new(&repo).join("src/ran").exists());
         });
     }
 
     #[cfg(unix)]
     #[test]
     fn a_spawns_command_runs_once_a_slow_shell_is_at_its_prompt() {
-        with_start_up_file("sleep 2\n", |home| {
+        with_start_up_file("sleep 2\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
             let token = state
                 .orchestration
                 .register_test_parent("term-100-a", Path::new(&repo));
-            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let call = shell_spawn(&repo, &token, "echo ran > src/ran");
             let spawned = execute(&state, &ui, call).expect("spawned");
             assert_eq!(spawned["command_sent"], true, "{spawned}");
             assert!(spawned["command_error"].is_null(), "{spawned}");
             assert!(
-                crate::test_support::wait_until(Duration::from_secs(30), || home
-                    .join("ran")
+                crate::test_support::wait_until(Duration::from_secs(30), || Path::new(&repo)
+                    .join("src/ran")
                     .exists()),
                 "the command never ran"
             );
@@ -8649,13 +8651,13 @@ pub(crate) mod tests {
 
             // Another terminal's key: the close is refused.
             let kept = give_up_new_shell(&state, &ui, "term-100-b", &child, &repo, "no", true);
-            assert!(open() && kept.contains(&child), "{kept}");
+            assert!(open() && kept.contains("waylode_terminal_list"), "{kept}");
             assert!(kept.contains("could not be closed"), "{kept}");
 
             // A failed write, in a shell a person has used.
             write_input_with_origin(&state, &child, b"n", InputOrigin::Human).unwrap();
             let used = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
-            assert!(open() && used.contains(&child), "{used}");
+            assert!(open() && used.contains("waylode_terminal_list"), "{used}");
             assert!(used.contains("may not have run"), "{used}");
 
             state
