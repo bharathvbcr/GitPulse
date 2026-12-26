@@ -10,7 +10,8 @@ of this page is about those.
 Open the dock with **Ctrl+`**. Its header is one row: the Shell / Agents / Console
 track, the Explorer toggle beside it, and
 the checkout on the left (with a single status chip when the checkout has
-conflicts or cross-worktree collisions), and **Find**, **⋯ Dock options**,
+conflicts or cross-worktree collisions, or "Collisions unverified" when not every
+worktree could be checked for them), and **Find**, **⋯ Dock options**,
 **Expand** and **Hide** on the right. Less frequent actions — clear scrollback,
 all sessions, float or dock, tab options, find a session — live under **⋯**.
 

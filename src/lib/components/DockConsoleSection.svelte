@@ -61,6 +61,7 @@
   import { followsConsoleOutput } from "../terminal/consoleHistory";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { PolicyVerdict } from "../stores/harnessStore";
+  import { overlapScanIncomplete, sharedScanIncomplete } from "../insights/collisionScan";
   import type { CollisionRisk } from "../insights/types";
   import { LAYERS } from "../ui/layers";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -321,6 +322,9 @@
   const collisionCount = $derived(
     (collision?.overlapping_files ?? 0) + (collision?.shared_worktree_files ?? 0),
   );
+  const collisionCountIsFloor = $derived(
+    collision ? overlapScanIncomplete(collision) || sharedScanIncomplete(collision) : false,
+  );
   const dirtyCount = $derived(
     context?.git.ok
       ? context.git.staged + context.git.unstaged + context.git.untracked
@@ -503,7 +507,7 @@
 
   {#if collisionCount > 0}
     <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" data-testid="dock-console-ctx-collision">
-      {collisionCount} overlapping
+      {collisionCount}{collisionCountIsFloor ? "+" : ""} overlapping
     </span>
   {/if}
 

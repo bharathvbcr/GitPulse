@@ -676,6 +676,28 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           const ackDeadline = performance.now() + 2000;
           while (performance.now() < ackDeadline && !acks.some((row) => row.sessionId === "fixture-1" && Number.isInteger(row.bytes) && row.bytes >= 1 && row.bytes <= 4096)) await wait(20);
+          {
+            // The dock header, fed the way the app feeds it: by the backend's event.
+            const { emit } = await import("@tauri-apps/api/event");
+            const chip = () => visible('[data-testid^="terminal-collision-"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
+            const scanned = async (over) => {
+              await emit("collision-risk-updated", { repo_path: "/fixture/GitPulse", risk: {
+                ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
+                failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
+              } });
+              await wait();
+              return chip();
+            };
+            const short = { unscanned_worktrees: 12, truncated: true };
+            const clear = [await scanned(short), await scanned({})];
+            const overlap = await scanned({ ...short, overlapping_files: 1, worktrees_involved: 2,
+              items: [{ path: "src/a.ts", worktrees: [{ path: "/w/a", branch: "a", agent_kind: "claude" }, { path: "/w/b", branch: "b", agent_kind: "claude" }] }] });
+            await scanned({});
+            check("an overlap scan that stopped short does not leave the dock looking clear",
+              () => clear[0] === "Collisions unverified | Collisions unverified — 128 of 140 worktrees checked" && clear[1] === "", () => JSON.stringify(clear));
+            check("and an overlap it did find is named, as a minimum",
+              () => overlap === "1+ cross-worktree collisions | 1+ cross-worktree collisions — src/a.ts (128 of 140 worktrees checked)", () => overlap);
+          }
           check("painted output is acknowledged to the PTY", () => {
             const rows = acks.filter((row) => row.sessionId === "fixture-1");
             if (!rows.length) throw new Error(`cmd_terminal_ack was not called; saw ${JSON.stringify(acks.slice(0, 4))}`);

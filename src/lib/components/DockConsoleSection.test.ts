@@ -105,6 +105,10 @@ describe("DockConsoleSection SSR & contracts", () => {
     expect(body).toContain("3 conflicted");
     expect(body).toContain('data-testid="dock-console-ctx-collision"');
     expect(body).toContain("3 overlapping");
+    // The scan did not read every worktree: the count is a floor, as in the header.
+    const partial = renderSection({ collision: { ...collision, unscanned_worktrees: 4, truncated: true } });
+    expect(partial).toContain("3+ overlapping");
+    expect(partial).toContain("at least 2 overlapping files across worktrees");
     expect(body).toContain("git diff --name-only --diff-filter=U");
   });
 
