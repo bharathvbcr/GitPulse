@@ -337,11 +337,11 @@ describe("suspects and agent-host integration commands", () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValueOnce({
       response: { source_freshness: sourceFreshness, available: true, reason: null, items: [], total: 0, shown: 0, truncated: false },
-      scope: { indexed_head: "abc", since: "v1", cone_size: 2.9, blamed_symbols: -4, refusals: ["too big", 3] },
+      scope: { indexed_head: "abc", since: "v1", cone_size: 2.9, blamed_symbols: -4, resolved_targets: ["parse", 7], refusals: ["too big", 3] },
     });
     const answer = await getSuspects("/repo", "panic in parse", "v1", 3);
     expect(invoke).toHaveBeenCalledWith("cmd_codeintel_suspects", { repoPath: "/repo", symptom: "panic in parse", since: "v1", depth: 3 });
-    expect(answer.scope).toEqual({ indexed_head: "abc", since: "v1", cone_size: 2, blamed_symbols: 0, refusals: ["too big"], resolved_targets: [] });
+    expect(answer.scope).toEqual({ indexed_head: "abc", since: "v1", cone_size: 2, blamed_symbols: 0, refusals: ["too big"], resolved_targets: ["parse"] });
   });
 
   it.each([

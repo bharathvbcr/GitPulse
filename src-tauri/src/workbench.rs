@@ -113,7 +113,13 @@ pub(crate) fn is_record_id(id: &str) -> bool {
 #[derive(Debug, Serialize)]
 pub struct WorkbenchError {
     pub code: String,
+    /// Only the app's window gets this struct as it is; MCP reads the field.
+    #[serde(serialize_with = "shown_in_the_app")]
     pub message: String,
+}
+
+fn shown_in_the_app<S: serde::Serializer>(message: &str, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(&crate::engine::process::for_a_person(message.to_owned()))
 }
 
 impl WorkbenchError {

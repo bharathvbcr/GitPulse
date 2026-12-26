@@ -1025,6 +1025,10 @@ pub fn inherit_fd_at(cmd: &mut Command, fd: std::os::fd::OwnedFd, target: std::o
 /// rather than handed back, because its caller is about to be told the spawn
 /// did not happen.
 ///
+/// Fails with [`io::ErrorKind::NotFound`] and the reason in words for a program
+/// that was looked for and is not started, see
+/// [`crate::engine::process::not_startable`].
+///
 /// `ownership` has no default, on purpose: whether a child dies with this
 /// process is a decision each caller makes. On Windows an
 /// [`Ownership::Owned`] child starts suspended, is assigned to a kill-on-close
@@ -1042,6 +1046,9 @@ pub fn spawn(
 ) -> io::Result<(Child, Registration)> {
     if shutting_down() {
         return Err(refused(label));
+    }
+    if let Some(why) = crate::engine::process::not_startable(cmd.get_program()) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, why));
     }
     // Held until after the spawn: admission pins the directory the child will
     // run in, and releasing that pin before `spawn` would hand the resolution

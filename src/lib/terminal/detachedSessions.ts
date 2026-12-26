@@ -39,6 +39,7 @@ import { askConfirm } from "../stores/modalStore";
 import { replaceProtection } from "./protection";
 
 import { DETACHED_STATUS, ENDING_STATUS } from "./sessionStatus";
+import { rememberListedRunnerSessions } from "./runnerSessions";
 export { DETACHED_STATUS, ENDING_STATUS };
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -344,7 +345,10 @@ export async function adoptDetachedSessions(deps: {
     let adopted = 0;
     const listings = raw.map(parseListing);
     // The locks a reload would otherwise forget: protection lives on the ledger.
-    replaceProtection(listings.filter((row): row is TerminalListing => row !== null));
+    const rows = listings.filter((row): row is TerminalListing => row !== null);
+    replaceProtection(rows);
+    // Before any is listed: Sessions reopens one by its id alone.
+    rememberListedRunnerSessions(rows);
     for (const listing of listings) {
       if (!listing?.detached) continue;
       // Adopting twice must not list a session twice.

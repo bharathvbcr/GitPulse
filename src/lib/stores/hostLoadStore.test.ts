@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { get } from "svelte/store";
+import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
+import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
+import { installWallpaperMotion, PULSE_EXPIRY_MS, wallpaperMotionState, type MotionSources } from "../ui/appearance/wallpaperMotion";
 import {
   admitAnyway,
   DEFAULT_IDLE,
@@ -22,7 +24,7 @@ import {
   PROFILE_RETRY_BASE_MS,
   PROFILE_RETRY_CAP_MS,
   hostLoadPulse,
-  hostLoadPulseArrivals,
+  hostLoadTicks,
   hostLoadHistory,
   hostPressure,
   loadIdleReport,
@@ -145,10 +147,17 @@ describe("hostLoadStore", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_host_load_status");
 
     const handler = vi.mocked(listen).mock.calls[0][1] as (e: { payload: HostLoadPulse }) => void;
-    handler({
-      payload: { ...pulseOf(status()), pressure: "critical", level: "critical" },
-    } as never);
+    let ticks = 0;
+    let seeded = true;
+    const stopTicks = hostLoadTicks.subscribe((value) => { if (value && !seeded) ticks += 1; });
+    seeded = false;
+    const critical = { payload: { ...pulseOf(status()), pressure: "critical", level: "critical" } };
+    handler(critical as never);
     expect(get(hostPressure)).toBe("critical");
+    // What counts pulses hears each delivered event, the same reading or not.
+    handler(critical as never);
+    expect(ticks).toBe(2);
+    stopTicks();
   });
 
   it("rereads the status on a pulse when the startup read failed, so the profile is not left unknown", async () => {
@@ -1082,46 +1091,6 @@ describe("hostLoadStore", () => {
       }
     });
 
-    it("hands every arriving pulse to hostLoadPulseArrivals, even one that reads the same", () => {
-      let arrivals = 0;
-      let displayed = 0;
-      const stops = [
-        hostLoadPulseArrivals.subscribe((pulse) => { if (pulse) arrivals += 1; }),
-        hostLoadPulse.subscribe((pulse) => { if (pulse) displayed += 1; }),
-      ];
-      try {
-        for (let i = 0; i < 3; i++) publishHostLoadPulseForTests(pulseOf(status()));
-        expect(arrivals).toBe(3);
-        expect(displayed).toBe(1);
-      } finally {
-        for (const stop of stops) stop();
-      }
-    });
-
-    it("does not count a status read of a reading already seen as an arrival", async () => {
-      // Only the sequence matters here; a switched-off snapshot needs no host readings.
-      const at = (seq: number) =>
-        status({ snapshot: { seq, enabled: false } as unknown as HostLoadStatus["snapshot"] });
-      let arrivals = 0;
-      const stop = hostLoadPulseArrivals.subscribe((pulse) => { if (pulse) arrivals += 1; });
-      const read = async (next: HostLoadStatus) => {
-        vi.mocked(invoke).mockResolvedValueOnce(next);
-        await refreshHostLoad();
-        return arrivals;
-      };
-      try {
-        expect(await read(at(7))).toBe(1);
-        // Health keeps polling a sampler that stopped: same reading, no arrival.
-        expect(await read(at(7))).toBe(1);
-        expect(await read(at(8))).toBe(2);
-        // The same reading gone stale is news.
-        const dead = { ...at(8), sensor: { ...at(8).sensor, state: "dead" as const } };
-        expect(await read(dead)).toBe(3);
-      } finally {
-        stop();
-      }
-    });
-
     it("skips pulseStore notifications when displayed status and governor fields are unchanged", () => {
       const notifications: Array<HostLoadPulse | null> = [];
       const unsub = hostLoadPulse.subscribe((value) => notifications.push(value));
@@ -1153,6 +1122,71 @@ describe("hostLoadStore", () => {
         expect(notifications).toHaveLength(4);
       } finally {
         unsub();
+      }
+    });
+
+    it("ticks a counter for every pulse while the display hears one", () => {
+      const pulse: HostLoadPulse = { ...pulseOf(status()), cpu_pct: 24 };
+      let ticks = 0;
+      let shown = 0;
+      const stopTicks = hostLoadTicks.subscribe((value) => { if (value) ticks += 1; });
+      const stopShown = hostLoadPulse.subscribe((value) => { if (value) shown += 1; });
+      try {
+        for (let i = 0; i < 3; i += 1) publishHostLoadPulseForTests({ ...pulse });
+        expect(ticks).toBe(3);
+        expect(shown).toBe(1);
+      } finally {
+        stopTicks();
+        stopShown();
+      }
+    });
+
+    it("notifies the display when the age it shows for a stale reading grows", () => {
+      const pulse: HostLoadPulse = { ...pulseOf(status()), state: "stale_recent", age_ms: 4000 };
+      const ages: (number | null)[] = [];
+      const stop = hostLoadPulse.subscribe((value) => { if (value) ages.push(value.age_ms); });
+      try {
+        publishHostLoadPulseForTests(pulse);
+        publishHostLoadPulseForTests({ ...pulse, age_ms: 6000 });
+        expect(ages).toEqual([4000, 6000]);
+      } finally {
+        stop();
+      }
+    });
+
+    it("counts no status read as a pulse, so a sampler that stopped ages out", async () => {
+      // A status read returns the stored reading as it was, again and again.
+      vi.mocked(invoke).mockResolvedValue(hostLoadStatusFixture());
+      let ticks = 0;
+      const stopTicks = hostLoadTicks.subscribe((value) => { if (value) ticks += 1; });
+      const doc = {
+        documentElement: { getAttribute: () => null, removeAttribute() {}, setAttribute() {}, classList: { contains: () => true } },
+        visibilityState: "visible",
+        defaultView: null,
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const prefs = writable({ backdrop: "neural", wallpaperMotion: true, reduceMotion: false });
+      let time = 1_000;
+      const stopMotion = installWallpaperMotion({
+        prefs, platform: writable({ native_material: true }), custom: writable({ status: "none" }),
+        pulse: hostLoadTicks, startPulse: () => {}, doc, now: () => time,
+      } as unknown as MotionSources);
+      try {
+        publishHostLoadPulseForTests(pulseOf(hostLoadStatusFixture()));
+        expect(get(wallpaperMotionState).reason).toBe("settling");
+        for (let i = 0; i < 3; i += 1) await refreshHostLoad();
+        expect(ticks).toBe(1);
+        expect(get(wallpaperMotionState).reason).toBe("settling");
+        time += PULSE_EXPIRY_MS + 1;
+        await refreshHostLoad();
+        prefs.update((value) => ({ ...value }));
+        expect(get(wallpaperMotionState).reason).toBe("unknown");
+      } finally {
+        stopMotion();
+        stopTicks();
       }
     });
   });

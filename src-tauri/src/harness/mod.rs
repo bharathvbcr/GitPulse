@@ -39,6 +39,8 @@ pub mod steward;
 
 #[cfg(all(test, unix))]
 mod concurrent_tests;
+#[cfg(all(test, unix))]
+mod not_used_tests;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

@@ -462,6 +462,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     if let Some(path) = path {
         command.env("PATH", path);
     }
+    crate::engine::process::look_on_path_alone(&mut command);
     // A GitPulse started from inside an agent session must not make the
     // child believe it is nested in that session.
     for name in crate::agent_env::CLAUDE_CODE_ENV {

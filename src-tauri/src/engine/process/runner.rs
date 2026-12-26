@@ -5,8 +5,8 @@
 //! and captured output bounds.
 
 use super::env::{
-    build_capture_command, build_capture_command_in, default_child_path,
-    restrict_env_to_allowlist_plus, PathSource,
+    build_capture_command, build_capture_command_in, default_child_path, not_startable,
+    refused_program_message, restrict_env_to_allowlist_plus, PathSource,
 };
 use super::gate::{
     current_admission, is_deferred_under_load, is_slot_wait_timeout, refusal_message_at,
@@ -152,6 +152,29 @@ pub fn capture_command(
         path_var.as_deref(),
         home.as_deref(),
         PathSource::Inherited,
+    )
+}
+
+/// [`capture_command`] for a step of the repository's own checks: it finds what the
+/// repository brings along ([`PathSource::WithProject`]).
+pub(crate) fn capture_project_step(
+    program: &str,
+    args: &[&str],
+    repo: &Path,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    capture_command_with_env(
+        program,
+        args,
+        Some(repo),
+        timeout,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::WithProject,
     )
 }
 
@@ -301,6 +324,28 @@ pub fn run_captured(
         extra_env,
         tail_cap,
         Ownership::Owned,
+        PathSource::Inherited,
+    )
+}
+
+/// [`run_captured`] for a command a person has run in the repository at `cwd`: it finds
+/// what the repository brings along, as in their own shell ([`PathSource::WithProject`]).
+pub(crate) fn run_captured_with_project(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    tail_cap: usize,
+) -> Result<RunOutcome, CommandError> {
+    run_captured_as(
+        program,
+        args,
+        Some(cwd),
+        timeout,
+        &[],
+        tail_cap,
+        Ownership::Owned,
+        PathSource::WithProject,
     )
 }
 
@@ -329,9 +374,11 @@ pub fn run_person_launch(
         extra_env,
         tail_cap,
         Ownership::PersonLaunched(reason),
+        PathSource::Inherited,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_captured_as(
     program: &str,
     args: &[&str],
@@ -340,16 +387,18 @@ fn run_captured_as(
     extra_env: &[(&str, &str)],
     tail_cap: usize,
     ownership: Ownership,
+    source: PathSource,
 ) -> Result<RunOutcome, CommandError> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = build_capture_command(
+    let mut cmd = build_capture_command_in(
         program,
         args,
         cwd,
         extra_env,
         path_var.as_deref(),
         home.as_deref(),
+        source,
     );
     let mut options = RunOptions::new(timeout);
     options.ownership = ownership;
@@ -1473,6 +1522,14 @@ fn admit_and_spawn(
 > {
     let (timeout, ownership) = (options.timeout, options.ownership);
     let queue_deadline = gate.clock.now() + timeout;
+    // Before it waits for a slot, and before the repository's trust is asked: approving the
+    // repository would not bring the program back.
+    if let Some(refusal) = refused_program_message(cmd.get_program()) {
+        return Err(format!("Failed to spawn {label}: {refusal}").into());
+    }
+    if let Some(missing) = not_startable(cmd.get_program()) {
+        return Err(format!("Failed to spawn {label}{SPAWN_NOT_FOUND_MARKER}{missing}").into());
+    }
     default_child_path(cmd);
 
     let credited = current_admission() == Admission::Reactive

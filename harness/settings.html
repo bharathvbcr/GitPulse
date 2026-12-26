@@ -528,6 +528,20 @@
                   requires_relaunch: false,
                   detail: null,
                 },
+                // Not granted and relaunch-bound: the longest text beside an action.
+                {
+                  id: "full_disk_access",
+                  title: "Full Disk Access",
+                  required: false,
+                  status: "unknown",
+                  summary: "Full Disk Access status could not be determined.",
+                  why_needed: "Optional. Only needed if you work in macOS-protected directories or want one permission toggle to cover Desktop, Documents, and Downloads without per-folder prompts.",
+                  settings_path: "Privacy & Security → Full Disk Access",
+                  settings_pane: "full_disk_access",
+                  can_request_in_app: false,
+                  requires_relaunch: true,
+                  detail: null,
+                },
               ],
               never_requested: [
                 { id: "camera", label: "Camera", reason: "Waylode never captures video or photos." },
@@ -659,6 +673,23 @@
           await wait(60);
           check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
+          {
+            // In a narrow row the action wraps below the description; it never
+            // squeezes the text column.
+            const fdaSelector = '[data-permission-id="full_disk_access"]';
+            await until(() => document.querySelector(`${fdaSelector} button`));
+            const fda = document.querySelector(fdaSelector);
+            fda.style.width = "360px";
+            const group = fda.querySelector("button").parentElement;
+            const text = fda.querySelector("p").parentElement;
+            const rowBox = text.parentElement.getBoundingClientRect();
+            const textWidth = text.getBoundingClientRect().width;
+            const groupBox = group.getBoundingClientRect();
+            check(`the permission description keeps a readable width beside its action (text ${Math.round(textWidth)}px of ${Math.round(rowBox.width)}px)`,
+              textWidth >= Math.min(288, rowBox.width) - 1);
+            check("the permission action stays inside its row", groupBox.right <= rowBox.right + 1);
+            fda.style.width = "";
+          }
 
           tab("agents").click();
           await wait(60);

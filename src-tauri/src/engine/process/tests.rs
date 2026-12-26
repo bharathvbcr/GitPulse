@@ -2255,10 +2255,10 @@ fn an_explicit_path_is_not_widened_by_fallback_dirs() {
         Some(home.path().as_os_str()),
         PathSource::Explicit,
     );
-    assert_eq!(
-        cmd.get_program(),
-        std::ffi::OsStr::new("gitpulse-fake-tool")
-    );
+    // A path where nothing is, still by the name: the system looks no further.
+    let program = Path::new(cmd.get_program());
+    assert_eq!(program.file_name(), Some("gitpulse-fake-tool".as_ref()));
+    assert!(program.is_absolute() && !program.exists(), "{program:?}");
     let child_path: Vec<Option<std::ffi::OsString>> = cmd
         .get_envs()
         .filter(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
@@ -6312,4 +6312,32 @@ fn an_unmetered_background_spawn_is_admitted_on_a_spent_bucket_a_metered_one_is_
         );
     });
     assert_eq!(gate.state.lock().unwrap().tokens, 0, "no token was spent");
+}
+
+/// A program that is not started says why in words wherever a child is started, also
+/// where the start does not go through the runner.
+#[test]
+fn a_program_that_is_not_started_says_why_at_every_start() {
+    let disk = tempfile::tempdir().unwrap();
+    let folder = disk.path().canonicalize().unwrap();
+    let rounds = [vec!["waylode-test-tool".to_string()]];
+    let folders = [folder.join("absent")];
+    for (roots, said) in [
+        (vec![folder.clone()], "is not installed"),
+        (vec![], "could not tell"),
+    ] {
+        let (program, _) =
+            super::env::program_outside("waylode-test-tool", &rounds, &folders, None, &roots);
+        let mut cmd = Command::new(program);
+        let error =
+            crate::procguard::spawn(&mut cmd, "test tool", crate::procguard::Ownership::Owned)
+                .err()
+                .expect("nothing to start");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert_eq!(error.raw_os_error(), None, "{error}");
+        let message = for_a_person(error.to_string());
+        assert!(message.contains(said), "{message}");
+        assert!(message.contains("waylode-test-tool"), "{message}");
+        assert!(!message.contains("nonexistent"), "{message}");
+    }
 }

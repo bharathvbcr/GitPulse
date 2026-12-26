@@ -339,9 +339,9 @@ impl GitWriter {
         if !changes.forward.is_empty() {
             steps.refs = Some(HostCommand::git(["update-ref", "--stdin"]));
         }
-        // A turn checkpoint restore rewrites the files and leaves `HEAD` alone,
-        // and from a clean tree it keeps no stash: the files are all there is
-        // to put back.
+        // A checkpoint restore saves a commit of its own before it rewrites the
+        // files. One recorded by an earlier build kept no stash from a clean
+        // tree, and `HEAD` has not moved: the files are all there is to put back.
         let files_changed =
             payload.stash_oid.is_some() || payload.command == "turn_checkpoint.restore";
         if before != to || (plan.confirm_dirty && files_changed) {

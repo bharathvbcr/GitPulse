@@ -14,6 +14,7 @@
     <div id="stage"></div>
     <div id="stage-disabled"></div>
     <div id="stage-held"></div>
+    <div id="stage-mavi"></div>
     <pre id="result">Loading…</pre>
     <script type="module">
       import "../src/app.css";
@@ -25,6 +26,7 @@
 
       const { mount, tick } = await import("svelte");
       const { createChecks } = await import("./checks.ts");
+      const { maviFormChecks } = await import("./maviFormChecks.ts");
       const AgentComposer = (await import("../src/lib/components/AgentComposer.svelte")).default;
 
       const { results, check, stopped } = createChecks();
@@ -187,6 +189,9 @@
           heldField.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
           await settle();
           check("Return during a question sends nothing (a digit there would pick an option)", () => sent.length === sentBeforeHold && heldField.value === "1");
+          // ---- Mavi's new-thread form keeps what was written -----------------------
+          await maviFormChecks({ mount, tick, check, settle });
+
           check("no unhandled runtime errors", () => errors.length === 0, () => errors.join(" | "));
           report_();
         } catch (error) {

@@ -320,8 +320,8 @@ describe("tauri config helpers", () => {
    * Tauri gives every inline `<style>` of a bundled page a nonce and adds the
    * nonces to that page's `style-src`. A nonce in the directive makes the
    * webview ignore `'unsafe-inline'`, so a release build refused every style
-   * the app adds at run time (a diagram's stylesheet in its shadow root, a
-   * mod's CSS, the Pulse card's own `<style>`) and every inline style of the
+   * the app adds at run time (a mod's CSS, the
+   * Pulse card's own `<style>`) and every inline style of the
    * sandboxed HTML preview, whose `srcdoc` inherits this policy; `tauri dev`
    * carries no nonce and showed them all. The policy as written is the policy
    * that must ship. Only `style-src` is exempt: Tauri still manages

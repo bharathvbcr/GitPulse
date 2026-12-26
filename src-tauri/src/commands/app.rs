@@ -96,7 +96,14 @@ pub async fn cmd_plugin_bundle_apply(
 /// whether a sibling checkout can feed an in-app install.
 #[tauri::command(async)]
 pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsStatus, IpcError> {
-    off_thread(|| Ok(crate::tool_install::status_all())).await
+    off_thread(|| {
+        let mut status = crate::tool_install::status_all();
+        for tool in [&mut status.devmap, &mut status.manvi] {
+            tool.reason = tool.reason.take().map(crate::engine::process::for_a_person);
+        }
+        Ok(status)
+    })
+    .await
 }
 
 /// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.

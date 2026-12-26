@@ -18,7 +18,9 @@
    * column opens by itself the first time a thread changes a file when enabled
    * in Mavi preferences, and from any file chip or turn footer.
    */
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { currentRepoPath } from "../../stores/repoStore";
+  import { composerDraftStore, maviNewThreadDraftKey } from "../../stores/composerDraftStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -201,7 +203,9 @@
     const target = paneRefs[maviStore.focusedPaneId];
     if (!target) return;
     handledCompose = request.id;
-    target.compose(request);
+    const draftKey = maviNewThreadDraftKey(untrack(() => $currentRepoPath));
+    const shown = maviStore.takeCompose(request, composerDraftStore.has(draftKey));
+    if (shown) target.compose(shown);
   });
 
   function startFreshThread() {

@@ -131,7 +131,7 @@ describe("toast layer", () => {
 describe("op snapshot undo review", () => {
   it("says that branches and tags created since the snapshot are deleted", () => {
     const viewer = read("ReflogViewer.svelte");
-    const review = between(viewer, "{#if reviewingOp}", "Confirm dirty working tree overwrite");
+    const review = between(viewer, "{#if reviewingOp}", "Allow this undo to discard");
     expect(review).toContain('data-testid="op-undo-deletes-notice"');
     expect(review).toContain("Branches and tags created after this snapshot are deleted");
   });
