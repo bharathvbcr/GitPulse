@@ -129,6 +129,11 @@
         ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        cmd_mavi_delegations: () => ({ delegations: [], agents: [], max_running: 4, max_unfinished: 8 }),
+        // The palette warms its file index as it opens and asks it at every keystroke; Live pulse reads the open file's commits.
+        cmd_palette_warm: () => 0,
+        cmd_palette_files: () => ({ hits: [], total: 0, indexed: 0, corrected: null, stale: false }),
+        cmd_get_file_history: () => ({ entries: [], has_more: false, revision: null }),
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),

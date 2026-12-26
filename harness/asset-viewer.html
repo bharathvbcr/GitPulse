@@ -133,7 +133,7 @@
     await new Promise((r) => setTimeout(r, 100));
     check("a refresh of unchanged bytes keeps the same player", () => $("asset-audio") === player && byteReads.length === 1, () => byteReads.length);
 
-    const hexButton = () => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Hex");
+    const hexButton = () => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Hex" && !$("hex-view")?.contains(b));
     hexButton().click();
     await until(() => $("hex-view"));
     check("Hex leaves the sound and its controls in place", () => $("asset-audio") === player && player.offsetHeight > 0);

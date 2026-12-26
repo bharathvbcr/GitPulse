@@ -95,6 +95,7 @@ mockIPC(async (cmd, args) => {
       const n = [59, 45, 20][Math.floor(i / 6) % 3];
       return { line_no: i + 1, commit_id: id(n), author_name: { 59: "Ada Lovelace", 45: "Bob", 20: "Chandrasekhar Venkataraman" }[n], author_email: "x@example.invalid", timestamp: NOW - { 59: 1, 45: 40, 20: 700 }[n] * DAY, content, previous_commit: id(n - 1), previous_path: n - 1 < RENAME ? oldName : file };
     });
+    case "cmd_mavi_delegations": return { delegations: [], agents: [], max_running: 4, max_unfinished: 8 };
     case "cmd_get_file_history": {
       if (state.pageFails) throw { kind: "unclassified", message: "the log was cut short (fixture)" };
       const from = history.findIndex(entry => entry.commit_id === args.revision);
@@ -289,7 +290,7 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   button("Move { up", guardPanel(1)).click(); await wait(200);
   check("a fix made in one group is in the other, for they share one draft", () => area(0).value === area(1).value && area(0).value.includes("func main() {"));
   check("both have their own marks", () => marks(editor(0)).length > 0 && marks(editor(1)).length > 0);
-  all("[role=tab]", group(1))[0].querySelector("button").click();
+  all("[role=tab]", group(1))[0].nextElementSibling.click();
   await until(() => all("[data-editor-group]").length === 1, "one group again");
 
   // --- the file's history ----------------------------------------------------

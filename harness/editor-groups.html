@@ -52,6 +52,9 @@ mockIPC((cmd, args) => {
   switch (cmd) {
     // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
     case "cmd_mavi_list": return [];
+    case "cmd_mavi_delegations": return { delegations: [], agents: [], max_running: 4, max_unfinished: 8 };
+    // Live pulse asks for the open file's recent commits.
+    case "cmd_get_file_history": return { entries: [], has_more: false, revision: null };
     case "cmd_resolve_repo": return { path: args.repoPath, name: "GitPulse", is_bare: false };
     case "cmd_list_repo_files": return listing;
     case "cmd_get_status": return statuses;
@@ -188,7 +191,7 @@ const drag = async (from, to, x) => {
   check("closing it in one group neither asks nor loses the draft the other shows", () => !asked && tabsIn(0)[1].title.endsWith("Unsaved changes") && host.textContent.includes("shared"));
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "T", code: "KeyT", altKey: true, shiftKey: true, bubbles: true, cancelable: true })); await wait(100);
   check("Alt+Shift+T brings back a closed tab whose group is gone, in the group left", () => say(["app.ts split.ts"]));
-  tabsIn(0).find(t => t.title.includes("split")).querySelector("button").click();
+  tabsIn(0).find(t => t.title.includes("split")).nextElementSibling.click();
   await until(() => asked, "closing the last one asks"); completePrompt(null); await wait(100);
   check("closing the last tab of a drafted file asks, and Keep keeps it", () => say(["app.ts split.ts"]));
   stop();
