@@ -73,8 +73,12 @@ not published upstream releases.
   after a later event that has a Rust listener, so an event could wait for good; a
   queued listener change could too. The emit that is under way now runs whatever was
   queued, oldest first, before it finishes, and nothing is queued when no emit is
-  under way. `event_delivery` in `src-tauri/tests/desktop_menu_integration.rs` covers
-  it. Retire this change when upstream stops leaving events in that queue.
+  under way. Once it has taken over 64 actions, other threads wait up to 10 ms each
+  for it to end before they queue more, so a thread that never stops emitting cannot
+  keep it from returning. As upstream, an event that was queued reaches Rust listeners without its
+  target filter; the webviews' listeners keep theirs. `event_delivery` in
+  `src-tauri/tests/desktop_menu_integration.rs` covers it. Retire this change when
+  upstream stops leaving events in that queue.
 - WRY keeps its GTK lint allows (`#![allow(deprecated)]` in `webkitgtk/mod.rs` and
   `synthetic_mouse_events.rs`, the two `check-cfg` entries in `Cargo.toml`), its
   `wkwebview/download.rs` `unused_variables` allow (a release build sees `error`
