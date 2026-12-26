@@ -36,6 +36,7 @@ const EGRESS: Readonly<Record<string, readonly [count: number, why: string]>> = 
 
 const NEEDLES: Readonly<Record<string, RegExp>> = {
   "reqwest client": /\breqwest::(?:blocking::)?(?:(?:Client|ClientBuilder)::(?:new|builder|default)|get)\b/g,
+  "reqwest client by import": /\buse reqwest::[^;]*\b(?:Client|ClientBuilder|get)\b/g,
   "rustls_http_client_builder": /\brustls_http_client_builder\(/g,
   "updater_http_client": /\bupdater_http_client\(/g,
   "forge_http_client": /\bforge_http_client\(/g,
@@ -45,10 +46,10 @@ const NEEDLES: Readonly<Record<string, RegExp>> = {
   "another HTTP or mail crate": /\b(?:ureq|hyper|hyper_util|isahc|attohttpc|minreq|surf|tungstenite|tokio_tungstenite|lettre)::/g,
 };
 
-/** Without `//` lines and the test module that ends the file. */
+/** Without `//` lines and the test modules, each up to the first `}` that starts a line. */
 const production = (source: string) =>
   source
-    .replace(/\n#\[cfg\((?:test|all\(test,[^\n]*\))\)\]\n(?:#\[[^\n]*\n)*(?:pub(?:\(crate\))? )?mod tests \{[\s\S]*$/, "\n")
+    .replace(/\n#\[cfg\((?:test|all\(test,[^\n]*\))\)\]\n(?:#\[[^\n]*\n)*(?:pub(?:\(crate\))? )?mod \w+ \{[\s\S]*?\n\}(?=\n|$)/g, "\n")
     .replace(/^\s*\/\/.*$/gm, "");
 
 function egress(files: Readonly<Record<string, string>>): Record<string, number> {
@@ -85,6 +86,7 @@ describe("network egress contract", () => {
   it.each([
     ["a ping through the shared client", 'crate::supervisor::spawn_once("ping", "ping", || { crate::tls::rustls_http_client_builder() });'],
     ["a client of its own", "reqwest::Client::new().post(url);"],
+    ["an imported client", "use reqwest::Client; Client::new().post(url);"],
     ["the updater's client borrowed", "crate::desktop::updater::updater_http_client(timeout)?;"],
     ["a raw socket", "std::net::TcpStream::connect((host, 443))?;"],
     ["a datagram", 'std::net::UdpSocket::bind("0.0.0.0:0")?;'],
@@ -92,5 +94,12 @@ describe("network egress contract", () => {
     ["a new HTTP crate", "ureq::post(url).call()?;"],
   ])("refuses %s added at startup", (_name, line) => {
     expect(egress(added(line))).not.toEqual(allowed);
+  });
+
+  it("reads the code that follows a test module, and not the module", () => {
+    const connect = "std::net::TcpStream::connect(address);";
+    const module = `#[cfg(test)]\nmod tests {\n    fn probe() { ${connect} }\n}\n`;
+    expect(egress({ [LIB]: production(`fn a() {}\n${module}`) })).toEqual({});
+    expect(egress({ [LIB]: production(`fn a() {}\n${module}fn ping() { ${connect} }\n`) })).toEqual({ [`${LIB} TcpStream::connect`]: 1 });
   });
 });

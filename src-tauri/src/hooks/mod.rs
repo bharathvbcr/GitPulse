@@ -2758,9 +2758,16 @@ fn collision_guard_evaluated(
                 .as_ref()
                 .is_some_and(|specific| specific.permission_decision.is_some())
             {
-                return (with_note(output), None, None);
+                // In a chat under bypass this refusal will be waived, so the
+                // edit can still land on another agent's work: say it as waived
+                // and go on to look for a holder ([`refuse_unwatched`]).
+                if !(input.chat_thread && input.permission_mode == BYPASS_PERMISSIONS) {
+                    return (with_note(output), None, None);
+                }
+                (under_bypass(input, output), judged.unscoped)
+            } else {
+                (output, judged.unscoped)
             }
-            (output, judged.unscoped)
         }
         harness::FileScopeCheck::Unbound { unscoped } => (HookOutput::silent(), *unscoped),
     };
@@ -11162,6 +11169,39 @@ done
             )
         };
         assert_eq!(decided(&free).0, None);
+    }
+
+    /// Bypass waives a refusal on task scope. That must not let the edit past
+    /// the agent that holds the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_waived_scope_refusal_does_not_free_a_held_file_in_a_chat() {
+        let farm = farm_bound(false, true, 1);
+        std::fs::write(farm.sibling_dirs[0].join("seed.txt"), "theirs").unwrap();
+        let serial = crate::harness::sidecar::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let _binary = install_manvi(dir.path(), "plan-manvi", FAKE_PLAN_AWARE_MANVI, &serial);
+        let chat = |file: &str| HookInput {
+            chat_thread: true,
+            ..in_mode(
+                edit_call(&farm.repo, &format!("{}/{file}", farm.repo)),
+                BYPASS_PERMISSIONS,
+            )
+        };
+        let held = guard_here(&chat("seed.txt"));
+        let rendered = held.render().unwrap_or_default();
+        assert_eq!(
+            decision_of(&held),
+            Some(PermissionDecision::Deny),
+            "{rendered}"
+        );
+        assert!(rendered.contains("sibling-0"), "{rendered}");
+        assert!(rendered.contains("scope.unplanned"), "{rendered}");
+        // Nobody holds this one: only the scope refusal, which bypass waives.
+        let free = guard_here(&chat("docs/other.md"));
+        let rendered = free.render().unwrap_or_default();
+        assert_eq!(decision_of(&free), None, "{rendered}");
+        assert!(rendered.contains("scope.unplanned"), "{rendered}");
     }
 
     #[test]

@@ -224,7 +224,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   The modes that act without approval (**Bypass** included) refuse the edit and
   tell the agent which file is held and by whom, because nobody may be there to
   answer. If the task bound to the worktree does not cover a file, the edit is
-  refused, as in a terminal. A thread that starts without Waylode's hook says so.
+  refused, as in a terminal; **Bypass** lets it through with a notice, unless
+  another worktree holds the file. A thread that starts without Waylode's hook says so.
   Not covered: threads over SSH, Codex and ACP threads, edits made by shell
   commands, and the candidates of a best-of-N race or the steps of a campaign,
   which change the same files on purpose or in turn.
