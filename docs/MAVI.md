@@ -218,6 +218,17 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   the rule Claude Code suggests with a request can raise the whole session's mode
   (an Edit suggests `acceptEdits`), and that choice belongs to the thread's
   mode.
+- **Files other agents hold.** A local Claude thread runs the same collision
+  guard as an agent terminal before each file edit. When another worktree holds
+  the file, **Plan only**, **Ask first** and **Edit files** ask you in the thread.
+  The modes that act without approval (**Bypass** included) refuse the edit and
+  tell the agent which file is held and by whom, because nobody may be there to
+  answer. If the task bound to the worktree does not cover a file, the edit is
+  refused, as in a terminal; **Bypass** lets it through with a notice, unless
+  another worktree holds the file. A thread that starts without Waylode's hook says so.
+  Not covered: threads over SSH, Codex and ACP threads, edits made by shell
+  commands, and the candidates of a best-of-N race or the steps of a campaign,
+  which change the same files on purpose or in turn.
 - **Repository trust** is required for a local thread. **One live local thread
   per worktree**: two agents in one checkout would make every "what this turn
   changed" answer a mix of both; use a worktree. The host checks this, the

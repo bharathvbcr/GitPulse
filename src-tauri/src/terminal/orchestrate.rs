@@ -7569,6 +7569,64 @@ pub(crate) mod tests {
         assert!(scrubbed.contains("<redacted>"), "scrubbed: {scrubbed}");
     }
 
+    /// A person's own shell always opens. One an agent opens is a launch like
+    /// any other, or the machine check is a `launcher: "shell"` away from
+    /// being skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_an_agent_opens_is_refused_under_pressure() {
+        use crate::sysload::{inject_governor, GovernorInput, Level};
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-90011-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let open_shell = || {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Spawn {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    launcher: Some("shell".into()),
+                    cwd: None,
+                    command: None,
+                    prompt: None,
+                    title: None,
+                    split: None,
+                    rows: Some(24),
+                    cols: Some(80),
+                    agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
+                    // Skips the preflight, which would defer first, as an
+                    // agent can: the launch check itself has to refuse.
+                    force: Some(true),
+                },
+            )
+        };
+        let pressed = inject_governor(GovernorInput::test_pressure(Level::Critical));
+        let refusal = open_shell().unwrap_err();
+        assert!(refusal.contains("Agent launch refused (pty_spawn)"));
+        drop(pressed);
+
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let opened = open_shell().expect("admitted once the pressure clears");
+        let child = opened["child_session_id"].as_str().unwrap();
+        crate::terminal::kill_session(&state, child, crate::terminal::KillOrigin::Unspecified)
+            .unwrap();
+    }
+
     #[test]
     fn option_a_lineage_blocks_user_shells_self_siblings_and_bad_tokens() {
         let (_dir, repo) = init_trusted_repo();
@@ -11105,6 +11163,32 @@ pub(crate) mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Claude Code is warned before its edit overlaps another worktree because
+    /// the launch hands it the hook. Nothing else puts the hook there for a
+    /// profile without the plugin.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_child_is_launched_with_the_collision_guard() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("waylode-hook");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+        let claude = child_args("claude", opts(None, None, None), dir.path()).unwrap();
+        let settings = flag_values(&claude, "--settings");
+        assert_eq!(settings.len(), 1, "one --settings object: {claude:?}");
+        let object: serde_json::Value = serde_json::from_str(settings[0]).unwrap();
+        let gates = object["hooks"]["PreToolUse"].to_string();
+        assert!(
+            gates.contains("collision-guard") && gates.contains(hook.to_str().unwrap()),
+            "{object}"
+        );
     }
 
     #[test]

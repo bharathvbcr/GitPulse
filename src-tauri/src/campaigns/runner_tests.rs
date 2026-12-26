@@ -695,14 +695,11 @@ fn only_an_author_step_of_a_consented_campaign_may_edit_its_worktree() {
     let f = Fixture::new();
     let consent = CampaignNodeConsent(());
     let args = |author: bool| {
-        claude_args(&StartRequest::for_campaign(
-            f.repo.clone(),
-            MaviBackend::Claude,
-            None,
-            &consent,
-            author,
-        ))
-        .expect("arguments")
+        let request =
+            StartRequest::for_campaign(f.repo.clone(), MaviBackend::Claude, None, &consent, author);
+        // An earlier step's worktree can still hold the files this one changes.
+        assert!(!request.takes_collision_guard());
+        claude_args(&request).expect("arguments")
     };
     let verifier = args(false);
     assert!(verifier

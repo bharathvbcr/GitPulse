@@ -49,7 +49,11 @@ impl Sessions {
         claude: "8b3f4e5d-6c7b-4a9f-9eab-2c3d4e5f6071",
         agy: "0e550d1b-2edc-4322-a364-e83725b8e7a9",
     };
-    const ALL: [Self; 3] = [Self::ROUND_TRIP, Self::HANDOFF, Self::RECEIPTS];
+    const WAKE: Self = Self {
+        claude: "9c405f6e-7d8c-4bb0-8fbc-3d4e5f607182",
+        agy: "1f661e2c-3fed-4433-b475-f94836c9f8ba",
+    };
+    const ALL: [Self; 4] = [Self::ROUND_TRIP, Self::HANDOFF, Self::RECEIPTS, Self::WAKE];
 
     fn claude_peer(self) -> String {
         format!("claude:{}", self.claude)
@@ -141,11 +145,29 @@ impl Host {
         cwd: &Path,
         input: &str,
     ) -> (i32, String, String) {
+        self.run_with(program, args, cwd, input, &[])
+    }
+
+    /// [`Host::run`] with more environment for the child.
+    fn run_with(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        input: &str,
+        extra: &[(&str, &str)],
+    ) -> (i32, String, String) {
+        let logs = log_dir();
+        let mut env = vec![(
+            waylode_lib::logging::LOG_DIR_ENV,
+            logs.to_str().expect("a UTF-8 path"),
+        )];
+        env.extend_from_slice(extra);
         let command = json!({
             "program": program,
             "args": args,
             "cwd": cwd.to_str().expect("a UTF-8 path"),
-            "env": [[waylode_lib::logging::LOG_DIR_ENV, log_dir().to_str().expect("a UTF-8 path")]],
+            "env": env,
             "stdin": input,
         });
         let commands = self.commands.as_mut().expect("the host's stdin");
@@ -420,6 +442,56 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
         shown.contains("e2e-reply-4410"),
         "claude never saw the reply: {shown}"
     );
+}
+
+/// A message reaches an agent that has already finished its turn. Claude Code
+/// starts it again only for exit code 2, and shows it what is on stderr, so
+/// both are checked on the binary itself.
+#[test]
+fn a_message_wakes_a_claude_session_that_has_stopped() {
+    let ids = Sessions::WAKE;
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    let mut claude = Host::start("claude", &root);
+    let mut agy = Host::start("agy", &root);
+    both_sessions_started(ids, &mut claude, &mut agy, &root);
+    let (code, sent, raw) = call(
+        &mut agy,
+        "waylode_agent_send",
+        &[
+            ("repo_path", s(root.to_str().unwrap())),
+            ("from_peer", ids.agy_peer()),
+            ("to_peer", ids.claude_peer()),
+            ("kind", s("ask")),
+            ("body", s("the build is red e2e-wake-5506")),
+        ],
+    );
+    assert_eq!(code, 0, "send: {raw}");
+    assert_eq!(sent["ok"], true, "send: {raw}");
+
+    let stop = claude_event(ids, &root, "Stop").to_string();
+    let mut stopped = || {
+        claude.run_with(
+            HOOK,
+            &["deliver".to_owned()],
+            &root,
+            &stop,
+            &[
+                ("GITPULSE_SESSION_ID", "term-4-1"),
+                ("WAYLODE_HOOK_DELIVER_WAIT_MS", "200"),
+            ],
+        )
+    };
+    let (code, stdout, stderr) = stopped();
+    assert_eq!(code, 2, "only exit 2 wakes Claude Code: {stdout}{stderr}");
+    assert!(stderr.contains("e2e-wake-5506"), "{stderr}");
+    assert!(stderr.contains("unverified_peer_agent"), "{stderr}");
+    assert_eq!(stdout, "", "stdout is not read on a wake");
+
+    // Delivered once: the next stop has nothing to wake for.
+    let (code, stdout, stderr) = stopped();
+    assert_eq!(code, 0, "woken twice: {stdout}{stderr}");
+    assert!(!stderr.contains("e2e-wake-5506"), "{stderr}");
 }
 
 fn git_out(cwd: &Path, args: &[&str]) -> String {

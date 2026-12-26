@@ -25,7 +25,10 @@ use crate::devmap::repo_map::{load_repo_map, RepoMapDocument};
 use crate::devmap::viz::code_graph_path;
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
 use crate::engine::git_writer::is_full_oid;
-use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
+use crate::engine::object_quarantine::{
+    refuse_partial_clone, MergeCandidate, ObjectQuarantine, QuarantineError,
+};
+use crate::engine::process::is_deferred_under_load;
 use crate::insights::merge_conflicts::MAX_MERGE_PAIRS;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -869,6 +872,16 @@ fn resolve_base_oid_for_order(repo: &Path, base_ref: &str, remote_name: &str) ->
     None
 }
 
+/// Whether `pair` has no verdict because the host was busy or time ran out, so
+/// that asking again may give one.
+fn is_unknown_for_now(pair: &PrConflictPair) -> bool {
+    pair.state == "unknown"
+        && pair.reason.as_deref().is_some_and(|reason| {
+            is_deferred_under_load(reason)
+                || reason == QuarantineError::DeadlineExceeded.to_string()
+        })
+}
+
 fn commit_exists_locally(repo: &Path, oid: &str) -> bool {
     is_full_oid(oid)
         && git_captured(repo, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
@@ -1253,7 +1266,10 @@ where
     drop(staging);
 
     // Only cache complete, available snapshots without transient fetch or budget errors.
-    if report.available && !budget_exceeded && report.order.iter().all(|e| e.fetch_error.is_none())
+    if report.available
+        && !budget_exceeded
+        && report.order.iter().all(|e| e.fetch_error.is_none())
+        && !report.conflicts.iter().any(is_unknown_for_now)
     {
         coordinator.put_order_snapshot(snapshot_key, &report);
     }
@@ -1919,6 +1935,28 @@ mod tests {
         let local_order: Vec<u64> = local_report.order.iter().map(|e| e.number).collect();
         assert_eq!(local_order, vec![20, 10]);
         assert_eq!(local_report.dependencies, live_report.dependencies);
+    }
+
+    #[test]
+    fn a_pair_the_host_was_too_busy_for_keeps_the_order_out_of_the_cache() {
+        let pair = |state: &str, reason: Option<String>| PrConflictPair {
+            pr_a: 1,
+            pr_b: 2,
+            state: state.into(),
+            paths: Vec::new(),
+            paths_total: 0,
+            reason,
+        };
+        let deferred = "git merge-tree deferred under load after 2.000s: the git spawn rate limit admitted nothing sooner";
+        assert!(is_unknown_for_now(&pair("unknown", Some(deferred.into()))));
+        let late = QuarantineError::DeadlineExceeded.to_string();
+        assert!(is_unknown_for_now(&pair("unknown", Some(late))));
+        let unrelated = "git merge-tree exited 128: refusing to merge unrelated histories";
+        assert!(!is_unknown_for_now(&pair(
+            "unknown",
+            Some(unrelated.into())
+        )));
+        assert!(!is_unknown_for_now(&pair("clean", None)));
     }
 
     #[test]

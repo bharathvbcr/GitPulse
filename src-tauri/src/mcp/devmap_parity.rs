@@ -1201,6 +1201,184 @@ mod tests {
         );
     }
 
+    /// Adds `links` as `(source file id, source, target file id, target, confidence)`.
+    fn add_links(root: &str, links: &[(i64, &str, i64, &str, f64)]) {
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(root))
+            .expect("open fixture db");
+        for (id, link) in (100i64..).zip(links) {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', ?6, 1, NULL)",
+                (id, link.0, link.2, link.1, link.3, link.4),
+            )
+            .expect("insert link");
+        }
+        conn.close().expect("close fixture db");
+    }
+
+    fn trace_to_island(root: &str, extra: Value) -> Value {
+        let mut args = json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        ask("devmap_trace", args)
+    }
+
+    fn assert_counts_match_the_items(out: &Value) {
+        let items = out["items"].as_array().expect("items").len();
+        assert_eq!(out["total"], items, "{out}");
+        assert_eq!(out["shown"], items, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_never_returns_part_of_a_weaker_path() {
+        let (_dir, root) = two_hop_repo();
+        for rung in ["high", "deterministic"] {
+            let out = trace_to_island(&root, json!({ "min_rung": rung }));
+            assert_eq!(out["available"], false, "{rung}: {out}");
+            assert_counts_match_the_items(&out);
+            assert_eq!(out["total"], 0, "{rung}: {out}");
+            let reason = out["reason"].as_str().expect("reason");
+            assert!(reason.starts_with("no indexed path from"), "{reason}");
+            assert!(
+                reason.contains(&format!("min_rung {rung}"))
+                    && reason.contains("a path of 2 link(s) exists through weaker ones"),
+                "a weaker path must not read as unrelated: {reason}"
+            );
+        }
+        // The same path, whole, once its weak link is allowed.
+        let out = trace_to_island(&root, json!({ "min_rung": "speculative" }));
+        assert_eq!(edge_symbols(&out).len(), 2, "{out}");
+        assert_counts_match_the_items(&out);
+        assert_eq!(out["rungs"]["speculative"], 1, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_takes_a_longer_path_made_of_strong_links() {
+        let (_dir, root) = two_hop_repo();
+        // 0.7 is the floor of `high` itself.
+        add_links(
+            &root,
+            &[
+                (2, "probe_callee", 2, "probe_bridge", 0.7),
+                (2, "probe_bridge", 3, "probe_island", 1.0),
+            ],
+        );
+        assert_eq!(edge_symbols(&trace_to_island(&root, json!({}))).len(), 2);
+
+        let out = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(
+            edge_symbols(&out),
+            [
+                ("probe_caller".to_string(), "probe_callee".to_string()),
+                ("probe_callee".to_string(), "probe_bridge".to_string()),
+                ("probe_bridge".to_string(), "probe_island".to_string()),
+            ]
+        );
+        assert_counts_match_the_items(&out);
+        assert_eq!(out["rungs"]["filtered_out"], 0, "{out}");
+
+        // Too deep for the walk: unknown, not "no path".
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "depth": 2 }));
+        assert_eq!(out["available"], false, "{out}");
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("whether a path exists is unknown")
+                && reason.contains("; only links at min_rung high or stronger were followed"),
+            "{reason}"
+        );
+
+        // Too long for the budget: counted, and marked as cut.
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "budget": 60 }));
+        assert_eq!(
+            (&out["available"], &out["total"], &out["shown"]),
+            (&json!(true), &json!(3), &json!(0)),
+            "{out}"
+        );
+        assert_eq!(out["truncated"], true, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_still_refuses_an_ambiguous_name() {
+        let (_dir, root) = two_hop_repo();
+        // A second `probe_island`, reachable through a strong link only.
+        add_links(&root, &[(2, "probe_callee", 1, "probe_island", 0.9)]);
+        let plain = trace_to_island(&root, json!({}));
+        assert_eq!(plain["available"], false, "{plain}");
+        assert!(
+            plain["reason"].as_str().unwrap().contains("ambiguous"),
+            "{plain}"
+        );
+        let narrowed = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(narrowed["available"], false, "{narrowed}");
+        assert_eq!(narrowed["reason"], plain["reason"]);
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_says_when_the_weaker_links_were_not_all_searched() {
+        let (_dir, root) = two_hop_repo();
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "depth": 1 }));
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(reason.starts_with("no indexed path from"), "{reason}");
+        assert!(
+            reason.contains("whether weaker ones connect the two is unknown"),
+            "{reason}"
+        );
+
+        // A rung that leaves out nothing does not claim that it did.
+        let any = trace_to_island(&root, json!({ "min_rung": "speculative", "depth": 1 }));
+        let plain = trace_to_island(&root, json!({ "depth": 1 }));
+        assert_eq!(any["available"], false, "{any}");
+        assert_eq!(any["reason"], plain["reason"]);
+    }
+
+    /// With no strong link to follow, the narrowed walk visits nothing and so
+    /// cannot see the calls in `from` that were never resolved.
+    #[test]
+    fn a_trace_at_a_rung_keeps_the_note_about_unresolved_calls() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
+            .expect("open fixture db");
+        conn.execute_batch(
+            r#"UPDATE edge_rows SET confidence = 0.3;
+               UPDATE generations SET analysis_json = json_set(analysis_json,
+                 '$.unresolved_calls', 1,
+                 '$.resolution_rate', json('{"unresolved_sites":1,"explained_sites":0}'));
+               INSERT INTO unresolved_texts (id, text) VALUES (900, 'unresolved');
+               INSERT INTO unresolved_rows
+                 (unresolved_id, source_file_id, source_symbol, callee_name,
+                  reason_id, classification_id, receiver, valid_from, valid_to)
+               VALUES (1, 1, 'probe_caller', 'probe_lost', 900, 900, NULL, 1, NULL);"#,
+        )
+        .expect("weaken every link and leave one call unresolved");
+        conn.close().expect("close fixture db");
+        let plain = trace_to_island(&root, json!({}));
+        assert!(
+            plain["walk_incomplete"]
+                .as_str()
+                .is_some_and(|note| note.contains("probe_lost")),
+            "{plain}"
+        );
+        let out = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(out["available"], false, "{out}");
+        assert_eq!(out["walk_incomplete"], plain["walk_incomplete"], "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_says_so_when_nothing_connects_the_two() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_trace",
+            json!({ "repo_path": root, "from": "probe_island", "to": "probe_caller", "min_rung": "high" }),
+        );
+        assert_eq!(out["available"], false, "{out}");
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(!reason.contains("weaker"), "{reason}");
+    }
+
     #[test]
     fn explore_honours_depth_and_min_confidence() {
         let (_dir, root) = two_hop_repo();
@@ -1442,6 +1620,38 @@ mod tests {
             .as_array()
             .expect("callers");
         assert_eq!(callers.len(), 3, "{neighbors}");
+        assert!(
+            neighbors["walk_incomplete"].is_string(),
+            "the cut is not disclosed on the whole answer: {neighbors}"
+        );
+    }
+
+    /// An answer about several symbols is only as good as its worst one: a
+    /// caller that reads `available` must not take one unresolved name for
+    /// "nothing calls it".
+    #[test]
+    fn neighbors_says_when_one_of_several_targets_was_not_found() {
+        let (_dir, root) = caller_chain_repo();
+        let about = |targets: Value| {
+            ask(
+                "devmap_neighbors",
+                json!({ "repo_path": root, "targets": targets, "budget": 20000 }),
+            )
+        };
+        assert_eq!(about(json!(["chain_0"]))["available"], true);
+        let mixed = about(json!(["chain_0", "no_such_symbol"]));
+        assert_eq!(mixed["available"], false, "{mixed}");
+        assert!(
+            mixed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no_such_symbol")),
+            "{mixed}"
+        );
+        assert_eq!(
+            mixed["items"].as_array().map(Vec::len),
+            Some(2),
+            "the symbol that was found is still answered: {mixed}"
+        );
     }
 
     #[test]

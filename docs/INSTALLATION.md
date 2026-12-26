@@ -345,6 +345,10 @@ use an older Git on the same repository, read
 [Relative worktree links and older Git](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git),
 which has the steps to undo it.
 
+Git 2.49 or newer is faster where many merges are checked at once: landing a queue
+of branches, predicting merges, and the pre-push check. With an older Git, Waylode
+starts one Git process for each merge.
+
 ## Optional tools
 
 | Tool | Adds |

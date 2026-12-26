@@ -1224,6 +1224,78 @@ fn system_steward_mailbox_isolation_respects_common_dir_since_seq_and_spoof_guar
     );
 }
 
+/// One session id can be open in two repositories. What a peer or a teammate
+/// sent it in one must not be shown, or used up, in the other.
+#[test]
+fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() {
+    use crate::agent_mailbox::EnvelopeProvenance;
+    let (_dir_a, repo_a) = trusted_git_repo();
+    let (_dir_b, repo_b) = trusted_git_repo();
+    let sid = "5d0c7c52-7a0e-4d0e-9a5b-6f1f0c2b7e91";
+    register_forgery_target(&repo_a, sid, "coder-a");
+    register_forgery_target(&repo_b, sid, "coder-b");
+    let mb = Mailbox::at_default().expect("mailbox");
+    let peer = |msg_id: &str| EnvelopeProvenance::PeerAgent {
+        msg_id: msg_id.into(),
+        from_peer: "agy:peer-a".into(),
+        provider: "agy".into(),
+        branch: "main".into(),
+        thread_key: "thread-iso".into(),
+        hop: 1,
+        max_hops: 6,
+        truncated_in_bus: false,
+        repo_root: repo_a.clone(),
+    };
+    let teammate = |msg_id: &str| EnvelopeProvenance::TeammatePeerAgent {
+        msg_id: msg_id.into(),
+        space_id: "sp-1".into(),
+        from_member: "alice".into(),
+        from_device: "dev-1".into(),
+        from_peer: "claude:alice".into(),
+        provider: "claude".into(),
+        branch: "main".into(),
+        thread_key: "thread-iso".into(),
+        hop: 1,
+        max_hops: 6,
+        handoff_id: "handoff-1".into(),
+        allow_auto_wake: true,
+        repo_root: repo_a.clone(),
+    };
+    let sent = [
+        ("iso-peer", peer("iso-peer")),
+        ("iso-teammate", teammate("iso-teammate")),
+    ];
+    for (id, provenance) in sent.clone() {
+        mb.deposit_with_provenance(sid, id, "for repo A", provenance, SystemTime::now())
+            .expect("deposit");
+    }
+    let inbox = |repo: &str, peer: &str| -> Vec<String> {
+        handle_tool_call(
+            "waylode_agent_inbox",
+            &json!({ "repo_path": repo, "for_peer": peer, "include_broadcasts": false, "ack": true }),
+        )
+        .expect("inbox")["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| m["msg_id"].as_str().expect("msg_id").to_owned())
+            .collect()
+    };
+
+    assert_eq!(inbox(&repo_b, "coder-b"), Vec::<String>::new());
+    for (id, _) in &sent {
+        assert_eq!(
+            mb.status(sid, id),
+            crate::agent_mailbox::Delivery::Pending,
+            "{id} was used up by the other repository"
+        );
+    }
+    // The control: the repository they were sent in does get both.
+    let mut own = inbox(&repo_a, "coder-a");
+    own.sort();
+    assert_eq!(own, ["iso-peer", "iso-teammate"]);
+}
+
 #[test]
 fn peer_and_evicted_steward_mailbox_envelopes_honor_since_seq_and_sibling_worktree_supersede() {
     use crate::procguard::LockedSpawn;

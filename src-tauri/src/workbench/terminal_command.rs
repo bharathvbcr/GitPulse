@@ -540,7 +540,7 @@ pub(crate) fn model_choice_from_record(
 }
 
 /// Keys for Claude Code's session-scoped `--settings` object, with their values.
-type ClaudeSettings = Vec<(&'static str, serde_json::Value)>;
+pub(crate) type ClaudeSettings = Vec<(&'static str, serde_json::Value)>;
 
 /// A [`ModelChoice`] as `provider`'s own flags, plus any keys that belong in
 /// Claude Code's `--settings` object. Validated first, so nothing a launch
@@ -576,7 +576,10 @@ fn model_flags(
 /// One object because `--settings` takes a single value: a second occurrence
 /// would replace the first, and the notification channel would be lost the
 /// moment someone chose an advisor.
-fn merge_claude_settings(flags: &mut Vec<String>, entries: ClaudeSettings) -> Result<(), String> {
+pub(crate) fn merge_claude_settings(
+    flags: &mut Vec<String>,
+    entries: ClaudeSettings,
+) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
     }

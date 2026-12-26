@@ -56,6 +56,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   program or key. A program that changes, such as after `brew upgrade`, has to be
   confirmed again. With signing on, a session that cannot sign says so in its first
   line, and a commit that needs a signature fails there.
+- **Mavi threads check for other agents' work before they edit a file.** A local
+  Claude thread now runs the collision guard that agent terminals have. When
+  another worktree holds the file, a thread that asks for approvals asks you. One
+  that runs without them, Bypass included, refuses the edit and tells the agent
+  who holds the file. SSH, Codex and ACP threads, races and campaigns are not
+  covered.
 - Stash only the staged changes: the Stash form has an "Only staged changes"
   option that saves what is staged and leaves other changes in place. It is
   refused for a file that has both staged and unstaged changes, and while a
@@ -322,6 +328,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
   preview. The style policy now ships as written; scripts are still restricted.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
+- **Landing branches, predicting merges and the pre-push check work with Git
+  2.39 to 2.48.** Those versions hold back the answers Waylode waited for, so each
+  of these ran until its time limit and then failed. Waylode now starts one Git
+  process for each merge there. Git 2.49 or newer still does them all in one.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
@@ -342,6 +352,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   asks you to update. The collision radar and the launch check say when they did
   not check symbols because a code map could not be read. `waylode-worktree
   radar --fail-on-incomplete` counts that as incomplete.
+- **The pull request preflight says what its impact counts leave out.** The report
+  agents get from `waylode_pr_preflight` gave its code map counts as if they were
+  whole. Its reason now names changed files the map does not know or has no use
+  recorded for, and says when the search stopped early or the map was built from
+  files that differ from the pull request's. In a change of more than 16 files, a
+  group of files the map does not know no longer discards the counts for the rest.
+  Changed files with non-ASCII names are now found in the map.
+- **An agent's call path limited to strong links is a whole path or none.**
+  `devmap_trace` with `min_rung` could return a path with its weak links missing,
+  as if it were complete. It now looks for a path made only of links that strong.
+  When there is none, it says whether weaker links connect the two, or that it
+  could not tell.
 - Asking whether the history database can be written no longer opens it: closing that file dropped the locks of a connection that was in use.
 - **`waylode_merge_conflicts` answers in repositories with many lanes.** With 128
   lanes of this repository it spent its 25 seconds on five merges, finished none,

@@ -44,7 +44,8 @@ pub use preflight::{
 };
 pub(crate) use preflight::{
     git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
-    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED, WORKTREE_RELATIVE_PATHS,
+    HOOK_LIST, MERGE_TREE_STDIN_ANSWERS, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED,
+    WORKTREE_RELATIVE_PATHS,
 };
 
 #[cfg(test)]
@@ -930,6 +931,57 @@ pub(crate) fn with_test_git_path<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> 
     let prev = TEST_GIT_PATH.with(|slot| slot.borrow_mut().replace(path.to_os_string()));
     let _reset = Reset(prev);
     f()
+}
+
+/// Whether this thread runs under [`with_test_git_path`], so what is known of
+/// the process's own git does not describe the git it drives.
+#[cfg(test)]
+fn test_git_path_is_set() -> bool {
+    TEST_GIT_PATH.with(|slot| slot.borrow().is_some())
+}
+
+/// Runs `f` with a git that says it is 2.48.1 and, as that release does, gives
+/// no `merge-tree --stdin` answer before its input ends. Everything else is
+/// this machine's git.
+#[cfg(all(test, unix))]
+pub(crate) fn with_git_that_holds_merge_answers<T>(f: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shim = dir.path().join("git");
+    let script = format!(
+        "#!/bin/sh\n\
+         merge=; stdin=\n\
+         for a in \"$@\"; do\n\
+         case \"$a\" in\n\
+         version) echo 'git version 2.48.1'; exit 0 ;;\n\
+         merge-tree) merge=1 ;;\n\
+         --stdin) stdin=1 ;;\n\
+         esac\n\
+         done\n\
+         if [ -n \"$merge\" ] && [ -n \"$stdin\" ]; then\n\
+         asked=$(cat)\n\
+         printf '%s\\n' \"$asked\" | '{0}' \"$@\"\n\
+         exit\n\
+         fi\n\
+         exec '{0}' \"$@\"\n",
+        real.display()
+    );
+    // Under the lock, so no child of another test inherits the open file: a
+    // program somebody still holds for writing does not start ("text file busy").
+    crate::procguard::with_inheritance_lock(|| {
+        std::fs::write(&shim, script).expect("write the stand-in git");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    });
+    let with_shim = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("PATH");
+    with_test_git_path(&with_shim, f)
 }
 
 /// Reads `PATH`/`HOME` from the process and defers to

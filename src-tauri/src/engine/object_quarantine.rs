@@ -32,10 +32,13 @@
 //! with this value.
 
 use crate::engine::git_cli::{
-    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_text_with_timeout,
-    resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
+    git_text_with_timeout, resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
 };
-use crate::engine::process::{is_run_timeout, BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
+use crate::engine::process::{
+    is_deferred_under_load, is_run_timeout, read_cancel, BoundedRun, StreamingChild,
+    DEFAULT_TIMEOUT,
+};
 use crate::ipc_error::CommandError;
 use std::ffi::OsString;
 use std::fmt;
@@ -58,6 +61,9 @@ pub enum QuarantineError {
     /// git could not be spawned (the gate refused it, or it is missing), was
     /// cut by the output cap, or failed with a status that is not an answer.
     Git(CommandError),
+    /// Git calls the merge a conflict and names no file, as when one side splits
+    /// a folder the other adds to. `tree` is what it wrote.
+    UnnamedConflict { tree: String },
 }
 
 impl fmt::Display for QuarantineError {
@@ -66,6 +72,9 @@ impl fmt::Display for QuarantineError {
             Self::Setup(reason) => write!(f, "object quarantine unavailable: {reason}"),
             Self::DeadlineExceeded => write!(f, "object quarantine deadline exceeded"),
             Self::Unsupported(reason) => write!(f, "merge-tree --write-tree unavailable: {reason}"),
+            Self::UnnamedConflict { .. } => {
+                f.write_str("git merge-tree reported a conflict and named no path")
+            }
             Self::Git(reason) => f.write_str(reason.message()),
         }
     }
@@ -95,6 +104,13 @@ pub const MAX_CONFLICT_PATHS: usize = 200;
 /// Most times one [`MergeTreeStream`] respawns after an unexpected child exit
 /// (such as an unrelated-history `rc=128` or missing-OID `rc=1`) within one batch.
 pub const MAX_STREAM_RESPAWNS: usize = 4;
+
+/// How long one batch waits, over all its merges, for a spawn gate that defers
+/// them, where each merge is a process of its own.
+const DEFERRAL_PATIENCE: Duration = Duration::from_secs(3);
+
+/// The pause before a deferred merge is asked for again.
+const DEFERRAL_PAUSE: Duration = Duration::from_millis(100);
 
 /// Maximum path count accepted for a single conflict-message group in
 /// `git merge-tree --messages` output (closes negative/overflow `atoi` bugs).
@@ -381,6 +397,9 @@ impl ObjectQuarantine {
     /// stream inside a fresh object quarantine, holding one `SpawnPermit` and
     /// one rate token for the batch.
     ///
+    /// A git that would hold the answers back until the stream ends
+    /// ([`MERGE_TREE_STDIN_ANSWERS`]) gets one process per merge instead.
+    ///
     /// Never kept globally idle across batches: dropping the returned
     /// [`MergeTreeStream`] kills and reaps any live child, releases the permit,
     /// and deletes the quarantine directory.
@@ -388,20 +407,34 @@ impl ObjectQuarantine {
         repo: &Path,
         batch_deadline: Instant,
     ) -> Result<MergeTreeStream, QuarantineError> {
+        Self::open_stream_for(repo, batch_deadline, git_supports(MERGE_TREE_STDIN_ANSWERS))
+    }
+
+    /// [`Self::open_stream`] for a git that does (`answers`) or does not answer
+    /// each merge as it is asked.
+    fn open_stream_for(
+        repo: &Path,
+        batch_deadline: Instant,
+        answers: bool,
+    ) -> Result<MergeTreeStream, QuarantineError> {
         if Instant::now() >= batch_deadline {
             return Err(QuarantineError::DeadlineExceeded);
         }
         let quarantine = Self::new(repo)?;
-        let live =
-            without_lazy_fetch(|| spawn_merge_tree_stream(repo, &quarantine, batch_deadline))?;
+        let live = answers
+            .then(|| {
+                without_lazy_fetch(|| spawn_merge_tree_stream(repo, &quarantine, batch_deadline))
+            })
+            .transpose()?;
         Ok(MergeTreeStream {
             repo: repo.to_path_buf(),
             quarantine,
             batch_deadline,
-            live: Some(live),
+            spawns: usize::from(live.is_some()),
+            live,
             respawns: 0,
-            spawns: 1,
-            single_shot_fallback: false,
+            single_shot_fallback: !answers,
+            patience: DEFERRAL_PATIENCE,
         })
     }
 }
@@ -431,6 +464,8 @@ pub struct MergeTreeStream {
     respawns: usize,
     spawns: usize,
     single_shot_fallback: bool,
+    /// What is left of [`DEFERRAL_PATIENCE`].
+    patience: Duration,
 }
 
 impl MergeTreeStream {
@@ -635,7 +670,25 @@ impl MergeTreeStream {
         Err(QuarantineError::Git(reason.into()))
     }
 
+    /// One merge in a process of its own. A stream is let in by the spawn gate
+    /// once for all its merges; here each merge asks, so one the gate defers is
+    /// asked for again while the batch has patience left.
     fn run_single_shot(
+        &mut self,
+        base: Option<&str>,
+        ours: &str,
+        theirs: &str,
+        effective_deadline: Instant,
+    ) -> Result<MergeOutcome, QuarantineError> {
+        let mut patience = self.patience;
+        let answer = ask_while_deferred(&mut patience, effective_deadline, || {
+            self.merge_alone(base, ours, theirs, effective_deadline)
+        });
+        self.patience = patience;
+        answer
+    }
+
+    fn merge_alone(
         &self,
         base: Option<&str>,
         ours: &str,
@@ -669,6 +722,33 @@ impl MergeTreeStream {
                 )
             }
         })
+    }
+}
+
+/// Calls `ask` again while the spawn gate defers it, for no longer than
+/// `patience`, which it uses up, or `deadline`, or a cancelled read.
+fn ask_while_deferred<T>(
+    patience: &mut Duration,
+    deadline: Instant,
+    mut ask: impl FnMut() -> Result<T, QuarantineError>,
+) -> Result<T, QuarantineError> {
+    loop {
+        let asked = Instant::now();
+        let answer = ask();
+        let deferred =
+            matches!(&answer, Err(QuarantineError::Git(e)) if is_deferred_under_load(e.message()));
+        let given_up = |patience: &Duration| {
+            patience.is_zero() || read_cancel::current().is_some_and(|read| read.is_cancelled())
+        };
+        if !deferred || given_up(patience) || Instant::now() + DEFERRAL_PAUSE >= deadline {
+            return answer;
+        }
+        std::thread::sleep(DEFERRAL_PAUSE);
+        *patience = patience.saturating_sub(asked.elapsed());
+        // The wait may have used up what was left, or the read was cancelled in it.
+        if given_up(patience) {
+            return answer;
+        }
     }
 }
 
@@ -952,9 +1032,9 @@ pub(crate) fn parse_merge_tree_output(
             // A conflict that names no path is not an answer a caller can
             // act on, and it is not a clean merge either.
             if named.is_empty() {
-                return Err(QuarantineError::Git(
-                    "git merge-tree reported a conflict and named no path".into(),
-                ));
+                return Err(QuarantineError::UnnamedConflict {
+                    tree: tree.to_string(),
+                });
             }
             let paths_total = named.len();
             Ok(MergeOutcome::Conflicted {
@@ -971,7 +1051,7 @@ pub(crate) fn parse_merge_tree_output(
 /// not UTF-8 as a three-digit octal escape (`\377`, as git quotes it), and a
 /// backslash doubled so that an escape and a name that spells one never
 /// collide. Two different paths are always two different strings.
-fn render_path(bytes: &[u8]) -> String {
+pub(crate) fn render_path(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
@@ -1378,39 +1458,131 @@ mod stream_tests {
         }
         assert_eq!(pairs.len(), 20);
 
-        let mut stream = ObjectQuarantine::open_stream(repo, soon()).expect("open_stream");
-        let q_dir = stream.quarantine_path().to_path_buf();
-        assert!(q_dir.is_dir());
-        for (idx, (a, b, kind)) in pairs.iter().enumerate() {
-            let verdict = stream.merge_candidate(a, b);
-            match *kind {
-                "clean" => assert!(
-                    matches!(verdict, MergeCandidate::Clean { .. }),
-                    "pair {idx}: {verdict:?}"
-                ),
-                "conflict" => assert!(
-                    matches!(verdict, MergeCandidate::Conflict { .. }),
-                    "pair {idx}: {verdict:?}"
-                ),
-                "unrelated" | "bad_oid" => assert!(
-                    matches!(&verdict, MergeCandidate::Unknown { reason } if !reason.is_empty()),
-                    "pair {idx} ({kind}) must be Unknown, never Clean: {verdict:?}"
-                ),
-                other => unreachable!("{other}"),
+        // One process per merge says the same as the stream, where there is one.
+        for answers in [false, true] {
+            if answers && !git_supports(MERGE_TREE_STDIN_ANSWERS) {
+                continue;
             }
+            let mut stream =
+                ObjectQuarantine::open_stream_for(repo, soon(), answers).expect("open_stream");
+            let q_dir = stream.quarantine_path().to_path_buf();
+            assert!(q_dir.is_dir());
+            for (idx, (a, b, kind)) in pairs.iter().enumerate() {
+                let verdict = stream.merge_candidate(a, b);
+                match *kind {
+                    "clean" => assert!(
+                        matches!(verdict, MergeCandidate::Clean { .. }),
+                        "pair {idx}: {verdict:?}"
+                    ),
+                    "conflict" => assert!(
+                        matches!(verdict, MergeCandidate::Conflict { .. }),
+                        "pair {idx}: {verdict:?}"
+                    ),
+                    "unrelated" | "bad_oid" => assert!(
+                        matches!(&verdict, MergeCandidate::Unknown { reason } if !reason.is_empty()),
+                        "pair {idx} ({kind}) must be Unknown, never Clean: {verdict:?}"
+                    ),
+                    other => unreachable!("{other}"),
+                }
+            }
+            assert!(
+                stream.respawn_count() <= 2,
+                "expected <= 2 respawns, got {}",
+                stream.respawn_count()
+            );
+            let streams = if answers {
+                1 + stream.respawn_count()
+            } else {
+                0
+            };
+            assert_eq!(stream.spawn_count(), streams);
+            drop(stream);
+            assert!(
+                !q_dir.exists(),
+                "quarantine {} survived stream drop",
+                q_dir.display()
+            );
         }
-        assert!(
-            stream.respawn_count() <= 2,
-            "expected <= 2 respawns, got {}",
-            stream.respawn_count()
+    }
+
+    #[test]
+    fn a_deferred_merge_is_asked_for_again_until_patience_runs_out() {
+        let deferred = || {
+            QuarantineError::Git("git merge-tree deferred under load after 2.000s: the git spawn rate limit admitted nothing sooner".into())
+        };
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut patience = Duration::from_secs(60);
+        let mut asked = 0;
+        let answer = ask_while_deferred(&mut patience, far, || {
+            asked += 1;
+            if asked < 3 {
+                Err(deferred())
+            } else {
+                Ok(asked)
+            }
+        });
+        assert_eq!(answer.expect("the gate let it in"), 3);
+        assert!(patience < Duration::from_secs(60), "waiting uses it up");
+
+        let refusals =
+            |patience: Duration, deadline: Instant, error: &dyn Fn() -> QuarantineError| {
+                let mut left = patience;
+                let mut asked = 0;
+                let answer: Result<(), _> = ask_while_deferred(&mut left, deadline, || {
+                    asked += 1;
+                    Err(error())
+                });
+                assert!(answer.is_err());
+                asked
+            };
+        assert_eq!(refusals(Duration::ZERO, far, &deferred), 1);
+        // One pause uses it up, and then it is not asked for again.
+        assert_eq!(refusals(DEFERRAL_PAUSE, far, &deferred), 1);
+        assert_eq!(
+            refusals(Duration::from_secs(60), Instant::now(), &deferred),
+            1
         );
-        assert_eq!(stream.spawn_count(), 1 + stream.respawn_count());
-        drop(stream);
-        assert!(
-            !q_dir.exists(),
-            "quarantine {} survived stream drop",
-            q_dir.display()
-        );
+        let failed = || QuarantineError::Git("git merge-tree exited 128: no".into());
+        assert_eq!(refusals(Duration::from_secs(60), far, &failed), 1);
+    }
+
+    /// Git before 2.49 takes `--stdin` and gives no answer until its input
+    /// ends. Asked one merge at a time it never answered, and every pre-push
+    /// check and merge prediction ran to its deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_that_holds_its_answers_back_still_gives_every_verdict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "T"]);
+        git(repo, &["config", "user.email", "t@e.com"]);
+        git(repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(repo);
+        let base = commit_file(repo, "shared.txt", "base\n");
+        let ours = commit_file(repo, "shared.txt", "ours\n");
+        git(repo, &["checkout", "-q", "-b", "apart", &base]);
+        let apart = commit_file(repo, "apart.txt", "apart\n");
+        git(repo, &["checkout", "-q", "-b", "clash", &base]);
+        let clash = commit_file(repo, "shared.txt", "clash\n");
+
+        crate::engine::git_cli::with_git_that_holds_merge_answers(|| {
+            let mut stream = ObjectQuarantine::open_stream(repo, soon()).expect("open_stream");
+            for _ in 0..2 {
+                let clean = stream.merge_candidate(&ours, &apart);
+                assert!(matches!(clean, MergeCandidate::Clean { .. }), "{clean:?}");
+                let conflict = stream.merge_candidate(&ours, &clash);
+                let MergeCandidate::Conflict { paths, .. } = &conflict else {
+                    panic!("{conflict:?}");
+                };
+                assert_eq!(paths, &["shared.txt"]);
+            }
+            let based = stream
+                .merge_tree_with_base(Some(&base), &ours, &apart, soon())
+                .expect("a merge over a named base");
+            assert!(matches!(based, MergeOutcome::Clean { .. }), "{based:?}");
+            assert_eq!(stream.spawn_count(), 0, "no stream was opened");
+        });
     }
 
     #[test]
@@ -1464,7 +1636,8 @@ mod stream_tests {
         .unwrap();
 
         crate::engine::git_cli::with_test_git_path(&new_path, || {
-            let mut stream = ObjectQuarantine::open_stream(repo, soon()).expect("open_stream");
+            let mut stream =
+                ObjectQuarantine::open_stream_for(repo, soon(), true).expect("open_stream");
             let verdict = stream.merge_candidate(&main, &feat);
             assert!(
                 matches!(verdict, MergeCandidate::Clean { .. }),
