@@ -10,7 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use waylode_explorer::{formats, vscode};
+use waylode_explorer::{formats, guards, vscode};
 
 struct Counting;
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -100,4 +100,26 @@ fn small_hostile_json_does_not_grow_into_gigabytes() {
         });
         assert!(peak < 150, "a notebook held {peak} MB: {}", &text[..60]);
     }
+
+    // Lists that add up across worksheets and lines.
+    for text in [
+        format!(
+            r#"{{"nbformat":3,"worksheets":[{}]}}"#,
+            r#"{"cells":[{}]},"#.repeat(7 * MB / 15).trim_end_matches(',')
+        ),
+        format!(
+            r#"{{"nbformat":4,"cells":[{{"cell_type":"code","outputs":[{{"output_type":"error","traceback":[{}]}}]}}]}}"#,
+            r#""","#.repeat(7 * MB / 3).trim_end_matches(',')
+        ),
+    ] {
+        let peak = peak_mb(|| {
+            let book = formats::preview("a.ipynb", text.as_bytes());
+            assert!(matches!(book, formats::FilePreview::Notebook(_)));
+        });
+        assert!(peak < 40, "a notebook held {peak} MB: {}", &text[..60]);
+    }
+
+    let commas = ",}".repeat(MB / 2 - 1);
+    let peak = peak_mb(|| assert!(guards::check("a.json", &commas).truncated));
+    assert!(peak < 40, "findings held {peak} MB");
 }

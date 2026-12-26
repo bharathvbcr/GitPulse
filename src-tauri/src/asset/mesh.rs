@@ -22,6 +22,12 @@ const TOO_LARGE: &str = "The model has too many triangles to preview.";
 /// What one GLB may ask for: triangles, each counted again for every shape, set
 /// of joints and list that has to be searched, and the lookups around them.
 const MAX_WORK: usize = 4_000_000;
+/// Nodes in one GLB, drawn or not: each one is given a place.
+const MAX_NODES: usize = 100_000;
+/// A GLB description longer than this is read one file at a time. Parsing it
+/// costs many times its size, and file inspection runs outside the gate the
+/// previews pass.
+const LARGE_DESCRIPTION: usize = 64 * 1024;
 /// Parts drawn, counting each node that shares a mesh.
 const MAX_DRAWS: usize = 100_000;
 const TOO_MANY_PARTS: &str = "The model has too many parts to preview.";
@@ -1521,6 +1527,13 @@ struct Gltf<'a> {
 const COMPRESSED: &str = "The shape in this model is compressed, which cannot be previewed.";
 const ELSEWHERE: &str = "This model keeps its shape in another file, so it cannot be previewed.";
 
+/// The turn a large description waits for. A small one needs none, so no other
+/// file waits behind a large model.
+fn description_turn(bytes: usize) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    (bytes > LARGE_DESCRIPTION).then(|| ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
 fn probe_glb(src: &mut Source, head: &[u8]) -> Result<Glb, String> {
     let get = |at| field::u32le(head, at).ok_or(ENDS_EARLY);
     if get(4)? != 2 {
@@ -1536,7 +1549,10 @@ fn probe_glb(src: &mut Source, head: &[u8]) -> Result<Glb, String> {
     if 20 + u64::from(json_len) > src.len() {
         return Err(ENDS_EARLY.into());
     }
-    let raw = (usize::try_from(json_len).ok()).and_then(|len| src.read_at(20, len));
+    let json_bytes = usize::try_from(json_len).ok();
+    // Held until the parsed description is dropped.
+    let _turn = json_bytes.and_then(description_turn);
+    let raw = json_bytes.and_then(|len| src.read_at(20, len));
     let raw = raw.ok_or("The description in this model is too large to preview.")?;
     let next = 20 + u64::from(json_len);
     let chunk = src.read_up_to(next, 8);
@@ -1726,18 +1742,28 @@ impl Gltf<'_> {
 
     fn plan(&self) -> Result<Glb, String> {
         let nodes = self.root.list("nodes");
+        if nodes.len() > MAX_NODES {
+            return Err(TOO_MANY_PARTS.into());
+        }
         let mut has_parent = vec![false; nodes.len()];
         for child in nodes.iter().flat_map(|node| node.list("children")) {
             let slot = child.whole().and_then(|child| has_parent.get_mut(child));
-            *slot.ok_or(DAMAGED)? = true;
+            // A second parent, which also keeps the walk's list to the nodes.
+            if std::mem::replace(slot.ok_or(DAMAGED)?, true) {
+                return Err(DAMAGED.into());
+            }
         }
         let roots = || (0..nodes.len()).filter(|&i| !has_parent[i]);
         let start = match self.root.list("scenes") {
             [] => roots().collect(),
             _ => {
                 let scene = self.root.index("scene")?.unwrap_or(0);
-                let list = self.item("scenes", scene)?.list("nodes").iter();
-                let list: Option<Vec<usize>> = list.map(Json::whole).collect();
+                let list = self.item("scenes", scene)?.list("nodes");
+                // Longer than the nodes themselves, it names one twice.
+                if list.len() > nodes.len() {
+                    return Err(DAMAGED.into());
+                }
+                let list: Option<Vec<usize>> = list.iter().map(Json::whole).collect();
                 list.ok_or(DAMAGED)?
             }
         };
@@ -2776,6 +2802,28 @@ mod tests {
         assert_eq!(many(3).unwrap().positions.len(), 2001 * 9);
         assert_eq!(many(3000).unwrap_err(), TOO_LARGE);
         assert_eq!(many(9_000_000_000_000_000).unwrap_err(), TOO_LARGE);
+    }
+
+    #[test]
+    fn a_model_of_too_many_nodes_or_one_named_twice_is_refused() {
+        let model = |scene: &str, nodes: &str| {
+            let json = format!(r#"{{{scene}"nodes":[{nodes}],"meshes":[]}}"#);
+            look(&glb(&json, &[])).unwrap_err()
+        };
+        let nodes = |count: usize| vec!["{}"; count].join(",");
+        assert_eq!(model("", &nodes(MAX_NODES)), NO_SURFACES);
+        assert_eq!(model("", &nodes(MAX_NODES + 1)), TOO_MANY_PARTS);
+        assert_eq!(model("", r#"{"children":[1,1]},{}"#), DAMAGED);
+        assert_eq!(model(r#""scenes":[{"nodes":[0,0]}],"#, "{}"), DAMAGED);
+    }
+
+    #[test]
+    fn only_a_large_description_waits_for_its_turn() {
+        assert!(description_turn(LARGE_DESCRIPTION).is_none());
+        let turn = description_turn(LARGE_DESCRIPTION + 1);
+        assert!(turn.is_some());
+        // While it is held a small one still does not ask, so it does not wait.
+        assert!(description_turn(1).is_none());
     }
 
     #[test]

@@ -150,6 +150,8 @@ struct Doc<'a> {
     /// True when the line begins inside a string.
     in_string: Vec<bool>,
     found: Vec<(GuardFinding, usize, usize)>,
+    /// Once set, a finding at or after this place is past the cap.
+    cut_from: Option<(usize, usize)>,
 }
 
 impl<'a> Doc<'a> {
@@ -193,6 +195,7 @@ impl<'a> Doc<'a> {
             depth,
             in_string,
             found: Vec::new(),
+            cut_from: None,
         }
     }
 
@@ -241,6 +244,9 @@ impl<'a> Doc<'a> {
             .rev()
             .find(|&at| self.text.is_char_boundary(at))
             .unwrap_or(0);
+        if self.cut_from.is_some_and(|cut| (start, end) >= cut) {
+            return;
+        }
         let line = self.lines.partition_point(|l| l.0 <= start);
         self.found.push((
             GuardFinding {
@@ -260,6 +266,13 @@ impl<'a> Doc<'a> {
             start,
             end,
         ));
+        if self.found.len() >= 2 * MAX_GUARD_FINDINGS {
+            // Keeps the first by position, and one more so the cut is noticed.
+            // The sort is stable, as `finish`'s is.
+            self.found.sort_by_key(|f| (f.1, f.2));
+            self.found.truncate(MAX_GUARD_FINDINGS + 1);
+            self.cut_from = self.found.last().map(|f| (f.1, f.2));
+        }
     }
 
     /// Sorts, caps, and turns byte offsets into UTF-16 ones in a single pass.
@@ -632,16 +645,19 @@ fn go_header_awaits_body(doc: &Doc, line: usize) -> Option<bool> {
     // Back over a signature or condition split across lines.
     let base = doc.lines[line].0;
     let mut level = 0usize;
-    let mut start = 0;
     let end = doc.code_end(line);
-    for at in (end.saturating_sub(MAX_CONSTRUCT_BYTES)..end).rev() {
+    let from = end.saturating_sub(MAX_CONSTRUCT_BYTES);
+    // Where the statement begins: the start of the file, if the look-back
+    // reaches it. Not found further in, the header is too long to judge.
+    let mut start = (from == 0).then_some(0);
+    for at in (from..end).rev() {
         match doc.code[at] {
             b')' | b']' => level += 1,
             b'(' | b'[' if level == 0 => return None,
             b'(' | b'[' => level -= 1,
             // The header already has a body, or holds a composite literal.
             b'{' | b'}' if level == 0 => {
-                start = at + 1;
+                start = Some(at + 1);
                 // `} else if x` keeps its header after the brace.
                 if at >= base && doc.code[at] == b'{' {
                     return None;
@@ -649,13 +665,13 @@ fn go_header_awaits_body(doc: &Doc, line: usize) -> Option<bool> {
                 break;
             }
             b'\n' if level == 0 => {
-                start = at + 1;
+                start = Some(at + 1);
                 break;
             }
             _ => {}
         }
     }
-    let mut head = doc.code[start..doc.code_end(line)].trim_ascii();
+    let mut head = doc.code[start?..doc.code_end(line)].trim_ascii();
     if first_word(head) == b"else" {
         head = head[4..].trim_ascii_start();
     }
@@ -1267,6 +1283,33 @@ mod tests {
         assert!(check("a.go", &"x".repeat(MAX_GUARD_BYTES + 1))
             .skipped
             .is_some());
+    }
+
+    #[test]
+    fn the_cap_keeps_the_first_findings_by_position() {
+        let text = "x".repeat(10 * MAX_GUARD_FINDINGS);
+        let lexed = (text.clone().into_bytes(), Vec::new());
+        let mut doc = Doc::new(&text, lexed);
+        // Reported backwards, then once more at places already seen.
+        for at in (0..text.len()).rev().chain(0..text.len()) {
+            doc.report("rule", "error", "m", (at, at + 1), None);
+            assert!(doc.found.len() < 2 * MAX_GUARD_FINDINGS);
+        }
+        let report = doc.finish();
+        assert!(report.truncated);
+        let starts: Vec<usize> = report.findings.iter().map(|f| f.start).collect();
+        let first: Vec<usize> = (0..MAX_GUARD_FINDINGS / 2).flat_map(|i| [i, i]).collect();
+        assert_eq!(starts, first);
+    }
+
+    /// A header longer than the look-back is left alone, not traced to the
+    /// start of the file once for every brace.
+    #[test]
+    fn a_go_header_past_the_look_back_is_not_judged() {
+        let short = "func f(a int)\n{\n}\n";
+        assert_eq!(check("a.go", short).findings[0].rule, "go-brace-same-line");
+        let long = format!("func f({}b int)\n{{\n}}\n", "a, ".repeat(1_000));
+        assert!(check("a.go", &long).findings.is_empty());
     }
 
     /// Each of these made a rule rescan the file per line while it was written.

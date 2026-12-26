@@ -13,6 +13,10 @@ use serde_json::{Map, Value};
 use std::cell::Cell;
 
 const MAX_CELLS: usize = 1_000;
+/// Traceback lines kept, over the whole file.
+const MAX_TRACE_LINES: usize = 10_000;
+/// Output types the preview only names, kept over the whole file.
+const MAX_OTHER_TYPES: usize = 10_000;
 const MAX_SOURCE_CHARS: usize = 100_000;
 const MAX_OUTPUTS: usize = 50;
 const MAX_OUTPUT_CHARS: usize = 50_000;
@@ -43,10 +47,10 @@ const V3_KEYS: &[(&str, &str)] = &[
 pub(super) fn read(bytes: &[u8]) -> Result<NotebookPreview, String> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     // serde_json refuses nesting past 128 levels, which bounds the recursion.
-    let extra_cells = ExtraCells::default();
+    let tally = Tally::default();
     let keep = Keep {
         part: Part::Root,
-        extra_cells: &extra_cells,
+        tally: &tally,
     };
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let root = keep
@@ -73,8 +77,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<NotebookPreview, String> {
     };
 
     let extra = match format {
-        Some(3) => &extra_cells.in_worksheets,
-        _ => &extra_cells.in_root,
+        Some(3) => &tally.in_worksheets,
+        _ => &tally.in_root,
     };
     let total_cells = cells.len() + extra.get();
     let mut left = Budget {
@@ -91,7 +95,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<NotebookPreview, String> {
     Ok(NotebookPreview {
         language: language(root),
         total_cells,
-        truncated: left.cut || shown.len() < total_cells,
+        truncated: left.cut || tally.cut.get() || shown.len() < total_cells,
         cells: shown,
     })
 }
@@ -166,14 +170,33 @@ impl Part {
 #[derive(Clone, Copy)]
 struct Keep<'c> {
     part: Part,
-    extra_cells: &'c ExtraCells,
+    tally: &'c Tally,
 }
 
-/// Cells past `MAX_CELLS`, counted instead of kept. A file can hold both forms.
+/// What the limits over the whole file have counted.
 #[derive(Default)]
-struct ExtraCells {
+struct Tally {
+    /// Cells past `MAX_CELLS`, counted instead of kept. A file can hold both
+    /// forms.
     in_root: Cell<usize>,
     in_worksheets: Cell<usize>,
+    /// Cells kept in the worksheets read so far: they share one `MAX_CELLS`.
+    kept_in_sheets: Cell<usize>,
+    trace_lines: Cell<usize>,
+    other_types: Cell<usize>,
+    /// Traceback lines or output types were left out.
+    cut: Cell<bool>,
+}
+
+/// Takes one of `of`, or notes the cut.
+fn take_one(taken: &Cell<usize>, of: usize, cut: &Cell<bool>) -> bool {
+    let room = taken.get() < of;
+    if room {
+        taken.set(taken.get() + 1);
+    } else {
+        cut.set(true);
+    }
+    room
 }
 
 impl<'de> DeserializeSeed<'de> for Keep<'_> {
@@ -217,12 +240,16 @@ impl<'de> Visitor<'de> for Keep<'_> {
         };
         // A repeated key replaces the value before it, and its count.
         match self.part {
-            Part::Cells => self.extra_cells.in_root.set(0),
-            Part::Worksheets => self.extra_cells.in_worksheets.set(0),
+            Part::Cells => self.tally.in_root.set(0),
+            Part::Worksheets => {
+                self.tally.in_worksheets.set(0);
+                self.tally.kept_in_sheets.set(0);
+            }
             _ => {}
         }
         let limit = match self.part {
-            Part::Cells | Part::SheetCells => MAX_CELLS,
+            Part::Cells => MAX_CELLS,
+            Part::SheetCells => MAX_CELLS.saturating_sub(self.tally.kept_in_sheets.get()),
             // One more than is shown, which is how the cut is noticed.
             Part::Outputs => MAX_OUTPUTS + 1,
             _ => usize::MAX,
@@ -236,14 +263,31 @@ impl<'de> Visitor<'de> for Keep<'_> {
             match (self.part, item) {
                 (Part::Text, Value::String(line)) => text.push_str(&line),
                 (Part::Text, _) => {}
-                (Part::Lines, item) if !item.is_string() => {}
+                (Part::Lines, item) => {
+                    let tally = self.tally;
+                    if item.is_string() && take_one(&tally.trace_lines, MAX_TRACE_LINES, &tally.cut)
+                    {
+                        kept.push(item);
+                    }
+                }
+                // Only a worksheet with a kept cell is held, so there are never
+                // more of them than cells.
+                (Part::Worksheets, sheet) => {
+                    let cells = sheet.get("cells").and_then(Value::as_array);
+                    let cells = cells.map_or(0, Vec::len);
+                    if cells > 0 {
+                        let held = &self.tally.kept_in_sheets;
+                        held.set(held.get() + cells);
+                        kept.push(sheet);
+                    }
+                }
                 (_, item) => kept.push(item),
             }
         }
         while items.next_element::<IgnoredAny>()?.is_some() {
             let extra = match self.part {
-                Part::Cells => &self.extra_cells.in_root,
-                Part::SheetCells => &self.extra_cells.in_worksheets,
+                Part::Cells => &self.tally.in_root,
+                Part::SheetCells => &self.tally.in_worksheets,
                 _ => continue,
             };
             extra.set(extra.get() + 1);
@@ -258,7 +302,12 @@ impl<'de> Visitor<'de> for Keep<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(key) = fields.next_key::<String>()? {
-            match self.part.field(&key) {
+            let named_only = self.part == Part::Bundle && !is_read(&key);
+            let field = self.part.field(&key).filter(|_| {
+                let tally = self.tally;
+                !named_only || take_one(&tally.other_types, MAX_OTHER_TYPES, &tally.cut)
+            });
+            match field {
                 Some(part) => {
                     let value = fields.next_value_seed(Keep { part, ..self })?;
                     kept.insert(key, value);
@@ -270,6 +319,12 @@ impl<'de> Visitor<'de> for Keep<'_> {
         }
         Ok(kept.into())
     }
+}
+
+/// A type of an output bundle whose content the preview reads.
+fn is_read(mime: &str) -> bool {
+    ["text/plain", "text/markdown", "text/latex"].contains(&mime)
+        || IMAGES.iter().any(|(image, ..)| *image == mime)
 }
 
 struct Budget {
@@ -418,6 +473,7 @@ fn read_output(output: &Value, left: &mut Budget, into: &mut Vec<NotebookOutput>
             }
             // Every other type the output holds is named, never carried. The
             // text beside an image or a rich type is only its stand-in.
+            left.cut |= bundle.len() > MAX_OUTPUTS;
             for mime in bundle.keys().take(MAX_OUTPUTS) {
                 let known = mime.starts_with("text/plain")
                     || ["text/markdown", "text/latex"].contains(mime)
@@ -605,6 +661,58 @@ pub(super) mod tests {
         let raw = format!(r#"{{"nbformat": 4, "cells": [{cells}], "worksheets": [{{}}]}}"#);
         let book = read(raw.as_bytes()).unwrap();
         assert_eq!((book.total_cells, book.truncated), (MAX_CELLS + 5, true));
+    }
+
+    #[test]
+    fn worksheets_share_one_cell_limit() {
+        let sheets = vec![json!({"cells": [{"cell_type": "raw", "source": "x"}]}); MAX_CELLS + 7];
+        let raw = json!({"nbformat": 3, "worksheets": sheets});
+        let book = read(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            (book.cells.len(), book.total_cells, book.truncated),
+            (MAX_CELLS, MAX_CELLS + 7, true)
+        );
+        // Empty worksheets take nothing from the limit.
+        let mut sheets = vec![json!({}); MAX_CELLS * 2];
+        sheets.push(json!({"cells": [{"cell_type": "raw", "source": "last"}]}));
+        let raw = json!({"nbformat": 3, "worksheets": sheets});
+        let book = read(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            (book.cells[0].source.as_str(), book.truncated),
+            ("last", false)
+        );
+    }
+
+    #[test]
+    fn traceback_lines_and_other_output_types_are_capped_over_the_file() {
+        let error = json!({"output_type": "error", "traceback": vec!["a"; MAX_TRACE_LINES]});
+        let cell = |outputs: Value| json!({"cell_type": "code", "outputs": outputs});
+        let raw = json!({"nbformat": 4, "cells": [
+            cell(json!([error])), cell(json!([error]))]});
+        let book = read(raw.to_string().as_bytes()).unwrap();
+        assert!(book.truncated);
+        assert_eq!(book.cells[1].outputs[0].data, ": ");
+
+        let data: Map<String, Value> = (0..=MAX_OTHER_TYPES)
+            .map(|i| (format!("x/{i}"), json!("")))
+            .chain([("text/plain".to_string(), json!("kept"))])
+            .collect();
+        let raw = json!({"nbformat": 4, "cells": [
+            cell(json!([{"output_type": "display_data", "data": data}]))]});
+        let book = read(raw.to_string().as_bytes()).unwrap();
+        assert!(book.truncated);
+        assert_eq!(book.cells[0].outputs[0].data, "kept");
+
+        // The types named for one output have a limit of their own.
+        for (types, cut) in [(MAX_OUTPUTS, false), (MAX_OUTPUTS + 1, true)] {
+            let data: Map<String, Value> =
+                (0..types).map(|i| (format!("x/{i}"), json!(""))).collect();
+            let raw = json!({"nbformat": 4, "cells": [
+                cell(json!([{"output_type": "display_data", "data": data}]))]});
+            let book = read(raw.to_string().as_bytes()).unwrap();
+            assert_eq!(book.cells[0].outputs.len(), MAX_OUTPUTS);
+            assert_eq!(book.truncated, cut, "{types} types");
+        }
     }
 
     #[test]

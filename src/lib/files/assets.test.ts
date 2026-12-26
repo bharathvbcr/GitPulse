@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { invoke } from "../ipc/invoke";
+import { CANCELLABLE_READ_COMMANDS } from "../ipc/sharedReads";
 import {
   AUTO_PREVIEW_BYTES,
   MAX_PREVIEW_BYTES,
@@ -10,7 +12,12 @@ import {
   decodeTexturePayload,
   listingSummary,
   previewPlan,
+  readAssetBytes,
+  readAssetModel,
+  readAssetTexture,
 } from "./assets";
+
+vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => new ArrayBuffer(0)) }));
 
 function texture(width: number, height: number, pixels: number): ArrayBuffer {
   const buffer = new ArrayBuffer(8 + pixels);
@@ -20,6 +27,25 @@ function texture(width: number, height: number, pixels: number): ArrayBuffer {
   if (pixels > 0) view.setUint8(8, 200);
   return buffer;
 }
+
+describe("a preview the viewer has left", () => {
+  it("is sent with the caller's signal, to a command that can be stopped by id", async () => {
+    const rust = readFileSync("src-tauri/src/commands/assets.rs", "utf8");
+    const place = { root: "/r", path: "a.bin", folder: false };
+    const reads = [
+      [readAssetBytes, "cmd_read_asset_bytes"],
+      [readAssetTexture, "cmd_read_asset_texture"],
+      [readAssetModel, "cmd_read_asset_model"],
+    ] as const;
+    for (const [read, command] of reads) {
+      const { signal } = new AbortController();
+      await Promise.resolve(read(place, signal)).catch(() => undefined);
+      expect(invoke).toHaveBeenLastCalledWith(command, expect.anything(), { signal });
+      expect(CANCELLABLE_READ_COMMANDS.has(command)).toBe(true);
+      expect(rust).toMatch(new RegExp(`fn ${command}\\([^)]*request_id: Option<String>`));
+    }
+  });
+});
 
 describe("previewPlan", () => {
   it("loads small previews, asks before large ones and refuses past the backend's cap", () => {

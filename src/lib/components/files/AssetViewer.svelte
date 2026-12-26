@@ -102,6 +102,8 @@
   let loadingPreview = $state(false);
   let showHex = $state(false);
   let guard = createAsyncGuard();
+  /** Aborted when the viewer moves on, so a preview not yet started never is. */
+  let wanted = new AbortController();
 
   const plan = $derived(asset ? previewPlan(asset) : "none");
   const Icon = $derived(KIND_ICONS[asset?.kind ?? "unknown"]);
@@ -127,21 +129,22 @@
   }
 
   async function buildPreview(place: AssetPlace, found: AssetInspection): Promise<Preview | null> {
+    const { signal } = wanted;
     switch (found.preview) {
       case "none":
         return null;
       case "texture":
-        return { kind: "texture", texture: await readAssetTexture(place) };
+        return { kind: "texture", texture: await readAssetTexture(place, signal) };
       case "model":
-        return { kind: "model", model: await readAssetModel(place) };
+        return { kind: "model", model: await readAssetModel(place, signal) };
       case "font": {
         const family = `gp-asset-font-${++fontFamilies}`;
-        const face = new FontFace(family, await readAssetBytes(place));
+        const face = new FontFace(family, await readAssetBytes(place, signal));
         await face.load();
         return { kind: "font", family, face, sample: { title: null, lines: [] } };
       }
       default: {
-        const bytes = await readAssetBytes(place);
+        const bytes = await readAssetBytes(place, signal);
         const url = URL.createObjectURL(new Blob([bytes], { type: found.mime }));
         return { kind: found.preview, url };
       }
@@ -186,6 +189,8 @@
     return untrack(() => {
       const mine = createAsyncGuard();
       guard = mine;
+      const abort = new AbortController();
+      wanted = abort;
       asset = null;
       inspectError = null;
       previewError = null;
@@ -208,6 +213,7 @@
       );
       return () => {
         mine.cancel();
+        abort.abort();
         release(preview);
         preview = null;
       };

@@ -85,8 +85,9 @@ export function inspectAsset(place: AssetPlace): Promise<AssetInspection> {
   return invoke<AssetInspection>("cmd_inspect_asset", args(place));
 }
 
-export function readAssetBytes(place: AssetPlace): Promise<ArrayBuffer> {
-  return invoke<ArrayBuffer>("cmd_read_asset_bytes", args(place));
+/** Aborting `signal` drops a preview that has not been started. */
+export function readAssetBytes(place: AssetPlace, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("cmd_read_asset_bytes", args(place), { signal });
 }
 
 export interface DecodedTexture {
@@ -107,8 +108,8 @@ export function decodeTexturePayload(buffer: ArrayBuffer): DecodedTexture {
   return { width, height, rgba: new Uint8ClampedArray(buffer, 8) };
 }
 
-export async function readAssetTexture(place: AssetPlace): Promise<DecodedTexture> {
-  return decodeTexturePayload(await invoke<ArrayBuffer>("cmd_read_asset_texture", args(place)));
+export async function readAssetTexture(place: AssetPlace, signal?: AbortSignal): Promise<DecodedTexture> {
+  return decodeTexturePayload(await invoke<ArrayBuffer>("cmd_read_asset_texture", args(place), { signal }));
 }
 
 /** A model as separate triangles: every three vertices are one. */
@@ -137,8 +138,8 @@ export function decodeModelPayload(buffer: ArrayBuffer): DecodedModel {
   };
 }
 
-export async function readAssetModel(place: AssetPlace): Promise<DecodedModel> {
-  return decodeModelPayload(await invoke<ArrayBuffer>("cmd_read_asset_model", args(place)));
+export async function readAssetModel(place: AssetPlace, signal?: AbortSignal): Promise<DecodedModel> {
+  return decodeModelPayload(await invoke<ArrayBuffer>("cmd_read_asset_model", args(place), { signal }));
 }
 
 /** "First 500 of 12,345 files" when the listing was cut, else "3 files". */

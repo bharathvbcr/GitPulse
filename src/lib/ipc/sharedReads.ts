@@ -34,10 +34,11 @@
  * The reads that accept a `requestId`, so the backend can stop one whose
  * callers have all gone (`engine/process/read_cancel.rs`).
  *
- * Only reads a newer click or refresh supersedes and whose git work can run
- * long enough for the kill to matter: working-tree status, the graph window,
- * and the commit, compare, range and stash diffs. Each is called with an abort signal
- * by its owning store/controller (`hydration`, `graphStore`, `diffSelection`);
+ * Only reads a newer click or refresh supersedes and whose work can run
+ * long enough for stopping it to matter: working-tree status, the graph window,
+ * the commit, compare, range and stash diffs, and the asset previews, which wait
+ * for a slot and are dropped there. Each is called with an abort signal by its
+ * owner (`hydration`, `graphStore`, `diffSelection`, `AssetViewer`);
  * a read nobody aborts gains nothing from an id, so it is not listed. The id
  * is only ever sent for a call that carries a signal, and `invoke` adds it
  * under its own name, outside the arguments the call is joined and retried by.
@@ -51,6 +52,9 @@ export const CANCELLABLE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_get_compare_diff",
   "cmd_stash_show",
   "cmd_stash_file_diff",
+  "cmd_read_asset_bytes",
+  "cmd_read_asset_texture",
+  "cmd_read_asset_model",
 ]);
 
 /**
