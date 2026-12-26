@@ -15,7 +15,6 @@
 //! its recipe (`podman rmi <tag>` removes it).
 //!
 //! The tests that use this are `#[ignore]`: run them with
-//! `scripts/real-ssh-test.sh` or
 //! `cargo test --lib real_ssh -- --ignored --nocapture`.
 //! With no podman they fail loudly; they never pass by returning early.
 
@@ -1063,7 +1062,7 @@ fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
     assert!(mkfifo.status.success());
 
     // Open ONE persistent multiplexed waylode-ptyd connect stream over real OpenSSH.
-    let client = RemotePtydClient::connect(&env, alias, &ptyd_bin_str)
+    let client = RemotePtydClient::connect(&env, alias, &ptyd_bin_str, true)
         .expect("real SSH waylode-ptyd connect + Hello succeeds");
     let remote_id = super::wire::tmux_session(sid);
 
@@ -1148,7 +1147,9 @@ fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
     );
 
     // Detach + Attach without re-running the agent.
-    client.detach(&remote_id).expect("Detach succeeds");
+    client
+        .detach(&remote_id, "real-tab-1")
+        .expect("Detach succeeds");
     client
         .attach(
             &remote_id,

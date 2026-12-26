@@ -6,6 +6,7 @@ import { render } from "svelte/server";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { routeAddRunnerHostKey } from "../../runners/client";
 import RunnersPanel from "./RunnersPanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -34,10 +35,12 @@ describe("RunnersPanel", () => {
     expect(body).not.toContain("Cloud VMs (BYOK AWS)");
   });
 
-  it("still demands a pin, and sends an @cert-authority line as the host CA rather than the host key", () => {
+  it("refuses a malformed pin, says there is no TOFU without one, and sends an @cert-authority line as the host CA rather than the host key", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain("@cert-authority");
-    expect(source).toContain("if (!isValidHostPublicKeyFormat(newHostKey))");
+    expect(body).toContain("to check the fingerprint in a native dialog (no TOFU)");
+    expect(source).toContain("pinInputError(newHostKey, newHostCa, isValidHostPublicKeyFormat)");
+    expect(source).toContain("routed.hostCaLine ?? (newHostCa.trim() || null)");
     expect(source).toContain("routeAddRunnerHostKey(newHostKey)");
     expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
   });
@@ -107,7 +110,7 @@ describe("RunnersPanel", () => {
     // whose panel opens a tab on it, and whose session adopts it without
     // asking the host for an attach it would refuse.
     const panel = read("TerminalPanel.svelte");
-    expect(panel).toMatch(/if \(claimed\.attachTerminal\) \{\s*const attached = openAttachedChildTab\(tabState, \{\s*sessionId: claimed\.attachTerminal\.id,\s*spawned: claimed\.attachTerminal,/);
+    expect(panel).toMatch(/if \(claimed\.attachTerminal\) \{[\s\S]*?const attached = openAttachedChildTab\(tabState, \{\s*sessionId: claimed\.attachTerminal\.id,\s*spawned: claimed\.attachTerminal,/);
     expect(panel).toContain("attachSpawned={tab.attachSpawned}");
     const session = read("TerminalSession.svelte");
     expect(session).toMatch(/if \(adopted\) \{[\s\S]*?return Promise\.resolve\(adopted\);\s*\}\s*if \(attachTo\) \{/);
@@ -132,5 +135,50 @@ describe("RunnersPanel", () => {
     expect(session.split(early).length - 1).toBe(2);
     const exported = session.indexOf("export function restart() {");
     expect(session.indexOf(early, exported)).toBeLessThan(session.indexOf("void lifecycle?.restart();", exported));
+  });
+
+  it("offers Reconnect on a runner's ended tab, beside a Restart that stays disabled", () => {
+    const read = (name: string) => readFileSync(join(here, "..", name), "utf8");
+    // The runner session's id travels with the terminal.
+    expect(source).toContain("runnerSessionId: session?.id,");
+    expect(read("FleetView.svelte")).toContain("runnerSessionId: tab.runnerSessionId });");
+    const session = read("TerminalSession.svelte");
+    const ended = session.slice(session.indexOf("{:else if exited}"), session.indexOf("{:else if hoveredLink}"));
+    expect(ended).toMatch(/\{#if runnerSessionId\}\s*\{@render reconnectButton\(\)\}\s*\{\/if\}[\s\S]*disabled=\{!!taskRunId \|\| runnerAdopted\}/);
+    // A lost connection ends in the error row, but so does a lost chunk of a live session, which is not offered it.
+    expect(session).toContain("{:else if runnerSessionId && runnerDetached}");
+    expect(session).toContain('runnerDetached = exited || (status === "error" && !lifecycle?.isCurrent(nativeSessionId));');
+    expect(session).toContain("requestAttach(repoPath, { terminal, launcher, runnerSessionId, replacesTabId: tabId })");
+    // The ended tab goes only after its replacement is in the strip.
+    const panel = read("TerminalPanel.svelte");
+    const swap = panel.slice(panel.indexOf("? replaceEndedTab("), panel.indexOf("const attached = openAttachedChildTab(tabState, {\n          sessionId: claimed"));
+    expect(swap).toMatch(/if \(replaced && claimed\.replacesTabId\) \{\s*tabState = replaced\.state;[\s\S]*?dropTab\(claimed\.replacesTabId\);/);
+  });
+
+  it("asks for no host key, and offers a host CA line and the hosts ssh knows", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain("Leave blank to use your known hosts, or to check the fingerprint in a native dialog (no TOFU).");
+    expect(body).toContain('data-testid="runner-hostca-input"');
+    expect(body).toContain('list="runner-ssh-hosts"');
+    expect(body).toContain('<datalist id="runner-ssh-hosts">');
+    // Blank fields reach the host as no pin at all, never as an empty one.
+    expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
+    expect(routeAddRunnerHostKey("  ")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(source).toContain("maviClient.sshHosts()");
+    expect(source).not.toContain('" with pinned host key.');
+  });
+
+  it("checks every runner only on a click, a few at a time", () => {
+    expect(source.match(/handleCheckAll\(/g)).toHaveLength(2);
+    expect(source).toContain("onclick={() => void handleCheckAll()}");
+    expect(source).toContain("runLimited(runners.map((r) => r.id), MAX_PARALLEL_CHECKS");
+    expect(source).toContain("disabled={probing.has(runner.id)}");
+  });
+
+  it("renames a runner in place and says where a session is already open", () => {
+    expect(source).toContain("await renameRunner(runnerId, renameLabel)");
+    const row = source.slice(source.indexOf('data-testid="runner-session-row"'));
+    expect(row.indexOf("{#if session.attached}")).toBeGreaterThan(-1);
+    expect(row.indexOf("{#if session.attached}")).toBeLessThan(row.indexOf("handleReconnect(session.id)"));
   });
 });

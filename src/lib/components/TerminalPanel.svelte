@@ -19,6 +19,7 @@
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
+  import { replaceEndedTab } from "../terminal/runnerReconnect";
   import {
     forgetRecipients,
     chooseRecipient,
@@ -3133,6 +3134,21 @@
       }
       // A session that is already running (a remote runner's): shown, not started.
       if (claimed.attachTerminal) {
+        // A reconnected runner session takes its ended tab's place, and that tab goes only once this one is in.
+        const replaced = claimed.replacesTabId
+          ? replaceEndedTab(tabState, splitGroups, claimed.replacesTabId, claimed.attachTerminal, {
+              launcher: claimed.launcher,
+              title: claimed.name ?? null,
+              focus: true,
+            })
+          : null;
+        if (replaced && claimed.replacesTabId) {
+          tabState = replaced.state;
+          splitGroups = replaced.groups;
+          dropTab(claimed.replacesTabId);
+          claimed.complete();
+          return;
+        }
         const attached = openAttachedChildTab(tabState, {
           sessionId: claimed.attachTerminal.id,
           spawned: claimed.attachTerminal,

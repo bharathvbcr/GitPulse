@@ -11,10 +11,27 @@ Single cross-platform **iOS + Android** mobile companion for the Waylode Unified
 - **M3 — Native Approval Sheet + Code-Signed OTA:** `app.config.ts` enforces mandatory offline-key code signing on `expo-updates` (`codeSigningCertificate` + `codeSigningMetadata`). The approval confirmation sheet (`WaylodeApprovalSheet`) runs in native UIKit / Android View, calling Rust `render_canonical_tool_input` and `hash_canonical`, failing closed on hash mismatch or non-canonical numbers.
 - **M4 — Minimal FFI Surface:** Native bridges expose only the small, frozen `src-tauri/crates/waylode-protocol/src/uniffi_api.rs` surface.
 - **M5 — Android FCM Hygiene:** `WaylodeMessagingService` always posts a visible notification within an 8s guard (inside Android's 10s FCM budget), falls back to a generic banner on decrypt failure/timeout, and removes `USE_FULL_SCREEN_INTENT` via `blockedPermissions` (`tools:node="remove"`).
-- **Noise `IK` E2EE Relay Transport & Loopback Guard:** `apps/mobile/src/transport/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext with Ed25519 signed request headers (`X-GitPulse-Device`, `X-GitPulse-Ts`, `X-GitPulse-Nonce`, `X-GitPulse-Sig`) and enforce `https://`/`wss://` for every non-loopback relay URL (rejecting cleartext WebSocket/HTTP transport off loopback).
+- **Noise `IK` E2EE Relay Transport & Loopback Guard:** `apps/mobile/src/client/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext with Ed25519 signed request headers (`X-GitPulse-Device`, `X-GitPulse-Timestamp`, `X-GitPulse-Signature`) and enforce `https://`/`wss://` for every non-loopback relay URL (rejecting cleartext WebSocket/HTTP transport off loopback).
 - **P0-4 — Minimal Decision Surface:** Strictly `allow_once | deny | deny_and_interrupt`; `updatedInput` and `updatedPermissions` are rejected at both TypeScript and Rust boundaries.
-- **P0-7 — Opt-In PTY Input Gate:** `app/pty/[sessionKey].tsx` is strictly read-only by default; `pty_input` requires an unexpired Desktop-granted time-boxed `PtyConsentGrant` plus local biometric step-up, auto-relocking on expiry or drawer close. **Accepted residual risk (Opus #23):** individual `pty.input` keystrokes within an active Desktop-granted consent window are authenticated by the Noise IK tunnel and audited under `audit_id`, rather than signed per keystroke.
+- **P0-7 — Opt-In PTY Input Gate:** `app/pty/[sessionKey].tsx` is strictly read-only by default; `pty_input` requires an unexpired Desktop-granted time-boxed `PtyConsentGrant` plus local biometric step-up, auto-relocking on expiry or drawer close. **Accepted residual risk (Opus #23):** individual `pty.input` keystrokes within an active Desktop-granted consent window are authenticated by the Noise IK tunnel and audited under `consent_grant_id`, rather than signed per keystroke.
 - **Steering Authenticity (Opus #23 P1):** `steering_confirm_req` carries a hardware P-256 `SignedSteeringConfirm` (`gitpulse-steering/v1\n` + canonical JSON over `text_sha256`), produced exclusively by the native steering sheet (`WaylodeSteeringSheetPresenter` on iOS/Android) after rendering the exact steering text natively and verifying biometrics. The host must verify this signature (with mandatory revocation list) before depositing `HumanConfirmed`.
+
+## Link to the desktop
+
+The event shapes are defined once, in `src-tauri/crates/waylode-protocol/src/wire.rs`. The Rust tests, `@waylode/core` and this app all read `src-tauri/crates/waylode-protocol/tests/vectors/control_plane_events_v1.json`, so a field renamed on one side fails the others.
+
+- **Connection:** the tunnel is open only while the app is in front. It is replaced when the desktop restarts (a new epoch), when nothing arrives for 50 seconds, and before the Rust limit of 100,000 frames. Every connection starts with a full snapshot. A frame the relay dropped shows up as a jump in the encrypted frame numbers and asks for another.
+- **Decisions:** a signed decision is held until the desktop settles its request. It is sent again only while a fresh snapshot still lists that request. Terminal input is never held or sent again.
+- **Denials from a notification** are signed once the app is open and the desktop's snapshot has said what they apply to. Until then the Android notification reads "Denial not sent yet".
+- **Not available yet:** pairing a device, revoking one, and a relay host in Waylode Primary. Without a paired host the app never connects.
+
+`__tests__/link-stress.test.ts` runs the real client and transport against a simulated desktop and a relay that drops, repeats, reorders, corrupts, stalls and hangs up. Each seed is a different fault schedule; raise the number for a soak:
+
+```bash
+WAYLODE_STRESS_SEEDS=1500 bun run test
+```
+
+After changing `packages/waylode-core`, refresh this app's copy with `rm -rf node_modules/@waylode/core && bun install --frozen-lockfile`.
 
 ## Commands
 

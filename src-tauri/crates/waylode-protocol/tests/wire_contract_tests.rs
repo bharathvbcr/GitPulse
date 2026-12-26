@@ -49,6 +49,8 @@ fn shared_wire_contract_all_control_plane_events_round_trip() {
         "snapshot_resync_req",
         "pty_output",
         "pty_input",
+        "pty_consent_granted",
+        "pty_consent_revoked",
         "revocation_list_update",
         "ping",
         "pong",

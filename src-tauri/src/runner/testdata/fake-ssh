@@ -16,9 +16,15 @@
 #   * `-G` prints the three lines `ssh -G` prints that GitPulse reads
 #   * if $FAKE_RUNNERS/<alias>/fail exists its text goes to stderr and the exit
 #     is 255, as for an ssh that could not connect
+#   * `$FAKE_RUNNERS/<alias>/authfail` does the same for a connection only, so
+#     `-G` still answers
+#   * `hostkeyalias`, `identityagent` and `userknownhosts` files beside it are
+#     printed by `-G` as those options (the last as `UserKnownHostsFile`, which
+#     is also the file a connection without that option is checked against)
 #   * an alias with no folder is "could not resolve hostname"
 #   * if $FAKE_RUNNERS/<alias>/hold exists the call creates `held` and waits
-#     until `hold` is removed (a minute at most)
+#     until `hold` is removed (a minute at most); text in `hold` holds only a
+#     call whose remote command contains it
 #
 # FAKE_RUNNERS defaults to the `runners` folder beside this script.
 
@@ -65,7 +71,8 @@ fi
 # While $FAKE_RUNNERS/<alias>/hold exists a call says it arrived (by creating
 # `held`) and waits, at most a minute, so a test can look at what a start has
 # recorded while its work is still being sent.
-if [ -f "$FAKE_RUNNERS/$alias_/hold" ]; then
+if [ -f "$FAKE_RUNNERS/$alias_/hold" ] &&
+  printf '%s\n' "$*" | grep -qF -- "$(cat "$FAKE_RUNNERS/$alias_/hold")"; then
   : > "$FAKE_RUNNERS/$alias_/held"
   waited=0
   while [ -f "$FAKE_RUNNERS/$alias_/hold" ] && [ "$waited" -lt 1200 ]; do
@@ -74,6 +81,15 @@ if [ -f "$FAKE_RUNNERS/$alias_/hold" ]; then
   done
 fi
 
+if [ "$mode" != G ] && [ -f "$FAKE_RUNNERS/$alias_/authfail" ]; then
+  cat "$FAKE_RUNNERS/$alias_/authfail" >&2
+  exit 255
+fi
+[ -z "$kh" ] && [ -f "$FAKE_RUNNERS/$alias_/userknownhosts" ] && kh="$FAKE_RUNNERS/$alias_/userknownhosts"
+# With a HostKeyAlias the key must be filed under that name.
+named=''
+[ -f "$FAKE_RUNNERS/$alias_/hostkeyalias" ] && named=$(cat "$FAKE_RUNNERS/$alias_/hostkeyalias")
+
 # A machine with a `hostkey` file (one `<type> <base64>` line) is strict: a
 # connection (not `-G`) needs that key in the UserKnownHostsFile it was given.
 # A different key of the same type is the changed-key warning; none is unknown.
@@ -81,7 +97,7 @@ if [ "$mode" != G ] && [ -f "$FAKE_RUNNERS/$alias_/hostkey" ]; then
   want=$(cat "$FAKE_RUNNERS/$alias_/hostkey")
   # A `@cert-authority` line pins no host key (the double cannot verify
   # certificates), so only plain lines count.
-  if [ -n "$kh" ] && [ -f "$kh" ] && grep -v '^@' "$kh" | grep -qF " $want"; then
+  if [ -n "$kh" ] && [ -f "$kh" ] && grep -v '^@' "$kh" | grep -F -- "$named" | grep -qF " $want"; then
     :
   elif [ -n "$kh" ] && [ -f "$kh" ] && grep -v '^@' "$kh" | grep -q " ${want%% *} "; then
     echo "@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@@" >&2
@@ -99,6 +115,13 @@ if [ "$mode" = G ]; then
   # A machine with a `proxy` file is reached through that jump host.
   if [ -f "$FAKE_RUNNERS/$alias_/proxy" ]; then
     printf 'proxyjump %s\n' "$(cat "$FAKE_RUNNERS/$alias_/proxy")"
+  fi
+  [ -n "$named" ] && printf 'hostkeyalias %s\n' "$named"
+  if [ -f "$FAKE_RUNNERS/$alias_/identityagent" ]; then
+    printf 'identityagent %s\n' "$(cat "$FAKE_RUNNERS/$alias_/identityagent")"
+  fi
+  if [ -f "$FAKE_RUNNERS/$alias_/userknownhosts" ]; then
+    printf 'userknownhostsfile %s\n' "$FAKE_RUNNERS/$alias_/userknownhosts"
   fi
   exit 0
 fi

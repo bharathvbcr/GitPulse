@@ -3,34 +3,42 @@
 
 import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
-  ControlPlaneClient as CoreControlPlaneClient,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   WS_CLOSE_REVOKED,
-  type ControlPlaneState as CoreControlPlaneState,
-  type WebSocketLike,
 } from "@waylode/core/client";
-import { DEFAULT_QUEUED_STEERING_TTL_SEC } from "@waylode/core/capabilities";
+import { decodeControlPlaneEvent } from "@waylode/core/protocol/decode";
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
-  type MobileSessionSnapshot,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
+  type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import { assertSecureRelayUrl, TunnelFrameLostError } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+
+/** From opening the socket to a finished Noise handshake. */
+export const CONNECT_TIMEOUT_MS = 20_000;
+/** How often a connected tunnel is checked and pinged. */
+export const KEEPALIVE_INTERVAL_MS = 20_000;
+/** Nothing at all from the host for this long means the link is dead, not quiet. */
+export const LINK_DEAD_AFTER_MS = 50_000;
+/** How long the host has to answer a steering request. */
+export const STEERING_REPLY_TIMEOUT_MS = 20_000;
+/** Close code for a tunnel this client gives up on (the app range, 4000 to 4999). */
+const CLOSE_LINK_LOST = 4000;
 
 export type ConnectionState =
   | "disconnected"
@@ -40,8 +48,9 @@ export type ConnectionState =
   | "revoked";
 
 /**
- * Thrown when an approval decision, steering message or PTY input is handed over while the
- * encrypted tunnel is not open, so the caller never reports a frame as sent when it was not.
+ * Thrown when a steering message or PTY input is handed over while the encrypted tunnel is not
+ * open, or an approval decision once this device is revoked, so the caller never reports a frame
+ * as sent when it was not. An approval decision made while merely offline is held instead.
  * `message` is written for the UI and can be shown as is.
  */
 export class NotConnectedError extends Error {
@@ -60,29 +69,39 @@ export class NotConnectedError extends Error {
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
+  /** The host this state came from; `null` until its first snapshot. */
+  readonly hostId: string | null;
   readonly hostEpoch: number;
   readonly lastSeq: number;
   readonly resyncing: boolean;
-  readonly sessions: readonly MobileSessionSnapshot[];
+  readonly sessions: readonly SessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
+  /** When this phone first saw each grant, by `consent_grant_id`, on its own clock. */
+  readonly ptyGrantSeenAtMs: Readonly<Record<string, number>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  /** Tickets with a signed decision the host has not settled yet. */
+  readonly undeliveredDecisions: readonly string[];
 }
 
-export interface VerifiedOuterFrameMeta {
-  readonly hostEpoch: number;
-  readonly seq: number;
-  readonly streamId: string;
-  readonly fromDevice: string;
+export interface PtyOutputChunk {
+  readonly sessionKey: string;
+  readonly dataB64: string;
+  /** True when output before this chunk was lost: the stream has a hole here. */
+  readonly gap: boolean;
 }
 
 export interface EncryptedTunnelSocket {
   sendEncryptedEvent(payload: Record<string, unknown>): void;
   close(code?: number, reason?: string): void;
   onopen: (() => void) | null;
-  onmessage: ((event: { data: string; outerFrame?: VerifiedOuterFrameMeta }) => void) | null;
+  /**
+   * `seq` is the outer frame's number and `hostEpoch` the epoch it counts in, when the message had
+   * them. The transport has checked that epoch against the one its handshake is bound to.
+   */
+  onmessage: ((event: { data: string; seq?: number; hostEpoch?: number }) => void) | null;
   onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
 }
@@ -126,12 +145,17 @@ export function computeReconnectDelayMs(
  * Opus P0-7 guard: PTY input is RCE and MUST remain strictly read-only unless:
  * 1. An unexpired Desktop-granted `PtyConsentGrant` matches `(sessionKey, deviceId)` with scope `pty.input`.
  * 2. Local hardware biometric step-up succeeded AFTER the grant was issued and before expiry.
+ *
+ * "After" is judged on one clock: the step-up is timed by the phone and
+ * `granted_at_ms` by the desktop, so pass `grantSeenAtMs`, the phone's own time
+ * for the grant, wherever it is known. The desktop still enforces the expiry.
  */
 export function isPtyInputUnlocked(params: {
   grant: PtyConsentGrant | undefined;
   sessionKey: string;
   deviceId: string;
   biometricAttestedAtMs: number | null;
+  grantSeenAtMs?: number;
   nowMs?: number;
 }): boolean {
   const now = params.nowMs ?? Date.now();
@@ -142,55 +166,77 @@ export function isPtyInputUnlocked(params: {
   if (grant.device_id !== deviceId) return false;
   if (now >= grant.expires_at_ms) return false;
   if (biometricAttestedAtMs === null) return false;
-  if (biometricAttestedAtMs < grant.granted_at_ms) return false;
+  if (biometricAttestedAtMs < (params.grantSeenAtMs ?? grant.granted_at_ms)) return false;
   return true;
 }
 
-/** `wire.rs` omits these lists when empty; the UI reads them unconditionally. */
-function withSessionListDefaults(session: MobileSessionSnapshot): MobileSessionSnapshot {
-  return {
-    ...session,
-    active_subagents: session.active_subagents ?? [],
-    pending_approval_ids: session.pending_approval_ids ?? [],
-  };
+interface PendingReply {
+  readonly promise: Promise<unknown>;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (reason: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
+interface HeldDecision {
+  readonly decision: SignedApprovalDecision;
+  /** The tunnel it was last sent on, or 0. */
+  sentOn: number;
+  sentAtMs: number;
+}
+
+const INITIAL_STATE: ControlPlaneState = {
+  connectionState: "disconnected",
+  hostId: null,
+  hostEpoch: 0,
+  lastSeq: 0,
+  resyncing: false,
+  sessions: [],
+  openTickets: [],
+  probeGaps: [],
+  ptyGrants: {},
+  ptyGrantSeenAtMs: {},
+  pairedDevices: [],
+  banners: [],
+  undeliveredDecisions: [],
+};
+
 /**
- * Mobile Control-Plane State Machine & WebSocket Client.
- * Delegates canonical wire event reduction, `snapshot_resync_req` correlation IDs,
- * and `OuterFrame` cursor tracking to `@waylode/core/client`, aligned 100% with
- * `src-tauri/crates/waylode-protocol/src/wire.rs` (board #18).
+ * Mobile control-plane state machine. Event shapes are `wire.rs`'s, through
+ * `@waylode/core`.
  *
- * Implements:
- * - Cursor tracking (`after_epoch`, `after_seq`) + bounded jittered reconnect (`250ms..15s`)
- * - Authoritative `cursor_gap` -> `snapshot_resync_req` -> `inbox_snapshot` full resync (Opus R6)
- * - Late-decision `not_applied` banners from `approval_resolved` (Opus P0-1)
- * - Honest Antigravity (`"agy"`) `steering_expired` alerts (2h TTL)
- * - Immediate eviction & zero-reconnect on relay close `4003` or `revocation_list_update`
- * - Two-step `preview` -> `confirm` steering with `expect_route` & idempotent `request_id`
- * - Strict Opus P0-4 validation on outgoing `approval_decide` messages
- * - Signed REST `DELETE /v1/devices/{id}` revocation via `fetchJson`
+ * - One tunnel at a time. A tunnel this client let go of can no longer change
+ *   its state, however late its events arrive.
+ * - The host is the source of truth. Every connect asks for a full
+ *   `inbox_snapshot`, and a snapshot replaces what the phone remembered.
+ * - Nothing a person decided is dropped in silence. A signed decision is held
+ *   until the host settles its ticket, and sent again, after a reconnect or
+ *   when no answer came, only while a fresh snapshot still lists that ticket. Terminal input is never
+ *   held: a keystroke typed at one screen must not land on a later one.
+ * - "Delivered" is only said when the host said it.
+ * - Zero reconnects after relay close `4003` or this device's revocation.
  */
 export class ControlPlaneClient {
-  private state: ControlPlaneState = {
-    connectionState: "disconnected",
-    hostEpoch: 0,
-    lastSeq: 0,
-    resyncing: false,
-    sessions: [],
-    openTickets: [],
-    probeGaps: [],
-    ptyGrants: {},
-    pairedDevices: [],
-    banners: [],
-  };
+  private state: ControlPlaneState = INITIAL_STATE;
 
-  private readonly coreClient: CoreControlPlaneClient;
   private tunnel: EncryptedTunnelSocket | null = null;
-  private socketOpen = false;
+  /** Counts tunnels; 0 is "none yet". */
+  private tunnelId = 0;
+  /** The epoch the current tunnel's handshake is bound to. */
+  private tunnelEpoch = 0;
   private listeners = new Set<(state: ControlPlaneState) => void>();
-  private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private ptyOutputListeners = new Set<(chunk: PtyOutputChunk) => void>();
+  private ptyChunkSeq = new Map<string, number>();
+  private pendingReplies = new Map<string, PendingReply>();
+  private heldDecisions = new Map<string, HeldDecision>();
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private linkTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInboundMs = 0;
+  /** Events were lost while waiting for a snapshot, so another must follow it. */
+  private resyncAgain = false;
+  private closedByUser = false;
   private bannerCounter = 0;
+  private requestCounter = 0;
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -212,126 +258,6 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
-
-    this.coreClient = new CoreControlPlaneClient({
-      role: "client",
-      random: this.random,
-      timers: {
-        setTimeout: (fn, ms) => this.scheduleTimer(fn, ms),
-        clearTimeout: (handle) => this.clearTimer(handle as ReturnType<typeof setTimeout>),
-      },
-      transport: {
-        fetchJson: async <TResponse>(
-          method: "GET" | "POST" | "PUT" | "DELETE",
-          path: string,
-          body?: unknown,
-        ): Promise<TResponse> => {
-          if (!this.options.transport.fetchJson) {
-            throw new Error("Relay REST fetchJson is unavailable on the configured transport.");
-          }
-          return this.options.transport.fetchJson<TResponse>(method, path, body);
-        },
-        openWebSocket: (requestUri: string): WebSocketLike => {
-          const finalUri = this.buildMobileRequestUri(requestUri);
-          const socket = this.options.transport.connectEncrypted(finalUri);
-          this.tunnel = socket;
-          this.socketOpen = false;
-
-          let coreOnOpen: (() => void) | null = null;
-          let coreOnMessage: ((data: string) => void) | null = null;
-          let coreOnClose: ((code: number, reason: string) => void) | null = null;
-          let coreOnError: ((error: unknown) => void) | null = null;
-
-          socket.onopen = () => {
-            if (this.tunnel === socket) this.socketOpen = true;
-            coreOnOpen?.();
-            // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
-            this.requestInboxSnapshot();
-          };
-
-          socket.onmessage = (event) => {
-            if (event.outerFrame) {
-              this.coreClient.advanceCursor(event.outerFrame.hostEpoch, event.outerFrame.seq);
-            }
-            coreOnMessage?.(event.data);
-          };
-
-          socket.onclose = (event) => {
-            if (this.tunnel === socket) {
-              this.socketOpen = false;
-              this.tunnel = null;
-            }
-            coreOnClose?.(event.code, event.reason ?? "");
-          };
-
-          socket.onerror = (error) => {
-            coreOnError?.(error);
-          };
-
-          return {
-            send: (data: string) => {
-              const payload = JSON.parse(data) as Record<string, unknown>;
-              socket.sendEncryptedEvent(payload);
-            },
-            close: (code?: number, reason?: string) => {
-              this.socketOpen = false;
-              if (this.tunnel === socket) {
-                this.tunnel = null;
-              }
-              socket.close(code, reason);
-            },
-            onOpen: (handler) => {
-              coreOnOpen = handler;
-            },
-            onMessage: (handler) => {
-              coreOnMessage = handler;
-            },
-            onClose: (handler) => {
-              coreOnClose = handler;
-            },
-            onError: (handler) => {
-              coreOnError = handler;
-            },
-          };
-        },
-      },
-      callbacks: {
-        onStateChange: (coreState) => {
-          this.syncFromCoreState(coreState);
-        },
-        onEvent: (event) => {
-          this.handleMobileSideEffects(event);
-        },
-        onApprovalResolved: (resolved) => {
-          if (resolved.outcome === "not_applied") {
-            this.pushBanner({
-              severity: "warning",
-              kind: "not_applied",
-              title: "Decision Not Applied",
-              message:
-                resolved.reason ??
-                `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-              ticket_id: resolved.ticket_id,
-            });
-          }
-        },
-        onSteeringExpired: (info) => {
-          this.pushBanner({
-            severity: "warning",
-            kind: "steering_expired",
-            title: "Queued Steering Expired",
-            message: `Queued steering request ${info.request_id} expired before the next turn.`,
-            session_key: info.session_key,
-          });
-        },
-        onRevoked: (reason) => {
-          this.handleRevocationOrDowngrade(
-            reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
-            true,
-          );
-        },
-      },
-    });
   }
 
   getState(): ControlPlaneState {
@@ -345,117 +271,143 @@ export class ControlPlaneClient {
     };
   }
 
-  subscribePtyOutput(listener: (sessionKey: string, chunkB64: string) => void): () => void {
+  subscribePtyOutput(listener: (chunk: PtyOutputChunk) => void): () => void {
     this.ptyOutputListeners.add(listener);
     return () => {
       this.ptyOutputListeners.delete(listener);
     };
   }
 
+  /** Opens the tunnel. Does nothing while one is open or opening. */
   connect(): void {
-    if (this.state.connectionState === "revoked") {
+    if (this.state.connectionState === "revoked" || this.tunnel) {
       return;
     }
-    assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    this.coreClient.connect();
+    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
+    this.closedByUser = false;
+    this.clearReconnectTimer();
+
+    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
+    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
+    const queryPrefix = existingQuery ? `${existingQuery}&` : "";
+    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
+
+    this.tunnelEpoch = this.state.hostEpoch;
+    this.setState({ connectionState: "connecting" });
+    const socket = this.options.transport.connectEncrypted(requestUri);
+    this.tunnel = socket;
+    this.tunnelId += 1;
+    this.ptyChunkSeq.clear();
+    this.resyncAgain = false;
+    this.armLinkTimer(CONNECT_TIMEOUT_MS, () => {
+      this.loseLink("The host did not finish connecting in time.");
+    });
+
+    socket.onopen = () => {
+      if (this.tunnel !== socket) return;
+      this.lastInboundMs = this.now();
+      // Until the snapshot arrives, what is listed is from before.
+      this.setState({ connectionState: "connected", resyncing: true });
+      this.armKeepalive();
+      // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
+      this.requestInboxSnapshot();
+    };
+
+    socket.onmessage = (event) => {
+      if (this.tunnel !== socket) return;
+      // Only an encrypted frame has a number, and only the host can send one:
+      // the relay's own messages do not show that the host is there.
+      if (event.seq !== undefined) this.lastInboundMs = this.now();
+      if (event.hostEpoch !== undefined) this.adoptEpoch(event.hostEpoch);
+      this.handleRawMessage(event.data, event.seq);
+    };
+
+    socket.onclose = (event) => {
+      if (this.tunnel !== socket) return;
+      if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
+        this.handleRevocationOrDowngrade(
+          event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
+        );
+        return;
+      }
+      this.tunnel = null;
+      this.afterLinkEnded(true);
+    };
+
+    socket.onerror = (error) => {
+      if (this.tunnel !== socket) return;
+      // A frame that did not decrypt is a hole in the event stream. Anything
+      // else either closes the socket (onclose handles it) or was refused.
+      if (!(error instanceof TunnelFrameLostError)) return;
+      if (this.state.resyncing) {
+        // The snapshot on its way may be older than what was lost, or may
+        // itself be what is late, so it cannot be the last word.
+        this.resyncAgain = true;
+      } else {
+        this.requestInboxSnapshot();
+      }
+    };
   }
 
   disconnect(): void {
-    if (this.state.connectionState === "revoked") {
-      return;
-    }
-    this.coreClient.disconnect();
+    this.closedByUser = true;
+    const socket = this.tunnel;
+    this.tunnel = null;
+    this.afterLinkEnded(false);
+    socket?.close(1000, "client_disconnect");
+  }
+
+  /** Asks for a fresh snapshot. Returns false when there is no open tunnel to ask on. */
+  requestInboxSnapshot(): boolean {
+    if (!this.isOpen()) return false;
+    this.setState({ resyncing: true });
+    this.requestCounter += 1;
+    this.sendControlFrame({
+      type: "snapshot_resync_req",
+      request_id: `resync-${this.tunnelId}-${this.requestCounter}`,
+    });
+    return true;
   }
 
   /**
-   * Advances the tracked relay cursor from a verified `OuterFrame` header,
-   * delegating monotonic enforcement to `@waylode/core/client`.
+   * Takes a hardware-signed P-256 decision for delivery and says whether it was
+   * sent now or is held for the next connection. Enforces Opus P0-4 first.
    */
-  advanceCursor(epoch: number, seq: number): void {
-    this.coreClient.advanceCursor(epoch, seq);
-    this.syncFromCoreState(this.coreClient.getState());
-  }
-
-  requestInboxSnapshot(): void {
-    if (!this.tunnel) {
-      this.setState({ resyncing: true });
-      return;
-    }
-    this.coreClient.requestSnapshotResync();
-  }
-
-  /**
-   * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
-   * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
-   * Throws `NotConnectedError` when the tunnel is not open. It also leaves a banner, because a
-   * decision made from a lock-screen notification has no screen to show the error on.
-   */
-  submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
+  submitApprovalDecision(signedDecision: SignedApprovalDecision): "sent" | "held" {
     assertValidSignedApprovalDecision(signedDecision);
-    if (!this.isTunnelOpen()) {
-      const error = new NotConnectedError(this.state.connectionState, "the approval decision");
-      this.pushBanner({
-        severity: "warning",
-        kind: "not_applied",
-        title: "Decision Not Sent",
-        message: error.message,
-        ticket_id: signedDecision.ticket_id,
-      });
-      throw error;
+    if (this.state.connectionState === "revoked") {
+      throw new NotConnectedError("revoked", "the approval decision");
     }
-    this.coreClient.sendApprovalDecision(signedDecision);
+    if (signedDecision.expires_at * 1000 <= this.now()) {
+      throw new Error("The signed decision has already expired, so it was not sent.");
+    }
+    const held: HeldDecision = { decision: signedDecision, sentOn: 0, sentAtMs: 0 };
+    this.heldDecisions.set(signedDecision.ticket_id, held);
+    this.publishHeldDecisions();
+    if (this.isOpen()) {
+      this.sendHeldDecision(held);
+      return "sent";
+    }
+    this.pushBanner({
+      severity: "warning",
+      kind: "decision_queued",
+      title: "Decision Not Sent Yet",
+      message:
+        "The phone is offline. Your signed decision is held and will be sent on reconnect if the request is still open.",
+      ticket_id: signedDecision.ticket_id,
+    });
+    return "held";
   }
 
+  /** Step 1: the host says how the message would be delivered. The phone never guesses. */
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
     if (this.options.transport.previewSteering) {
       return this.options.transport.previewSteering(req);
     }
-    const session = this.state.sessions.find((s) => s.session_key === req.session_key);
-    if (!session) {
-      throw new Error(`Session not found: ${req.session_key}`);
-    }
-    if (session.harness === "agy" && session.fully_idle) {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "queued_next_turn",
-        delivery_mode: "queued_next_turn",
-        queued_ttl_sec:
-          session.capabilities.queued_steering_ttl_sec ?? DEFAULT_QUEUED_STEERING_TTL_SEC,
-        warning:
-          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
-      };
-    }
-    if (session.capabilities.approval_channel === "codex_app_server") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "codex_turn_start",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.harness === "manvi") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "manvi_continue",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.fully_idle && session.harness === "claude") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "async_rewake",
-        delivery_mode: "wake_resume",
-      };
-    }
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      expect_route: "peer_inbox",
-      delivery_mode: "immediate",
-    };
+    return this.request<SteeringPreviewResp>("preview", req.request_id, {
+      type: "steering_preview_req",
+      req,
+    });
   }
 
   async confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
@@ -477,23 +429,10 @@ export class ControlPlaneClient {
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
-    if (!this.isTunnelOpen()) {
-      throw new NotConnectedError(this.state.connectionState, "the steering message");
-    }
-    this.coreClient.sendSteeringConfirm(req);
-    const isQueued = req.expect_route === "queued_next_turn";
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      status: isQueued ? "queued" : "delivered",
-      route_used: req.expect_route,
-      expires_at: isQueued
-        ? Math.floor(this.now() / 1000) + DEFAULT_QUEUED_STEERING_TTL_SEC
-        : undefined,
-      reason: isQueued
-        ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
-        : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
-    };
+    return this.request<SteeringConfirmResp>("confirm", req.request_id, {
+      type: "steering_confirm_req",
+      req,
+    });
   }
 
   /**
@@ -512,6 +451,7 @@ export class ControlPlaneClient {
       sessionKey,
       deviceId: this.options.deviceId,
       biometricAttestedAtMs,
+      grantSeenAtMs: grant && this.state.ptyGrantSeenAtMs[grant.consent_grant_id],
       nowMs: this.now(),
     });
     if (!unlocked || !grant) {
@@ -527,68 +467,48 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
-    if (!this.isTunnelOpen()) {
+    if (!this.isOpen()) {
       throw new NotConnectedError(this.state.connectionState, "the terminal input");
     }
-    this.coreClient.sendEvent({
+    this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      consent_grant_id: grant.audit_id,
+      consent_grant_id: grant.consent_grant_id,
       data_b64: dataB64,
     });
   }
 
   /**
-   * Local mobile UI state helper for recording a Desktop-granted time-boxed PTY consent.
-   */
-  setPtyGrant(grant: PtyConsentGrant): void {
-    this.setState({
-      ptyGrants: {
-        ...this.state.ptyGrants,
-        [grant.session_key]: grant,
-      },
-    });
-  }
-
-  /**
-   * Local mobile UI state helper for clearing a revoked PTY consent.
-   */
-  revokePtyGrant(sessionKey: string, reason?: string): void {
-    const nextGrants = { ...this.state.ptyGrants };
-    delete nextGrants[sessionKey];
-    this.setState({ ptyGrants: nextGrants });
-    if (reason) {
-      this.pushBanner({
-        severity: "info",
-        kind: "pty_locked",
-        title: "PTY Returned to Read-Only",
-        message: reason,
-        session_key: sessionKey,
-      });
-    }
-  }
-
-  /**
-   * Revokes a paired device via Ed25519-signed REST `DELETE /v1/devices/{id}` through
-   * `transport.fetchJson` (never sends a nonexistent `device_revoke_req` WS frame).
+   * Revokes a paired device, through the transport's own method or a signed REST
+   * `DELETE /v1/devices/{id}`. The wire has no event for it. A device is only shown as revoked
+   * once the relay accepted the request; a refusal is thrown to the caller.
    */
   async revokeDevice(deviceId: string): Promise<void> {
-    if (this.options.transport.revokeDevice) {
-      await this.options.transport.revokeDevice(deviceId);
-    } else if (this.options.transport.fetchJson) {
-      await this.options.transport.fetchJson(
-        "DELETE",
-        `/v1/devices/${encodeURIComponent(deviceId)}`,
-      );
+    const { transport } = this.options;
+    if (transport.revokeDevice) {
+      await transport.revokeDevice(deviceId);
+    } else if (transport.fetchJson) {
+      await transport.fetchJson("DELETE", `/v1/devices/${encodeURIComponent(deviceId)}`);
     } else {
-      throw new Error(
-        "Fail-closed: Device revocation requires signed REST transport.fetchJson for DELETE /v1/devices/{id}.",
-      );
+      throw new Error("This version cannot revoke a device yet. Nothing changed: the device is still trusted.");
     }
     this.setState({
       pairedDevices: this.state.pairedDevices.map((d) =>
         d.device_id === deviceId ? { ...d, revoked: true } : d,
       ),
+    });
+  }
+
+  /** Tells the person that a decision they made was never sent. */
+  reportUnsentDecision(ticketId: string, error: unknown): void {
+    const why = error instanceof Error ? error.message : String(error);
+    const stillOpen = this.state.openTickets.some((t) => t.ticket_id === ticketId);
+    this.pushBanner({
+      severity: "error",
+      kind: "decision_unsent",
+      title: "Decision Not Sent",
+      message: stillOpen ? `${why} The request is still open on the desktop.` : why,
+      ticket_id: ticketId,
     });
   }
 
@@ -598,45 +518,177 @@ export class ControlPlaneClient {
     });
   }
 
-  /** Exposed for deterministic unit tests and inbound decrypted event dispatch. */
+  /** Applies one decoded event. Exposed for tests; the tunnel decodes first. */
   applyEvent(event: ControlPlaneEvent): void {
-    this.coreClient.handleEvent(event);
-  }
-
-  private handleMobileSideEffects(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
-        const snapshotExt = event as ControlPlaneEvent & {
-          probe_gaps?: readonly ProbeGap[];
-          pty_grants?: readonly PtyConsentGrant[];
-          paired_devices?: readonly PairedDeviceInfo[];
-        };
+        const ptyGrants = (event.pty_grants ?? []).filter(
+          (g) => g.device_id === this.options.deviceId,
+        );
+        const sameEpoch = event.host_epoch === this.state.hostEpoch;
+        this.reconnectAttempt = 0;
         this.setState({
-          probeGaps: Array.isArray(snapshotExt.probe_gaps) ? [...snapshotExt.probe_gaps] : [],
-          ptyGrants: Array.isArray(snapshotExt.pty_grants)
-            ? Object.fromEntries(snapshotExt.pty_grants.map((g) => [g.session_key, g]))
-            : this.state.ptyGrants,
-          pairedDevices: Array.isArray(snapshotExt.paired_devices)
-            ? [...snapshotExt.paired_devices]
-            : this.state.pairedDevices,
+          hostId: event.host_id,
+          hostEpoch: event.host_epoch,
+          // Sequence numbers restart with an epoch: one from the last epoch
+          // would ask the relay to skip the new epoch's first events.
+          lastSeq: sameEpoch ? Math.max(this.state.lastSeq, event.seq) : event.seq,
+          resyncing: false,
+          sessions: event.sessions,
+          openTickets: event.open_approvals,
+          probeGaps: event.probe_gaps ?? [],
+          ptyGrants: Object.fromEntries(ptyGrants.map((g) => [g.session_key, g])),
+          ptyGrantSeenAtMs: Object.fromEntries(
+            ptyGrants.map((g) => [
+              g.consent_grant_id,
+              this.state.ptyGrantSeenAtMs[g.consent_grant_id] ?? this.now(),
+            ]),
+          ),
+          pairedDevices: event.paired_devices ?? [],
+        });
+        this.settleHeldDecisions();
+        if (this.resyncAgain) {
+          this.resyncAgain = false;
+          this.requestInboxSnapshot();
+        }
+        break;
+      }
+
+      case "session_delta": {
+        const { session } = event;
+        const known = this.state.sessions.some((s) => s.session_key === session.session_key);
+        this.setState({
+          sessions: known
+            ? this.state.sessions.map((s) =>
+                s.session_key === session.session_key ? session : s,
+              )
+            : [...this.state.sessions, session],
+        });
+        break;
+      }
+
+      case "approval_created": {
+        this.setState({
+          openTickets: [
+            event.ticket,
+            ...this.state.openTickets.filter((t) => t.ticket_id !== event.ticket.ticket_id),
+          ],
+        });
+        break;
+      }
+
+      case "approval_resolved": {
+        const { ticket_id, outcome, reason } = event.resolved;
+        const decidedHere = this.heldDecisions.delete(ticket_id);
+        if (decidedHere) this.publishHeldDecisions();
+        this.setState({
+          openTickets: this.state.openTickets.filter((t) => t.ticket_id !== ticket_id),
+        });
+        // "expired" and "cancelled" matter only to someone who had answered.
+        if (
+          outcome === "not_applied" ||
+          outcome === "rejected" ||
+          outcome === "revoked" ||
+          (decidedHere && outcome !== "applied")
+        ) {
+          this.pushBanner({
+            severity: "warning",
+            kind: "not_applied",
+            title: "Decision Not Applied",
+            message:
+              reason ??
+              (outcome === "not_applied"
+                ? `Ticket ${ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`
+                : `The host did not apply the decision for ticket ${ticket_id} (${outcome}).`),
+            ticket_id,
+          });
+        }
+        break;
+      }
+
+      case "steering_preview_resp": {
+        this.settleReply("preview", event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "steering_confirm_resp": {
+        this.settleReply("confirm", event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "steering_expired": {
+        this.pushBanner({
+          severity: "warning",
+          kind: "steering_expired",
+          title: "Queued Steering Expired",
+          message: "The queued message expired before the agent's next turn. It was not delivered.",
+          session_key: event.session_key,
+        });
+        break;
+      }
+
+      case "pty_consent_granted": {
+        if (event.grant.device_id !== this.options.deviceId) break;
+        this.setState({
+          ptyGrants: { ...this.state.ptyGrants, [event.grant.session_key]: event.grant },
+          ptyGrantSeenAtMs: {
+            ...this.state.ptyGrantSeenAtMs,
+            [event.grant.consent_grant_id]:
+              this.state.ptyGrantSeenAtMs[event.grant.consent_grant_id] ?? this.now(),
+          },
+        });
+        break;
+      }
+
+      case "pty_consent_revoked": {
+        // A late revocation of an older grant must not end a newer one.
+        const current = this.state.ptyGrants[event.session_key];
+        if (current?.consent_grant_id !== event.consent_grant_id) break;
+        const nextGrants = { ...this.state.ptyGrants };
+        delete nextGrants[event.session_key];
+        this.setState({ ptyGrants: nextGrants });
+        this.pushBanner({
+          severity: "info",
+          kind: "pty_locked",
+          title: "PTY Returned to Read-Only",
+          message: event.reason,
+          session_key: event.session_key,
         });
         break;
       }
 
       case "pty_output": {
+        const last = this.ptyChunkSeq.get(event.session_key);
+        if (last !== undefined && event.chunk_seq <= last) break;
+        this.ptyChunkSeq.set(event.session_key, event.chunk_seq);
+        const chunk: PtyOutputChunk = {
+          sessionKey: event.session_key,
+          dataB64: event.data_b64,
+          gap: last !== undefined && event.chunk_seq > last + 1,
+        };
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.data_b64);
+          listener(chunk);
         }
         break;
       }
 
       case "cursor_gap": {
+        // Opus R6: the relay no longer has the frames after our cursor.
         this.pushBanner({
           severity: "info",
           kind: "cursor_gap",
           title: "Resyncing Control Plane",
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
+        const newEpoch = event.current_epoch !== this.tunnelEpoch;
+        this.setState({ hostEpoch: event.current_epoch, lastSeq: event.latest_seq });
+        if (newEpoch && this.tunnel) {
+          // The handshake is bound to the old epoch, so this tunnel can never
+          // reach the host. Only a new one can.
+          this.loseLink("The host restarted.");
+        } else if (!this.state.resyncing) {
+          this.requestInboxSnapshot();
+        }
         break;
       }
 
@@ -656,82 +708,236 @@ export class ControlPlaneClient {
         break;
       }
 
-      default:
+      case "ping": {
+        this.sendControlFrame({ type: "pong", ts_ms: event.ts_ms });
+        break;
+      }
+
+      // Sent by a phone, never to one.
+      case "approval_decide":
+      case "steering_preview_req":
+      case "steering_confirm_req":
+      case "snapshot_resync_req":
+      case "pty_input":
+      case "pong":
         break;
     }
   }
 
-  private syncFromCoreState(coreState: CoreControlPlaneState): void {
-    if (this.state.connectionState === "revoked" && coreState.connection !== "revoked") {
-      return;
+  private handleRawMessage(raw: string, seq: number | undefined): void {
+    const tunnel = this.tunnelId;
+    try {
+      const event = decodeControlPlaneEvent(JSON.parse(raw));
+      if (event) this.applyEvent(event);
+    } catch (error) {
+      this.pushBanner({
+        severity: "error",
+        kind: "protocol_error",
+        title: "Unreadable Message From Host",
+        message: `The phone could not read a message from the host, so what it shows may be out of date. The phone and the desktop may be on different versions. (${error instanceof Error ? error.message : String(error)})`,
+      });
     }
-
-    let connectionState: ConnectionState;
-    let resyncing = false;
-    switch (coreState.connection) {
-      case "revoked":
-        connectionState = "revoked";
-        resyncing = false;
-        break;
-      case "resyncing":
-        connectionState = this.socketOpen ? "connected" : this.state.connectionState;
-        resyncing = true;
-        break;
-      case "connected":
-        connectionState = "connected";
-        resyncing = false;
-        break;
-      case "connecting":
-        connectionState = "connecting";
-        resyncing = false;
-        break;
-      case "reconnecting":
-      case "disconnected":
-        connectionState = "disconnected";
-        resyncing = false;
-        break;
+    // The frame is dealt with, readable or not: asking for it again would only
+    // bring it back. It counts only on the tunnel and epoch it arrived on.
+    // The number comes from the relay, so it only ever picks what is replayed;
+    // the snapshot asked for on every connect is what state rests on.
+    if (
+      seq !== undefined &&
+      Number.isSafeInteger(seq) &&
+      tunnel === this.tunnelId &&
+      this.tunnelEpoch === this.state.hostEpoch &&
+      seq > this.state.lastSeq
+    ) {
+      this.setState({ lastSeq: seq });
     }
+  }
 
-    this.setState({
-      connectionState,
-      hostEpoch: coreState.cursor.after_epoch,
-      lastSeq: coreState.cursor.after_seq,
-      resyncing,
-      sessions: Array.from(coreState.sessions.values(), withSessionListDefaults),
-      openTickets:
-        connectionState === "revoked" ? [] : Array.from(coreState.openApprovals.values()),
+  /**
+   * A frame that decrypted proves which epoch this tunnel is bound to. Only ever moves forward,
+   * and the sequence starts over with it.
+   */
+  private adoptEpoch(epoch: number): void {
+    if (epoch <= this.tunnelEpoch || epoch <= this.state.hostEpoch) return;
+    this.tunnelEpoch = epoch;
+    this.setState({ hostEpoch: epoch, lastSeq: 0 });
+  }
+
+  private isOpen(): boolean {
+    return this.tunnel !== null && this.state.connectionState === "connected";
+  }
+
+  /** Sends a request and settles with the host's own answer, or says it is unknown. */
+  private request<T>(
+    kind: "preview" | "confirm",
+    requestId: string,
+    payload: Record<string, unknown>,
+  ): Promise<T> {
+    const key = `${kind}:${requestId}`;
+    const inFlight = this.pendingReplies.get(key);
+    if (inFlight) return inFlight.promise as Promise<T>;
+    if (!this.isOpen()) {
+      return Promise.reject(
+        new NotConnectedError(this.state.connectionState, "the steering message"),
+      );
+    }
+    let resolve!: (value: unknown) => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<unknown>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    const timer = this.scheduleTimer(() => {
+      this.failReply(key, "The host did not answer in time.");
+    }, STEERING_REPLY_TIMEOUT_MS);
+    this.pendingReplies.set(key, { promise, resolve, reject, timer });
+    try {
+      this.sendControlFrame(payload);
+    } catch (error) {
+      this.pendingReplies.delete(key);
+      this.clearTimer(timer);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    return promise as Promise<T>;
+  }
+
+  private settleReply(kind: "preview" | "confirm", requestId: string, value: unknown): void {
+    const key = `${kind}:${requestId}`;
+    const pending = this.pendingReplies.get(key);
+    if (!pending) return;
+    this.pendingReplies.delete(key);
+    this.clearTimer(pending.timer);
+    pending.resolve(value);
+  }
+
+  private failReply(key: string, why: string): void {
+    const pending = this.pendingReplies.get(key);
+    if (!pending) return;
+    this.pendingReplies.delete(key);
+    this.clearTimer(pending.timer);
+    pending.reject(
+      new Error(
+        key.startsWith("confirm:")
+          ? `${why} The message may or may not have been delivered; check the session before sending it again.`
+          : why,
+      ),
+    );
+  }
+
+  private sendHeldDecision(held: HeldDecision): void {
+    held.sentOn = this.tunnelId;
+    held.sentAtMs = this.now();
+    this.sendControlFrame({ type: "approval_decide", decision: held.decision });
+  }
+
+  /** After a snapshot: resend what is still open, and report what no longer is. */
+  private settleHeldDecisions(): void {
+    const open = new Set(this.state.openTickets.map((t) => t.ticket_id));
+    for (const [ticketId, held] of [...this.heldDecisions]) {
+      const expired = held.decision.expires_at * 1000 <= this.now();
+      if (!open.has(ticketId) || expired) {
+        this.heldDecisions.delete(ticketId);
+        this.pushBanner({
+          severity: "warning",
+          kind: "decision_unsent",
+          title: expired ? "Decision Expired Unsent" : "Decision Outcome Unknown",
+          message: expired
+            ? "The signed decision expired before the host confirmed it. Decide again if the request is still open."
+            : held.sentOn
+              ? "The request closed while the phone was offline. The host may or may not have used your decision; check the session."
+              : "The request closed before your decision could be sent. It was not used.",
+          ticket_id: ticketId,
+        });
+      } else if (this.isOpen() && (held.sentOn !== this.tunnelId || this.isUnanswered(held))) {
+        this.sendHeldDecision(held);
+      }
+    }
+    this.publishHeldDecisions();
+  }
+
+  /** The host settles a decision at once, so this long without word means it never arrived. */
+  private isUnanswered(held: HeldDecision): boolean {
+    return this.now() - held.sentAtMs >= KEEPALIVE_INTERVAL_MS;
+  }
+
+  private publishHeldDecisions(): void {
+    this.setState({ undeliveredDecisions: [...this.heldDecisions.keys()] });
+  }
+
+  /** Gives up on the current tunnel and schedules another. */
+  private loseLink(reason: string): void {
+    const socket = this.tunnel;
+    this.tunnel = null;
+    this.afterLinkEnded(true);
+    socket?.close(CLOSE_LINK_LOST, reason);
+  }
+
+  /** Everything that must be true once there is no tunnel. `tunnel` is already null. */
+  private afterLinkEnded(retry: boolean): void {
+    this.clearReconnectTimer();
+    this.clearLinkTimer();
+    for (const key of [...this.pendingReplies.keys()]) {
+      this.failReply(key, "The connection to the host was lost.");
+    }
+    if (this.state.connectionState === "revoked") return;
+    this.setState({ connectionState: "disconnected", resyncing: false });
+    if (retry && !this.closedByUser) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private armKeepalive(): void {
+    this.armLinkTimer(KEEPALIVE_INTERVAL_MS, () => {
+      if (!this.isOpen()) return;
+      if (this.now() - this.lastInboundMs >= LINK_DEAD_AFTER_MS) {
+        this.loseLink("The host stopped answering.");
+        return;
+      }
+      this.armKeepalive();
+      this.sendControlFrame({ type: "ping", ts_ms: this.now() });
+      // The answer to a resync can be lost like any other frame, and so can a
+      // decision: the next snapshot shows whether its request is still open.
+      if (
+        this.state.resyncing ||
+        [...this.heldDecisions.values()].some((held) => this.isUnanswered(held))
+      ) {
+        this.requestInboxSnapshot();
+      }
     });
   }
 
-  /** A tunnel still in its handshake only queues frames, and drops them if it never opens. */
-  private isTunnelOpen(): boolean {
-    return this.tunnel !== null && this.socketOpen;
+  private armLinkTimer(ms: number, fn: () => void): void {
+    this.clearLinkTimer();
+    this.linkTimer = this.scheduleTimer(() => {
+      this.linkTimer = null;
+      fn();
+    }, ms);
   }
 
-  private buildMobileRequestUri(coreRequestUri: string): string {
-    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
-    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
-    const coreQueryIdx = coreRequestUri.indexOf("?");
-    const coreQuery = coreQueryIdx >= 0 ? coreRequestUri.slice(coreQueryIdx + 1) : "";
-    const combinedQuery = existingQuery && coreQuery
-      ? `${existingQuery}&${coreQuery}`
-      : existingQuery || coreQuery;
-    return combinedQuery ? `${basePath}?${combinedQuery}` : basePath;
-  }
-
-  private handleRevocationOrDowngrade(reason: string, fromCoreRevoked = false): void {
-    this.socketOpen = false;
-    if (!fromCoreRevoked) {
-      this.coreClient.disconnect();
+  private clearLinkTimer(): void {
+    if (this.linkTimer !== null) {
+      this.clearTimer(this.linkTimer);
+      this.linkTimer = null;
     }
+  }
+
+  private handleRevocationOrDowngrade(reason: string): void {
+    this.closedByUser = true;
+    const socket = this.tunnel;
     this.tunnel = null;
+    this.heldDecisions.clear();
+    // Revoked is final, so what the host sent goes with it.
     this.setState({
       connectionState: "revoked",
       resyncing: false,
+      sessions: [],
       openTickets: [],
+      probeGaps: [],
       ptyGrants: {},
+      ptyGrantSeenAtMs: {},
+      undeliveredDecisions: [],
     });
+    this.afterLinkEnded(false);
+    socket?.close(1000, "revoked");
     this.pushBanner({
       severity: "error",
       kind: "revoked",
@@ -740,15 +946,47 @@ export class ControlPlaneClient {
     });
   }
 
+  private sendControlFrame(payload: Record<string, unknown>): void {
+    if (!this.tunnel) {
+      return;
+    }
+    this.tunnel.sendEncryptedEvent(payload);
+  }
+
+  private scheduleReconnect(): void {
+    this.clearReconnectTimer();
+    const delay = computeReconnectDelayMs(this.reconnectAttempt, this.random);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = this.scheduleTimer(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      this.clearTimer(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   private pushBanner(input: Omit<BannerAlert, "id" | "created_at_ms">): void {
     this.bannerCounter += 1;
+    // The same news again replaces the old banner, so a flapping link cannot
+    // push a decision's outcome out of the list.
+    const others = this.state.banners.filter(
+      (b) =>
+        b.kind !== input.kind ||
+        b.ticket_id !== input.ticket_id ||
+        b.session_key !== input.session_key,
+    );
     const banner: BannerAlert = {
       ...input,
       id: `banner-${this.bannerCounter}`,
       created_at_ms: this.now(),
     };
     this.setState({
-      banners: [banner, ...this.state.banners].slice(0, 10),
+      banners: [banner, ...others].slice(0, 10),
     });
   }
 

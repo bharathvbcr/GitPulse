@@ -72,6 +72,8 @@ export interface RunnerSession {
   brought_back: boolean;
   ungated: boolean;
   run_id: string | null;
+  /** How many terminals are attached to it on the runner; null or absent when the runner did not say. */
+  attached?: number | null;
 }
 
 export interface TerminalSpawned {
@@ -324,6 +326,11 @@ export function addRunner(
 
 export function probeRunner(runnerId: string): Promise<RunnerProbe> {
   return invoke<RunnerProbe>("cmd_runner_probe", { runnerId });
+}
+
+/** Changes only the name a runner is shown under; its sessions and approvals stay. */
+export function renameRunner(id: string, label: string): Promise<RunnerView> {
+  return invoke<RunnerView>("cmd_runner_rename", { id, label: label.trim() });
 }
 
 export function removeRunner(runnerId: string): Promise<void> {

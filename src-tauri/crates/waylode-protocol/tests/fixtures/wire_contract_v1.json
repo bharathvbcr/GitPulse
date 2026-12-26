@@ -224,6 +224,24 @@
       "consent_grant_id": "grant-42",
       "data_b64": "bHMK"
     },
+    "pty_consent_granted": {
+      "type": "pty_consent_granted",
+      "grant": {
+        "consent_grant_id": "grant-42",
+        "session_key": "agy:repo:1",
+        "host_id": "host-mac-1",
+        "device_id": "ios-dev-1",
+        "scope": "pty.input",
+        "granted_at_ms": 1700000000000,
+        "expires_at_ms": 1700000300000
+      }
+    },
+    "pty_consent_revoked": {
+      "type": "pty_consent_revoked",
+      "session_key": "agy:repo:1",
+      "consent_grant_id": "grant-42",
+      "reason": "Ended at the desktop"
+    },
     "revocation_list_update": {
       "type": "revocation_list_update",
       "list": {

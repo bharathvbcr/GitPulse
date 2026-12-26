@@ -117,6 +117,9 @@ pub struct RunnerSession {
     pub brought_back: bool,
     pub ungated: bool,
     pub run_id: Option<String>,
+    /// How many terminals tmux says are attached to it; null when the runner was
+    /// not asked or its session holder does not say (`waylode-ptyd`).
+    pub attached: Option<u32>,
 }
 
 /// `cmd_runner_start`: the session and the terminal tab that is attached to it.

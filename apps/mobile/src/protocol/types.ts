@@ -10,87 +10,66 @@ import {
   DEFAULT_QUEUED_STEERING_TTL_SEC,
   describeControlCapabilities,
 } from "@waylode/core/capabilities";
+
+export {
+  assertValidSignedApprovalDecision,
+  assertValidSignedSteeringConfirm,
+  type DevicePublicKeys,
+};
+
+/**
+ * Wire types come from `@waylode/core`, which mirrors
+ * `src-tauri/crates/waylode-protocol/src/wire.rs`. They used to be written out
+ * again here, had drifted, and the phone could not read a desktop's first
+ * message. `__tests__/wire-vectors.test.ts` decodes the Rust crate's own
+ * vectors, so a field may only change in `wire.rs` first.
+ */
 import type {
+  SessionSnapshot as WireSessionSnapshot,
+  SignedSteeringConfirm,
+  SteeringConfirmReq as WireSteeringConfirmReq,
+} from "@waylode/core/protocol";
+
+export type {
   ApprovalChannel,
   ApprovalDecisionKind,
   ApprovalOutcome,
   ApprovalResolvedEvent,
   ApprovalTicket,
   CapabilitySet,
-  ControlCapability,
   ControlPlaneEvent,
   DeviceCertificate,
-  DeviceKind,
-  FrameClass,
   OuterFrame,
-  SessionSnapshot,
+  PairedDeviceInfo,
+  HostProbeGap as ProbeGap,
+  HostProbeGapKind as ProbeGapKind,
+  PtyConsentGrant,
   SignedApprovalDecision,
   SignedRevocationList,
   SignedSteeringConfirm,
-  SteeringConfirmReq,
   SteeringConfirmResp,
   SteeringDeliveryMode,
   SteeringPreviewReq,
   SteeringPreviewResp,
-  SteeringStatus,
   SubagentSummary,
   WakePushFrame,
-  WakePushKind,
-} from "@waylode/core/protocol";
-import {
-  APPROVAL_DECISION_KINDS,
-  GPTF_VERSION,
-  MAX_CERT_TTL_SECS,
-  MAX_CONTROL_FRAME_BYTES,
-  MAX_PREVIEW_CT_BYTES,
-  MAX_PTY_FRAME_BYTES,
-  assertCleanSignedApprovalDecision,
-  assertCleanSignedSteeringConfirm,
-  isValidApprovalDecisionKind,
 } from "@waylode/core/protocol";
 
-export {
-  APPROVAL_DECISION_KINDS,
-  DEFAULT_QUEUED_STEERING_TTL_SEC,
-  GPTF_VERSION,
-  MAX_CERT_TTL_SECS,
-  MAX_CONTROL_FRAME_BYTES,
-  MAX_PREVIEW_CT_BYTES,
-  MAX_PTY_FRAME_BYTES,
-  assertCleanSignedApprovalDecision,
-  assertCleanSignedSteeringConfirm,
-  assertValidSignedApprovalDecision,
-  assertValidSignedSteeringConfirm,
-  isValidApprovalDecisionKind,
-  type ApprovalChannel,
-  type ApprovalDecisionKind,
-  type ApprovalOutcome,
-  type ApprovalResolvedEvent,
-  type ApprovalTicket,
-  type CapabilitySet,
-  type ControlCapability,
-  type ControlPlaneEvent,
-  type DeviceCertificate,
-  type DeviceKind,
-  type DevicePublicKeys,
-  type FrameClass,
-  type OuterFrame,
-  type SessionSnapshot,
-  type SignedApprovalDecision,
-  type SignedRevocationList,
-  type SignedSteeringConfirm,
-  type SteeringConfirmReq,
-  type SteeringConfirmResp,
-  type SteeringDeliveryMode,
-  type SteeringPreviewReq,
-  type SteeringPreviewResp,
-  type SteeringStatus,
-  type SubagentSummary,
-  type WakePushFrame,
-  type WakePushKind,
+/** The harness id the host sends for Antigravity (`agy`), and its older spelling. */
+export function isAntigravity(harness: string): boolean {
+  return harness === "agy" || harness === "antigravity";
+}
+
+/** A session, plus details the phone may add on its own detail screen. */
+export interface SessionSnapshot extends WireSessionSnapshot {
+  readonly blast_radius?: BlastRadiusSummary;
+  readonly diff_files?: readonly DiffHunkFile[];
+}
+
+/** The phone never sends an unsigned confirmation (Opus #23 P1). */
+export type SteeringConfirmReq = WireSteeringConfirmReq & {
+  readonly signed: SignedSteeringConfirm;
 };
-
-export type HarnessKind = "claude" | "agy" | "codex" | "manvi";
 
 export type CapabilityBadgeLabel =
   | "Universal Presence-Gated"
@@ -108,16 +87,6 @@ export interface CapabilityBadge {
   readonly detail: string;
 }
 
-export type ProbeGapKind = "failed" | "skipped" | "truncated" | "stale";
-
-export interface ProbeGap {
-  readonly id: string;
-  readonly repo_path: string;
-  readonly label: string;
-  readonly kind: ProbeGapKind;
-  readonly reason: string;
-}
-
 export interface BlastRadiusSummary {
   readonly target_symbol: string;
   readonly impacted_files: readonly string[];
@@ -133,39 +102,6 @@ export interface DiffHunkFile {
   readonly additions: number;
   readonly deletions: number;
   readonly unified_diff: string;
-}
-
-/**
- * Mobile-side view of a canonical `SessionSnapshot` with optional local UI enrichments
- * hydrated on session detail views (never added to `waylode-protocol` wire schemas).
- */
-export interface MobileSessionSnapshot extends SessionSnapshot {
-  readonly host_id?: string;
-  readonly blast_radius?: BlastRadiusSummary;
-  readonly diff_files?: readonly DiffHunkFile[];
-}
-
-export interface PtyConsentGrant {
-  readonly session_key: string;
-  readonly host_id: string;
-  readonly device_id: string;
-  readonly scope: "pty.input";
-  readonly granted_at_ms: number;
-  readonly expires_at_ms: number;
-  readonly audit_id: string;
-}
-
-/** Alias for `DeviceCertificate` v2 from `@waylode/core/protocol`. */
-export type DeviceCertificateV2 = DeviceCertificate;
-
-export interface PairedDeviceInfo {
-  readonly device_id: string;
-  readonly name: string;
-  readonly kind: DeviceKind;
-  readonly approval_pub_p256_b64?: string;
-  readonly hardware_backed: boolean;
-  readonly expires_at: number;
-  readonly revoked: boolean;
 }
 
 export interface PairingQrPayload {
@@ -186,7 +122,10 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "decision_queued"
+    | "decision_unsent"
+    | "protocol_error";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;
@@ -245,7 +184,7 @@ export function deriveCapabilityBadges(session: SessionSnapshot): CapabilityBadg
         label: "Ungated / Native Only",
         tone: "warning",
         detail:
-          session.harness === "agy"
+          isAntigravity(session.harness)
             ? "Antigravity tool calls are NOT gated remotely or by Manvi; approve natively in IDE."
             : "Approvals stay native on desktop.",
       });

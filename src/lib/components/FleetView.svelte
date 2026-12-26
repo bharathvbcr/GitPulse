@@ -70,6 +70,7 @@
     terminal: TerminalSpawned;
     launcher: "claude" | "codex";
     title: string;
+    runnerSessionId?: string;
   }) {
     let at: string | null = tab.repoPath;
     if ($repoStore.currentPath !== tab.repoPath) {
@@ -79,7 +80,7 @@
     }
     if (!at) throw new Error(`Couldn't open ${tab.repoPath}`);
     interfaceStore.setGlobalSurface("repository");
-    const attached = terminalLaunchRequests.requestAttach(at, { terminal: tab.terminal, launcher: tab.launcher, title: tab.title });
+    const attached = terminalLaunchRequests.requestAttach(at, { terminal: tab.terminal, launcher: tab.launcher, title: tab.title, runnerSessionId: tab.runnerSessionId });
     repoStore.setTerminalOpen(true);
     try {
       await attached;

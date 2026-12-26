@@ -11,6 +11,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { AppState } from "react-native";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -19,7 +20,6 @@ import {
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
-  NotConnectedError,
   type ControlPlaneState,
 } from "../client/ControlPlaneClient";
 import {
@@ -29,12 +29,14 @@ import {
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
-  type MobileSessionSnapshot,
+  type SessionSnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
+import { bindConnectionToAppState } from "./appLifecycle";
+import { PendingDenials } from "./pendingDenials";
 import {
   registerApprovalNotificationPresentation,
   type ApprovalNotificationsModule,
@@ -48,6 +50,7 @@ import {
 
 const UNCONFIGURED_STATE: ControlPlaneState = {
   connectionState: "disconnected",
+  hostId: null,
   hostEpoch: 0,
   lastSeq: 0,
   resyncing: false,
@@ -55,8 +58,10 @@ const UNCONFIGURED_STATE: ControlPlaneState = {
   openTickets: [],
   probeGaps: [],
   ptyGrants: {},
+  ptyGrantSeenAtMs: {},
   pairedDevices: [],
   banners: [],
+  undeliveredDecisions: [],
 };
 
 const UNCONFIGURED_ERROR =
@@ -85,7 +90,7 @@ export interface ControlPlaneContextValue {
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
   readonly launchNativeSteeringConfirmSheet: (
-    session: MobileSessionSnapshot,
+    session: SessionSnapshot,
     preview: SteeringPreviewResp,
     text: string,
   ) => Promise<{
@@ -134,6 +139,10 @@ export function ControlPlaneProvider({
 
   pairedHostRef.current = pairedHost;
 
+  // The newest revocation list verified, whatever relay served it. A new relay
+  // address must not make an older list acceptable again.
+  const revocationMarkRef = useRef({ version: 0 });
+
   const relayTransport = useMemo(() => {
     if (!configuredRelayUrl) {
       return null;
@@ -143,6 +152,7 @@ export function ControlPlaneProvider({
       getDeviceId: () => deviceIdRef.current,
       getPairedHost: () => pairedHostRef.current,
       getHostEpoch: () => hostEpochRef.current,
+      revocationMark: revocationMarkRef.current,
     });
   }, [configuredRelayUrl]);
 
@@ -176,6 +186,50 @@ export function ControlPlaneProvider({
     });
     return unsub;
   }, [client]);
+
+  // Nothing connects before there is a paired host and a device key to prove who is calling.
+  const pairedHostId = pairedHost?.hostId ?? null;
+  const deviceId = deviceKeys?.device_id ?? null;
+  useEffect(() => {
+    if (!client || !pairedHostId || !deviceId) return;
+    return bindConnectionToAppState(client, AppState);
+  }, [client, pairedHostId, deviceId]);
+
+  // Denials tapped on a notification wait here until the host's snapshot says
+  // what they apply to.
+  const [denials] = useState(() => new PendingDenials());
+  const drainDenialsRef = useRef<() => void>(() => {});
+  drainDenialsRef.current = () => {
+    if (!client) return;
+    void denials.drain(() => client.getState(), {
+      sign: (request) => WaylodeCrypto.signDenyWithoutApprove(request),
+      submit: (signed) => void client.submitApprovalDecision(signed),
+      report: (ticketId, error) => client.reportUnsentDecision(ticketId, error),
+      forget: (ticketId) => void WaylodeCrypto.forgetPendingDenial(ticketId).catch(() => {}),
+    });
+  };
+  useEffect(() => {
+    drainDenialsRef.current();
+  }, [client, state.connectionState, state.resyncing]);
+
+  // Android keeps a tapped denial itself, since the app may not be running.
+  useEffect(() => {
+    const collect = () => {
+      WaylodeCrypto.listPendingDenials()
+        .then((found) => {
+          found.forEach((denial) => denials.add(denial));
+          drainDenialsRef.current();
+        })
+        .catch(() => {
+          // No native module in a preview build.
+        });
+    };
+    collect();
+    const subscription = AppState.addEventListener("change", (next) => {
+      if (next === "active") collect();
+    });
+    return () => subscription.remove();
+  }, [denials]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
   useEffect(() => {
@@ -223,31 +277,13 @@ export function ControlPlaneProvider({
         if (actionId !== ACTION_DENY_ID && actionId !== ACTION_DENY_AND_INTERRUPT_ID) {
           return;
         }
-        const data = response.notification.request.content.data ?? {};
-        const ticketId = typeof data.ticket_id === "string" ? data.ticket_id : "";
-        const hostId = typeof data.host_id === "string" ? data.host_id : "";
-        const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256 : "";
-        const expiresAt =
-          typeof data.expires_at === "number"
-            ? data.expires_at
-            : Math.floor(Date.now() / 1000) + 300;
-        if (!ticketId || !hostId || !inputSha256 || !client) return;
-
-        const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
-        void WaylodeCrypto.signDenyWithoutApprove({
-          host_id: hostId,
+        const ticketId = response.notification.request.content.data?.ticket_id;
+        if (typeof ticketId !== "string") return;
+        denials.add({
           ticket_id: ticketId,
-          input_sha256: inputSha256,
-          decision,
-          expires_at: expiresAt,
-        }).then((signed) => {
-          try {
-            client.submitApprovalDecision(signed);
-          } catch (e) {
-            // The client already left a "Decision Not Sent" banner for the inbox.
-            if (!(e instanceof NotConnectedError)) throw e;
-          }
+          decision: actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny",
         });
+        drainDenialsRef.current();
       });
       subRemove = () => subscription?.remove();
     } catch {
@@ -257,7 +293,7 @@ export function ControlPlaneProvider({
     return () => {
       subRemove?.();
     };
-  }, [client]);
+  }, [denials]);
 
   const value = useMemo<ControlPlaneContextValue>(
     () => ({
@@ -291,15 +327,20 @@ export function ControlPlaneProvider({
         return outcome;
       },
       async launchNativeSteeringConfirmSheet(
-        session: MobileSessionSnapshot,
+        session: SessionSnapshot,
         preview: SteeringPreviewResp,
         text: string,
       ) {
         if (!client) {
           throw new Error(UNCONFIGURED_ERROR);
         }
+        // The signature names the host, so a stand-in here is always refused there.
+        const hostId = client.getState().hostId;
+        if (!hostId) {
+          throw new Error("The phone has not heard from the host yet, so there is nothing to sign for.");
+        }
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: hostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,

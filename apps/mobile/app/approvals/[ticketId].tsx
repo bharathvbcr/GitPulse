@@ -107,8 +107,10 @@ export default function ApprovalTicketScreen() {
             <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
             {outcome.signed_decision && (
               <Text style={styles.outcomeText}>
-                Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
-                dispatched to host `{outcome.signed_decision.host_id}`.
+                Signed `{outcome.signed_decision.decision}` with hardware P-256 key.{" "}
+                {state.undeliveredDecisions.includes(ticket.ticket_id)
+                  ? "The host has not confirmed it yet."
+                  : `Settled by host ${outcome.signed_decision.host_id}.`}
               </Text>
             )}
             {outcome.status === "hash_mismatch" && (

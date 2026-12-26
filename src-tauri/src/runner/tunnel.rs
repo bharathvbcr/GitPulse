@@ -4,6 +4,8 @@
 //! Local client tunnel over strict SSH (`runner::ssh` / `ViaTransport::Ssh`)
 //! driving remote `waylode daemon --serve-stdio` sessions with request-ID
 //! multiplexing, bounded timeouts, and exponential reconnect on transient drops.
+//!
+//! Not wired into any production path (spec 004 T-13).
 
 use crate::codeintel::{CodeintelEdge, CodeintelResponse, CodeintelSymbolHit};
 use crate::daemon::protocol::{

@@ -883,6 +883,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     start_host_load_sampler(&sampler_app);
                 });
             }
+            // Retries stops that could not reach their runner, which the panel
+            // promises. Only the app does this, never a headless binary.
+            if let Err(error) = crate::runner::start_tick() {
+                log::warn!(target: "runner", "the remote session kill switch did not start: {error}");
+                supervisor::note_degraded("runner kill switch", &error.to_string());
+            }
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.
@@ -1496,6 +1502,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_runner_list,
             cmd_runner_add,
             cmd_runner_probe,
+            cmd_runner_rename,
             cmd_runner_remove,
             cmd_runner_approval_list,
             cmd_runner_approval_grant,

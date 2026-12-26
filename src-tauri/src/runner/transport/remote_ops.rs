@@ -4,6 +4,8 @@
 //! Consent-gated static Linux bootstrap plans and remote operations
 //! (`put`, Manvi-gated non-PTY `exec`, and FIFO-safe atomic `file read`/`edit`).
 //!
+//! Not wired into any production path (spec 004 T-13).
+//!
 //! # Security invariants
 //!
 //! - **Consent-gated bootstrap:** installing `waylode-ptyd` or `devmap` on a

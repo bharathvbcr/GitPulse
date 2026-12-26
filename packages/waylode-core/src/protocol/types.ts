@@ -311,6 +311,41 @@ export interface SignedRevocationList {
   identity_sig_b64: string;
 }
 
+/** Time-boxed consent, granted at the desktop, for one device to type into one session. */
+export interface PtyConsentGrant {
+  consent_grant_id: string;
+  session_key: string;
+  host_id: string;
+  device_id: string;
+  scope: "pty.input";
+  granted_at_ms: number;
+  expires_at_ms: number;
+}
+
+export type HostProbeGapKind = "failed" | "skipped" | "truncated" | "stale";
+
+/** A repository the host could not fully read; never to be shown as a clean one. */
+export interface HostProbeGap {
+  id: string;
+  repo_path: string;
+  label: string;
+  kind: HostProbeGapKind;
+  reason: string;
+}
+
+export interface PairedDeviceInfo {
+  device_id: string;
+  name: string;
+  kind: DeviceKind;
+  hardware_backed: boolean;
+  expires_at: number;
+  revoked: boolean;
+}
+
+/**
+ * Every event as `wire.rs` encodes it. The host leaves empty lists out of the
+ * JSON, so read events through `decodeControlPlaneEvent`, which puts them back.
+ */
 export type ControlPlaneEvent =
   | {
       type: "inbox_snapshot";
@@ -319,6 +354,10 @@ export type ControlPlaneEvent =
       seq: number;
       sessions: SessionSnapshot[];
       open_approvals: ApprovalTicket[];
+      probe_gaps?: HostProbeGap[];
+      /** Authoritative: a grant missing here is gone. */
+      pty_grants?: PtyConsentGrant[];
+      paired_devices?: PairedDeviceInfo[];
       generated_at_ms: number;
     }
   | {
@@ -381,6 +420,16 @@ export type ControlPlaneEvent =
       session_key: string;
       consent_grant_id: string;
       data_b64: string;
+    }
+  | {
+      type: "pty_consent_granted";
+      grant: PtyConsentGrant;
+    }
+  | {
+      type: "pty_consent_revoked";
+      session_key: string;
+      consent_grant_id: string;
+      reason: string;
     }
   | {
       type: "revocation_list_update";

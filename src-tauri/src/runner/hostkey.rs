@@ -55,6 +55,49 @@ pub fn host_entry(host: &str, port: &str) -> String {
     }
 }
 
+/// The name ssh looks this host up under in `known_hosts`: its `HostKeyAlias`
+/// exactly as written (ssh adds no port to it) when the configuration sets one,
+/// otherwise [`host_entry`]. A pin written under any other name is never found.
+/// An alias that could be read as something else in a `known_hosts` host field
+/// (a list, a pattern, a hash, a marker) is refused.
+pub fn known_hosts_name(
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+) -> Result<String, RunnerRefusal> {
+    let values = super::ssh::config_values(config_stdout);
+    let Some(alias) = values
+        .get("hostkeyalias")
+        .map(String::as_str)
+        .filter(|alias| !alias.is_empty() && *alias != "none")
+    else {
+        return Ok(host_entry(host, port));
+    };
+    let usable = alias.len() <= 255
+        && !alias.starts_with(['-', '#'])
+        && !alias.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, ',' | '*' | '?' | '!' | '|' | '@')
+        });
+    if !usable {
+        return Err(RunnerRefusal::new(
+            Code::InvalidConfig,
+            "The HostKeyAlias your ssh configuration sets for this host has characters Waylode \
+             will not write to a known_hosts file, so its key cannot be pinned.",
+        ));
+    }
+    Ok(alias.to_string())
+}
+
+/// `host:port` as a dialog shows it, with the `HostKeyAlias` its key is filed
+/// under when there is one.
+fn shown_host(host: &str, port: &str, name: &str) -> String {
+    if name == host_entry(host, port) {
+        format!("{host}:{port}")
+    } else {
+        format!("{host}:{port} (HostKeyAlias '{name}')")
+    }
+}
+
 /// `ssh-keyscan` and `ssh-keygen` sit beside the ssh GitPulse runs
 /// (`/usr/bin`), and a test that hands the service a fake ssh hands it fakes of
 /// these beside it. Never looked up on `PATH`.
@@ -154,17 +197,21 @@ fn scan_refusal(config_stdout: &[u8]) -> Option<String> {
     None
 }
 
-/// The keys in `ssh-keyscan` output: `host type base64` lines, `#` lines ignored.
-/// A line that does not have that shape is skipped, never repaired.
+/// The keys in `ssh-keyscan` or `ssh-keygen -F` output: `host type base64
+/// [comment]` lines; `#` lines and marked (`@revoked`, `@cert-authority`) lines
+/// ignored. A line that does not have that shape is skipped, never repaired.
 fn parse_keys(stdout: &str) -> Vec<(String, String)> {
     stdout
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let [_, key_type, key_b64] = parts[..] else {
+            let [host, key_type, key_b64, ..] = parts[..] else {
                 return None;
             };
+            if host.starts_with('@') {
+                return None;
+            }
             let known = KEY_TYPES.contains(&key_type);
             let data_ok = !key_b64.is_empty()
                 && key_b64
@@ -278,9 +325,27 @@ fn check_user_files(
     config_stdout: &[u8],
     host: &str,
     port: &str,
+    name: &str,
     key: &ScannedKey,
 ) -> Result<UserRecord, RunnerRefusal> {
-    let keygen = sibling(env, "ssh-keygen");
+    for file in user_known_hosts_files(config_stdout) {
+        let Some(text) = lookup(env, &file, name) else {
+            return Ok(UserRecord::NotChecked);
+        };
+        let disagree = text.lines().filter(|l| !l.starts_with('#')).any(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            matches!(parts[..], [_, key_type, key_b64, ..]
+                if key_type == key.key_type && key_b64 != key.key_b64)
+        });
+        if disagree {
+            return Err(changed_refusal(host, port, "your own known_hosts"));
+        }
+    }
+    Ok(UserRecord::Clear)
+}
+
+/// The `UserKnownHostsFile` files `ssh -G` named that exist.
+fn user_known_hosts_files(config_stdout: &[u8]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for line in String::from_utf8_lossy(config_stdout).lines() {
         if let Some(("userknownhostsfile", rest)) = line.split_once(' ') {
@@ -298,66 +363,102 @@ fn check_user_files(
             }
         }
     }
-    if files.is_empty() {
-        return Ok(UserRecord::Clear);
-    }
+    files
+}
+
+/// What `ssh-keygen -F` prints for `name` in `file` (nothing when it holds no
+/// key for it), or `None` when the lookup could not be made.
+fn lookup(env: &SshEnv, file: &Path, name: &str) -> Option<String> {
+    let keygen = sibling(env, "ssh-keygen");
     if !keygen.is_file() {
-        return Ok(UserRecord::NotChecked);
+        return None;
     }
     let mut tool_env = env.clone();
     tool_env.ssh = keygen;
-    let entry = host_entry(host, port);
-    for file in files {
-        let argv = vec![
-            "-F".to_string(),
-            entry.clone(),
-            "-f".to_string(),
-            file.to_string_lossy().into_owned(),
-        ];
-        let Ok(out) = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT) else {
-            return Ok(UserRecord::NotChecked);
-        };
-        // 0 found, 1 not found; anything else is a lookup that did not work.
-        if !matches!(out.status, 0 | 1) {
-            return Ok(UserRecord::NotChecked);
+    let argv = vec![
+        "-F".to_string(),
+        name.to_string(),
+        "-f".to_string(),
+        file.to_string_lossy().into_owned(),
+    ];
+    let out = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT).ok()?;
+    // 0 found, 1 not found; anything else is a lookup that did not work.
+    matches!(out.status, 0 | 1).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The plain host keys the person's own `known_hosts` files hold for this host,
+/// strongest type first: what ssh can have verified a connection against when no
+/// pin was given. A type with two different keys is left out, because nothing
+/// here says which one the host uses, and so is a key marked `@revoked` or
+/// `@cert-authority`. The caller proves a key by connecting with it alone.
+pub fn recorded_keys(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+    name: &str,
+) -> Vec<ScannedKey> {
+    let files = user_known_hosts_files(config_stdout);
+    let found = |name: &str| -> Vec<(String, String)> {
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for file in &files {
+            for key in parse_keys(&lookup(env, file, name).unwrap_or_default()) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let disagree = text.lines().filter(|l| !l.starts_with('#')).any(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            matches!(parts[..], [_, key_type, key_b64, ..]
-                if key_type == key.key_type && key_b64 != key.key_b64)
-        });
-        if disagree {
-            return Err(changed_refusal(host, port, "your own known_hosts"));
-        }
+        keys
+    };
+    let mut keys = found(name);
+    // ssh accepts a key filed under the bare host when the port is not 22 and
+    // nothing is filed under `[host]:port`.
+    if keys.is_empty() && port != "22" && name == host_entry(host, port) {
+        keys = found(host);
     }
-    Ok(UserRecord::Clear)
+    KEY_TYPES
+        .iter()
+        .filter_map(|wanted| {
+            let mut of_type = keys.iter().filter(|(key_type, _)| key_type == wanted);
+            let (key_type, key_b64) = of_type.next()?;
+            if of_type.next().is_some() {
+                return None;
+            }
+            Some(ScannedKey {
+                fingerprint: fingerprint(key_b64).ok()?,
+                key_type: key_type.clone(),
+                key_b64: key_b64.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Fetches the host key, checks it against every key already on record for the
 /// host, shows its fingerprint, and returns it only if the person says yes.
 ///
 /// `recorded` are the GitPulse-owned `known_hosts` files of runners already
-/// registered. Nothing is written here; the caller writes the returned key.
+/// registered. `name` is [`known_hosts_name`]: every record is looked up under
+/// it. Nothing is written here; the caller writes the returned key.
+#[allow(clippy::too_many_arguments)]
 pub fn offer(
     env: &SshEnv,
     config_stdout: &[u8],
     alias: &str,
     host: &str,
     port: &str,
+    name: &str,
     recorded: &[PathBuf],
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<ScannedKey, RunnerRefusal> {
     let key = scan(env, config_stdout, host, port)?;
-    let entry = host_entry(host, port);
     for file in recorded {
         if let Ok(text) = std::fs::read_to_string(file) {
-            if plain_disagreement(&text, &entry, &key) {
+            if plain_disagreement(&text, name, &key) {
                 return Err(changed_refusal(host, port, "a runner you already added"));
             }
         }
     }
-    let record = check_user_files(env, config_stdout, host, port, &key)?;
+    let record = check_user_files(env, config_stdout, host, port, name, &key)?;
     let note = match record {
         UserRecord::Clear => {
             "Your own known_hosts holds no different key for this host."
@@ -368,13 +469,14 @@ pub fn offer(
     };
     let message = format!(
         "Trust this key for the runner '{alias}'?\n\n\
-         Waylode has no record of the key of {host}:{port}, and never connects to a host it \
+         Waylode has no record of the key of {shown}, and never connects to a host it \
          cannot verify. It asked the server for its key, and the server offered:\n\n\
          {key_type}\n{fingerprint}\n\n\
          Say yes only if this fingerprint is the one your provider or the machine itself shows \
          (on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). A scan over the \
          network cannot tell the real server from something standing in its place; you are the \
          check. {note}",
+        shown = shown_host(host, port, name),
         key_type = key.key_type,
         fingerprint = key.fingerprint,
     );
@@ -389,7 +491,12 @@ pub fn offer(
 
 /// The `known_hosts` line that pins `key_type key_b64` for `host` on `port`.
 pub fn host_key_line(host: &str, port: &str, key_type: &str, key_b64: &str) -> String {
-    format!("{} {key_type} {key_b64}\n", host_entry(host, port))
+    named_key_line(&host_entry(host, port), key_type, key_b64)
+}
+
+/// [`host_key_line`] for a host known under `name` ([`known_hosts_name`]).
+pub fn named_key_line(name: &str, key_type: &str, key_b64: &str) -> String {
+    format!("{name} {key_type} {key_b64}\n")
 }
 
 /// The type a key blob names inside itself (its first length-prefixed string),
@@ -548,14 +655,21 @@ pub fn host_ca_line(ca: &HostCa) -> String {
 }
 
 /// The confirmation for a key the person pasted, shown before any connection.
-pub fn supplied_key_message(alias: &str, host: &str, port: &str, key: &ScannedKey) -> String {
+pub fn supplied_key_message(
+    alias: &str,
+    host: &str,
+    port: &str,
+    name: &str,
+    key: &ScannedKey,
+) -> String {
     format!(
         "Trust this key for the runner '{alias}'?\n\n\
-         You supplied the host key of {host}:{port}. Waylode did not fetch it and will not scan \
+         You supplied the host key of {shown}. Waylode did not fetch it and will not scan \
          through a jump host or proxy:\n\n{key_type}\n{fingerprint}\n\n\
          Say yes only if this fingerprint is the one your provider's console or the machine \
          itself shows (on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). A \
          different key is refused afterwards, never replaced.",
+        shown = shown_host(host, port, name),
         key_type = key.key_type,
         fingerprint = key.fingerprint,
     )
@@ -597,6 +711,30 @@ mod tests {
     fn host_entry_brackets_a_port_that_is_not_22() {
         assert_eq!(host_entry("h.example", "22"), "h.example");
         assert_eq!(host_entry("127.0.0.1", "2222"), "[127.0.0.1]:2222");
+    }
+
+    #[test]
+    fn the_known_hosts_name_is_the_host_key_alias_when_one_is_set() {
+        let name = |config: &str, port: &str| known_hosts_name(config.as_bytes(), "10.0.0.5", port);
+        assert_eq!(name("hostname 10.0.0.5\n", "22").unwrap(), "10.0.0.5");
+        assert_eq!(
+            name("hostkeyalias none\n", "2222").unwrap(),
+            "[10.0.0.5]:2222"
+        );
+        // ssh looks the alias up as written: never with a port.
+        assert_eq!(name("hostkeyalias rack7\n", "2222").unwrap(), "rack7");
+        for bad in [
+            "a,b", "*", "ra?k", "!rack", "|1|x|y", "@revoked", "-F", "#x", "a b",
+        ] {
+            let refused = name(&format!("hostkeyalias {bad}\n"), "22").unwrap_err();
+            assert_eq!(refused.code, Code::InvalidConfig, "{bad}");
+        }
+        let key = parse_pasted_key(&format!("ssh-ed25519 {KEY}")).unwrap();
+        let message = supplied_key_message("box", "10.0.0.5", "22", "rack7", &key);
+        assert!(
+            message.contains("10.0.0.5:22 (HostKeyAlias 'rack7')"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -753,7 +891,10 @@ mod tests {
                 ("ssh-ed25519", KEY)
             );
             assert_eq!(key.fingerprint, KEY_FINGERPRINT);
-            assert!(supplied_key_message("box", "h.example", "22", &key).contains(KEY_FINGERPRINT));
+            assert!(
+                supplied_key_message("box", "h.example", "22", "h.example", &key)
+                    .contains(KEY_FINGERPRINT)
+            );
         }
         for line in [
             String::new(),

@@ -226,6 +226,39 @@ describe("approvals and live changes", () => {
     expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "Waylode denied this request. Outside the plan." });
   });
 
+  it("settles what a dropped connection left open, in one notice that follows the reconnect", () => {
+    const state = withOpenEdit();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", description: "dev server" }] }));
+    applyLine(state, JSON.stringify({ type: "system", subtype: "task_summary", detail: "Editing" }));
+    const notices = () => state.items.filter((i) => i.kind === "notice");
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4 }));
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(state.items.some((i) => i.kind === "tool" && i.status === "running")).toBe(false);
+    expect(state.backgroundTasks).toEqual([]);
+    expect(state.activity).toBeNull();
+    expect(state.ended).toBeNull();
+    expect(notices()).toMatchObject([
+      { tone: "warn", text: "Connection to the host lost; reconnecting (1 of 4). The running turn was interrupted." },
+    ]);
+    const id = notices()[0]!.id;
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 2, max: 4 }));
+    expect(notices()).toMatchObject([
+      { id, text: "Connection to the host lost; reconnecting (2 of 4). The running turn was interrupted." },
+    ]);
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }));
+    expect(notices()).toMatchObject([
+      { id, tone: "info", text: "Reconnected to the host. The running turn was interrupted." },
+    ]);
+    // A later drop is its own, and between turns it interrupts nothing.
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4 }));
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]).toMatchObject({ text: "Connection to the host lost; reconnecting (1 of 4)." });
+    // Given up: the notice no longer says it is being retried.
+    applyLine(state, JSON.stringify({ type: "mavi_exit", exit: "exited with code 255", ok: false, stderr: [] }));
+    expect(notices()[1]).toMatchObject({ tone: "warn", text: "Connection to the host lost." });
+    expect(notices()).toHaveLength(3);
+  });
+
   it("lists paths the edit tools never named as other changes", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "allow" }));
@@ -669,13 +702,13 @@ describe("an SSH connection that drops and comes back", () => {
     expect(state.activity).toBeNull();
     // The strip above the composer must not go on saying these run.
     expect(state.backgroundTasks).toEqual([]);
-    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "The SSH connection dropped. Reconnecting (attempt 1 of 3)…" });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "Connection to the host lost; reconnecting (1 of 3). The running turn was interrupted." });
   });
 
   it("says when the agent runs again, and shows what it writes next as new", () => {
     const state = dropped();
     apply(state, { type: "mavi_reconnected", attempt: 1 });
-    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info" });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Reconnected to the host. The running turn was interrupted." });
     // A delta for the block the drop cut off belongs to nothing now.
     apply(state, { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " late" } } });
     apply(state, { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Back" }] } });

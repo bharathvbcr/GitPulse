@@ -5,11 +5,7 @@ import { StyleSheet, Text, View } from "react-native";
 import type { SubagentSummary } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function SubagentTree({
-  subagents,
-}: {
-  subagents: readonly (SubagentSummary & { readonly attention_observed?: boolean })[];
-}) {
+export function SubagentTree({ subagents }: { subagents: readonly SubagentSummary[] }) {
   if (subagents.length === 0) {
     return null;
   }
@@ -29,7 +25,6 @@ export function SubagentTree({
             </View>
             <Text style={styles.meta}>
               {sub.kind} • {sub.agent_id}
-              {sub.attention_observed === false ? " • attention unobserved" : ""}
             </Text>
           </View>
         </View>

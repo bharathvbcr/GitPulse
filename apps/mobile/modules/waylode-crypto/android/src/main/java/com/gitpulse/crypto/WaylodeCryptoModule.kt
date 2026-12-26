@@ -35,6 +35,9 @@ class WaylodeCryptoModule : Module() {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val APPROVAL_P256_ALIAS = "com.gitpulse.mobile.approval.p256.v1"
         private const val META_PREFS = "gitpulse_device_meta"
+
+        // Written by WaylodeNotificationActionReceiver in the app target.
+        private const val PENDING_DENIALS_PREFS = "gitpulse_pending_denials"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_STRONGBOX_BACKED = "strongbox_backed"
     }
@@ -261,6 +264,20 @@ class WaylodeCryptoModule : Module() {
                     .build()
                 prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
             }
+        }
+
+        AsyncFunction("listPendingDenials") {
+            // Stored as "decision|host|input hash|time". Only the decision is used:
+            // the host's own open ticket says what gets signed.
+            reactContext.getSharedPreferences(PENDING_DENIALS_PREFS, Context.MODE_PRIVATE).all
+                .mapValues { (_, stored) -> (stored as? String).orEmpty().substringBefore('|') }
+        }
+
+        AsyncFunction("forgetPendingDenial") { ticketId: String ->
+            reactContext.getSharedPreferences(PENDING_DENIALS_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(ticketId)
+                .apply()
         }
 
         AsyncFunction("verifyApprovalDecision") { params: Map<String, Any?> ->

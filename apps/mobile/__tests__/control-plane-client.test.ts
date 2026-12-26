@@ -10,6 +10,7 @@ import {
   RECONNECT_MIN_MS,
   RELAY_CLOSE_REVOKED_OR_DOWNGRADED,
   type EncryptedTunnelSocket,
+  type PtyOutputChunk,
 } from "../src/client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
@@ -126,7 +127,7 @@ function createHarness() {
 
 describe("ControlPlaneClient state machine", () => {
   it("handles cursor_gap by requesting snapshot_resync_req with request_id and replacing state on inbox_snapshot", () => {
-    const { client, sent, getSocket } = createHarness();
+    const { client, sent, urls, getSocket, getTimers } = createHarness();
     client.connect();
     getSocket().onopen?.();
 
@@ -162,15 +163,21 @@ describe("ControlPlaneClient state machine", () => {
       latest_seq: 55,
     });
 
-    expect(client.getState().resyncing).toBe(true);
+    // The tunnel was bound to the old epoch, so it is replaced, not reused.
+    expect(sent).toEqual([]);
+    expect(client.getState().connectionState).toBe("disconnected");
     expect(client.getState().hostEpoch).toBe(2);
+    expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
+    getTimers().at(-1)!.fn();
+    getSocket().onopen?.();
+    expect(urls.at(-1)).toContain("after_epoch=2&after_seq=55");
+    expect(client.getState().resyncing).toBe(true);
     expect(sent).toContainEqual(
       expect.objectContaining({
         type: "snapshot_resync_req",
         request_id: expect.any(String),
       }),
     );
-    expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
 
     // Authoritative host inbox_snapshot arrives with current open_approvals (no probe_gaps field)
     client.applyEvent({
@@ -269,16 +276,27 @@ describe("ControlPlaneClient state machine", () => {
       generated_at_ms: 1_700_000_000_000,
     });
 
-    const preview = await client.previewSteering({
+    const previewing = client.previewSteering({
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
     });
+    client.applyEvent({
+      type: "steering_preview_resp",
+      resp: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+      },
+    });
+    const preview = await previewing;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
 
-    const confirm = await client.confirmSteering({
+    const confirming = client.confirmSteering({
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
@@ -296,18 +314,24 @@ describe("ControlPlaneClient state machine", () => {
         sig_p256_der_b64: "MEUCIQDagy==",
       },
     });
-    expect(confirm.status).toBe("queued");
-    expect(sent).toContainEqual({
-      type: "steering_confirm_req",
-      req: expect.objectContaining({
-        request_id: "req-agy-1",
-        expect_route: "queued_next_turn",
-        signed: expect.objectContaining({
-          text_sha256: "e".repeat(64),
-          device_id: "ios-device-1",
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      resp: { request_id: "req-agy-1", session_key: "agy:repo:1", status: "queued" },
+    });
+    expect((await confirming).status).toBe("queued");
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "steering_confirm_req",
+        req: expect.objectContaining({
+          request_id: "req-agy-1",
+          expect_route: "queued_next_turn",
+          signed: expect.objectContaining({
+            text_sha256: "e".repeat(64),
+            device_id: "ios-device-1",
+          }),
         }),
       }),
-    });
+    );
 
     // Rejects unsigned or mismatched steering confirm (Opus #23 P1)
     await expect(
@@ -337,8 +361,8 @@ describe("ControlPlaneClient state machine", () => {
     getSocket().onopen?.();
     sent.length = 0;
 
-    const ptyChunks: Array<{ key: string; data: string }> = [];
-    client.subscribePtyOutput((key, data) => ptyChunks.push({ key, data }));
+    const ptyChunks: PtyOutputChunk[] = [];
+    client.subscribePtyOutput((chunk) => ptyChunks.push(chunk));
 
     client.applyEvent({
       type: "pty_output",
@@ -346,25 +370,41 @@ describe("ControlPlaneClient state machine", () => {
       chunk_seq: 1,
       data_b64: utf8ToBase64("hello pty\n"),
     });
-    expect(ptyChunks).toEqual([{ key: "agy:repo:1", data: utf8ToBase64("hello pty\n") }]);
+    expect(ptyChunks).toEqual([
+      { sessionKey: "agy:repo:1", dataB64: utf8ToBase64("hello pty\n"), gap: false },
+    ]);
 
-    client.setPtyGrant({
-      session_key: "agy:repo:1",
-      host_id: "host-1",
-      device_id: "ios-device-1",
-      scope: "pty.input",
-      granted_at_ms: 1_699_999_990_000,
-      expires_at_ms: 1_700_000_060_000,
-      audit_id: "grant-42",
+    client.applyEvent({
+      type: "pty_consent_granted",
+      grant: {
+        session_key: "agy:repo:1",
+        host_id: "host-1",
+        device_id: "ios-device-1",
+        scope: "pty.input",
+        granted_at_ms: 1_699_999_990_000,
+        expires_at_ms: 1_700_000_060_000,
+        consent_grant_id: "grant-42",
+      },
     });
 
-    client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_699_999_995_000);
+    client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_700_000_000_000);
     expect(sent).toContainEqual({
       type: "pty_input",
       session_key: "agy:repo:1",
       consent_grant_id: "grant-42",
       data_b64: utf8ToBase64("ls\n"),
     });
+
+    // An ended consent locks input again.
+    client.applyEvent({
+      type: "pty_consent_revoked",
+      session_key: "agy:repo:1",
+      consent_grant_id: "grant-42",
+      reason: "Ended at the desktop",
+    });
+    expect(() =>
+      client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_700_000_000_000),
+    ).toThrow(/Opus P0-7/);
 
     sent.length = 0;
     await client.revokeDevice("lost-phone-99");
@@ -448,39 +488,43 @@ describe("sending while the tunnel is not open", () => {
   };
 
   function grantPty(client: ControlPlaneClient) {
-    client.setPtyGrant({
-      session_key: "agy:repo:1",
-      host_id: "host-1",
-      device_id: "ios-device-1",
-      scope: "pty.input",
-      granted_at_ms: 1_699_999_990_000,
-      expires_at_ms: 1_700_000_060_000,
-      audit_id: "grant-42",
+    client.applyEvent({
+      type: "pty_consent_granted",
+      grant: {
+        session_key: "agy:repo:1",
+        host_id: "host-1",
+        device_id: "ios-device-1",
+        scope: "pty.input",
+        granted_at_ms: 1_699_999_990_000,
+        expires_at_ms: 1_700_000_060_000,
+        consent_grant_id: "grant-42",
+      },
     });
   }
 
   async function expectNothingSends({ client, sent }: ReturnType<typeof createHarness>) {
     grantPty(client);
     sent.length = 0;
-    expect(() => client.submitApprovalDecision(decision)).toThrow(NotConnectedError);
+    // A signed decision is held for the next snapshot, and says so; the rest is refused.
+    expect(client.submitApprovalDecision(decision)).toBe("held");
     await expect(client.confirmSteering(steering)).rejects.toBeInstanceOf(NotConnectedError);
     expect(() =>
-      client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_699_999_995_000),
+      client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_700_000_000_000),
     ).toThrow(NotConnectedError);
     expect(sent).toEqual([]);
   }
 
-  it("refuses approvals, steering and PTY input before connect()", async () => {
+  it("sends no approval, steering or PTY input before connect()", async () => {
     await expectNothingSends(createHarness());
   });
 
-  it("refuses them while the handshake is still running", async () => {
+  it("sends none of them while the handshake is still running", async () => {
     const harness = createHarness();
     harness.client.connect();
     await expectNothingSends(harness);
   });
 
-  it("refuses them after the socket drops and sends again after a reconnect", async () => {
+  it("sends none of them after the socket drops and sends again after a reconnect", async () => {
     const harness = createHarness();
     const { client, sent, getSocket } = harness;
     client.connect();
@@ -491,8 +535,13 @@ describe("sending while the tunnel is not open", () => {
     client.connect();
     getSocket().onopen?.();
     sent.length = 0;
-    client.submitApprovalDecision(decision);
-    expect((await client.confirmSteering(steering)).status).toBe("delivered");
+    expect(client.submitApprovalDecision(decision)).toBe("sent");
+    const confirming = client.confirmSteering(steering);
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      resp: { request_id: "req-offline-1", session_key: "agy:repo:1", status: "delivered" },
+    });
+    expect((await confirming).status).toBe("delivered");
     expect(sent.map((m) => m.type)).toEqual(["approval_decide", "steering_confirm_req"]);
   });
 
@@ -532,14 +581,16 @@ describe("sending while the tunnel is not open", () => {
     );
   });
 
-  it("says that nothing was sent, and leaves a banner for an unsent decision", () => {
+  it("says that nothing was sent, and leaves a banner for an unsent decision", async () => {
     const { client } = createHarness();
-    expect(() => client.submitApprovalDecision(decision)).toThrow(
-      "Couldn't send the approval decision: not connected to the relay. Nothing was sent; try again once connected.",
+    await expect(client.confirmSteering(steering)).rejects.toThrow(
+      "Couldn't send the steering message: not connected to the relay. Nothing was sent; try again once connected.",
     );
+    expect(client.submitApprovalDecision(decision)).toBe("held");
+    expect(client.getState().undeliveredDecisions).toEqual(["tkt-offline"]);
     expect(client.getState().banners[0]).toMatchObject({
-      kind: "not_applied",
-      title: "Decision Not Sent",
+      kind: "decision_queued",
+      title: "Decision Not Sent Yet",
       ticket_id: "tkt-offline",
     });
   });
