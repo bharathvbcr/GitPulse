@@ -6062,8 +6062,10 @@ fn close_child_internal(
 /// What an `exec` answers when its command did not go into the shell it had just
 /// started, and what becomes of that shell. It is closed, since the caller never
 /// learned its id, unless a person has typed in it or it cannot be closed; then
-/// the answer names it. `refused` is whether nothing was typed for certain; a
-/// failed write may have typed part of the command.
+/// the answer says where to find that id. The id itself, and a close error that
+/// repeats it, stay out of the text: callers log their errors. `refused` is
+/// whether nothing was typed for certain; a failed write may have typed part of
+/// the command.
 fn give_up_new_shell(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -6085,7 +6087,7 @@ fn give_up_new_shell(
         .get(child_session_id)
         .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
     if typed_in {
-        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with child_session_id {child_session_id}");
+        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with the child_session_id waylode_terminal_list gives for it");
     }
     let closed = close_child_internal(
         state,
@@ -6096,7 +6098,7 @@ fn give_up_new_shell(
         KillOrigin::AgentExecCleanup,
     );
     match closed {
-        Err(error) => format!("{why}. {ran}, and the new shell, child_session_id {child_session_id}, could not be closed: {error}"),
+        Err(_) => format!("{why}. {ran}, and the new shell could not be closed: waylode_terminal_list gives its child_session_id"),
         Ok(_) if refused && why.starts_with("child_state_unseen") => NEW_SHELL_NO_PROMPT.into(),
         Ok(_) => format!("{why}. {ran}, and the new shell was closed"),
     }
@@ -6538,9 +6540,8 @@ pub(crate) fn execute_with_shell_reads(
             refuse_definition(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, looks_first, effective_cwd) = if let Some(cid) =
-                child_session_id
-            {
+            let mut looks_first = false;
+            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
                 let resolved_cid = {
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
@@ -6565,7 +6566,7 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, false, dir)
+                (resolved_cid, false, dir)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -6592,7 +6593,8 @@ pub(crate) fn execute_with_shell_reads(
                         pool_id: None,
                     },
                 )?;
-                (res.child_session_id, true, res.waits_for_prompt, res.cwd)
+                looks_first = res.waits_for_prompt;
+                (res.child_session_id, true, res.cwd)
             };
 
             let mut audit = ChildCommand {
@@ -8908,13 +8910,13 @@ pub(crate) mod tests {
 
             // Another terminal's key: the close is refused.
             let kept = give_up_new_shell(&state, &ui, "term-100-b", &child, &repo, "no", true);
-            assert!(open() && kept.contains(&child), "{kept}");
+            assert!(open() && kept.contains("waylode_terminal_list"), "{kept}");
             assert!(kept.contains("could not be closed"), "{kept}");
 
             // A failed write, in a shell a person has used.
             write_input_with_origin(&state, &child, b"n", InputOrigin::Human).unwrap();
             let used = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
-            assert!(open() && used.contains(&child), "{used}");
+            assert!(open() && used.contains("waylode_terminal_list"), "{used}");
             assert!(used.contains("may not have run"), "{used}");
 
             state
