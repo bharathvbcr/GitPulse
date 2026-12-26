@@ -1116,18 +1116,18 @@ pub(crate) fn dead_socket(path: &Path) {
 
 /// Waits until nothing answers at `addr`. Closing a listener is not enough at
 /// once: a child another test has just forked keeps a copy until its exec.
-///
-/// Windows has no fork, so closing is enough there. It also takes a second or
-/// two to report a refused connect, which the short limit below would read as
-/// somebody still listening.
 pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
-    if cfg!(windows) {
-        return;
-    }
     // Bounded: with its queue full, a listener nobody accepts from leaves a
     // connect hanging, and that is not a refusal either.
+    // Windows asks a closed port again for about two seconds before it says
+    // so, and a shorter bound there takes every refusal for a hang.
+    let bound = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(250)
+    };
     let refused = || {
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+        std::net::TcpStream::connect_timeout(&addr, bound)
             .is_err_and(|error| error.kind() != std::io::ErrorKind::TimedOut)
     };
     assert!(
