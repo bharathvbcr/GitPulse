@@ -256,14 +256,22 @@ impl Drop for TestEndpointOverrideGuard {
     }
 }
 
+/// Waits until no test has an endpoint bound for a landing worker, and keeps it
+/// so until the guard is dropped. It binds nothing. A test that also needs
+/// [`super::cli::hold_worker_binary`] takes this one first, as the tests that
+/// bind both do.
+#[cfg(all(test, unix))]
+pub(crate) fn hold_worker_endpoint() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn bind_test_endpoint_for_worker(
     endpoint: impl Into<String>,
 ) -> TestEndpointOverrideGuard {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let lock = LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = hold_worker_endpoint();
     clear_socket_cache();
     *TEST_ENDPOINT
         .lock()
@@ -1717,7 +1725,7 @@ mod tests {
         // responds to tools/call with structuredContent containing pid + id.
         let script = format!(
             r#"#!/bin/sh
-printf '%s\n' "$$" >> "{log}"
+pwd -P >> "{log}"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -1743,9 +1751,13 @@ done
         let _bind =
             crate::test_support::env::bind_env(&serial).set("WAYLODE_DEVMAP_BIN", &mock_str);
 
+        // The binding is process-wide, so a landing in another test can start
+        // this server too, in its own repository: only the starts in this one
+        // are counted.
+        let own_repo = std::fs::canonicalize(&repo).expect("canonical repo");
         let read_spawns = || -> usize {
             std::fs::read_to_string(&spawn_log)
-                .map(|s| s.lines().count())
+                .map(|s| s.lines().filter(|cwd| Path::new(cwd) == own_repo).count())
                 .unwrap_or(0)
         };
 

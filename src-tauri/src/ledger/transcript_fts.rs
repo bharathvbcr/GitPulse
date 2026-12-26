@@ -23,7 +23,6 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Default maximum search hits returned when caller omits `limit`.
@@ -35,12 +34,27 @@ pub const PASSIVE_CHECKPOINT_BATCH_INTERVAL: usize = 16;
 /// Cumulative indexed documents between automatic non-blocking `PASSIVE` WAL checkpoints.
 pub const PASSIVE_CHECKPOINT_DOC_THRESHOLD: usize = 256;
 
-static FTS_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_DDL_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_PASSIVE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_TRUNCATE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Per thread, because only tests and benchmarks read it: each counts the
+    /// work of its own calls, which run on its thread, and not that of the
+    /// tests running beside it.
+    static FTS_METRICS: std::cell::Cell<FtsMetrics> = const {
+        std::cell::Cell::new(FtsMetrics {
+            opens: 0,
+            ddl_runs: 0,
+            passive_checkpoints: 0,
+            truncate_checkpoints: 0,
+        })
+    };
+}
 
-/// Snapshot of process-wide FTS5 open, DDL, and checkpoint counters for tests
+fn count_fts(bump: impl FnOnce(&mut FtsMetrics)) {
+    let mut metrics = FTS_METRICS.get();
+    bump(&mut metrics);
+    FTS_METRICS.set(metrics);
+}
+
+/// Snapshot of this thread's FTS5 open, DDL, and checkpoint counters for tests
 /// and benchmarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -53,12 +67,7 @@ pub struct FtsMetrics {
 
 #[doc(hidden)]
 pub fn fts_metrics_snapshot() -> FtsMetrics {
-    FtsMetrics {
-        opens: FTS_OPEN_COUNT.load(Ordering::Relaxed),
-        ddl_runs: FTS_DDL_COUNT.load(Ordering::Relaxed),
-        passive_checkpoints: FTS_PASSIVE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
-        truncate_checkpoints: FTS_TRUNCATE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
-    }
+    FTS_METRICS.get()
 }
 
 const FTS_SCHEMA: &str = r#"
@@ -167,14 +176,14 @@ impl TranscriptFtsStore {
         }
         let conn =
             Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
-        FTS_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.opens += 1);
         crate::engine::sqlite_wal::enter_wal(&conn, crate::engine::sqlite_wal::LEDGER_WAL_PATIENCE)
             .map_err(|e| format!("wal pragma {}: {e}", db_path.display()))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| format!("synchronous pragma: {e}"))?;
         conn.execute_batch(FTS_SCHEMA)
             .map_err(|e| format!("init FTS5 schema: {e}"))?;
-        FTS_DDL_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.ddl_runs += 1);
         Ok(Self {
             conn,
             batches_since_checkpoint: 0,
@@ -278,7 +287,7 @@ impl TranscriptFtsStore {
 
     /// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)`.
     pub fn checkpoint_wal_passive(&self) -> bool {
-        FTS_PASSIVE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.passive_checkpoints += 1);
         self.conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                 row.get::<_, i64>(0)
@@ -289,7 +298,7 @@ impl TranscriptFtsStore {
     /// Runs `PRAGMA shrink_memory` and a bounded `PRAGMA wal_checkpoint(TRUNCATE)`
     /// (falling back to `PASSIVE` if readers block), keeping `-wal` files small.
     pub fn checkpoint_wal_truncated(&self) -> bool {
-        FTS_TRUNCATE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.truncate_checkpoints += 1);
         trim_sqlite_connection(&self.conn)
     }
 
@@ -859,7 +868,11 @@ mod tests {
 
         // Idle trim runs bounded TRUNCATE checkpointing on cached FTS stores.
         let before_trim = fts_metrics_snapshot();
-        assert!(trim_idle() >= 1);
+        // It skips a registry another test holds at that moment.
+        assert!(crate::test_support::wait_until(
+            std::time::Duration::from_secs(10),
+            || trim_idle() >= 1
+        ));
         assert!(
             fts_metrics_snapshot().truncate_checkpoints > before_trim.truncate_checkpoints,
             "idle trim must run bounded TRUNCATE checkpoint on cached FTS store"

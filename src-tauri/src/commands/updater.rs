@@ -651,6 +651,29 @@ mod tests {
 
     #[test]
     fn busy_backend_git_mutation_blocks_updater_readiness_until_released() {
+        use crate::procguard::LockedSpawn as _;
+
+        // The gate counts the mutations of the whole process, and the tests
+        // beside this one hold guards of their own. The body runs in a process
+        // that runs nothing else, so the count is this test's.
+        const CHILD: &str = "GITPULSE_UPDATER_MUTATION_COUNT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "commands::updater::tests::busy_backend_git_mutation_blocks_updater_readiness_until_released",
+            );
+            let run = command
+                .env(CHILD, "1")
+                .output_locked()
+                .expect("run the isolated test process");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let session = UpdaterSessionState::new();
         let target = sample_verified_target(ReleaseChannel::OssBeta);

@@ -4793,11 +4793,16 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
     // rerun reaches the gate, so ask over several rounds.
     for round in 0..4 {
         let mut rig = JoinerRig::with_slots(16);
-        let script = format!("echo $$ >> '{}/pids'; sleep 2", rig.cwd.display());
+        // The retry answers. One that hung too would send whichever joiner
+        // had a few milliseconds more than its leader to a third child.
+        let script = format!(
+            "echo $$ >> '{}/pids'; if [ -e ran ]; then sleep 1; echo second; else touch ran; sleep 5; fi",
+            rig.cwd.display()
+        );
         let leader = rig.read(&script, Duration::from_millis(300));
         rig.wait_for_flight();
         let joiners: Vec<_> = (0..12)
-            .map(|_| rig.read(&script, Duration::from_millis(1000)))
+            .map(|_| rig.read(&script, Duration::from_secs(20)))
             .collect();
         rig.wait_for_joins(12);
         rig.release();
@@ -4806,9 +4811,7 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
         ));
         for joiner in joiners {
             let (joined, _) = joiner.join().unwrap();
-            assert!(is_timed_out(
-                joined.expect_err("every rerun hung").message()
-            ));
+            assert!(joined.expect("the shared retry answers").success);
         }
         let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
         assert_eq!(

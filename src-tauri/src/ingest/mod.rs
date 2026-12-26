@@ -1966,14 +1966,20 @@ pub fn catch_up_into_bounded(
 /// pass on its own interval. The repository's address — a `git worktree list`
 /// and the sibling-ledger consolidation — is resolved inside the budget too.
 pub fn catch_up_coalesced(repo_path: &str) -> CatchUp {
-    catch_up_through(flight::gate(), repo_path)
+    catch_up_through(flight::gate(), repo_path, CATCH_UP_DEADLINE)
 }
 
 /// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
-/// without waiting out the process-wide gate's intervals.
-fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
+/// without waiting out the process-wide gate's intervals, and within
+/// `deadline`, so a test can scale it to the host. The app's is
+/// [`CATCH_UP_DEADLINE`].
+fn catch_up_through(
+    gate: &flight::Gate,
+    repo_path: &str,
+    deadline: std::time::Duration,
+) -> CatchUp {
     let repo = repo_path.to_string();
-    gate.run(repo_path, CATCH_UP_DEADLINE, move |budget, progress| {
+    gate.run(repo_path, deadline, move |budget, progress| {
         progress.enter(Phase::Resolving);
         match ledger::bindings::repository_address(&repo) {
             Ok(address) => catch_up_with(&address.anchor, &address.worktree, budget, progress),

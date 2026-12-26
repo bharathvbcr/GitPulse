@@ -27,6 +27,14 @@ const PROBE_GIT_VAR: &str = "ADV_W4B_PROBE_GIT";
 const PROBE: &str = "adv_w4b_tests::adv_w4b_probe_self_band";
 const PROBE_GIT: &str = "adv_w4b_tests::adv_w4b_probe_background_git";
 
+/// How long one probe child may take. No test here is about time: a banded
+/// child runs only when nothing at normal priority wants the core, so its
+/// limit follows the host's load like every other one in the suite.
+fn child_limit() -> Duration {
+    crate::test_support::coverage_relaxed(Duration::from_secs(60))
+        .min(crate::engine::process::NETWORK_TIMEOUT)
+}
+
 /// Not a test of anything when run directly: as a child of the tests below it
 /// prints the Darwin background state of its own process.
 #[test]
@@ -79,24 +87,19 @@ fn self_band(stdout: &[u8]) -> i32 {
 /// grandchild behind `sh`. 30 rounds each.
 #[test]
 fn adv_w4b_every_entry_point_banded_under_background_scope() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for round in 0..30 {
         for (name, build) in [
             ("direct", probe_command as fn() -> Command),
             ("behind-sh", probe_behind_sh),
         ] {
             let via_bounded = with_background_processes(|| {
-                run_bounded(build(), "adv-w4b-bounded", Duration::from_secs(60), None)
+                run_bounded(build(), "adv-w4b-bounded", child_limit(), None)
             })
             .expect("run_bounded");
             assert_eq!(self_band(&via_bounded.stdout), 1, "{name} bounded #{round}");
             let via_capped = with_background_processes(|| {
-                run_bounded_capped(
-                    build(),
-                    "adv-w4b-capped",
-                    Duration::from_secs(60),
-                    None,
-                    1 << 20,
-                )
+                run_bounded_capped(build(), "adv-w4b-capped", child_limit(), None, 1 << 20)
             })
             .expect("run_bounded_capped");
             assert_eq!(self_band(&via_capped.stdout), 1, "{name} capped #{round}");
@@ -105,7 +108,7 @@ fn adv_w4b_every_entry_point_banded_under_background_scope() {
                 run_observed(
                     &mut cmd,
                     "adv-w4b-observed",
-                    Duration::from_secs(60),
+                    child_limit(),
                     None,
                     1 << 20,
                     &mut (),
@@ -125,26 +128,17 @@ fn adv_w4b_every_entry_point_banded_under_background_scope() {
 /// whatever the admission class, and an unforced user action or read does not.
 #[test]
 fn adv_w4b_forced_band_and_unbanded_classes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for round in 0..20 {
         for class in [Admission::Interactive, Admission::Reactive] {
             let run = with_admission(class, || {
-                run_bounded(
-                    probe_command(),
-                    "adv-w4b-user",
-                    Duration::from_secs(60),
-                    None,
-                )
+                run_bounded(probe_command(), "adv-w4b-user", child_limit(), None)
             })
             .expect("run");
             assert_eq!(self_band(&run.stdout), 0, "{class:?} #{round} was banded");
             let forced = with_admission(class, || {
                 with_background_band(|| {
-                    run_bounded(
-                        probe_behind_sh(),
-                        "adv-w4b-forced",
-                        Duration::from_secs(60),
-                        None,
-                    )
+                    run_bounded(probe_behind_sh(), "adv-w4b-forced", child_limit(), None)
                 })
             })
             .expect("run");
@@ -161,15 +155,11 @@ fn adv_w4b_forced_band_and_unbanded_classes() {
 /// scheduler settles into: 150 children on a loaded host, none may read 0.
 #[test]
 fn adv_w4b_first_instruction_reads_the_band_every_time() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut zero = 0;
     for _ in 0..150 {
         let run = with_background_processes(|| {
-            run_bounded(
-                probe_command(),
-                "adv-w4b-first",
-                Duration::from_secs(60),
-                None,
-            )
+            run_bounded(probe_command(), "adv-w4b-first", child_limit(), None)
         })
         .expect("run");
         if self_band(&run.stdout) != 1 {
@@ -183,6 +173,10 @@ fn adv_w4b_first_instruction_reads_the_band_every_time() {
 }
 
 static NEXT_ERRNO: AtomicI32 = AtomicI32::new(0);
+/// Held by the test that owns `NEXT_ERRNO`, and by every test that waits on many
+/// banded children: the six churning threads of the hammer below run at normal
+/// priority and take the cores a banded child needs, so beside them (one
+/// process, `cargo test`) a probe does not run at all.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn hook_failing_with_the_chosen_errno() -> Result<(), c_int> {
@@ -274,6 +268,7 @@ fn adv_w4b_real_spawn_errors_are_never_band_refusals() {
 /// finishing. Evidence about the hook's behaviour, not a proof of safety.
 #[test]
 fn adv_w4b_hook_survives_fork_beside_allocating_threads() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let stop = AtomicBool::new(false);
     let shared = Mutex::new(Vec::<Vec<u8>>::new());
     std::thread::scope(|scope| {
