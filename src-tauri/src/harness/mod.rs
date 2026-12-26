@@ -2838,7 +2838,7 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
     };
     let instead = match kind {
         PROTECTED_KIND_UNCHECKABLE_BRACES => Some("Write the names out"),
-        PROTECTED_KIND_TOO_MANY_ARRIVALS => Some("Split the command"),
+        PROTECTED_KIND_TOO_MANY_ARRIVALS => Some("Split the command, or use a shorter path"),
         _ => None,
     };
     let (reason, detail) = match instead {
