@@ -110,7 +110,7 @@ impl Host {
         let exe = dir
             .path()
             .join(format!("{cli}{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(std::env::current_exe().expect("this test binary"), &exe)
+        common::copy_program(std::env::current_exe().expect("this test binary"), &exe)
             .expect("copy this test binary as the host");
         let mut child = Command::new(&exe)
             .args([
