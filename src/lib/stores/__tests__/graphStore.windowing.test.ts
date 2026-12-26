@@ -554,7 +554,8 @@ describe("graphStore slice requests over a scroll", () => {
     // Sent while the reload is still out, so it names the old session.
     void store.requestViewportRange(1000, VISIBLE, "/r");
     await load;
-    expect(slices.map((s) => s.handle)).toEqual(["h-1"]);
+    // Once settled, the reload asks the new session for the same rows itself.
+    expect(slices.map((s) => s.handle)).toEqual(["h-1", "h-2"]);
     slices[0]!.land();
     await settle();
     expect(get(store).graphHandle).toBe("h-2");

@@ -765,6 +765,8 @@ export function createGraphStore(
   const sliceLoads = new Map<string, SliceFlight>();
   /** Monotonic per-repo sequence for viewport slice requests. */
   const sliceSeqs = new Map<string, number>();
+  /** The rows last asked for, kept while the graph they were asked of is. */
+  const askedRows = new Map<string, { start: number; count: number }>();
   let sliceSeqSource = 0;
   /**
    * The warning set last written to diagnostics, per repository.
@@ -849,6 +851,18 @@ export function createGraphStore(
       return;
     }
     update((s) => ({ ...s, isLoading: false, error: null, errorRequest: null }));
+  }
+
+  /**
+   * Asks again for the rows on screen, once a load that kept them has settled.
+   * Every load drops the slice request in flight at its start. New history makes
+   * the list ask for its rows; a load that changes nothing tells it nothing. Free
+   * when the rows are held. Sent as the list's own request would be, since a
+   * scroll may join it and count on its one retry.
+   */
+  function askAgain(path: string): void {
+    const asked = askedRows.get(path);
+    if (asked && visiblePath === path) void api.requestViewportRange(asked.start, asked.count, path);
   }
 
   /** Marks `path` most recently used. */
@@ -1067,6 +1081,7 @@ export function createGraphStore(
       for (const flight of sliceLoads.values()) flight.controller.abort();
       sliceLoads.clear();
       sliceSeqs.clear();
+      askedRows.clear();
       if (visiblePath !== null) {
         const path = visiblePath;
         update((s) => ({
@@ -1104,6 +1119,7 @@ export function createGraphStore(
       sliceLoads.get(path)?.controller.abort();
       sliceLoads.delete(path);
       sliceSeqs.delete(path);
+      askedRows.delete(path);
       warnedSignatures.delete(path);
       if (visiblePath === path) {
         visiblePath = null;
@@ -1335,6 +1351,7 @@ export function createGraphStore(
                 errorRequest: null,
               }));
             }
+            askAgain(repoPath);
             return;
           }
           return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
@@ -1362,6 +1379,7 @@ export function createGraphStore(
           ) {
             if (payload.handle) previous.graphHandle = payload.handle;
             settleVisible(repoPath);
+            askAgain(repoPath);
             return;
           }
           return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
@@ -1400,10 +1418,12 @@ export function createGraphStore(
                 error: null,
                 errorRequest: null,
               }));
+              askAgain(repoPath);
               return;
             }
           }
           settleVisible(repoPath);
+          askAgain(repoPath);
           return;
         }
 
@@ -1473,6 +1493,7 @@ export function createGraphStore(
           rowWindow,
         };
         shed.delete(repoPath);
+        askedRows.delete(repoPath);
         touch(repoPath, next);
         trim();
         if (visiblePath === repoPath) {
@@ -1546,6 +1567,7 @@ export function createGraphStore(
             errorRequest: { limit: max, refining },
             visiblePath: repoPath,
           }));
+          askAgain(repoPath);
         }
       }
     },
@@ -1566,6 +1588,7 @@ export function createGraphStore(
       if (!path) return;
       const cached = cache.get(path);
       if (!cached || !cached.graphHandle || cached.totalRows === 0) return;
+      askedRows.set(path, { start: startRow, count });
 
       const safeStart = Math.max(0, Math.min(Math.floor(startRow), cached.totalRows - 1));
       const safeCount = Math.max(1, Math.floor(count));
@@ -1651,6 +1674,9 @@ export function createGraphStore(
           // Backend evicted this handle: transparently re-open the session and retry the slice.
           const current = cache.get(path);
           if (!current) return;
+          // Asked for again below, once. Were the reload to ask too, a session that
+          // keeps being evicted would turn load and request into a loop.
+          askedRows.delete(path);
           await api.loadGraph(path, current.query, current.revision, {
             forceLimit: current.maxCommits,
             refScope: current.refScope,
