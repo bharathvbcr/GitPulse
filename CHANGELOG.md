@@ -13,10 +13,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
-- **A Mavi thread can hand work to other Mavi threads.** Its agent starts them with
-  `waylode_thread_delegate` on any agent you have set up, each in a worktree of its
-  own and with no more permission than its parent, or has one review what another
-  finished. Results come back to the parent as messages, and only you answer a
+- **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
+  starts them with `waylode_thread_delegate`, each in a worktree of its own and with
+  no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
   delegated thread's questions. The other tools are `waylode_thread_status`,
   `waylode_thread_wait`, `waylode_thread_message` and `waylode_thread_stop`; they
   need the running app. See [Mavi](docs/MAVI.md#delegating-to-other-agents).
@@ -322,6 +321,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Answer a pull request's review threads in the app.** The **Files** tab shows each review thread under the line it
   is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. Each of these
   asks first, because it is published on GitHub.
+- **The pull request tools for agents take `repository`** (`waylode_pr_create`,
+  `waylode_pr_review`, `waylode_pr_merge` and `waylode_pr_execute_plan`). It is
+  required only where gh's default repository is not the one `origin` points at.
+  An approval through `waylode_pr_review` also needs `head_oid`, the commit that
+  was reviewed.
 
 ### Changed
 
@@ -480,6 +484,30 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   an edit still rebuilds the app crate unoptimized, in the same time. A cold
   dependency build takes about 6 minutes longer, once per lockfile or toolchain
   change.
+- **An approval names the commit you reviewed.** If the pull request has new
+  commits since, Waylode asks you to look again.
+- **Pull request actions go to the repository on screen.** Where several remotes
+  are set up, the page names the repository it writes to.
+- **Agents start other Mavi threads only once you turn that on**, in **Settings →
+  Agents → Let agents start other agent threads**. It is off by default, has no
+  money limit, and an organization policy can keep it off. You can still delegate
+  from a thread yourself.
+- **A delegated Mavi thread stays within its parent.** An agent starts threads of
+  its own agent only, in a mode that allows nothing more, unless it runs in
+  Bypass. In the form you can choose another agent, and it says whose settings
+  apply.
+- **Codex asks you.** In every mode but Auto, approvals come to you. In Auto your
+  Codex configuration decides.
+- **Plan only asks before a command in Claude Code**, unless your own settings
+  allow it.
+- **Mavi threads that run unattended need the command check.** Without
+  `waylode-hook`, a local Claude Code thread starts only as Plan only, Ask first
+  or Edit files and says so. Best-of-N candidates and campaign steps do not start.
+- **At most two large previews are made at once.** One you have moved away from is
+  dropped before it starts. Very large notebooks and 3D models are shown in part
+  or not at all, and the preview says so.
+- **`portable.sh` uses programs from outside the repository.** If a program is
+  only inside it, the script stops and names it.
 
 ### Fixed
 
@@ -833,6 +861,25 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
   for a moment, or a remote branch that points at a tag, is now listed by git
   instead of being left out or shown with the tagged commit's details.
+- **Stopping or quitting ends a Mavi agent on an SSH host.** Quitting waits at
+  most 3 seconds for the hosts. When one cannot confirm it, the thread says the
+  agent may still be running there.
+- **Allow answers only the request on the card.** The card shows the newest
+  request. One that Waylode could not read cannot be answered.
+- **Changes that a pull or merge set aside stay in sight.** When it is stopped or
+  fails, Waylode puts them on the stash list and says so. While a merge or rebase
+  is still under way they stay with it, and the message says where. A worktree
+  that still holds such changes is not removed unless you force it.
+- **Unsaved text stays when its file is gone.** The editor keeps it, with **Copy**
+  and **Save as new file**. Saving never replaces a file that exists.
+- **A JSON Lines file with broken comments no longer freezes the window.** The
+  preview stops after 1,000 lines it cannot read and says so.
+- **Unsent review comments past the storage limit are not dropped silently.**
+  Waylode says how many there are, and saves them again once there is room.
+- **A worktree that was moved gets better advice**: `git worktree repair` first,
+  `git worktree prune` only for one that is really gone.
+- **The Antigravity plugin says when `waylode-mcp` or `waylode-hook` is missing**
+  and how to set it up again.
 
 ### Security
 
@@ -915,6 +962,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `apps/mobile/bun.lock` and the two ignores had nothing left to cover. The
   Rust-side exceptions stay in `src-tauri/osv-scanner.toml` and
   `crates/waylode-worktree/osv-scanner.toml`.
+- **The secret scan in Git's hooks** lets a commit or push go on only when the
+  `waylode-hook` named in the hook files answers that the scan passed. Otherwise
+  it says how to repair or remove the hooks.
+- **A landing that was not fully scanned for secrets says so**, in the app and to
+  agents.
+- **A permission request is checked with its command, arguments and files.** What
+  cannot be read in full is reported as unchecked.
+- **An agent under Waylode's command check may read but not write the files that
+  say what agents may do**: Waylode's tool settings, trust, approvals, isolation,
+  spend limits and runners. In Bypass, Waylode only says so.
+- **An agent's command may not write the repository's `.codex` folder**, and
+  agents' settings files are not copied into a delegated worktree.
 
 ## [0.2.0-beta.2] - 2026-12-05
 
