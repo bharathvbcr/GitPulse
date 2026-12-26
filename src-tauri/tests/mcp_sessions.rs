@@ -304,7 +304,7 @@ fn canonical(p: &Path) -> PathBuf {
 fn copy_fake_agent_binary(dir: &Path, name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let dst = dir.join(name);
-    std::fs::copy(&exe, &dst)
+    common::copy_program(&exe, &dst)
         .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", exe.display(), dst.display()));
     #[cfg(unix)]
     {
