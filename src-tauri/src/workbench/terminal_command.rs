@@ -2028,8 +2028,9 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod permission_default_tests {
     use super::{
-        apply_permission_mode, claude_control_permission_mode, mavi_mode_from_claude_wire,
-        permission_launchers, policy, validate_permission_default, BYPASS_MODE, PERMISSION_MODES,
+        apply_permission_mode, arguments, claude_control_permission_mode,
+        mavi_mode_from_claude_wire, permission_launchers, policy, validate_permission_default,
+        Extras, BYPASS_MODE, PERMISSION_MODES, PLAN_CLASSIFIER_SETTING,
     };
 
     fn args(items: &[&str]) -> Option<Vec<String>> {
@@ -2360,6 +2361,7 @@ mod permission_default_tests {
             false,
             "/c",
             std::path::Path::new("/brief.md"),
+            &Extras::default(),
         )
         .unwrap();
         assert_eq!(off(&task), Some(false), "{task:?}");

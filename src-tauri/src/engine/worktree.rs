@@ -15064,7 +15064,7 @@ some-future-field whatever
         );
         let tip = git_text(root, &["rev-parse", "feature-x"]).unwrap();
         let mut no_merge_commit = |args: &GateArgv<'_>| -> Result<(), CommandError> {
-            if args.as_line().contains(" -m ") {
+            if args.contains(&"-m") {
                 return Err("no merge commit".into());
             }
             Ok(())
