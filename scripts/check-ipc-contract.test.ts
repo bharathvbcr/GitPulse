@@ -472,7 +472,54 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
     // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
-    expect(found.size).toBe(552);
+    // 553 with cmd_add_to_gitignore (one rule for the checkout's .gitignore).
+    // 555 with cmd_discard_selective_patch and cmd_undo_selective_discard.
+    // 556 with cmd_open_popout_window.
+    // 557 with cmd_mavi_history (a stopped Mavi thread's saved transcript, read
+    // without starting an agent).
+    // 558 with cmd_github_pr_page (one page of open, closed or merged pull requests).
+    // 559 with cmd_github_pr_timeline, a pull request's conversation.
+    // 561 with cmd_github_pr_files and cmd_github_pr_file_diff (a pull request diff
+    // too large to load whole, read file by file).
+    // 562 with cmd_github_pr_threads, the review threads on its diff.
+    // 566 with cmd_runner_quarantine_list, _review, _accept and _reject (work brought
+    // back from a runner).
+    // 567 with cmd_github_set_default_remote (which GitHub repository a fork checkout uses).
+    // 568 with cmd_cancel_clone (stops a running clone).
+    // 571 with cmd_init_repo, cmd_default_clone_dir and cmd_preview_clone_destination.
+    // 572 with cmd_bisect_start.
+    // 573 with cmd_commit_template.
+    // 574 with cmd_mavi_set_model (a running thread's model).
+    // 577 with cmd_integration_token_status, _save and _delete (forge and tracker
+    // tokens in the OS credential store).
+    // 578 with cmd_mavi_list_commands.
+    // 579 with cmd_github_run_failed_jobs (what failed in one workflow run).
+    // 580 with cmd_github_pr_viewed_files (the reader's viewed marks on a pull request).
+    // 581 with cmd_set_upstream (which remote branch a local branch tracks).
+    // 583 with cmd_push_tag and cmd_delete_remote_tag.
+    // 584 with cmd_github_issue_texts (the text of issues added to the task board).
+    // 585 with cmd_github_pr_search (pull requests GitHub finds for a search).
+    // 586 with cmd_github_review_requests (pull requests waiting for your review).
+    // 587 with cmd_get_range_files (the files a branch comparison changes).
+    // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
+    // 590 with cmd_get_file_history (one file's commits, followed through renames, page by page).
+    // 596 with work a Mavi thread hands to other threads (cmd_mavi_delegate,
+    // cmd_mavi_delegations, cmd_mavi_delegation_message, cmd_mavi_delegation_stop,
+    // cmd_mavi_delegation_deliver and cmd_mavi_delegations_forget).
+    // 597 with cmd_runner_rename (a runner's label, without removing it).
+    // 598 with cmd_github_pr_conversation (a pull request's comments, reviews and threads).
+    // 600 with cmd_enterprise_policy_status and cmd_isolation_signing_log (what an
+    // organization's policy decides, and what the signer was asked to sign).
+    // 601 with cmd_enterprise_console_open (the policy console, in the browser).
+    // 606 with cmd_get_file_preview (tables, notebooks and archive listings) and the four
+    // cmd_vscode_extensions_* commands (declarative VS Code extensions).
+    // 607 with cmd_check_language_guards (layout checks in the file editor).
+    expect(found.has("cmd_init_repo")).toBe(true);
+    expect(found.has("cmd_cancel_clone")).toBe(true);
+    // 611 with the asset viewer's cmd_inspect_asset, cmd_read_asset_bytes,
+    // cmd_read_asset_texture and cmd_read_asset_model.
+    // 613 with cmd_palette_files and cmd_palette_warm (the palette's file index).
+    expect(found.size).toBe(613);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -510,6 +557,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_isolation_enforce_floor",
       "cmd_isolation_reconcile_lanes",
       "cmd_isolation_egress_log",
+      "cmd_isolation_signing_log",
     ]) {
       expect(found.has(isoCmd)).toBe(true);
     }
@@ -528,6 +576,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
+    expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

@@ -105,3 +105,37 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
     editorVisible: false,
   };
 }
+
+/** The narrowest an editor group is drawn beside another one. */
+export const EDITOR_GROUP_MIN_WIDTH = 300;
+
+export interface EditorGroupLayout {
+  /** `"single"`: only the active group is drawn; the others keep their tabs. */
+  mode: "split" | "single";
+  /** Width of each group in px, in order; empty in `"single"`. */
+  widths: number[];
+}
+
+/**
+ * Widths for editor groups with these shares. Groups below the minimum are
+ * raised to it at the expense of the wider ones; when the minimums do not fit,
+ * one group is shown at a time.
+ */
+export function resolveEditorGroupLayout(containerWidth: number, sizes: readonly number[]): EditorGroupLayout {
+  const single: EditorGroupLayout = { mode: "single", widths: [] };
+  if (sizes.length < 2 || !Number.isFinite(containerWidth)) return single;
+  if (containerWidth < sizes.length * EDITOR_GROUP_MIN_WIDTH) return single;
+  const share = sizes.map((size) => (Number.isFinite(size) && size > 0 ? size : 0));
+  const total = share.reduce((sum, size) => sum + size, 0);
+  const pinned = new Set<number>();
+  for (;;) {
+    const room = containerWidth - pinned.size * EDITOR_GROUP_MIN_WIDTH;
+    const free = share.reduce((sum, size, at) => (pinned.has(at) ? sum : sum + size), 0);
+    const widths = share.map((size, at) =>
+      pinned.has(at) ? EDITOR_GROUP_MIN_WIDTH : total > 0 && free > 0 ? (room * size) / free : room / (sizes.length - pinned.size),
+    );
+    const short = widths.findIndex((width, at) => !pinned.has(at) && width < EDITOR_GROUP_MIN_WIDTH);
+    if (short < 0) return { mode: "split", widths };
+    pinned.add(short);
+  }
+}

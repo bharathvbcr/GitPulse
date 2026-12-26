@@ -1224,6 +1224,7 @@ export class GraphRenderer {
     scrollOffset: number = 0,
     viewportHeight?: number,
     rowOffset: number = 0,
+    appearance: Appearance = "dark",
   ): void {
     if (!rows || rows.length === 0) return;
     const { rowHeight } = this.config;
@@ -1264,6 +1265,7 @@ export class GraphRenderer {
             yFrom,
             rowHeight,
             conn.color_index,
+            appearance,
           );
         }
       }
@@ -1283,9 +1285,10 @@ export class GraphRenderer {
     yFrom: number,
     rowHeight: number,
     colorIndex: number,
+    appearance: Appearance,
   ): void {
     const previousAlpha = ctx.globalAlpha ?? 1;
-    ctx.strokeStyle = getBranchColor(colorIndex);
+    ctx.strokeStyle = getBranchColor(colorIndex, appearance);
     ctx.globalAlpha = previousAlpha * 0.55;
     ctx.beginPath();
     ctx.moveTo(xFrom, yFrom);

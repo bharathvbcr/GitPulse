@@ -7,6 +7,8 @@ import {
   FILE_EDITOR_MIN_WIDTH,
   FILE_EXPLORER_WIDTH,
   FILE_SIDE_CARD_GUTTERS,
+  EDITOR_GROUP_MIN_WIDTH,
+  resolveEditorGroupLayout,
   resolveFilePaneLayout,
 } from "./filePaneLayout";
 
@@ -166,5 +168,20 @@ describe("resolveFilePaneLayout", () => {
         editorVisible: true,
       });
     }
+  });
+});
+
+describe("resolveEditorGroupLayout", () => {
+  it("shares the width, raising a group below the minimum at the wider ones' expense", () => {
+    expect(resolveEditorGroupLayout(1200, [0.5, 0.5])).toEqual({ mode: "split", widths: [600, 600] });
+    const { widths } = resolveEditorGroupLayout(1200, [0.9, 0.05, 0.05]);
+    expect(widths).toEqual([600, EDITOR_GROUP_MIN_WIDTH, EDITOR_GROUP_MIN_WIDTH]);
+  });
+
+  it("shows one group at a time when the minimums do not fit, or nothing is measured yet", () => {
+    expect(resolveEditorGroupLayout(2 * EDITOR_GROUP_MIN_WIDTH - 1, [0.5, 0.5]).mode).toBe("single");
+    expect(resolveEditorGroupLayout(2 * EDITOR_GROUP_MIN_WIDTH, [0.5, 0.5]).mode).toBe("split");
+    expect(resolveEditorGroupLayout(0, [0.5, 0.5]).mode).toBe("single");
+    expect(resolveEditorGroupLayout(2000, [1]).mode).toBe("single");
   });
 });

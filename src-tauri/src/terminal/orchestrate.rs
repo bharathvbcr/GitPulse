@@ -2798,8 +2798,9 @@ impl OrchestrateCall {
     }
 
     /// Socket reply deadline for `Secondary` callers (`timeout_ms + 5s` on `Wait`
-    /// and `Exec`, and [`FIRST_PROMPT_WAIT`] more on an `Exec` into a child that
-    /// is already running).
+    /// and `Exec`, and on an `Exec` the wait for the shell's first prompt on
+    /// top: [`FIRST_PROMPT_WAIT`] in a child that is already running,
+    /// [`NEW_SHELL_WAIT`] in the one it starts).
     pub fn reply_deadline(&self) -> Duration {
         match self {
             Self::Wait { timeout_ms, .. } | Self::Exec { timeout_ms, .. } => {
@@ -2811,12 +2812,16 @@ impl OrchestrateCall {
                         child_session_id: Some(_),
                         ..
                     } => FIRST_PROMPT_WAIT,
+                    Self::Exec { .. } => NEW_SHELL_WAIT,
                     _ => Duration::ZERO,
                 };
                 Duration::from_millis(bounded)
                     .saturating_add(first_prompt)
                     .saturating_add(Duration::from_secs(5))
             }
+            Self::Spawn {
+                command: Some(_), ..
+            } => Duration::from_secs(12).saturating_add(NEW_SHELL_WAIT),
             _ => Duration::from_secs(12),
         }
     }
@@ -3317,6 +3322,13 @@ fn at_line(
 /// Whether the shell of a child is seen waiting at its line. Not seen and not
 /// readable answer alike.
 fn shell_at_line(state: &TerminalSessions, session_id: &str) -> bool {
+    shell_at_line_after(state, session_id, false)
+}
+
+/// [`shell_at_line`]. `prompted`: the shell itself has reported its first
+/// prompt, so what shares its process group is a job its start-up files left
+/// running, or part of drawing that prompt.
+fn shell_at_line_after(state: &TerminalSessions, session_id: &str, prompted: bool) -> bool {
     #[cfg(test)]
     if let Some(at_line) = AT_LINE.with(std::cell::Cell::get) {
         return at_line;
@@ -3334,7 +3346,11 @@ fn shell_at_line(state: &TerminalSessions, session_id: &str) -> bool {
         front.busy,
         front.process.as_deref(),
         context.agent.as_deref(),
-        context.beside,
+        if prompted {
+            Some(false)
+        } else {
+            context.beside
+        },
     )
 }
 
@@ -3342,6 +3358,9 @@ fn shell_at_line(state: &TerminalSessions, session_id: &str) -> bool {
 thread_local! {
     /// What this thread's calls find of any shell being at its line.
     static AT_LINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Types into this thread's new shells as into contained ones, which need
+    /// a container runtime to start.
+    static AS_CONTAINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Text is typed only where Waylode can tell what will receive it.
@@ -3424,10 +3443,18 @@ fn typing_hold(
 
 /// How long the first `send` into a shell just started waits for its prompt.
 const FIRST_PROMPT_WAIT: Duration = Duration::from_secs(5);
+/// How long an `exec` waits for the prompt of the shell it started itself.
+/// Longer than [`FIRST_PROMPT_WAIT`]: that shell is closed when it does not
+/// come, so there is no sending again, and start-up files that load version
+/// managers take seconds.
+const NEW_SHELL_WAIT: Duration = Duration::from_secs(15);
 /// How long after its start a shell counts as just started.
 const JUST_STARTED: Duration = Duration::from_secs(30);
 
 const NO_PROMPT: &str = "child_state_unseen: this shell has not shown its first prompt, so only ctrl+c and ctrl+d are sent to it. Wait and send again; if something in its start-up files is asking a question, ask the person to answer it in the tab. If a start-up file replaces the shell with another one, agents cannot type here";
+
+/// Why an `exec` did not run in the shell it had started for it.
+const NEW_SHELL_NO_PROMPT: &str = "child_state_unseen: the new shell did not get to its first prompt, or a program its start-up files run is still in front of it, so the command was not run and that shell was closed. If something in its start-up files is asking a question, open a shell with waylode_terminal_spawn, ask the person to answer it in the tab, then exec with that child_session_id. If a start-up file replaces the shell with another one, agents cannot type here";
 
 /// Holds a `send` or `exec` into a shell that was just started until it is at its first
 /// prompt, once per terminal and for [`FIRST_PROMPT_WAIT`] at most. It decides
@@ -3478,6 +3505,52 @@ fn await_first_prompt(state: &TerminalSessions, session_id: &str) {
     {
         startup.waited = true;
     }
+}
+
+/// Whether the shell an `exec` has just started may be given its command.
+/// Less strict than [`refuse_typing`] where that would refuse a healthy shell
+/// for good: a job its start-up files leave running does not count once the
+/// shell has reported its prompt.
+fn refuse_new_shell(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+) -> Result<(), String> {
+    let prompted = {
+        let now_ms = clock_ms();
+        let inner = state.orchestration.lock();
+        let rec = authorize_child(&inner, parent_key, session_id, canonical_repo)?;
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(why) = typing_hold(rec, &tel, now_ms) {
+            return Err(why.into());
+        }
+        // A terminal host from before prompts were reported says nothing about
+        // a start: its shells are typed into as they always were.
+        let Some(startup) = rec.startup.as_ref() else {
+            return Ok(());
+        };
+        let silent = tel.last_output_ms == 0 && rec.observed_bytes == 0;
+        if startup.prompt_unreported() || (startup.prompt_key.is_none() && silent) {
+            return Err(NO_PROMPT.into());
+        }
+        startup.reported
+    };
+    if shell_at_line_after(state, session_id, prompted) {
+        Ok(())
+    } else {
+        Err(NO_PROMPT.into())
+    }
+}
+
+/// Whether a new shell refused with `why` may still come to its prompt: it is
+/// starting, or a person is typing, such as the answer its start-up files want.
+fn may_come_to_its_prompt(why: &str) -> bool {
+    why.starts_with("child_state_unseen") || why.starts_with("human_typing_active")
 }
 
 /// Whether a caller may type into a child that is already running. `send` and
@@ -3635,6 +3708,123 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
     gate_lines_with(cwd, text, crate::hooks::gate_child_command)
 }
 
+/// The ledger action of a command an agent had this app run in a child shell.
+///
+/// Not `session.command`: that one means a transcript import wrote the row
+/// (`ingest::transcript::ACTIONS`), and the import's watermark and the reflog
+/// attribution both read it as such.
+const CHILD_COMMAND_ACTION: &str = "session.child_command";
+
+/// How a child command came out, as its ledger row keeps it.
+enum ChildCommandEnd {
+    /// The gate refused it, for this reason; no byte reached the child.
+    Blocked(String),
+    /// The write did not complete, for this reason.
+    NotWritten(String),
+    /// It was written and nobody waited for it.
+    Written,
+    /// It was written and waited for. `None` where no exit code was seen.
+    Waited {
+        exit_code: Option<i32>,
+        timed_out: bool,
+    },
+}
+
+struct ChildCommand {
+    /// The checkout the child works in.
+    repository: String,
+    /// `None` when the command was refused before there was a child.
+    child_session_id: Option<String>,
+    parent_session_id: String,
+    operation: &'static str,
+    command: String,
+    gate_checked: bool,
+    gate_notice: Option<String>,
+}
+
+impl ChildCommand {
+    /// Records the command on a thread of its own, as `session.spawn` is: the
+    /// caller never waits on Git or on the ledger, and a row that could not be
+    /// written is counted there and refuses nothing.
+    fn record(self, end: ChildCommandEnd) {
+        let work = move || {
+            let _ = crate::ledger::record(self.draft(end));
+        };
+        if let Err(error) = crate::supervisor::spawn_one_of_many(
+            "child-command-ledger",
+            "child command ledger record",
+            work,
+        ) {
+            log::warn!(target: "terminal", "{CHILD_COMMAND_ACTION} was not recorded: {error}");
+        }
+    }
+
+    fn draft(self, end: ChildCommandEnd) -> crate::ledger::Draft {
+        use crate::ledger::{bindings, ActorKind, Outcome};
+        let address = bindings::repository_address(&self.repository).ok();
+        let repo_path = address
+            .as_ref()
+            .map_or_else(|| self.repository.clone(), |a| a.anchor.clone());
+        let worktree_path = address
+            .as_ref()
+            .and_then(|a| (a.worktree != a.anchor).then(|| a.worktree.clone()));
+        let task_id =
+            address.and_then(|a| bindings::resolve(&a.anchor, &a.worktree).ok().flatten());
+
+        // The ledger has no outcome for "unknown". As on an imported row, a
+        // command whose end was not seen is `ok`; `result` says it was not.
+        let (outcome, result, why, exit_code) = match end {
+            ChildCommandEnd::Blocked(why) => (Outcome::Blocked, "blocked", Some(why), None),
+            ChildCommandEnd::NotWritten(why) => (Outcome::Failed, "not_written", Some(why), None),
+            ChildCommandEnd::Written => (Outcome::Ok, "unobserved", None, None),
+            ChildCommandEnd::Waited {
+                exit_code: Some(code),
+                ..
+            } => match code {
+                0 => (Outcome::Ok, "ok", None, Some(0)),
+                _ => (Outcome::Failed, "error", None, Some(code)),
+            },
+            ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out: true,
+            } => (Outcome::Ok, "timed_out", None, None),
+            ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out: false,
+            } => (Outcome::Ok, "unobserved", None, None),
+        };
+        let mut detail = json!({
+            "source": "orchestrate",
+            "operation": self.operation,
+            "parent_session_id": self.parent_session_id,
+            "result": result,
+            "gate_checked": self.gate_checked,
+        });
+        if let Some(notice) = self.gate_notice {
+            detail["gate_notice"] = scrub_session_tokens(&notice).into();
+        }
+        if let Some(why) = why {
+            detail["reason"] = scrub_session_tokens(&why).into();
+        }
+        if let Some(code) = exit_code {
+            detail["exit_code"] = code.into();
+        }
+        crate::ledger::Draft {
+            repo_path,
+            worktree_path,
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some(self.parent_session_id),
+            session_id: self.child_session_id,
+            task_id,
+            action: CHILD_COMMAND_ACTION.to_string(),
+            object: Some(scrub_session_tokens(&self.command)),
+            outcome: Some(outcome),
+            detail_json: Some(detail.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
 /// [`gate_lines`] with the judge of one command named.
 fn gate_lines_with(
     cwd: &str,
@@ -3677,7 +3867,7 @@ fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String>
 
 /// Returns `true` when two checkout paths are identical or belong to the same
 /// Git repository family (identical canonical `git-common-dir`).
-fn same_repo_family(a: &str, b: &str) -> bool {
+pub(crate) fn same_repo_family(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -4423,6 +4613,25 @@ struct SpawnResult {
     provider_session_id: Option<String>,
     load_warning: Option<String>,
     shared_cwd_warning: Option<String>,
+    /// The event sequence from before the first command, 0 without one.
+    baseline_seq: u64,
+    /// Whether a shell's first command was typed; none without one.
+    command_sent: Option<bool>,
+    command_error: Option<String>,
+    /// Whether what is in front of the new shell can be told, so that typing
+    /// into it waits for its first prompt.
+    waits_for_prompt: bool,
+}
+
+/// How a command is typed into a shell.
+#[derive(Clone, Copy)]
+enum Typing {
+    /// One that has been running: refused unless it waits at its line.
+    Running,
+    /// One that was just started: asked again until this time.
+    New { prompt_by: Instant },
+    /// A new one nobody can look into, such as a contained one: at once.
+    Blind,
 }
 
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
@@ -4839,7 +5048,22 @@ fn spawn_child_internal(
         if let Some(cmd) = params.command {
             validate_child_input_bytes(&cmd)?;
             refuse_shell_text(&cmd, false)?;
-            let (checked, notice) = gate_lines(&resolved_cwd_str, &cmd)?;
+            let (checked, notice) = match gate_lines(&resolved_cwd_str, &cmd) {
+                Ok(gated) => gated,
+                Err(why) => {
+                    ChildCommand {
+                        repository: spawn_repo_str,
+                        child_session_id: None,
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "spawn",
+                        command: cmd,
+                        gate_checked: true,
+                        gate_notice: None,
+                    }
+                    .record(ChildCommandEnd::Blocked(why.clone()));
+                    return Err(why);
+                }
+            };
             (None, None, Some(cmd), checked, notice)
         } else {
             (None, None, None, false, None)
@@ -4927,6 +5151,11 @@ fn spawn_child_internal(
         Duration::from_millis(500),
     )?;
 
+    // Nobody can tell what is in front of a contained shell or of one that is
+    // not a POSIX shell, so their first command is typed at once.
+    let waits_for_prompt = child_isolation.is_none() && child_shell_is_posix();
+    #[cfg(test)]
+    let waits_for_prompt = waits_for_prompt && !AS_CONTAINED.with(std::cell::Cell::get);
     // A contained shell is started without the integration.
     let prompt_key = if launcher == "shell"
         && child_isolation.is_none()
@@ -4963,13 +5192,18 @@ fn spawn_child_internal(
                 key.clone(),
             ));
         }
+        #[cfg(all(test, unix))]
+        if let Some((shell, home)) = crate::terminal::START_UP_AS.with_borrow(Clone::clone) {
+            shell_env.push(("HOME".to_owned(), home));
+            shell_env.push(("SHELL".to_owned(), shell));
+        }
         crate::workbench::terminal_command::merge_env_overrides(None, shell_env)
     };
 
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
-            repo_path: spawn_repo_str,
+            repo_path: spawn_repo_str.clone(),
             start_dir,
         },
         pty_rows,
@@ -5031,19 +5265,6 @@ fn spawn_child_internal(
     // attach cleanly without hitting "already shown in a tab".
     let _ = detach_session(state, &spawned.id);
 
-    if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
-        if !line.ends_with('\n') {
-            line.push('\n');
-        }
-        write_input_with_origin(
-            state,
-            &spawned.id,
-            enter_endings(line, cfg!(windows)).as_bytes(),
-            InputOrigin::Orchestrator,
-        )?;
-    }
-
     #[cfg(test)]
     if FAIL_BEFORE_ANNOUNCE.with(std::cell::Cell::get) {
         return Err("test: failure after the child started, before it is announced".into());
@@ -5066,6 +5287,36 @@ fn spawn_child_internal(
         split: want_split,
         split_grid_seq,
     });
+
+    // After the event, so the person has the tab in which its start-up files
+    // may be asking something.
+    let (baseline_seq, command_sent, command_error) = match initial_shell_cmd {
+        None => (0, None, None),
+        Some(cmd) => {
+            let (seq, typed) = type_first_command(
+                state,
+                caller.parent_key(),
+                &spawned.id,
+                canonical_repo,
+                cmd.clone(),
+                waits_for_prompt,
+            );
+            ChildCommand {
+                repository: spawn_repo_str,
+                child_session_id: Some(spawned.id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                operation: "spawn",
+                command: cmd,
+                gate_checked,
+                gate_notice: gate_notice.clone(),
+            }
+            .record(match &typed {
+                Ok(()) => ChildCommandEnd::Written,
+                Err(why) => ChildCommandEnd::NotWritten(why.clone()),
+            });
+            (seq, Some(typed.is_ok()), typed.err())
+        }
+    };
 
     let ledger_row_id = state.session_ledger.row_id_for_terminal(&spawned.id);
     let provider_session_id = state
@@ -5093,7 +5344,179 @@ fn spawn_child_internal(
         provider_session_id,
         load_warning,
         shared_cwd_warning,
+        baseline_seq,
+        command_sent,
+        command_error,
+        waits_for_prompt,
     })
+}
+
+/// Types a new shell's first command and says whether it went in, with the event
+/// sequence from before it. It never closes the shell: the caller has its id.
+fn type_first_command(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    mut line: String,
+    waits_for_prompt: bool,
+) -> (u64, Result<(), String>) {
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    if !waits_for_prompt {
+        let written = write_input_with_origin(
+            state,
+            session_id,
+            enter_endings(line, cfg!(windows)).as_bytes(),
+            InputOrigin::Orchestrator,
+        );
+        return (0, written);
+    }
+    let prompt_by = Instant::now() + NEW_SHELL_WAIT;
+    await_new_shell(state, parent_key, session_id, canonical_repo, prompt_by);
+    // What the start-up files did is not the command's.
+    let seq = mark_baseline(state, session_id).unwrap_or(0);
+    let typed = type_command(
+        state,
+        parent_key,
+        session_id,
+        canonical_repo,
+        &line,
+        Typing::New { prompt_by },
+    );
+    let answer = match typed {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            let open = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(session_id)
+                .is_some_and(|rec| {
+                    let tel = rec
+                        .telemetry
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !rec.ended && !tel.ended
+                });
+            Err(if open {
+                format!("{why}. The command was not typed, and the shell was left open: once it is at its prompt, exec with its child_session_id")
+            } else {
+                format!("{why}. The command was not typed: the shell ended before its first prompt")
+            })
+        }
+        Err(why) => Err(format!("{why}. The command may not have run")),
+    };
+    (seq, answer)
+}
+
+/// Waits until a new shell may be given its command, until it is refused for
+/// good or until `prompt_by`. It decides nothing: [`type_command`] does.
+fn await_new_shell(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    prompt_by: Instant,
+) {
+    loop {
+        let _ = settle_screen(state, session_id, Duration::ZERO);
+        match refuse_new_shell(state, parent_key, session_id, canonical_repo) {
+            Err(why) if may_come_to_its_prompt(&why) && Instant::now() < prompt_by => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Types `wire` into a shell once it is seen waiting for it. `Ok(Some(why))`:
+/// refused before anything was typed.
+fn type_command(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    wire: &str,
+    typing: Typing,
+) -> Result<Option<String>, String> {
+    let run_write = || {
+        let wire = wire.to_owned();
+        let state_cloned = state.clone();
+        let write_to = session_id.to_owned();
+        let parent_key = parent_key.to_owned();
+        let repo = canonical_repo.to_owned();
+        move || -> Result<Option<String>, String> {
+            let mut refused = None;
+            let written = write_checked(
+                enter_endings(wire, cfg!(windows)).as_bytes(),
+                None,
+                || {
+                    if matches!(typing, Typing::Blind) {
+                        return Ok(());
+                    }
+                    let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
+                    // Its start-up files may be asking the person something,
+                    // and the command would answer it.
+                    let judged = if matches!(typing, Typing::New { .. }) {
+                        refuse_new_shell(&state_cloned, &parent_key, &write_to, &repo)
+                    } else {
+                        refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
+                    };
+                    refused = judged.as_ref().err().cloned();
+                    judged
+                },
+                |bytes| {
+                    write_input_with_origin(
+                        &state_cloned,
+                        &write_to,
+                        bytes,
+                        InputOrigin::Orchestrator,
+                    )
+                },
+                || {},
+            );
+            match (written, refused) {
+                (Err(_), Some(why)) => Ok(Some(why)),
+                (written, _) => written.map(|()| None).map_err(|(why, _)| why),
+            }
+        }
+    };
+    loop {
+        let written = match state.input_lane(session_id) {
+            Ok(lane) => lane.run_blocking("terminal_orchestrate_exec", run_write()),
+            Err(_) => run_write()(),
+        };
+        match &written {
+            // Nothing was typed, so asking again types it once.
+            Ok(Some(why))
+                if may_come_to_its_prompt(why)
+                    && matches!(typing, Typing::New { prompt_by } if Instant::now() < prompt_by) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return written,
+        }
+    }
+}
+
+/// Makes what the child has done so far old news to the next wait.
+fn mark_baseline(state: &TerminalSessions, session_id: &str) -> Result<u64, String> {
+    let mut inner = state.orchestration.lock();
+    let rec = inner
+        .sessions
+        .get_mut(session_id)
+        .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+    let seq = rec
+        .telemetry
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .event_seq;
+    rec.baseline_event_seq = seq;
+    Ok(seq)
 }
 
 #[derive(Debug)]
@@ -5636,6 +6059,49 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
+/// What an `exec` answers when its command did not go into the shell it had just
+/// started, and what becomes of that shell. It is closed, since the caller never
+/// learned its id, unless a person has typed in it or it cannot be closed; then
+/// the answer names it. `refused` is whether nothing was typed for certain; a
+/// failed write may have typed part of the command.
+fn give_up_new_shell(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    caller_key: &str,
+    child_session_id: &str,
+    canonical_repo: &str,
+    why: &str,
+    refused: bool,
+) -> String {
+    let ran = if refused {
+        "The command was not run"
+    } else {
+        "The command may not have run"
+    };
+    let typed_in = state
+        .orchestration
+        .lock()
+        .sessions
+        .get(child_session_id)
+        .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
+    if typed_in {
+        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with child_session_id {child_session_id}");
+    }
+    let closed = close_child_internal(
+        state,
+        ui,
+        caller_key,
+        child_session_id,
+        canonical_repo,
+        KillOrigin::AgentExecCleanup,
+    );
+    match closed {
+        Err(error) => format!("{why}. {ran}, and the new shell, child_session_id {child_session_id}, could not be closed: {error}"),
+        Ok(_) if refused && why.starts_with("child_state_unseen") => NEW_SHELL_NO_PROMPT.into(),
+        Ok(_) => format!("{why}. {ran}, and the new shell was closed"),
+    }
+}
+
 /// Checks the terminal session a teardown caller says it is, before the teardown
 /// spares that session or records it as the actor.
 ///
@@ -5780,6 +6246,9 @@ pub(crate) fn close_repo_session(
 /// Closes idle or ended non-protected terminal sessions in the same trusted Git
 /// repository family (never closing `caller_session_id` itself). Used by
 /// `waylode_session_teardown(mode: "idle_repo_sessions")`.
+///
+/// A shell nobody spawned is a tab a person opened: it is skipped and reported,
+/// idle, ended or forced alike. [`close_repo_session`] still closes one by name.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn teardown_idle_repo_sessions(
     state: &TerminalSessions,
@@ -5793,7 +6262,7 @@ pub(crate) fn teardown_idle_repo_sessions(
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
     authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
-    let candidates: Vec<(String, bool, bool, String, String, String)> = {
+    let candidates: Vec<(String, bool, bool, bool, String, String, String)> = {
         let inner = state.orchestration.lock();
         inner
             .sessions
@@ -5809,6 +6278,7 @@ pub(crate) fn teardown_idle_repo_sessions(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ended = rec.ended || tel.ended;
                 let busy = !ended && tel.command_running;
+                let persons = rec.parent_session_id.is_none() && rec.launcher == "shell";
                 let parent = rec
                     .parent_session_id
                     .clone()
@@ -5817,6 +6287,7 @@ pub(crate) fn teardown_idle_repo_sessions(
                     id.clone(),
                     ended,
                     busy,
+                    persons,
                     parent,
                     rec.repo_path.clone(),
                     rec.launcher.clone(),
@@ -5827,9 +6298,13 @@ pub(crate) fn teardown_idle_repo_sessions(
     let mut closed = Vec::new();
     let mut skipped = Vec::new();
     let actor = caller_session_id.unwrap_or("teardown");
-    for (id, ended, busy, parent, session_repo, launcher) in candidates {
+    for (id, ended, busy, persons, parent, session_repo, launcher) in candidates {
         if caller_session_id == Some(id.as_str()) {
             skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
+            continue;
+        }
+        if persons {
+            skipped.push(json!({ "session_id": id, "reason": "opened_by_person" }));
             continue;
         }
         let busy = busy || (!ended && busy_unmarked(state, &id, &launcher));
@@ -6008,7 +6483,9 @@ pub(crate) fn execute_with_shell_reads(
                 "launcher": res.launcher,
                 "cwd": res.cwd,
                 "split": res.split,
-                "baseline_seq": 0,
+                "baseline_seq": res.baseline_seq,
+                "command_sent": res.command_sent,
+                "command_error": res.command_error,
                 "gate_checked": res.gate_checked,
                 "gate_notice": res.gate_notice,
                 "name": res.name,
@@ -6061,7 +6538,9 @@ pub(crate) fn execute_with_shell_reads(
             refuse_definition(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
+            let (target_id, spawned_new, looks_first, effective_cwd) = if let Some(cid) =
+                child_session_id
+            {
                 let resolved_cid = {
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
@@ -6086,7 +6565,7 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, dir)
+                (resolved_cid, false, false, dir)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -6113,12 +6592,27 @@ pub(crate) fn execute_with_shell_reads(
                         pool_id: None,
                     },
                 )?;
-                (res.child_session_id, true, res.cwd)
+                (res.child_session_id, true, res.waits_for_prompt, res.cwd)
             };
 
+            let mut audit = ChildCommand {
+                repository: state
+                    .orchestration
+                    .lock()
+                    .sessions
+                    .get(&target_id)
+                    .map_or_else(|| canonical_repo.clone(), |rec| rec.repo_path.clone()),
+                child_session_id: Some(target_id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                operation: "exec",
+                command: command.clone(),
+                gate_checked: true,
+                gate_notice: None,
+            };
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
                 Ok(gated) => gated,
                 Err(err) => {
+                    audit.record(ChildCommandEnd::Blocked(err.clone()));
                     if spawned_new {
                         let _ = close_child_internal(
                             state,
@@ -6133,66 +6627,70 @@ pub(crate) fn execute_with_shell_reads(
                 }
             };
 
+            audit.gate_checked = gate_checked;
+            audit.gate_notice = gate_notice.clone();
+
+            // Before the baseline: what the start-up files print is not the
+            // command's.
+            let prompt_by = Instant::now() + NEW_SHELL_WAIT;
+            if looks_first {
+                await_new_shell(
+                    state,
+                    caller.parent_key(),
+                    &target_id,
+                    &canonical_repo,
+                    prompt_by,
+                );
+            }
             let _ = state
                 .orchestration
                 .sync_screen(&target_id, SCREEN_SYNC_BUDGET);
-            let baseline_seq = {
-                let mut inner = state.orchestration.lock();
-                let rec = inner
-                    .sessions
-                    .get_mut(&target_id)
-                    .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
-                let seq = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .event_seq;
-                rec.baseline_event_seq = seq;
-                seq
+            let baseline_seq = match mark_baseline(state, &target_id) {
+                Ok(seq) => seq,
+                Err(why) => {
+                    audit.record(ChildCommandEnd::NotWritten(why.clone()));
+                    return Err(why);
+                }
             };
 
             let nonce = mint_session_token()?;
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            // A new shell has nothing to answer yet and nobody typing in it.
-            let run_write = {
-                let state_cloned = state.clone();
-                let write_to = target_id.clone();
-                let parent_key = caller.parent_key().to_owned();
-                let repo = canonical_repo.clone();
-                move || -> Result<(), String> {
-                    write_checked(
-                        enter_endings(wire, cfg!(windows)).as_bytes(),
-                        None,
-                        || {
-                            if spawned_new {
-                                return Ok(());
-                            }
-                            let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
-                            refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
-                        },
-                        |bytes| {
-                            write_input_with_origin(
-                                &state_cloned,
-                                &write_to,
-                                bytes,
-                                InputOrigin::Orchestrator,
-                            )
-                        },
-                        || {},
-                    )
-                    .map_err(|(why, _)| why)
-                }
+            let written = type_command(
+                state,
+                caller.parent_key(),
+                &target_id,
+                &canonical_repo,
+                &wire,
+                match (spawned_new, looks_first) {
+                    (true, true) => Typing::New { prompt_by },
+                    (true, false) => Typing::Blind,
+                    (false, _) => Typing::Running,
+                },
+            );
+            let failed = match written {
+                Ok(None) => None,
+                Ok(Some(why)) => Some((why, true)),
+                Err(why) => Some((why, false)),
             };
-            if let Ok(lane) = state.input_lane(&target_id) {
-                lane.run_blocking("terminal_orchestrate_exec", run_write)?;
-            } else {
-                run_write()?;
+            if let Some((why, refused)) = failed {
+                audit.record(ChildCommandEnd::NotWritten(why.clone()));
+                if !spawned_new {
+                    return Err(why);
+                }
+                return Err(give_up_new_shell(
+                    state,
+                    ui,
+                    caller.parent_key(),
+                    &target_id,
+                    &canonical_repo,
+                    &why,
+                    refused,
+                ));
             }
 
-            let wait = wait_child_internal(
+            let waited = wait_child_internal(
                 state,
                 caller.parent_key(),
                 &target_id,
@@ -6203,12 +6701,31 @@ pub(crate) fn execute_with_shell_reads(
                 Some(baseline_seq),
                 Some(&exec_tag),
                 false,
-            )?;
+            );
 
             let eff_max = max_lines.unwrap_or(DEFAULT_READ_LINES);
             let _ = state
                 .orchestration
                 .sync_screen(&target_id, SCREEN_SYNC_BUDGET);
+            // Before anything below can fail, and with this command's own exit
+            // code only: the last one seen may be an earlier command's.
+            let own_exit_code = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(&target_id)
+                .and_then(|rec| {
+                    rec.blocks
+                        .as_ref()
+                        .and_then(|blocks| blocks.find_by_tag(&exec_tag))
+                        .and_then(|block| block.exit_code)
+                        .or(rec.exit_code)
+                });
+            audit.record(ChildCommandEnd::Waited {
+                exit_code: own_exit_code,
+                timed_out: waited.as_ref().is_ok_and(|wait| wait.timed_out),
+            });
+            let wait = waited?;
             let (text, lines_returned, total_lines, truncated, cmd_exit_code, active_cwd, ended) = {
                 let inner = state.orchestration.lock();
                 let rec =
@@ -7569,6 +8086,64 @@ pub(crate) mod tests {
         assert!(scrubbed.contains("<redacted>"), "scrubbed: {scrubbed}");
     }
 
+    /// A person's own shell always opens. One an agent opens is a launch like
+    /// any other, or the machine check is a `launcher: "shell"` away from
+    /// being skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_an_agent_opens_is_refused_under_pressure() {
+        use crate::sysload::{inject_governor, GovernorInput, Level};
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-90011-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let open_shell = || {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Spawn {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    launcher: Some("shell".into()),
+                    cwd: None,
+                    command: None,
+                    prompt: None,
+                    title: None,
+                    split: None,
+                    rows: Some(24),
+                    cols: Some(80),
+                    agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
+                    // Skips the preflight, which would defer first, as an
+                    // agent can: the launch check itself has to refuse.
+                    force: Some(true),
+                },
+            )
+        };
+        let pressed = inject_governor(GovernorInput::test_pressure(Level::Critical));
+        let refusal = open_shell().unwrap_err();
+        assert!(refusal.contains("Agent launch refused (pty_spawn)"));
+        drop(pressed);
+
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let opened = open_shell().expect("admitted once the pressure clears");
+        let child = opened["child_session_id"].as_str().unwrap();
+        crate::terminal::kill_session(&state, child, crate::terminal::KillOrigin::Unspecified)
+            .unwrap();
+    }
+
     #[test]
     fn option_a_lineage_blocks_user_shells_self_siblings_and_bad_tokens() {
         let (_dir, repo) = init_trusted_repo();
@@ -7910,16 +8485,24 @@ pub(crate) mod tests {
         let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
     }
 
-    /// A throwaway home whose `bash` start-up file is `profile`, as the
-    /// default shell of this process until dropped.
+    /// Runs `body` with a throwaway home whose `bash` start-up file is
+    /// `profile`: the shells this thread starts meanwhile are that `bash` in
+    /// that home. No other test's shell sees either.
     #[cfg(unix)]
     fn with_start_up_file<T>(profile: &str, body: impl FnOnce(&Path) -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::terminal::START_UP_AS.set(None);
+            }
+        }
         let home = tempfile::tempdir().expect("home");
         std::fs::write(home.path().join(".bash_profile"), profile).expect("profile");
-        let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial)
-            .set("HOME", home.path())
-            .set("SHELL", "/bin/bash");
+        let _restore = Restore;
+        crate::terminal::START_UP_AS.set(Some((
+            "/bin/bash".to_owned(),
+            home.path().to_str().expect("a UTF-8 home").to_owned(),
+        )));
         body(home.path())
     }
 
@@ -8123,13 +8706,343 @@ pub(crate) mod tests {
         });
     }
 
-    /// An agent is refused until a new shell is seen at its line, which takes
-    /// longer the busier the machine is.
+    #[cfg(unix)]
+    fn exec_in_a_new_shell(repo: &str, token: &str, command: &str) -> OrchestrateCall {
+        OrchestrateCall::Exec {
+            repo_path: repo.into(),
+            caller_session_id: Some("term-100-a".into()),
+            caller_token: Some(token.into()),
+            external_caller_id: None,
+            child_session_id: None,
+            cwd: None,
+            command: command.into(),
+            timeout_ms: Some(30_000),
+            pattern: None,
+            keep_open: Some(true),
+            split: None,
+            title: None,
+            max_lines: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exec_that_starts_a_shell_does_not_answer_its_start_up_files_question() {
+        let profile = concat!(
+            "printf 'Update now? [y/N] '\n",
+            "read -r answer\n",
+            "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
+        );
+        with_start_up_file(profile, |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = exec_in_a_new_shell(&repo, &token, "echo ready");
+            assert_eq!(
+                call.reply_deadline(),
+                Duration::from_secs(35) + NEW_SHELL_WAIT
+            );
+            let err = execute(&state, &ui, call).expect_err("the question is not answered");
+            assert_eq!(err, NEW_SHELL_NO_PROMPT);
+            assert!(!home.join("answer").exists(), "something was typed");
+            assert_command_not_written(&repo, "exec", "echo ready");
+            let left: Vec<String> = {
+                let inner = state.orchestration.lock();
+                inner
+                    .sessions
+                    .iter()
+                    .filter(|(_, rec)| rec.startup.is_some() && !rec.ended)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            assert!(
+                left.is_empty(),
+                "the shell nobody can name is open: {left:?}"
+            );
+        });
+    }
+
+    /// A contained shell runs behind its container's client, so it is never seen
+    /// at its line.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_contained_shell_is_typed_into_without_being_seen_at_its_line() {
+        with_start_up_file("", |_home| {
+            struct Contained;
+            impl Drop for Contained {
+                fn drop(&mut self) {
+                    AS_CONTAINED.with(|on| on.set(false));
+                }
+            }
+            AS_CONTAINED.with(|on| on.set(true));
+            let _contained = Contained;
+            let _never = ShellsAtLine::answer(false);
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let started = Instant::now();
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "echo it-ran"),
+            )
+            .expect("the command runs");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            assert!(ran.to_string().contains("it-ran"), "{ran}");
+            // It would run in the end even so: this thread's answer about the
+            // line does not reach the thread that types.
+            assert!(
+                started.elapsed() < NEW_SHELL_WAIT,
+                "waited for a prompt that is never seen"
+            );
+            let spawned = execute(&state, &ui, shell_spawn(&repo, &token, "echo hi")).unwrap();
+            assert_eq!(spawned["command_sent"], true, "{spawned}");
+            for child in [&ran, &spawned] {
+                let child = child["child_session_id"].as_str().unwrap();
+                let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spawns_command_does_not_answer_its_start_up_files_question() {
+        let profile = concat!(
+            "printf 'Update now? [y/N] '\n",
+            "read -r answer\n",
+            "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
+        );
+        with_start_up_file(profile, |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
+            assert_eq!(
+                call.reply_deadline(),
+                Duration::from_secs(12) + NEW_SHELL_WAIT
+            );
+            let spawned = execute(&state, &ui, call).expect("the shell is there");
+            assert_eq!(spawned["command_sent"], false, "{spawned}");
+            assert!(
+                spawned["command_error"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("was not typed")),
+                "{spawned}"
+            );
+            assert!(!home.join("answer").exists(), "something was typed");
+            assert_command_not_written(&repo, "spawn", "echo ran > ran.txt");
+            let child = spawned["child_session_id"].as_str().unwrap();
+            assert!(!state.orchestration.lock().sessions[child].ended);
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_ends_before_its_prompt_is_not_said_to_be_open() {
+        with_start_up_file("exit 3\n", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
+            let spawned = execute(&state, &ui, call).expect("the shell was started");
+            assert_eq!(spawned["command_sent"], false, "{spawned}");
+            let why = spawned["command_error"].as_str().unwrap_or_default();
+            assert!(why.contains("the shell ended"), "{spawned}");
+            assert!(!why.contains("left open"), "{spawned}");
+            assert!(!Path::new(&repo).join("ran.txt").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spawns_command_runs_once_a_slow_shell_is_at_its_prompt() {
+        with_start_up_file("sleep 2\n", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > ran.txt");
+            let spawned = execute(&state, &ui, call).expect("spawned");
+            assert_eq!(spawned["command_sent"], true, "{spawned}");
+            assert!(spawned["command_error"].is_null(), "{spawned}");
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || {
+                    Path::new(&repo).join("ran.txt").exists()
+                }),
+                "the command never ran"
+            );
+            let child = spawned["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_shell_is_only_said_to_be_closed_when_it_was() {
+        with_start_up_file("", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let parent = "term-100-a";
+            let token = state
+                .orchestration
+                .register_test_parent(parent, Path::new(&repo));
+            let spawned = execute(&state, &ui, idle_shell_spawn(&repo, &token)).unwrap();
+            let child = spawned["child_session_id"].as_str().unwrap().to_owned();
+            let open = || !state.orchestration.lock().sessions[&child].ended;
+
+            // Another terminal's key: the close is refused.
+            let kept = give_up_new_shell(&state, &ui, "term-100-b", &child, &repo, "no", true);
+            assert!(open() && kept.contains(&child), "{kept}");
+            assert!(kept.contains("could not be closed"), "{kept}");
+
+            // A failed write, in a shell a person has used.
+            write_input_with_origin(&state, &child, b"n", InputOrigin::Human).unwrap();
+            let used = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
+            assert!(open() && used.contains(&child), "{used}");
+            assert!(used.contains("may not have run"), "{used}");
+
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get_mut(&child)
+                .unwrap()
+                .last_human_input_ms = None;
+            let closed = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
+            assert!(!open(), "{closed}");
+            assert!(closed.ends_with("the new shell was closed"), "{closed}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exec_that_starts_a_slow_shell_waits_for_it_and_runs() {
+        with_start_up_file("sleep 6\necho from-the-profile\n", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "echo ready"),
+            )
+            .expect("typed at the prompt");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            assert_eq!(ran["text"].as_str().map(str::trim), Some("ready"), "{ran}");
+            let child = ran["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    /// What a start-up file leaves running shares the shell's process group for
+    /// as long as it runs. The shell is at its prompt all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_the_start_up_files_leave_running_does_not_refuse_an_exec() {
+        with_start_up_file("sleep 300 &\nleft=$!\n", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "kill \"$left\" && echo ended"),
+            )
+            .expect("typed at the prompt");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            let child = ran["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_person_who_answers_the_start_up_question_gets_the_command_run_after_it() {
+        let profile = concat!(
+            "printf 'Update now? [y/N] '\n",
+            "read -r answer\n",
+            "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
+        );
+        with_start_up_file(profile, |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let person = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    crate::test_support::wait_until(Duration::from_secs(10), || {
+                        let asked = {
+                            let inner = state.orchestration.lock();
+                            inner
+                                .sessions
+                                .iter()
+                                .find(|(_, rec)| rec.startup.is_some() && rec.observed_bytes > 0)
+                                .map(|(id, _)| id.clone())
+                        };
+                        asked.is_some_and(|id| {
+                            write_input_with_origin(&state, &id, b"n\r", InputOrigin::Human).is_ok()
+                        })
+                    })
+                })
+            };
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "echo ready"),
+            )
+            .expect("run once the person had answered");
+            assert!(person.join().expect("person"), "nothing was asked");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            assert_eq!(std::fs::read_to_string(home.join("answer")).unwrap(), "n");
+            let child = ran["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    /// An agent is refused until a new shell is seen at its line and, where the
+    /// shell reports its prompt, has reported the first one. Both take longer
+    /// the busier the machine is.
     fn wait_for_line(state: &TerminalSessions, child: &str) {
         assert!(
-            crate::test_support::wait_until(Duration::from_secs(30), || shell_at_line(
-                state, child
-            )),
+            crate::test_support::wait_until(Duration::from_secs(30), || {
+                let unreported = state
+                    .orchestration
+                    .lock()
+                    .sessions
+                    .get(child)
+                    .and_then(|rec| rec.startup.as_ref())
+                    .is_some_and(Startup::prompt_unreported);
+                if unreported {
+                    let _ = settle_screen(state, child, Duration::ZERO);
+                    return false;
+                }
+                shell_at_line(state, child)
+            }),
             "the shell never came to its line"
         );
     }
@@ -8375,6 +9288,67 @@ pub(crate) mod tests {
             Some(2),
             "{plan}"
         );
+    }
+
+    /// An agent's wrap-up closed the idle tabs of the person it works for. A shell
+    /// no session spawned is theirs, whoever asks and however hard; one an agent
+    /// spawned, and an agent's own tab, are still swept.
+    #[test]
+    fn an_idle_sweep_leaves_the_shells_a_person_opened() {
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let caller = "term-100-a";
+        let token = state
+            .orchestration
+            .register_test_parent(caller, Path::new(&repo));
+        register_idle_child(&state, &repo, "term-100-b", "shell");
+        let theirs = "term-100-c";
+        let telemetry = crate::terminal::new_shared_telemetry();
+        state
+            .orchestration
+            .register_session(
+                theirs,
+                &mint_session_token().unwrap(),
+                Path::new(&repo),
+                Path::new(&repo),
+                "shell",
+                24,
+                80,
+                telemetry.clone(),
+                None,
+            )
+            .unwrap();
+        let kept = json!({ "session_id": theirs, "reason": "opened_by_person" });
+
+        for ended in [false, true] {
+            telemetry.0.lock().unwrap().ended = ended;
+            for (sid, token) in [(Some(caller), Some(token.as_str())), (None, None)] {
+                let plan = teardown_idle_repo_sessions(&state, &ui, &repo, sid, token, true, true)
+                    .expect("a sweep");
+                let closed = plan["closed_terminals"].as_array().unwrap();
+                assert!(closed.contains(&json!("term-100-b")), "{plan}");
+                assert!(!closed.contains(&json!(theirs)), "{plan}");
+                let skipped = plan["skipped_terminals"].as_array().unwrap();
+                assert!(skipped.contains(&kept), "{plan}");
+            }
+        }
+        // For real too: nobody is told its tab closed.
+        telemetry.0.lock().unwrap().ended = false;
+        state.orchestration.mark_ended("term-100-b", None);
+        let swept = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(caller),
+            Some(&token),
+            true,
+            false,
+        )
+        .expect("a sweep");
+        assert_eq!(swept["closed_terminals"], json!(["term-100-b"]), "{swept}");
+        assert!(!state.orchestration.lock().sessions[theirs].ended);
+        assert_eq!(ui.closed.lock().unwrap().len(), 1);
     }
 
     /// A registered child with no PTY behind it: everything that is decided
@@ -9264,6 +10238,224 @@ pub(crate) mod tests {
         // A carriage return is an Enter.
         assert!(gate_lines(&repo, "echo a\rpkill -t ttys000 sleep").is_err());
         assert_eq!(gate_lines(&repo, " \n"), Ok((false, None)));
+    }
+
+    /// The child-command rows of `repo`, once there are `count` of them: they
+    /// are written beside the call and not before it returns.
+    #[cfg(unix)]
+    fn child_command_rows(repo: &str, count: usize) -> Vec<crate::ledger::LedgerEvent> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rows: Vec<_> = crate::ledger::tail(repo, 0, 1_000)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.action == CHILD_COMMAND_ACTION)
+                .collect();
+            if rows.len() >= count || Instant::now() >= deadline {
+                assert_eq!(rows.len(), count, "{rows:?}");
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `command` has one row in the ledger, which says it never reached its shell.
+    #[cfg(unix)]
+    fn assert_command_not_written(repo: &str, operation: &str, command: &str) {
+        let rows = child_command_rows(repo, 1);
+        let row = &rows[0];
+        assert_eq!(row.outcome, "failed", "{row:?}");
+        assert_eq!(row.object.as_deref(), Some(command), "{row:?}");
+        assert!(row.session_id.is_some(), "{row:?}");
+        let detail: Value =
+            serde_json::from_str(row.detail_json.as_deref().expect("detail")).expect("json");
+        assert_eq!(detail["operation"], operation, "{row:?}");
+        assert_eq!(detail["result"], "not_written", "{row:?}");
+        assert!(detail["reason"].is_string(), "{row:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_commands_and_their_refusals_are_in_the_ledger_as_the_agents() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91200-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let spawn = |command: &str| {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Spawn {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    launcher: Some("shell".into()),
+                    cwd: None,
+                    command: Some(command.into()),
+                    prompt: None,
+                    title: None,
+                    split: Some(false),
+                    rows: Some(24),
+                    cols: Some(80),
+                    agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
+                    force: None,
+                },
+            )
+        };
+        let refused = "pkill -t ttys000 sleep";
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz1234");
+        let session_token = format!("{SESSION_TOKEN_PREFIX}{}", "a1".repeat(32));
+
+        spawn(refused).expect_err("the gate refuses it");
+        let child = spawn(&format!("echo {secret} {session_token}")).expect("spawn child shell")
+            ["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+        let exec = |command: &str| {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Exec {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    child_session_id: Some(child.clone()),
+                    cwd: None,
+                    command: command.into(),
+                    timeout_ms: Some(10_000),
+                    pattern: None,
+                    keep_open: Some(true),
+                    split: None,
+                    title: None,
+                    max_lines: None,
+                },
+            )
+        };
+        exec(refused).expect_err("the gate refuses it");
+        exec("true").expect("exec that succeeds");
+        exec("(exit 7)").expect("exec that fails");
+
+        let rows = child_command_rows(&repo, 5);
+        let detail = |row: &crate::ledger::LedgerEvent| -> Value {
+            serde_json::from_str(row.detail_json.as_deref().expect("detail")).expect("json")
+        };
+        for row in &rows {
+            assert_eq!(row.actor_kind, "agent", "{row:?}");
+            assert_eq!(row.actor_id.as_deref(), Some(parent), "{row:?}");
+            assert_eq!(detail(row)["parent_session_id"], parent, "{row:?}");
+        }
+        // Each is written on a thread of its own, so not in a known order.
+        let found = |operation: &str, result: &str| {
+            let mut matching = rows.iter().filter(|row| {
+                let detail = detail(row);
+                detail["operation"] == operation && detail["result"] == result
+            });
+            let row = matching.next().unwrap_or_else(|| {
+                panic!("no {operation} row with result {result}: {rows:?}");
+            });
+            assert!(matching.next().is_none(), "{rows:?}");
+            row
+        };
+
+        let row = found("spawn", "blocked");
+        assert_eq!(row.outcome, "blocked");
+        assert_eq!(row.object.as_deref(), Some(refused));
+        assert_eq!(row.session_id, None, "no child was started");
+        assert!(detail(row)["reason"].is_string(), "{row:?}");
+
+        let row = found("spawn", "unobserved");
+        assert_eq!(row.outcome, "ok");
+        assert_eq!(row.session_id.as_deref(), Some(child.as_str()));
+        let object = row.object.as_deref().expect("the command");
+        assert!(object.starts_with("echo "), "{object}");
+        assert!(
+            !object.contains(secret) && !object.contains(&session_token),
+            "{object}"
+        );
+
+        for (result, outcome, command, code) in [
+            ("blocked", "blocked", refused, None),
+            ("ok", "ok", "true", Some(0)),
+            ("error", "failed", "(exit 7)", Some(7)),
+        ] {
+            let row = found("exec", result);
+            assert_eq!(row.outcome, outcome);
+            assert_eq!(row.object.as_deref(), Some(command));
+            assert_eq!(row.session_id.as_deref(), Some(child.as_str()));
+            assert_eq!(detail(row)["exit_code"].as_i64(), code, "{row:?}");
+        }
+
+        // The child's own row names who opened it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let opened = loop {
+            let row = crate::ledger::tail(&repo, 0, 1_000)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|row| {
+                    row.action == "session.spawn"
+                        && row.session_id.as_deref() == Some(child.as_str())
+                });
+            if let Some(row) = row {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "no session.spawn row");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(opened.actor_kind, "agent");
+        assert_eq!(detail(&opened)["parent_session_id"], parent);
+        assert_eq!(detail(&opened)["launcher"], "shell");
+
+        let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
+    }
+
+    /// A row under an action the transcript import owns would be read as
+    /// imported: by its watermark, and by the reflog attribution.
+    #[test]
+    fn a_child_command_is_not_recorded_as_a_transcript_row() {
+        assert!(!crate::ingest::transcript::ACTIONS.contains(&CHILD_COMMAND_ACTION));
+    }
+
+    #[test]
+    fn a_child_command_whose_end_was_not_seen_does_not_claim_to_have_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = |end| {
+            ChildCommand {
+                repository: dir.path().to_string_lossy().into_owned(),
+                child_session_id: None,
+                parent_session_id: "term-1-1".into(),
+                operation: "exec",
+                command: "npm run dev".into(),
+                gate_checked: true,
+                gate_notice: None,
+            }
+            .draft(end)
+        };
+        for (timed_out, result) in [(true, "timed_out"), (false, "unobserved")] {
+            let row = draft(ChildCommandEnd::Waited {
+                exit_code: None,
+                timed_out,
+            });
+            assert_eq!(row.outcome, Some(crate::ledger::Outcome::Ok));
+            let detail: Value = serde_json::from_str(row.detail_json.as_deref().unwrap()).unwrap();
+            assert_eq!(detail["result"], result);
+            assert!(detail.get("exit_code").is_none(), "{detail}");
+        }
+        let row = draft(ChildCommandEnd::NotWritten("human_typing_active".into()));
+        assert_eq!(row.outcome, Some(crate::ledger::Outcome::Failed));
     }
 
     /// With a harness that does not answer, each line and the list as a whole
@@ -11105,6 +12297,32 @@ pub(crate) mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Claude Code is warned before its edit overlaps another worktree because
+    /// the launch hands it the hook. Nothing else puts the hook there for a
+    /// profile without the plugin.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_child_is_launched_with_the_collision_guard() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("waylode-hook");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+        let claude = child_args("claude", opts(None, None, None), dir.path()).unwrap();
+        let settings = flag_values(&claude, "--settings");
+        assert_eq!(settings.len(), 1, "one --settings object: {claude:?}");
+        let object: serde_json::Value = serde_json::from_str(settings[0]).unwrap();
+        let gates = object["hooks"]["PreToolUse"].to_string();
+        assert!(
+            gates.contains("collision-guard") && gates.contains(hook.to_str().unwrap()),
+            "{object}"
+        );
     }
 
     #[test]

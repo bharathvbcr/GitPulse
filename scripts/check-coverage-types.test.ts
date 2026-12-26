@@ -431,6 +431,21 @@ describe("wire-shape normalization", () => {
     expect(wrong?.get("c")?.type).not.toBe(rust?.get("c")?.type);
   });
 
+  it("reads a tuple as the JSON array serde writes", () => {
+    const rust = structOf(
+      `pub struct T { pub a: Option<(String, String)>, pub b: Vec<(String, String)>, pub c: (String, u32) }`,
+      "T",
+    );
+    const ts = parseTsInterfaces(
+      `export interface T { a: [string, string] | null; b: [string, string][]; c: [string, number]; }`,
+      ["T"],
+    ).interfaces.get("T")?.props;
+    for (const field of ["a", "b", "c"]) {
+      expect(ts?.get(field)?.type, field).toBe(rust?.get(field)?.type);
+    }
+    expect(rust?.get("c")?.type).toBe("[string,number]");
+  });
+
   it("reads a PathBuf as the string serde writes, qualified or not", () => {
     const rust = structOf(
       `pub struct P { pub a: PathBuf, pub b: std::path::PathBuf, pub c: Option<PathBuf>, pub d: Vec<PathBuf> }`,

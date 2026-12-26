@@ -706,9 +706,7 @@ pub(crate) fn apply(
     }
 
     let lock = repo_mutation_lock(repo);
-    let _locked = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _locked = lock.lock()?;
     plan.require_current(repo)?;
     let policy = |branches: &str, error: CommandError| {
         let why = error.message();

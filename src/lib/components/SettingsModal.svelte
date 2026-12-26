@@ -42,9 +42,11 @@
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Search from "@lucide/svelte/icons/search";
+  import KeyRound from "@lucide/svelte/icons/key-round";
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import X from "@lucide/svelte/icons/x";
   import Puzzle from "@lucide/svelte/icons/puzzle";
+  import Blocks from "@lucide/svelte/icons/blocks";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Sliders from "@lucide/svelte/icons/sliders";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
@@ -53,6 +55,7 @@
   import Moon from "@lucide/svelte/icons/moon";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
+  const loadExtensionsSection = () => import("./settings/ExtensionsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
@@ -89,6 +92,9 @@
     type OssReleaseChannel,
     type UpdateReadiness,
   } from "../updates/updaterClient";
+  import { updateRestriction } from "../enterprise/restrictions";
+  import { enterprisePolicyStore, loadEnterprisePolicy } from "../stores/enterprisePolicyStore";
+  import { isTauri } from "../platform";
   import { openExternal } from "../desktop/openExternal";
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
@@ -137,6 +143,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
   import FeatureSettings from "./FeatureSettings.svelte";
+  import EnterprisePolicySection from "./EnterprisePolicySection.svelte";
   import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
@@ -175,6 +182,7 @@
   import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -182,6 +190,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import IntegrationsSettingsSection from "./settings/IntegrationsSettingsSection.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -727,11 +736,18 @@
   let updateOpenError = $state<string | null>(null);
   let checkingUpdate = $state(false);
   let updateBusy = $derived(checkingUpdate || $updateCheckInFlight);
-  let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "beta" : "stable");
+  /** A channel the organization pins is the one Rust checks, whatever the preference says. */
+  let activeUpdateChannel = $derived(
+    $enterprisePolicyStore.status?.pinned_channel ??
+      ($interfaceStore.includeBetaUpdates ? "beta" : "stable"),
+  );
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
     if (!candidate) return null;
-    if (!updateChannelMatches(candidate.channel, activeUpdateChannel)) return null;
+    // A failed check names the preferred channel. Under a pin there is only the
+    // pinned one, so the failure is about it and must not disappear.
+    const failedUnderPin = !candidate.checked && !!$enterprisePolicyStore.status?.pinned_channel;
+    if (!failedUnderPin && !updateChannelMatches(candidate.channel, activeUpdateChannel)) return null;
     return candidate;
   });
   let updateStatus = $derived<UpdateStatus | null>(
@@ -765,14 +781,33 @@
       ? "oss-beta"
       : updaterChannelInfo?.channel === "oss-stable"
         ? "oss-stable"
-        : activeUpdateChannel === "beta"
+        : activeUpdateChannel.endsWith("beta")
           ? "oss-beta"
           : "oss-stable",
   );
+  let updaterChannelError = $state<string | null>(null);
+  let restriction = $derived(updateRestriction($enterprisePolicyStore.status));
+  /**
+   * The channel to show as chosen: null when it could not be read, and for a
+   * pinned one not read yet, because the preference is not what applies there.
+   */
+  let shownChannel = $derived(
+    updaterChannelError !== null
+      ? null
+      : restriction.channelLocked
+        ? (updaterChannelInfo?.channel ?? null)
+        : activeOssChannel,
+  );
   /** False until Rust says otherwise: without an answer there is no apply button. */
-  let inPlaceUpdates = $derived(canUpdateInPlace(updaterChannelInfo));
+  let inPlaceUpdates = $derived(updaterChannelError === null && canUpdateInPlace(updaterChannelInfo));
+  /**
+   * What kind of install this is does not change when the channel cannot be
+   * read, and going back must stay possible then: a rejected policy fails that read.
+   */
+  let canRollBack = $derived(canUpdateInPlace(updaterChannelInfo));
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
+      restriction.updatesOff ||
       !inPlaceUpdates ||
       !updaterChannelInfo?.staged_version ||
       updaterReadiness?.ready_to_restart === false,
@@ -841,6 +876,7 @@
 
   $effect(() => {
     if (!isOpen || activeSection !== "updates") return;
+    void loadEnterprisePolicy();
     void refreshUpdaterChannelInfo();
   });
 
@@ -864,8 +900,11 @@
   });
 
   async function refreshUpdaterChannelInfo() {
+    // A plain browser has no updater to ask, which is not a failure to report.
+    if (!isTauri()) return;
     try {
       const info = await getUpdaterChannelStatus();
+      updaterChannelError = null;
       updaterChannelStatus.set(info);
       if (canUpdateInPlace(info) && info.staged_version) {
         try {
@@ -874,18 +913,19 @@
           // Readiness remains inspectable on demand if initial probe fails.
         }
       }
-    } catch {
-      // Non-Tauri or test environments without the updater IPC bridge.
+    } catch (error) {
+      updaterChannelError = formatError(error);
     }
   }
 
   async function switchUpdaterChannel(channel: OssReleaseChannel) {
-    if (updaterActionBusy) return;
+    if (updaterActionBusy || restriction.channelLocked) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
     try {
       const info = await setUpdaterChannel(channel);
+      updaterChannelError = null;
       updaterChannelStatus.set(info);
       updaterReadiness = null;
       interfaceStore.setIncludeBetaUpdates(channel === "oss-beta");
@@ -898,7 +938,7 @@
   }
 
   async function runStageVerifiedUpdate() {
-    if (updaterActionBusy || !inPlaceUpdates) return;
+    if (updaterActionBusy || restriction.updatesOff || !inPlaceUpdates) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -946,7 +986,7 @@
   }
 
   async function runRollbackLastSwap() {
-    if (updaterActionBusy || !inPlaceUpdates) return;
+    if (updaterActionBusy || !canRollBack) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -963,7 +1003,7 @@
   }
 
   async function runManualUpdateCheck() {
-    if (updateBusy) return;
+    if (updateBusy || restriction.updatesOff) return;
     const expectedChannel = activeUpdateChannel;
     checkingUpdate = true;
     manualUpdateResult = null;
@@ -1019,6 +1059,7 @@
     views: Eye,
     features: ToggleRight,
     mods: Puzzle,
+    extensions: Blocks,
     terminal: SquareTerminal,
     profiles: Sliders,
     graph: GitBranch,
@@ -1026,6 +1067,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    integrations: KeyRound,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -1646,7 +1688,7 @@
                     Unchecking a view removes it from the header only. It stays reachable from
                     the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
                     always shows, and Work reappears on its own while conflicts are
-                    unresolved — its Overview leads with the conflict editor until they are.
+                    unresolved — its Dashboard leads with the conflict editor until they are.
                   </p>
 
                   <!-- One flat list: the header is four tabs, so grouping
@@ -1758,6 +1800,12 @@
                 <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
                   {#if isOpen && activeSection === "mods"}
                     <LazyMount load={loadModsSection} name="Mods manager" />
+                  {/if}
+                </div>
+              {:else if entry.id === "extensions"}
+                <div data-setting="extensions-manager" hidden={!shown("extensions-manager")}>
+                  {#if isOpen && activeSection === "extensions"}
+                    <LazyMount load={loadExtensionsSection} name="VS Code extensions" />
                   {/if}
                 </div>
               {:else if entry.id === "terminal"}
@@ -2052,7 +2100,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2089,6 +2137,12 @@
                   </div>
                   <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
                     <CompilerCacheSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakerSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$currentRepoPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
@@ -2436,12 +2490,34 @@
                   </div>
                 </section>
                 </div>
+              {:else if entry.id === "integrations"}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="integration-gitlab" hidden={!shown("integration-gitlab")}>
+                    <IntegrationsSettingsSection provider="gitlab" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-bitbucket" hidden={!shown("integration-bitbucket")}>
+                    <IntegrationsSettingsSection provider="bitbucket" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-linear" hidden={!shown("integration-linear")}>
+                    <IntegrationsSettingsSection provider="linear" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-jira" hidden={!shown("integration-jira")}>
+                    <IntegrationsSettingsSection provider="jira" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                </div>
               {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4" hidden={!any(["organization-policy"])}>
+                    <div data-setting="organization-policy" hidden={!shown("organization-policy")}>
+                      <EnterprisePolicySection active={isOpen && activeSection === "permissions"} />
+                    </div>
+                  </section>
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "permissions"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+                </div>
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
@@ -2468,12 +2544,31 @@
                       <span>Last checked: {lastCheckedLabel}</span>
                     </div>
                   </div>
+                  {#if restriction.channelLocked}
+                    <div
+                      id="updates-managed-note"
+                      class="rounded-xl border border-edge bg-surfaceHover/35 px-3 py-2.5 flex items-start gap-2 text-micro"
+                      role="note"
+                      data-testid="updates-managed-note"
+                    >
+                      <Lock size={12} class="shrink-0 mt-0.5 text-textMuted" aria-hidden="true" />
+                      <div class="min-w-0">
+                        <div class="text-meta font-medium text-textPrimary">Managed by your organization</div>
+                        <p class="text-textMuted break-words mt-0.5">{restriction.reason}</p>
+                      </div>
+                    </div>
+                  {:else if $enterprisePolicyStore.error}
+                    <p class="text-micro text-danger break-words" role="alert">
+                      Couldn't read the organization policy, so what it restricts here is unknown. {$enterprisePolicyStore.error}
+                    </p>
+                  {/if}
                   <div data-setting="update-check" hidden={!shown("update-check")}>
                     <SettingToggle
                       label="Check for new releases"
                       description="Off by default. When on, Waylode contacts its own public repository at most once a day to compare release tags. It never downloads or installs anything."
                       ariaLabel="Automatically check for new Waylode releases"
                       checked={$interfaceStore.checkForUpdates}
+                      disabled={restriction.updatesOff}
                       onchange={(next) => interfaceStore.setCheckForUpdates(next)}
                     />
                   </div>
@@ -2483,7 +2578,8 @@
                       label="Include beta releases"
                       description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
                       ariaLabel="Include beta releases in update checks"
-                      checked={$interfaceStore.includeBetaUpdates}
+                      checked={activeUpdateChannel.endsWith("beta")}
+                      disabled={restriction.channelLocked}
                       onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
                     />
                   </div>
@@ -2497,7 +2593,8 @@
                     <button
                       type="button"
                       onclick={runManualUpdateCheck}
-                      disabled={updateBusy}
+                      disabled={updateBusy || restriction.updatesOff}
+                      aria-describedby={restriction.updatesOff ? "updates-managed-note" : undefined}
                       class="gp-btn flex items-center gap-1.5" data-size="sm"
                     >
                       <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
@@ -2559,7 +2656,7 @@
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <h4 class="text-meta font-semibold text-textPrimary">{inPlaceUpdates ? "Signed in-app updater" : "Release channel"}</h4>
                       <span class="font-mono text-textMuted" data-updater-channel-status>
-                        {activeOssChannel}{#if inPlaceUpdates && updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
+                        {shownChannel ?? (updaterChannelError !== null ? "unknown" : "not read yet")}{#if inPlaceUpdates && updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
                       </span>
                     </div>
 
@@ -2568,16 +2665,17 @@
                       <div
                         role="group"
                         aria-label="OSS release channel"
+                        aria-describedby={restriction.channelLocked ? "updates-managed-note" : undefined}
                         class="inline-flex p-0.5 rounded-lg bg-surface border border-edge"
                       >
                         {#each OSS_RELEASE_CHANNELS as ch}
                           <button
                             type="button"
-                            disabled={updaterActionBusy}
-                            aria-pressed={activeOssChannel === ch}
+                            disabled={updaterActionBusy || restriction.channelLocked}
+                            aria-pressed={shownChannel === ch}
                             onclick={() => switchUpdaterChannel(ch)}
                             data-updater-channel={ch}
-                            class="px-2.5 py-1 rounded-md font-mono text-micro transition-colors {activeOssChannel === ch
+                            class="px-2.5 py-1 rounded-md font-mono text-micro transition-colors disabled:opacity-40 disabled:cursor-not-allowed {shownChannel === ch
                               ? 'bg-surfaceHover text-textPrimary font-medium'
                               : 'text-textMuted hover:text-textPrimary'}"
                           >
@@ -2587,12 +2685,20 @@
                       </div>
                     </div>
 
+                    {#if updaterChannelError !== null}
+                      <p class="text-danger break-words" role="alert" data-updater-channel-error>
+                        Couldn't read the release channel: {updaterChannelError}
+                      </p>
+                    {/if}
+
                     <div
                       class="flex flex-wrap items-center justify-between gap-2 py-2 px-3 rounded-lg bg-surface border border-edge"
                       role="status"
                       data-updater-readiness
                     >
-                      {#if !inPlaceUpdates}
+                      {#if restriction.updatesOff}
+                        <span class="text-textMuted">Waylode will not check for or install updates while your organization's policy blocks them.</span>
+                      {:else if !inPlaceUpdates}
                         <span class="text-textMuted">New versions are installed from their release page.</span>
                         <button
                           type="button"
@@ -2623,11 +2729,12 @@
                       {/if}
                     </div>
 
-                    {#if inPlaceUpdates}
+                    {#if canRollBack}
                     <div class="flex flex-wrap items-center gap-2">
+                      {#if inPlaceUpdates}
                       <button
                         type="button"
-                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable}
+                        disabled={updaterActionBusy || restriction.updatesOff || !displayedUpdate?.updateAvailable}
                         onclick={runStageVerifiedUpdate}
                         class="gp-btn"
                         data-size="sm"
@@ -2637,7 +2744,7 @@
                       </button>
                       <button
                         type="button"
-                        disabled={updaterActionBusy}
+                        disabled={updaterActionBusy || restriction.updatesOff}
                         onclick={runCheckUpdaterReadiness}
                         class="gp-btn"
                         data-size="sm"
@@ -2655,6 +2762,7 @@
                       >
                         Apply staged update
                       </button>
+                      {/if}
                       <button
                         type="button"
                         disabled={updaterActionBusy}

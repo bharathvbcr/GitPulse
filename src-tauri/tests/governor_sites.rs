@@ -95,6 +95,9 @@ fn admit_is_asked_only_where_a_launch_starts() {
     assert_eq!(
         sites,
         [
+            // A local Mavi thread or best-of-N candidate, whichever agent runs
+            // it, before its process is started.
+            "src/mavi/mod.rs:start_inner",
             // The PTY of an agent CLI: the app's side of every spawn, whichever
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).
@@ -110,6 +113,27 @@ fn admit_is_asked_only_where_a_launch_starts() {
         ],
         "an admit call moved, or a new one was added: the never-gated set (stop, kill, \
          cancel, save, commit, release, reconcile) must stay outside it"
+    );
+}
+
+/// An agent that could answer its own refusal would make the gate advice. The
+/// override has one caller, a command only the app's window can reach, and it
+/// passes the native dialog that page script cannot click.
+#[test]
+fn only_the_native_dialog_can_admit_anyway() {
+    assert_eq!(
+        call_sites(&[
+            "admit_anyway(",
+            "grant_override(",
+            "grant_session_override("
+        ]),
+        ["src/commands/app.rs:cmd_host_load_admit_anyway"],
+        "the launch gate's override gained a caller"
+    );
+    let app = std::fs::read_to_string(crate_dir().join("src/commands/app.rs")).unwrap();
+    assert!(
+        app.contains("crate::sysload::admit_anyway(&crate::desktop::confirm::native)"),
+        "the override no longer asks through the native dialog"
     );
 }
 

@@ -186,6 +186,9 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # Headless-safe core extension traits for command registration, remote capabilities,
 # and settings surfaces. Zero GUI/Tauri dependencies so headless builds stay clean.
 waylode-core-lib = { path = "crates/waylode-core-lib" }
+# File-explorer core (previews, declarative VS Code extension reading) shared with
+# the isolated GPUI explorer. Headless: serde, serde_json and flate2 only.
+waylode-explorer = { path = "crates/waylode-explorer" }
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
@@ -300,6 +303,9 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 markdev-html = { path = "vendored/markdev-html", default-features = false }
 markdev-highlight = { path = "vendored/markdev-highlight" }
 markdev-vault = { path = "vendored/markdev-vault" }
+# The parser under `markdev-html`, at the version it already resolves. Called
+# directly only to find rules in Markdown that is not a file (`src/markdown`).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
@@ -885,6 +891,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "terminal_host"
+required-features = ["gui"]
+
+[[test]]
+name = "popout_terminal_detach"
 required-features = ["gui"]
 
 [[test]]

@@ -19,11 +19,13 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use crate::isolation::effective::IsolationAudit;
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
     MasterHold, OutputSink, SessionEnded, SessionEvents, SessionObserver, SpawnRequest,
-    TerminalContext, TerminalListing, TerminalLossPayload, TerminalSpawned, SHED_NOTICE,
+    TerminalContext, TerminalListing, TerminalLossKind, TerminalLossPayload, TerminalSpawned,
+    SHED_NOTICE,
 };
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -102,6 +104,16 @@ const ADOPTION_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+/// The waits before each further attempt to show a session again in the view
+/// that showed it, after the first one on a new connection failed.
+const REATTACH_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+const REATTACHED_NOTICE: &str = "The connection to the terminal host was lost and restored; the screen was redrawn from what it kept.";
+const REATTACH_FAILED_NOTICE: &str = "The connection to the terminal host was restored, but this terminal could not be shown again. It is still running there; its new output does not appear in this tab.";
 
 /// Where the host lives and how to start it.
 #[derive(Debug, Clone)]
@@ -383,6 +395,10 @@ struct Proxy {
     run_id: Option<String>,
     /// A view in this app shows it.
     viewed: bool,
+    /// The view that showed it lost it with a connection and still waits to be
+    /// shown it again. Cleared once it is, or when the view detaches or
+    /// another one takes the session.
+    reattach_pending: bool,
     /// Its start has not been recorded yet; an exit that arrives first waits.
     starting: bool,
     deferred_exit: Option<WireEnded>,
@@ -411,6 +427,7 @@ impl Proxy {
             observer,
             run_id,
             viewed,
+            reattach_pending: false,
             starting,
             deferred_exit: None,
             failing: Arc::default(),
@@ -512,6 +529,17 @@ impl Drop for Recording<'_> {
         }
         recording.remove(&self.id);
     }
+}
+
+/// How one attempt to show a session again after a reconnect ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Reattach {
+    Shown,
+    /// Nothing waits for it any more: the app is quitting, the connection was
+    /// replaced, the session ended, or its tab detached or was replaced.
+    Dropped,
+    /// The host did not answer, or refused. The tab still waits.
+    Failed,
 }
 
 /// Clears `retrying` when the retry ends, even by a panic.
@@ -1213,6 +1241,23 @@ impl HostClient {
         )
     }
 
+    /// The newest `limit` entries of the egress and signing logs of the sessions
+    /// the host holds.
+    pub fn isolation_audit(&self, limit: usize) -> Result<IsolationAudit, String> {
+        let answer: serde_json::Value = self.call(
+            Request::OrchestrationSnapshot { audit: Some(limit) },
+            CALL_DEADLINE,
+        )?;
+        if answer.is_array() {
+            return Err(
+                "the running terminal host is from an earlier version and cannot report its logs; it is replaced once its sessions have ended"
+                    .into(),
+            );
+        }
+        serde_json::from_value(answer)
+            .map_err(|e| format!("The terminal host answered in a form this app cannot read: {e}"))
+    }
+
     /// Best-effort mirror of `SessionStart` metadata into `gitpulse-ptyd` so an
     /// app restart adopts `conversation_id` and `artifact_dir` intact.
     pub fn set_agent_meta(&self, session: &str, meta: crate::terminal::AgentSessionMeta) {
@@ -1231,6 +1276,7 @@ impl HostClient {
     pub fn detach(&self, session: &str) -> Result<bool, String> {
         if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
             proxy.viewed = false;
+            proxy.reattach_pending = false;
         }
         self.call(
             Request::Detach {
@@ -1243,11 +1289,50 @@ impl HostClient {
     pub fn detach_all(&self) -> Result<usize, String> {
         for proxy in lock(&self.inner.proxies).values_mut() {
             proxy.viewed = false;
+            proxy.reattach_pending = false;
         }
         if !self.inner.is_live_or_socket_present() {
             return Ok(0);
         }
         self.call(Request::DetachAll, CALL_DEADLINE)
+    }
+
+    /// Detaches the sessions shown in the app window labelled `window`, and no
+    /// others. Returns the ones the host detached. The host knows nothing of
+    /// windows, so each is an ordinary `Detach`.
+    pub fn detach_window(&self, window: &str) -> Vec<String> {
+        let mut shown = Vec::new();
+        for (id, proxy) in lock(&self.inner.proxies).iter_mut() {
+            // One waiting to be shown again would be handed to the dead view.
+            if (proxy.viewed || proxy.reattach_pending)
+                && proxy.output.current().is_in_window(window)
+            {
+                proxy.viewed = false;
+                proxy.reattach_pending = false;
+                shown.push(id.clone());
+            }
+        }
+        if shown.is_empty() || !self.inner.is_live_or_socket_present() {
+            return Vec::new();
+        }
+        let mut detached = Vec::with_capacity(shown.len());
+        for session in shown {
+            let request = Request::Detach {
+                session: session.clone(),
+            };
+            match self.call(request, CALL_DEADLINE) {
+                Ok(true) => detached.push(session),
+                // It had already ended.
+                Ok(false) => {}
+                // A host that does not answer one will not answer the next, and
+                // the caller is the main thread: one deadline, not one each.
+                Err(error) => {
+                    log::warn!(target: "terminal", "the terminal host could not be told a window closed: {error}");
+                    break;
+                }
+            }
+        }
+        detached
     }
 
     /// Hands a detached session to `output`. The ring's replay is the first
@@ -1260,7 +1345,7 @@ impl HostClient {
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
-        let slot = {
+        let (slot, previous) = {
             let mut proxies = lock(&self.inner.proxies);
             let proxy = proxies
                 .get_mut(session)
@@ -1269,10 +1354,13 @@ impl HostClient {
                 return Err("This terminal is already shown in a tab.".into());
             }
             proxy.viewed = true;
-            proxy.output.clone()
+            proxy.reattach_pending = false;
+            // With `viewed`, so `detach_window` never reads one view's flag
+            // and another's window.
+            let previous = proxy.output.current();
+            proxy.output.replace(output);
+            (proxy.output.clone(), previous)
         };
-        let previous = slot.current();
-        slot.replace(output);
         self.inner
             .orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
@@ -1307,16 +1395,23 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot, was_viewed) = {
+        let (session, slot, previous, was_viewed, was_pending) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
             let was_viewed = std::mem::replace(&mut proxy.viewed, true);
-            (id.clone(), proxy.output.clone(), was_viewed)
+            let was_pending = std::mem::take(&mut proxy.reattach_pending);
+            let previous = proxy.output.current();
+            proxy.output.replace(output);
+            (
+                id.clone(),
+                proxy.output.clone(),
+                previous,
+                was_viewed,
+                was_pending,
+            )
         };
-        let previous = slot.current();
-        slot.replace(output);
         self.inner
             .orchestration
             .reset_parser_for_attach_replay(&session, rows, cols);
@@ -1339,6 +1434,7 @@ impl HostClient {
             slot.replace(previous);
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
                 proxy.viewed = was_viewed;
+                proxy.reattach_pending = was_pending;
             }
             self.inner
                 .orchestration
@@ -1848,9 +1944,15 @@ impl Inner {
             for listing in &listed {
                 match proxies.get_mut(&listing.id) {
                     // A view here still shows it: the connection was lost and
-                    // the host detached it. It is taken over again below.
-                    Some(proxy) if proxy.viewed && listing.detached && !listing.ending => {
+                    // the host detached it. It is taken over again below, as
+                    // is one an earlier connection failed to take over.
+                    Some(proxy)
+                        if (proxy.viewed || proxy.reattach_pending)
+                            && listing.detached
+                            && !listing.ending =>
+                    {
                         proxy.viewed = false;
+                        proxy.reattach_pending = true;
                         reattach.push(listing.id.clone());
                     }
                     Some(_) => {}
@@ -1872,7 +1974,11 @@ impl Inner {
         };
         self.adopted.store(true, Ordering::Release);
         if !listed.is_empty() {
-            if let Ok(value) = conn.call(Request::OrchestrationSnapshot, &[], CALL_DEADLINE) {
+            if let Ok(value) = conn.call(
+                Request::OrchestrationSnapshot { audit: None },
+                &[],
+                CALL_DEADLINE,
+            ) {
                 if value.is_array() {
                     if let Ok(snapshots) =
                         serde_json::from_value::<Vec<crate::terminal::HostedSessionMeta>>(value)
@@ -1966,8 +2072,12 @@ impl Inner {
                 run_id,
             });
         }
-        for id in reattach {
-            self.reattach(conn, &id);
+        let failed: Vec<String> = reattach
+            .into_iter()
+            .filter(|id| self.reattach(conn, id) == Reattach::Failed)
+            .collect();
+        if !failed.is_empty() {
+            self.retry_reattach(conn, failed);
         }
         receipts_error.map_or(Ok(()), Err)
     }
@@ -2021,9 +2131,26 @@ impl Inner {
         conn.close();
     }
 
+    fn is_current(&self, conn: &Arc<Connection>) -> bool {
+        lock(&self.conn)
+            .as_ref()
+            .is_some_and(|open| Arc::ptr_eq(open, conn))
+    }
+
     /// Shows a session again in the view that showed it before the connection
-    /// was lost: the host replays its ring into that view.
-    fn reattach(&self, conn: &Arc<Connection>, session: &str) {
+    /// was lost: the host replays its ring into that view. The view is told it
+    /// was redrawn only once the host has handed the session over. No lock is
+    /// held across a request, so whatever the user does to the tab meanwhile
+    /// clears `reattach_pending` and wins.
+    fn reattach(&self, conn: &Arc<Connection>, session: &str) -> Reattach {
+        let wanted = |p: &Proxy| p.reattach_pending;
+        if self.leaving.load(Ordering::Acquire)
+            || !self.is_current(conn)
+            || !lock(&self.proxies).get(session).is_some_and(wanted)
+        {
+            return Reattach::Dropped;
+        }
+        // Asked again on every attempt: the view may have been resized since.
         let size = conn
             .call(
                 Request::Size {
@@ -2037,21 +2164,21 @@ impl Inner {
             Ok(size) => size,
             Err(error) => {
                 log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-                return;
+                return Reattach::Failed;
             }
         };
-        if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-            proxy.viewed = true;
+        if !self.is_current(conn) {
+            return Reattach::Dropped;
         }
-        if let Some(events) = self.events() {
-            events.loss(TerminalLossPayload {
-                id: session.to_owned(),
-                message: "The connection to the terminal host was lost and restored; the screen was redrawn from what it kept.".into(),
-            });
+        // From here until the host answers, another attach is refused.
+        match lock(&self.proxies).get_mut(session) {
+            Some(proxy) if proxy.reattach_pending => proxy.viewed = true,
+            _ => return Reattach::Dropped,
         }
+        self.tell_view(session, TerminalLossKind::ScreenReset, "");
         self.orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
-        if let Err(error) = conn.call(
+        let attached = conn.call(
             Request::Attach {
                 session: session.to_owned(),
                 rows,
@@ -2059,10 +2186,102 @@ impl Inner {
             },
             &[],
             CALL_DEADLINE,
-        ) {
+        );
+        if let Err(error) = attached {
             log::warn!(target: "terminal", "a terminal could not be shown again after the host reconnected: {error}");
-            if let Some(proxy) = lock(&self.proxies).get_mut(session) {
-                proxy.viewed = false;
+            // On a connection since replaced, the newer one's adoption decides.
+            if self.is_current(conn) && lock(&self.proxies).get(session).is_some_and(wanted) {
+                // An attach only answered too late has taken the session, and
+                // the next one would be refused for it. Released while others
+                // are still refused, so it is never their view that goes.
+                self.release_view(conn, session);
+                if let Some(proxy) = lock(&self.proxies).get_mut(session) {
+                    if proxy.reattach_pending {
+                        proxy.viewed = false;
+                    }
+                }
+            }
+            self.orchestration.mark_needs_transcript_refresh(session);
+            return Reattach::Failed;
+        }
+        let abandoned = match lock(&self.proxies).get_mut(session) {
+            Some(proxy) if proxy.reattach_pending => {
+                proxy.reattach_pending = false;
+                false
+            }
+            Some(proxy) => !proxy.viewed,
+            None => return Reattach::Dropped,
+        };
+        if abandoned {
+            // The tab went while the host was being asked, and its own detach
+            // may have been handled first.
+            self.release_view(conn, session);
+            return Reattach::Dropped;
+        }
+        self.tell_view(session, TerminalLossKind::Status, REATTACHED_NOTICE);
+        Reattach::Shown
+    }
+
+    fn release_view(&self, conn: &Connection, session: &str) {
+        let request = Request::Detach {
+            session: session.to_owned(),
+        };
+        if let Err(error) = conn.send(request, &[], None) {
+            log::debug!(target: "terminal", "a terminal's view was not released: {error}");
+        }
+    }
+
+    fn tell_view(&self, session: &str, kind: TerminalLossKind, message: &str) {
+        if let Some(events) = self.events() {
+            events.loss(TerminalLossPayload {
+                id: session.to_owned(),
+                message: message.to_owned(),
+                kind: Some(kind),
+            });
+        }
+    }
+
+    /// Tries `sessions` again in the background, so neither the adoption nor
+    /// the callers waiting for its connection wait out the delays.
+    fn retry_reattach(self: &Arc<Self>, conn: &Arc<Connection>, sessions: Vec<String>) {
+        let (inner, retried, ids) = (self.clone(), conn.clone(), sessions.clone());
+        let spawned = crate::supervisor::spawn_one_of_many(
+            "terminal-host-reattach",
+            "terminal host reattach retry",
+            move || inner.reattach_after_delays(&retried, ids),
+        );
+        if let Err(error) = spawned {
+            log::warn!(target: "terminal", "terminal host reattach retry did not start: {error}");
+            self.give_up_reattach(conn, &sessions);
+        }
+    }
+
+    fn reattach_after_delays(&self, conn: &Arc<Connection>, mut sessions: Vec<String>) {
+        for delay in REATTACH_RETRY_DELAYS {
+            if !self.sleep_unless_leaving(delay) {
+                return;
+            }
+            sessions.retain(|id| self.reattach(conn, id) == Reattach::Failed);
+            if sessions.is_empty() {
+                return;
+            }
+        }
+        self.give_up_reattach(conn, &sessions);
+    }
+
+    /// Says so in every tab still waiting. `reattach_pending` stays set: the
+    /// next reconnect tries again.
+    fn give_up_reattach(&self, conn: &Arc<Connection>, sessions: &[String]) {
+        if self.leaving.load(Ordering::Acquire) || !self.is_current(conn) {
+            return;
+        }
+        for id in sessions {
+            let waiting = lock(&self.proxies)
+                .get(id)
+                .is_some_and(|p| p.reattach_pending);
+            if waiting {
+                log::warn!(target: "terminal", "terminal session {id} was not shown again after the host reconnected");
+                self.tell_view(id, TerminalLossKind::Status, REATTACH_FAILED_NOTICE);
             }
         }
     }
@@ -2215,10 +2434,7 @@ impl Inner {
                         if !failing.swap(true, Ordering::AcqRel) {
                             log::warn!(target: "terminal", "terminal output could not be sent to its view, skipping output: {error}");
                             if let Some(events) = self.events() {
-                                events.loss(TerminalLossPayload {
-                                    id: session.to_owned(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                events.loss(TerminalLossPayload::skipped(session, SHED_NOTICE));
                             }
                         }
                         false
@@ -2233,10 +2449,10 @@ impl Inner {
                             if let Some(events) = self.events() {
                                 let _ =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        events.loss(TerminalLossPayload {
-                                            id: session.to_owned(),
-                                            message: SHED_NOTICE.into(),
-                                        });
+                                        events.loss(TerminalLossPayload::skipped(
+                                            session,
+                                            SHED_NOTICE,
+                                        ));
                                     }));
                             }
                         }

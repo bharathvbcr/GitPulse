@@ -10,11 +10,13 @@ import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
 import MaviTimeline from "./MaviTimeline.svelte";
 import { emptyThread } from "../../mavi/reduce";
+import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../../stores/composerDraftStore";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 
 const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
+const launchersSource = readFileSync(new URL("../../mavi/launchers.svelte.ts", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
 const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
 const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
@@ -171,6 +173,25 @@ describe("MaviComposer attachments", () => {
     expect(html).toContain('title="2 attached"');
   });
 
+  it("offers to edit and move queued messages, and keeps words being edited when the queue goes out", () => {
+    const button = (html: string, label: string) => new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`).exec(html)?.[0];
+    const props = { ...baseProps, working: true, onEditQueued: vi.fn(), onMoveQueued: vi.fn() };
+    const html = render(MaviComposer, { props: { ...props, queue: ["one", "two"] } }).body;
+    expect(button(html, "Edit queued message #1")).toBeDefined();
+    expect(button(html, "Move queued message #1 up")).toContain("disabled");
+    expect(button(html, "Move queued message #1 down")).not.toContain("disabled");
+    expect(button(html, "Move queued message #2 up")).not.toContain("disabled");
+    expect(button(html, "Move queued message #2 down")).toContain("disabled");
+    // One message has nowhere to move.
+    const single = render(MaviComposer, { props: { ...props, queue: ["one"] } }).body;
+    expect(single).not.toContain("Move queued message");
+    expect(composerSource).toContain("if (!open || items[open.index] === open.original) return;");
+    expect(composerSource).toContain("text = text.trim() ? `${text}\\n\\n${words}` : words;");
+    // Leaving the thread, or its agent ending, takes the composer away mid-edit.
+    expect(composerSource).toMatch(/onDestroy\(\(\) => \{[^}]*onLeaveQueueEdit\?\.\(ownKey, words\);/);
+    expect(paneSource).toContain("onLeaveQueueEdit={(key, words) => maviStore.addToDraft(key, words)}");
+  });
+
   it("wires /attach, isTauri picker vs file input, window drag reset, Escape guard, paste, and clearing on send", () => {
     expect(composerSource).toContain('cmd.id === "attach"');
     expect(composerSource).toContain("isTauri() && onPickFiles");
@@ -223,8 +244,101 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain("extractClipboardImageFiles(event.clipboardData)");
     expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath)");
     expect(newThreadSource).toContain("attachments: attachments.length > 0 ? [...attachments] : undefined");
-    expect(newThreadSource).toContain("Local file paths cannot be read directly on the remote SSH host; inline images still work.");
+    expect(newThreadSource).toContain("Folders are not copied to the host, so the agent there can't read them.");
+    expect(newThreadSource).toContain("Attached files are copied to a private temporary directory on the host");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");
+  });
+});
+
+describe("MaviComposer model menu", () => {
+  const html = (props: { model?: string | null; onChangeModel?: (model: string | null) => Promise<void> }) =>
+    render(MaviComposer, {
+      props: {
+        working: false,
+        queue: [],
+        pendingApprovals: 0,
+        onSend: vi.fn(async () => {}),
+        onStop: vi.fn(async () => {}),
+        onUnqueue: vi.fn(),
+        onReviewApproval: vi.fn(),
+        ...props,
+      },
+    }).body;
+
+  it("shows the thread's model, a typed one included, only where the agent can change it", () => {
+    const onChangeModel = vi.fn(async () => {});
+    expect(html({ model: "opus" })).not.toContain("mavi-composer-model");
+    const typed = html({ model: "claude-opus-4-1@20250805", onChangeModel });
+    expect(typed).toMatch(/<option value="claude-opus-4-1@20250805" selected/);
+    expect(typed).toContain('<option value="opus"');
+    expect(html({ model: null, onChangeModel })).toMatch(/<option value="" selected[^>]*>Default model/);
+    // Codex and ACP threads have no live switch.
+    expect(paneSource).toContain("onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}");
+  });
+});
+
+describe("MaviNewThread reasoning effort", () => {
+  it("names a chosen effort beside the model, and only for Claude Code", () => {
+    const key = maviNewThreadDraftKey(null);
+    const draft: MaviNewThreadDraft = {
+      kind: "mavi-new-thread",
+      message: "think",
+      where: "local",
+      host: "",
+      dir: "~/",
+      newWorktree: false,
+      agent: "claude",
+      effort: "high",
+      attachments: [],
+    };
+    const pill = () => render(MaviNewThread, { props: { onStarted: vi.fn() } }).body;
+    try {
+      composerDraftStore.set(key, draft);
+      expect(pill()).toContain("high effort");
+      composerDraftStore.set(key, { ...draft, agent: "agy" });
+      expect(pill()).not.toContain("high effort");
+    } finally {
+      composerDraftStore.delete(key);
+    }
+    // Unset by default.
+    expect(pill()).not.toContain(" effort</span>");
+    expect(newThreadSource).toContain('effort: agent === "claude" && effort ? effort : undefined,');
+  });
+});
+
+describe("MaviNewThread Codex and ACP agents", () => {
+  it("compiles cleanly and starts as Claude Code by default", () => {
+    const { warnings } = compile(newThreadSource, { generate: "client", filename: "MaviNewThread.svelte" });
+    expect(warnings).toEqual([]);
+    const html = render(MaviNewThread, { props: { onStarted: vi.fn() } }).body;
+    expect(html).toContain("Claude Code");
+    expect(html).toContain('data-testid="mavi-start-mode-pill"');
+  });
+
+  it("offers Codex and the ACP launchers from Settings, and names the backend when starting", () => {
+    expect(newThreadSource).toContain("switchAgent(kind, launcher);");
+    expect(newThreadSource).toContain('{@render agentChoice("codex", null, "Codex")}');
+    expect(newThreadSource).toContain("{#each acpLaunchers.profiles as profile (profile.id)}");
+    expect(newThreadSource).toContain('{@render agentChoice("acp", profile.id, profile.label, profile.binary)}');
+    expect(launchersSource).toContain("(await listCustomLaunchers()) ?? []");
+    expect(launchersSource).toContain('all.filter((p) => p.mode === "acp")');
+    expect(newThreadSource).toContain("backend: agent,");
+    expect(newThreadSource).toContain("...(selectedAcpLauncher ? { launcherId: selectedAcpLauncher.id } : {}),");
+  });
+
+  it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
+    expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
+    expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
+    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex");');
+    expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
+    expect(newThreadSource).toContain("disabled={!supportsSsh}");
+    expect(newThreadSource).toContain("disabled={!supportsAttachments}");
+    expect(newThreadSource).toContain("(supportsAttachments || attachments.length === 0) &&");
+    expect(newThreadSource).toContain("(agent !== \"acp\" || !!selectedAcpLauncher) &&");
+    expect(newThreadSource).toContain("{#if hasModes}");
+    expect(newThreadSource).toContain('const startMode: MaviModeId = hasModes ? mode : "ask";');
+    expect(newThreadSource).toContain('{#if mode === "bypass" && hasModes}');
+    expect(newThreadSource).toContain('model: agent === "acp" ? undefined : model.trim() || undefined,');
   });
 });
 

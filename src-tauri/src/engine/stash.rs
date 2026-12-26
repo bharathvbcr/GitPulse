@@ -26,9 +26,12 @@ use crate::engine::git_cli::{
     is_transient_git_lock_error, parse_git_version, resolve_git_dir, validate_repo, GitPreflight,
     STASH_STAGED,
 };
-use crate::engine::git_reader::{symbolic_ref_target, DiffPayload};
+use crate::engine::git_reader::{
+    parse_numstat_files, symbolic_ref_target, CompareFiles, DiffPayload, GitReader, PatchSource,
+};
 use crate::engine::git_writer::{
-    config_get_exact, repo_mutation_lock, validate_oid, worktree_mutation_lock,
+    config_get_exact, repo_mutation_lock, validate_oid, validate_short_ref_name,
+    worktree_mutation_lock, GitWriter,
 };
 use crate::engine::index_notes::index_notes;
 use crate::engine::lane_hooks::known_not_to_take_code;
@@ -93,6 +96,9 @@ pub enum StashAction {
     Pop,
     /// Remove the entry without restoring anything. Destructive.
     Drop,
+    /// Check out a new branch at the commit the entry was made on, restore the
+    /// entry there and remove it. For an entry that no longer applies here.
+    Branch,
 }
 
 impl StashAction {
@@ -101,8 +107,20 @@ impl StashAction {
             StashAction::Apply => "apply",
             StashAction::Pop => "pop",
             StashAction::Drop => "drop",
+            StashAction::Branch => "branch",
         }
     }
+}
+
+/// What an action takes besides the entry. The default is what plain
+/// `git stash <action>` does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StashActionOptions {
+    /// `--index` for `Apply` and `Pop`: staged changes come back staged. `Branch`
+    /// always does this, and `Drop` restores nothing.
+    pub restore_index: bool,
+    /// The branch `Branch` makes. Nothing else reads it.
+    pub branch_name: Option<String>,
 }
 
 /// Splits git's stash subject into its branch and the human message.
@@ -586,11 +604,27 @@ fn drop_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     })
 }
 
+/// Refuses a `git stash push` of `chosen` where [`refuse_symbolic_list`],
+/// [`changed_places`] and [`refuse_filtered_loss`] do and, for the whole working
+/// tree, where [`refuse_marked_edits`] does. Writes nothing.
+pub(crate) fn refuse_push(
+    repo: &Path,
+    chosen: &[String],
+    untracked: bool,
+) -> Result<(), CommandError> {
+    refuse_symbolic_list(repo)?;
+    changed_places(repo, chosen)?;
+    // A selection leaves a marked file alone.
+    if chosen.is_empty() {
+        refuse_marked_edits(repo, "Stash a selection, or clear the mark")?;
+    }
+    changed_paths(repo, chosen, untracked)
+        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
+}
+
 /// Runs a `git stash push`, given without `git`, with the paths it chooses
 /// (none for the whole working tree) and the message it carries. Refuses first,
-/// for every caller, where [`refuse_symbolic_list`], [`changed_places`] and
-/// [`refuse_filtered_loss`] do and, for the whole working tree, where
-/// [`refuse_marked_edits`] does.
+/// for every caller, where [`refuse_push`] does.
 /// Returns what Git printed and the entry it made.
 ///
 /// `git stash push` can save the entry, take the changes out of the files and
@@ -601,16 +635,7 @@ pub(crate) fn push(
     chosen: &[String],
     message: Option<&str>,
 ) -> Result<(String, Made), PushError> {
-    refuse_symbolic_list(repo).map_err(PushError::Refused)?;
-    changed_places(repo, chosen).map_err(PushError::Refused)?;
-    // A selection leaves a marked file alone.
-    if chosen.is_empty() {
-        refuse_marked_edits(repo, "Stash a selection, or clear the mark")
-            .map_err(PushError::Refused)?;
-    }
-    changed_paths(repo, chosen, args.contains(&"-u"))
-        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
-        .map_err(PushError::Refused)?;
+    refuse_push(repo, chosen, args.contains(&"-u")).map_err(PushError::Refused)?;
     let before = before(repo).map_err(PushError::NothingSaved)?;
     against_the_list(repo, &before, message, stash_once(repo, args))
 }
@@ -815,6 +840,13 @@ fn comes_back(repo: &Path, path: &str, kept: Kept, on_disk: &[u8]) -> Option<boo
         }
     };
     out(&["cat-file", "--filters", &at, &blob]).map(|back| back == on_disk)
+}
+
+/// Whether Git, taking the file at `path` in and writing it out again, would
+/// write what the disk holds now; `None` when that couldn't be found out.
+pub(crate) fn file_comes_back(repo: &Path, path: &str) -> Option<bool> {
+    let on_disk = std::fs::read(repo.join(path)).ok()?;
+    comes_back(repo, path, Kept::Disk, &on_disk)
 }
 
 /// Refuses where a `filter` attribute's clean step drops something from a file:
@@ -1117,9 +1149,7 @@ pub(crate) fn stash_create_with_gate(
         .into());
     }
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     let create = HostCommand::git(["stash", "create"]);
     let allowed = create.args().judged_in(&repo, gate)?;
     allowed.run(|repo, _| stash_create_in(repo))
@@ -1153,9 +1183,7 @@ pub(crate) fn apply_oid_with_gate(
         ));
     }
     let lock = worktree_mutation_lock(&worktree);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
     let clean = HostCommand::git(["clean", "-fd"]);
@@ -1272,23 +1300,36 @@ pub(super) fn list_in(repo: &Path) -> Result<StashList, CommandError> {
 /// Addressed by object id, so a shifting stack cannot make this show the wrong
 /// entry — it is a read, and a read of the wrong thing is still wrong.
 pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
+    show_with_options(repo_path, oid, false)
+}
+
+/// [`show`] with optional `-w` whitespace filtering.
+pub fn show_with_options(
+    repo_path: &str,
+    oid: &str,
+    ignore_whitespace: bool,
+) -> Result<DiffPayload, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_oid(oid)?;
     // `-u` includes files the stash captured as untracked, which are otherwise
     // invisible in the preview and then appear on apply.
     // Budgeted like every other diff: a stash of a large refactor is the same
     // 40 MB payload a commit diff is, and it lands in the same viewer.
+    let mut args = vec![
+        "stash",
+        "show",
+        "-p",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-u",
+    ];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    args.push(oid);
     let (text, incomplete) = crate::engine::git_cli::git_text_capped(
         repo.as_path(),
-        &[
-            "stash",
-            "show",
-            "-p",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-u",
-            oid,
-        ],
+        &args,
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
     Ok(DiffPayload {
@@ -1302,32 +1343,132 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
     })
 }
 
+/// The files [`show`] changes, untracked ones included, with their counts. The
+/// list has a budget of its own, so it names files past the end of a cut patch.
+pub fn files(repo_path: &str, oid: &str) -> Result<CompareFiles, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let (stdout, cut) = crate::engine::git_cli::git_text_capped(
+        repo.as_path(),
+        &[
+            "stash",
+            "show",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-u",
+            oid,
+        ],
+        crate::engine::budget::MAX_COMMIT_NUMSTAT_BYTES,
+    )?;
+    Ok(CompareFiles {
+        files: parse_numstat_files(&stdout),
+        truncated: cut.is_some(),
+        truncation_reason: cut.map(|reason| reason.describe()),
+    })
+}
+
+/// One file of [`show`].
+///
+/// `git stash show` takes no path, so this reads what it reads: the entry
+/// against its first parent, and for a path that is not in there the third
+/// parent, a commit without parents that holds the untracked files.
+pub fn show_file(
+    repo_path: &str,
+    oid: &str,
+    file_path: &str,
+    ignore_whitespace: bool,
+) -> Result<DiffPayload, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let base = format!("{oid}^1");
+    let tracked = GitReader::file_diff_paired(
+        &repo,
+        PatchSource::Between {
+            from: &base,
+            to: oid,
+        },
+        file_path,
+        ignore_whitespace,
+    )?;
+    if tracked.truncated || !tracked.text.is_empty() {
+        return Ok(tracked);
+    }
+    let untracked = format!("{oid}^3");
+    if !git_captured(&repo, &["rev-parse", "--verify", "--quiet", &untracked])?.success {
+        return Ok(tracked);
+    }
+    GitReader::file_diff_paired(
+        &repo,
+        PatchSource::Commit(&untracked),
+        file_path,
+        ignore_whitespace,
+    )
+}
+
 /// The argv an action would execute against `selector`.
 ///
 /// Shared by the write gate and the executor so the judged line is the run
 /// line. `apply` is addressed by object id (git accepts one there) and the
 /// index-only verbs by selector, after the selector has been proven to still
-/// hold `oid`.
-pub fn action_argv(action: StashAction, selector: &str, oid: &str) -> HostCommand {
+/// hold `oid`. `branch` takes an object id too, and then drops nothing itself.
+pub fn action_argv(
+    action: StashAction,
+    selector: &str,
+    oid: &str,
+    options: &StashActionOptions,
+) -> HostCommand {
     match action {
-        StashAction::Apply => HostCommand::git(["stash", "apply"]).stash_entry(oid),
-        StashAction::Pop => HostCommand::git(["stash", "pop"]).stash_entry(selector),
+        StashAction::Apply => HostCommand::git(["stash", "apply"])
+            .word_if(options.restore_index, "--index")
+            .stash_entry(oid),
+        StashAction::Pop => HostCommand::git(["stash", "pop"])
+            .word_if(options.restore_index, "--index")
+            .stash_entry(selector),
         StashAction::Drop => HostCommand::git(["stash", "drop"]).stash_entry(selector),
+        StashAction::Branch => {
+            let name = options.branch_name.as_deref().unwrap_or_default();
+            HostCommand::git(["stash", "branch"])
+                .checked_reference(name, validate_short_ref_name(name).is_ok())
+                .stash_entry(oid)
+        }
     }
 }
 
-/// Applies, pops, or drops the entry at `index`, which the caller asserts
-/// currently holds `expected_oid`.
-///
-/// `judge` sees every argv about to run, before the first of them, and is
-/// called under the repository lock, after the index has been re-verified — so
-/// the gate cannot approve a line computed from a stack that has since moved.
-/// The verdict returned is the last one.
+fn branch_exists(repo: &Path, name: &str) -> Result<bool, CommandError> {
+    let full = format!("refs/heads/{name}");
+    Ok(git_captured(repo, &["show-ref", "--verify", "--quiet", &full])?.success)
+}
+
+/// [`run_action_with_options`] with the options of a plain `git stash <action>`.
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: StashAction,
     index: usize,
     expected_oid: &str,
+    judge: J,
+) -> Result<(V, String), CommandError>
+where
+    J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+{
+    let plain = StashActionOptions::default();
+    run_action_with_options(repo_path, action, index, expected_oid, &plain, judge)
+}
+
+/// Applies, pops, drops, or makes a branch from the entry at `index`, which the
+/// caller asserts currently holds `expected_oid`.
+///
+/// `judge` sees every argv about to run, before the first of them, and is
+/// called under the repository lock, after the index has been re-verified — so
+/// the gate cannot approve a line computed from a stack that has since moved.
+/// The verdict returned is the last one.
+pub fn run_action_with_options<J, V>(
+    repo_path: &str,
+    action: StashAction,
+    index: usize,
+    expected_oid: &str,
+    options: &StashActionOptions,
     mut judge: J,
 ) -> Result<(V, String), CommandError>
 where
@@ -1335,15 +1476,15 @@ where
 {
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
+    let branch_name = options.branch_name.as_deref().unwrap_or_default();
+    if action == StashAction::Branch {
+        validate_short_ref_name(branch_name)?;
+    }
     // Canonical lock order: per-worktree lock before common-directory lock.
     let wt_lock = worktree_mutation_lock(&repo);
-    let _wt_guard = wt_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _wt_guard = wt_lock.lock()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // Re-read the stack under the lock. Anything the caller believed about it
     // is a claim from before it took the lock.
@@ -1371,7 +1512,7 @@ where
         )));
     }
 
-    let argv = |action| action_argv(action, &entry.selector, &entry.oid);
+    let argv = |action| action_argv(action, &entry.selector, &entry.oid, options);
     match action {
         StashAction::Apply => {
             let apply = argv(StashAction::Apply);
@@ -1389,7 +1530,43 @@ where
             let (apply, drop) = (argv(StashAction::Apply), argv(StashAction::Drop));
             judge(&apply.line())?;
             let verdict = judge(&drop.line())?;
-            let output = pop_entry(repo.as_path(), index, entry, &apply, &drop)?;
+            let output = pop_entry(repo.as_path(), action, index, entry, &apply, &drop)?;
+            Ok((verdict, output))
+        }
+        StashAction::Branch => {
+            if branch_exists(repo.as_path(), branch_name)? {
+                return Err(format!(
+                    "A branch named '{branch_name}' already exists. Nothing was changed; choose \
+                     another name."
+                )
+                .into());
+            }
+            let (branch, drop) = (argv(StashAction::Branch), argv(StashAction::Drop));
+            judge(&branch.line())?;
+            let verdict = judge(&drop.line())?;
+            let done = pop_entry(repo.as_path(), action, index, entry, &branch, &drop);
+            // Git makes and checks out the branch before it restores anything,
+            // so a failure can still leave the person on it.
+            if !branch_exists(repo.as_path(), branch_name).unwrap_or(false) {
+                return done.map(|output| (verdict, output));
+            }
+            let made = |error: CommandError| {
+                error.wrap(|why| {
+                    format!("{why}\nThe new branch '{branch_name}' was made and is checked out.")
+                })
+            };
+            // An edge kept from a deleted branch of the same name is not this
+            // one's. What became of the entry is said first if both fail.
+            let cleared = GitWriter::clear_stack_metadata(repo.as_path(), branch_name);
+            let output = done.map_err(made)?;
+            cleared.map_err(|error| {
+                made(error.wrap(|why| {
+                    format!(
+                        "The stash was restored and removed, but the old stack record of \
+                         '{branch_name}' couldn't be cleared: {why}"
+                    )
+                }))
+            })?;
             Ok((verdict, output))
         }
     }
@@ -1411,9 +1588,12 @@ where
 ///    one, or it is stored back and the error says the confirmed changes were
 ///    applied.
 ///
-/// The gate has judged both lines, `apply` and `drop`.
+/// The gate has judged both lines, `apply` and `drop`. For
+/// [`StashAction::Branch`], `apply` is the `git stash branch <name> <oid>` line,
+/// which restores by object id and leaves the entry on the stack.
 fn pop_entry(
     repo: &Path,
+    action: StashAction,
     index: usize,
     entry: &StashEntry,
     apply: &HostCommand,
@@ -1438,7 +1618,7 @@ fn pop_entry(
             )
         })
     })?;
-    verify_dropped_entry(repo, StashAction::Pop, &entry.oid, &dropped)?;
+    verify_dropped_entry(repo, action, &entry.oid, &dropped)?;
     Ok(format!("{applied}{dropped}"))
 }
 
@@ -1500,7 +1680,7 @@ fn verify_dropped_entry(
             e.message()
         ),
     };
-    let applied = if action == StashAction::Pop {
+    let applied = if matches!(action, StashAction::Pop | StashAction::Branch) {
         format!(
             " The confirmed entry's changes WERE applied to the working tree, and {expected_oid} \
              is still on the stack."
@@ -1759,6 +1939,250 @@ mod tests {
                 .into_iter()
                 .map(|e| e.oid)
                 .collect()
+        }
+
+        fn act(
+            path: &Path,
+            action: StashAction,
+            options: &StashActionOptions,
+        ) -> Result<(Vec<String>, String), CommandError> {
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let mut judged = Vec::new();
+            let repo = path.to_str().unwrap();
+            run_action_with_options(repo, action, 0, &oid, options, |argv| {
+                judged.push(argv.join(" "));
+                Ok(())
+            })
+            .map(|((), output)| (judged, output))
+        }
+
+        /// `a.txt` staged as "staged" and then edited to "edited", both stashed.
+        fn split_stash() -> tempfile::TempDir {
+            let dir = repo_with_base();
+            let path = dir.path();
+            std::fs::write(path.join("a.txt"), "staged").unwrap();
+            git(path, &["add", "a.txt"]);
+            stash_of(path, "edited", "split");
+            dir
+        }
+
+        #[test]
+        fn the_staged_split_comes_back_only_where_it_was_asked_for() {
+            for action in [StashAction::Apply, StashAction::Pop] {
+                for (restore_index, staged) in [(true, "staged"), (false, "base")] {
+                    let dir = split_stash();
+                    let path = dir.path();
+                    let oid = git(path, &["rev-parse", "refs/stash"]);
+                    let options = StashActionOptions {
+                        restore_index,
+                        ..Default::default()
+                    };
+                    let (judged, _) = act(path, action, &options).unwrap();
+                    let flag = if restore_index { "--index " } else { "" };
+                    assert_eq!(judged[0], format!("git stash apply {flag}{oid}"));
+                    assert_eq!(git(path, &["show", ":a.txt"]), staged);
+                    assert_eq!(std::fs::read(path.join("a.txt")).unwrap(), b"edited");
+                    let kept = usize::from(action == StashAction::Apply);
+                    assert_eq!(oids(path).len(), kept);
+                }
+            }
+        }
+
+        #[test]
+        fn a_stash_lists_every_file_and_each_reads_on_its_own() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let long = "one\ntwo\nthree\nfour\nfive\n";
+            std::fs::write(path.join("old.txt"), long).unwrap();
+            std::fs::write(path.join("gone.txt"), "gone\n").unwrap();
+            git(path, &["add", "."]);
+            git(path, &["commit", "-m", "more"]);
+            std::fs::write(path.join("a.txt"), "base \nadded").unwrap();
+            std::fs::remove_file(path.join("gone.txt")).unwrap();
+            git(path, &["mv", "old.txt", "new.txt"]);
+            std::fs::write(path.join("fresh [1].txt"), "fresh\n").unwrap();
+            git(path, &["stash", "push", "-u", "-m", "mixed"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+
+            let listed = files(repo, &oid).unwrap();
+            assert!(!listed.truncated);
+            let names: BTreeSet<&str> = listed.files.iter().map(|f| f.path.as_str()).collect();
+            let all = ["a.txt", "fresh [1].txt", "gone.txt", "new.txt"];
+            assert_eq!(names, BTreeSet::from(all));
+            let one = |file: &str, ignore| show_file(repo, &oid, file, ignore).unwrap().text;
+            assert!(one("a.txt", false).contains("-base"));
+            assert!(one("gone.txt", false).contains("-gone"));
+            assert!(one("new.txt", false).contains("rename from old.txt"));
+            assert!(one("fresh [1].txt", false).contains("+fresh"));
+            for (file, other) in [("a.txt", "fresh"), ("fresh [1].txt", "a.txt")] {
+                assert!(!one(file, false).contains(other), "{file}");
+            }
+            assert_eq!(one("absent.txt", false), "");
+            assert!(!one("a.txt", true).contains("-base\n"));
+            assert!(show_with_options(repo, &oid, true)
+                .unwrap()
+                .text
+                .contains("+added"));
+        }
+
+        #[test]
+        fn a_stash_without_untracked_files_reads_the_same_way() {
+            let dir = split_stash();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            assert_eq!(files(repo, &oid).unwrap().files.len(), 1);
+            let file = |name| show_file(repo, &oid, name, false);
+            assert!(file("a.txt").unwrap().text.contains("+edited"));
+            assert_eq!(file("absent.txt").unwrap().text, "");
+            assert!(file("../outside.txt").is_err());
+            let missing = "deadbeef".repeat(5);
+            assert!(files(repo, &missing).is_err());
+            assert!(show_file(repo, &missing, "a.txt", false).is_err());
+            assert!(files(repo, "--stat").is_err());
+        }
+
+        #[test]
+        fn a_file_past_the_size_limit_of_the_whole_patch_can_still_be_read() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let line = format!("{}\n", "0123456789abcdef".repeat(64));
+            let lines = crate::engine::budget::MAX_DIFF_BYTES / line.len() + 1;
+            std::fs::write(path.join("a.txt"), line.repeat(lines)).unwrap();
+            std::fs::write(path.join("zz.txt"), "past the end\n").unwrap();
+            git(path, &["add", "."]);
+            git(path, &["stash", "push", "-m", "large"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+
+            let whole = show(repo, &oid).unwrap();
+            assert!(whole.truncated && !whole.text.contains("past the end"));
+            let listed = files(repo, &oid).unwrap();
+            assert!(listed.files.iter().any(|f| f.path == "zz.txt"));
+            let last = show_file(repo, &oid, "zz.txt", false).unwrap();
+            assert!(!last.truncated && last.text.contains("+past the end"));
+        }
+
+        fn named(name: &str) -> StashActionOptions {
+            StashActionOptions {
+                branch_name: Some(name.to_string()),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_branch_rescues_an_entry_that_no_longer_applies() {
+            let dir = split_stash();
+            let path = dir.path();
+            let base = git(path, &["rev-parse", "HEAD"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            std::fs::write(path.join("a.txt"), "moved on").unwrap();
+            git(path, &["commit", "-am", "in the way"]);
+            assert!(act(path, StashAction::Pop, &Default::default()).is_err());
+            git(path, &["reset", "--hard", "HEAD"]);
+
+            let (judged, _) = act(path, StashAction::Branch, &named("rescue")).unwrap();
+            assert_eq!(
+                judged,
+                vec![
+                    format!("git stash branch rescue {oid}"),
+                    "git stash drop stash@{0}".to_string(),
+                ]
+            );
+            assert_eq!(git(path, &["branch", "--show-current"]), "rescue");
+            assert_eq!(git(path, &["rev-parse", "HEAD"]), base);
+            assert_eq!(git(path, &["show", ":a.txt"]), "staged");
+            assert_eq!(std::fs::read(path.join("a.txt")).unwrap(), b"edited");
+            assert!(oids(path).is_empty());
+        }
+
+        #[test]
+        fn a_branch_is_refused_before_anything_changes_when_its_name_will_not_do() {
+            let dir = split_stash();
+            let path = dir.path();
+            let mut options = ["main", "", "-b", "a..b", "refs/heads/x", "a b"].map(named);
+            options[1].branch_name = None;
+            for options in &options {
+                assert!(
+                    act(path, StashAction::Branch, options).is_err(),
+                    "{options:?}"
+                );
+                assert_eq!(git(path, &["branch", "--show-current"]), "main");
+                assert_eq!(oids(path).len(), 1);
+            }
+        }
+
+        #[test]
+        fn a_branch_that_could_not_take_the_entry_says_where_the_person_is() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            std::fs::write(path.join("new.txt"), "stashed").unwrap();
+            git(path, &["stash", "push", "-u", "-m", "new file"]);
+            std::fs::write(path.join("new.txt"), "in the way").unwrap();
+            let error = act(path, StashAction::Branch, &named("rescue")).unwrap_err();
+            let text = error.message();
+            assert!(
+                text.contains("'rescue' was made and is checked out"),
+                "{text}"
+            );
+            assert_eq!(oids(path).len(), 1, "the entry stays");
+            assert_eq!(std::fs::read(path.join("new.txt")).unwrap(), b"in the way");
+        }
+
+        /// The old stack record is cleared last, so its failure must neither
+        /// read as a stash that was not restored nor hide one that was not.
+        #[test]
+        fn a_stack_record_that_cannot_be_cleared_does_not_hide_the_entry() {
+            for blocked in [false, true] {
+                let dir = repo_with_base();
+                let path = dir.path();
+                std::fs::write(path.join("new.txt"), "stashed").unwrap();
+                git(path, &["stash", "push", "-u", "-m", "new file"]);
+                if blocked {
+                    std::fs::write(path.join("new.txt"), "in the way").unwrap();
+                }
+                std::fs::create_dir_all(path.join(".git/gitpulse/stacks.json")).unwrap();
+                let error = act(path, StashAction::Branch, &named("rescue")).unwrap_err();
+                let text = error.message();
+                assert!(
+                    text.contains("'rescue' was made and is checked out"),
+                    "{text}"
+                );
+                assert_eq!(text.contains("restored and removed"), !blocked, "{text}");
+                assert_eq!(oids(path).len(), usize::from(blocked));
+            }
+        }
+
+        #[test]
+        fn a_stash_pushed_while_a_branch_is_judged_is_not_the_one_restored() {
+            let dir = split_stash();
+            let path = dir.path();
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let mut pushed = false;
+            let repo = path.to_str().unwrap();
+            let error = run_action_with_options(
+                repo,
+                StashAction::Branch,
+                0,
+                &oid,
+                &named("rescue"),
+                |_| {
+                    if !pushed {
+                        pushed = true;
+                        stash_of(path, "intruder", "outside work");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                stale(error.message().to_string()),
+                "a moved stack is typed"
+            );
+            assert_eq!(git(path, &["branch", "--show-current"]), "main");
+            assert_eq!(oids(path).len(), 2);
         }
 
         // ---- moved from the adversary review ----
@@ -2287,18 +2711,50 @@ mod tests {
         // `git stash drop <oid>` is rejected by git outright, so the verbs that
         // remove an entry must use the selector — which is only safe because
         // the selector is re-verified against the oid first.
+        let plain = StashActionOptions::default();
         assert_eq!(
-            action_argv(StashAction::Apply, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Apply, "stash@{2}", "deadbeef", &plain),
             vec!["git", "stash", "apply", "deadbeef"]
         );
         assert_eq!(
-            action_argv(StashAction::Pop, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Pop, "stash@{2}", "deadbeef", &plain),
             vec!["git", "stash", "pop", "stash@{2}"]
         );
         assert_eq!(
-            action_argv(StashAction::Drop, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Drop, "stash@{2}", "deadbeef", &plain),
             vec!["git", "stash", "drop", "stash@{2}"]
         );
+    }
+
+    #[test]
+    fn the_index_option_reaches_the_restoring_verbs_and_a_branch_is_made_from_the_object() {
+        let options = StashActionOptions {
+            restore_index: true,
+            branch_name: Some("rescue".to_string()),
+        };
+        let argv = |action| action_argv(action, "stash@{2}", OID_A, &options);
+        assert_eq!(
+            argv(StashAction::Apply),
+            vec!["git", "stash", "apply", "--index", OID_A]
+        );
+        assert_eq!(
+            argv(StashAction::Pop),
+            vec!["git", "stash", "pop", "--index", "stash@{2}"]
+        );
+        assert_eq!(
+            argv(StashAction::Drop),
+            vec!["git", "stash", "drop", "stash@{2}"]
+        );
+        let branch = argv(StashAction::Branch);
+        assert_eq!(branch, vec!["git", "stash", "branch", "rescue", OID_A]);
+        assert!(branch.vouched());
+        assert!(!action_argv(
+            StashAction::Branch,
+            "stash@{2}",
+            OID_A,
+            &StashActionOptions::default()
+        )
+        .vouched());
     }
 }
 

@@ -61,6 +61,7 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+pub mod git_hooks;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -238,7 +239,9 @@ pub fn read_for(
         );
     }
     if subcommand != "notify" {
-        return read_input(reader);
+        let mut input = read_input(reader)?;
+        input.chat_thread = argument == Some(CHAT_THREAD);
+        return Ok(input);
     }
     if !notify_wants_input(argument) {
         return Ok(HookInput::default());
@@ -376,6 +379,9 @@ pub struct HookInput {
     /// Code sends it. Only [`BYPASS_PERMISSIONS`] changes what a gate does
     /// ([`under_bypass`]); every other value, and its absence, is ignored.
     pub permission_mode: String,
+    /// Whether this call comes from a chat thread. Set from the hook's own
+    /// argument ([`CHAT_THREAD`]), never from the payload.
+    pub chat_thread: bool,
     /// `Stop`'s `stop_hook_active`: Claude is already continuing because of a
     /// stop hook (<https://code.claude.com/docs/en/hooks.md>). It is parsed so
     /// the payload is read faithfully, but no hook acts on it: [`deliver`]
@@ -525,6 +531,7 @@ impl HookInput {
             error: string_at(Some(value), "error"),
             error_details: string_at(Some(value), "error_details"),
             tool_use_id,
+            chat_thread: false,
             // Claude spells it `permission_mode`; Grok, whose `--permission-mode`
             // takes the same values, writes camelCase payload fields.
             permission_mode: Some(string_at(Some(value), "permission_mode"))
@@ -1983,7 +1990,8 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// that passed.
 ///
 /// One exception, and it is deliberate: the host-load refusal
-/// (`load_gate`) and `shared_checkout_guard` in `Enforce` mode are **not**
+/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode and a collision in
+/// a chat thread nobody is watching ([`refuse_unwatched`]) are **not**
 /// passed through here. The refusals above are permission questions, which
 /// bypass mode exists to stop asking. A load refusal protects the machine from
 /// every session at once, and `shared_checkout_guard = enforce` protects
@@ -2037,6 +2045,64 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
         }),
         system_message: Some(joined(system_message)),
     }
+}
+
+/// The argument Waylode gives `collision-guard` on a chat thread it starts.
+pub const CHAT_THREAD: &str = "chat-thread";
+
+/// The permission modes, as Claude Code sends them, in which a person approves
+/// steps and so can answer a question. A list of these and not of the others:
+/// a mode this build does not know is taken for one nobody is watching.
+pub(crate) const WATCHED_MODES: [&str; 4] = ["default", "manual", "acceptEdits", "plan"];
+
+/// Turns a collision question into a refusal in a chat thread whose mode lets
+/// the agent act without approval: a question there would wait for nobody, or
+/// under bypass be waived, and the edit would land on another agent's work.
+///
+/// The refusal joins the enforced half, so [`under_bypass`] does not waive it.
+/// Terminal sessions, where a person sees the prompt, are not changed, and
+/// neither is a refusal on task scope, which is not a collision.
+fn refuse_unwatched(
+    input: &HookInput,
+    waivable: HookOutput,
+    enforced: Option<HookOutput>,
+) -> (HookOutput, Option<HookOutput>) {
+    let asks = |specific: &HookSpecificOutput| {
+        specific.permission_decision == Some(PermissionDecision::Ask)
+    };
+    if !input.chat_thread
+        || enforced.is_some()
+        || WATCHED_MODES.contains(&input.permission_mode.as_str())
+        || !waivable.hook_specific_output.as_ref().is_some_and(asks)
+    {
+        return (waivable, enforced);
+    }
+    let HookOutput {
+        hook_specific_output,
+        system_message,
+    } = waivable;
+    let mut specific = hook_specific_output.unwrap_or_default();
+    specific.permission_decision = Some(PermissionDecision::Deny);
+    specific.permission_decision_reason = Some(format!(
+        "Waylode refused this edit, because this chat runs without approvals and nobody may be \
+         watching to answer: {}\nDo not make the same change another way, such as from the \
+         shell. Go on with work that does not touch this file, or stop and tell the person which \
+         file is held and who holds it. They can switch this chat to Ask first and have you try \
+         again.",
+        specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default()
+    ));
+    let refusal = HookOutput {
+        hook_specific_output: Some(specific),
+        system_message: None,
+    };
+    let rest = HookOutput {
+        hook_specific_output: None,
+        system_message,
+    };
+    (rest, Some(refusal))
 }
 
 /// One scope judgement for a file write, built on the caller's thread and run
@@ -2533,6 +2599,7 @@ fn collision_guard_with_modes(
 ) -> HookOutput {
     let (waivable, enforced, pending) =
         collision_guard_evaluated(input, budget, shared_mode, cross_worktree_mode, run);
+    let (waivable, enforced) = refuse_unwatched(input, waivable, enforced);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
@@ -3318,6 +3385,122 @@ fn child_command_answer(
         .system_message
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty()))
+}
+
+/// What Waylode's checks say of something a person is being asked to allow, for
+/// an agent that runs none of these hooks itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalVerdict {
+    /// Judged, with nothing to say against it.
+    Passed,
+    /// Left to the person: a warning, a question, or a check that did not run.
+    Noted(String),
+    /// Refused, and why.
+    Refused(String),
+}
+
+impl ApprovalVerdict {
+    fn of(output: HookOutput) -> Self {
+        let (decision, reason) = output
+            .hook_specific_output
+            .map_or((None, None), |specific| {
+                (
+                    specific.permission_decision,
+                    specific.permission_decision_reason,
+                )
+            });
+        let mut said: Vec<String> = Vec::new();
+        for text in [reason, output.system_message].into_iter().flatten() {
+            // The hooks speak of a call that goes ahead, or that Waylode was
+            // about to make. This one waits.
+            let text = text
+                .trim()
+                .replace("ran UNGATED", "was not checked")
+                .replace("so GitPulse did not run it", "so it is left to you");
+            if !text.is_empty() && !said.contains(&text) {
+                said.push(text);
+            }
+        }
+        let said = said.join("\n");
+        match decision {
+            Some(PermissionDecision::Deny) => Self::Refused(said),
+            _ if said.is_empty() => Self::Passed,
+            _ => Self::Noted(said),
+        }
+    }
+}
+
+/// [`run_command_gate`]'s judgement of a command that waits for a person's
+/// answer. It takes no snapshot and applies no host-load refusal: both belong
+/// to a command that is about to run, and this one may be denied, or allowed
+/// minutes from now.
+pub(crate) fn judge_command_for_approval(cwd: &str, command: &str) -> ApprovalVerdict {
+    judge_command_for_approval_with(cwd, command, |job| {
+        gate_wait(command, within_budget_typed(BUDGET, job))
+    })
+}
+
+/// [`judge_command_for_approval`] with the harness's runner injected, for the
+/// same reason [`command_gate_with`] takes one.
+fn judge_command_for_approval_with(
+    cwd: &str,
+    command: &str,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+) -> ApprovalVerdict {
+    let input = HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Bash".to_string(),
+        command: command.to_string(),
+        ..Default::default()
+    };
+    let guard = signal_guard::run(&input);
+    if signal_guard::refuses(&guard) {
+        return ApprovalVerdict::of(guard);
+    }
+    let report = report_guard(command);
+    if signal_guard::refuses(&report) {
+        return ApprovalVerdict::of(report);
+    }
+    if let Some(reason) = ref_guard::check_bash_command(command, 0) {
+        return ApprovalVerdict::Refused(reason);
+    }
+    // A failed gate is worded here: the hook's words say both that the command
+    // was held back and that it ran.
+    let mut failed: Option<String> = None;
+    let gate = command_gate_decided(&input, |job| {
+        let judged = run(job);
+        failed = judged
+            .as_ref()
+            .filter(|judged| judged.verdict.gate_failed())
+            .map(|judged| judged.verdict.detail.clone());
+        judged
+    });
+    if let Some(why) = failed {
+        let note = HookOutput::notice(format!(
+            "Manvi could not check this command: {}",
+            or_unknown(&why)
+        ));
+        return ApprovalVerdict::of(signal_guard::combine(guard, note));
+    }
+    ApprovalVerdict::of(signal_guard::combine(guard, gate))
+}
+
+/// [`run_collision_guard`]'s judgement of a write that waits for a person's
+/// answer. With no session named it records no claim. Judged as a `Write`: a
+/// request can be for a file that does not exist yet, which an `Edit` never is.
+pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
+    ApprovalVerdict::of(run_collision_guard(&write_for_approval(cwd, file)))
+}
+
+fn write_for_approval(cwd: &str, file: &Path) -> HookInput {
+    HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Write".to_string(),
+        file_path: file.to_string_lossy().into_owned(),
+        ..Default::default()
+    }
 }
 
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
@@ -6241,9 +6424,20 @@ fn run_session_brief_with(
     }
 }
 
+/// The agent a session report names: `kind` is what this terminal was started as.
+#[cfg(any(target_os = "macos", test))]
+fn session_meta_agent(kind: Option<&str>, antigravity: bool) -> &'static str {
+    match kind {
+        _ if antigravity => "agy",
+        Some("agy") => "agy",
+        Some("codex") => "codex",
+        _ => "claude",
+    }
+}
+
 /// Reports an agent's authoritative `conversationId` and `artifactDirectoryPath`
 /// back to the owning GitPulse PTY session (`GITPULSE_SESSION_ID`) so multi-tab
-/// Antigravity / Claude sessions bind exact resume IDs and companion plan panes.
+/// Antigravity / Claude / Codex sessions bind exact resume IDs and companion plan panes.
 #[cfg(target_os = "macos")]
 fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     use crate::desktop::instance::{reach_owner, Request};
@@ -6263,14 +6457,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     if ask_backoff::holding(&dir, std::time::Instant::now()).is_some() {
         return;
     }
-    let agent = if input.is_antigravity()
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
-            .is_some_and(|kind| kind == "agy")
-    {
-        "agy"
-    } else {
-        "claude"
-    };
+    let kind = crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV);
+    let agent = session_meta_agent(kind.as_deref(), input.is_antigravity());
     let artifact_dir = (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.clone());
     let request = Request::AgentSessionMeta {
         terminal_id,
@@ -6289,12 +6477,9 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload, for the claim
+/// [`record_finished_edit`] writes and for live "Follow Agent" split panes
+/// (`report_agent_touched_file`, macOS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -6302,8 +6487,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -6325,8 +6508,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -6382,6 +6563,50 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
             nested_in_here: None,
             ..
         } => None,
+    }
+}
+
+/// How long a finished edit's claim may hold up the agent. A test waits for the
+/// write itself, not for a busy machine's clock.
+const FINISHED_EDIT_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_millis(500)
+};
+
+/// Claims the file an Antigravity edit just wrote, so the other agents' guard
+/// names its holder.
+///
+/// Every other host claims before the write, in [`record_let_through`], and is
+/// skipped here so one edit is not written twice. Antigravity gets no
+/// `PreToolUse` hook (`workbench::agy_plugin`), so its claim can only follow
+/// the edit; a later edit of the same file replaces the row. A claim that could
+/// not be written goes to the log, as everything `notify` does: the edit is
+/// already on disk.
+fn record_finished_edit(input: &HookInput) {
+    if !input.is_antigravity() || input.session_id.is_empty() {
+        return;
+    }
+    let input = input.clone();
+    let recorded = within_budget(FINISHED_EDIT_BUDGET, move || {
+        // A plan in the conversation's own folder is not a file of the repository.
+        match extract_touched_file_report(&input).filter(|report| !report.artifact) {
+            Some(edit) => crate::insights::claims::record_observed(
+                Path::new(&edit.repo),
+                &input.session_id,
+                &edit.path,
+                &input.cwd,
+                crate::insights::claims::now_ms(),
+            ),
+            None => Ok(()),
+        }
+    });
+    match recorded {
+        Some(Ok(())) => {}
+        Some(Err(why)) => {
+            log::warn!(target: "hooks", "a finished edit was not claimed: {why}");
+        }
+        None => log::warn!(target: "hooks", "a finished edit was not claimed in time"),
     }
 }
 
@@ -7499,6 +7724,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_finished_edit(input);
         report_agent_touched_file(input);
     }
     out
@@ -8494,6 +8720,8 @@ mod tests {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: None,
+                quarantined_count: None,
             },
             deadline_expired: false,
             duration_ms: 12,
@@ -10282,6 +10510,100 @@ done
         assert!(rendered.contains("scope.unplanned"), "{rendered}");
     }
 
+    /// A Codex or ACP request is refused what a Claude session's hook refuses,
+    /// and a check that did not run is said without claiming the command ran.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_awaiting_an_answer_is_judged_as_the_hook_judges() {
+        let judge = |cwd: &str, command: &str| {
+            judge_command_for_approval_with(cwd, command, |job| Some(job()))
+        };
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        {
+            let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+            let ApprovalVerdict::Refused(why) = judge(&repo, "echo x > docs/elsewhere.md") else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            assert!(matches!(
+                judge(&repo, "kill -- -1"),
+                ApprovalVerdict::Refused(_)
+            ));
+        }
+        {
+            let _binary = install_manvi(dir.path(), "allowing-manvi", FAKE_ALLOWING_MANVI, &serial);
+            assert_eq!(judge(&repo, "cargo test"), ApprovalVerdict::Passed);
+        }
+        let _none = crate::harness::sidecar::bind_no_binary(&serial);
+        // No task is bound here, so nothing is refused for want of a harness.
+        let (_unbound, repo, _) = scoped_hook_fixture(false);
+        let ApprovalVerdict::Noted(note) = judge(&repo, "cargo test") else {
+            panic!("an absent harness is said, and is not a refusal");
+        };
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("UNGATED"), "{note}");
+    }
+
+    /// A new file is judged as one: planned as `create`, it would be refused as
+    /// a `modify`.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_awaiting_an_answer_says_whether_the_file_is_new() {
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+        for (file, op) in [("docs/elsewhere.md", "create"), ("seed.txt", "modify")] {
+            let file = Path::new(&repo).join(file);
+            let input = write_for_approval(&repo, &file);
+            let output = collision_guard_with(&input, BUDGET, |job| Some(job()));
+            let ApprovalVerdict::Refused(why) = ApprovalVerdict::of(output) else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            let sent = std::fs::read_to_string(&requests).unwrap();
+            let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+            assert_eq!(last["params"]["op"], op, "{last}");
+        }
+    }
+
+    /// The gate's failure is worded for an action Waylode was about to take.
+    #[test]
+    fn a_write_the_harness_could_not_judge_is_said_to_be_the_persons() {
+        let why = crate::harness::sidecar::HarnessError::Unavailable("busy".to_string());
+        let judged = ScopedVerdict {
+            verdict: crate::harness::policy::PolicyVerdict::unchecked("src/x.rs", &why),
+            bound: true,
+            unscoped: None,
+        };
+        let ApprovalVerdict::Noted(note) = ApprovalVerdict::of(write_scope_decision(&judged))
+        else {
+            panic!("a check that did not run is not a refusal");
+        };
+        assert!(note.contains("left to you"), "{note}");
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("did not run it"), "{note}");
+    }
+
+    /// A harness that is there and does not answer leaves the request to the
+    /// person, as it leaves a Claude session's command to run.
+    #[test]
+    fn a_check_that_failed_leaves_the_request_to_the_person() {
+        let command = "cargo test";
+        let verdict = judge_command_for_approval_with("/nowhere", command, |_job| {
+            gate_wait(
+                command,
+                Err(BudgetMiss::SpawnFailed("no thread".to_string())),
+            )
+        });
+        assert_eq!(
+            verdict,
+            ApprovalVerdict::Noted(
+                "Manvi could not check this command: the check did not run".to_string()
+            )
+        );
+    }
+
     #[cfg(unix)]
     fn in_mode(mut input: HookInput, mode: &str) -> HookInput {
         input.permission_mode = mode.to_string();
@@ -11052,6 +11374,63 @@ done
         assert!(quiet.is_silent(), "{:?}", quiet.render());
     }
 
+    /// Where no person approves the agent's steps, a chat refuses what it would
+    /// have asked, bypass included, and says who holds the file. A chat where
+    /// one does, and a terminal in any mode, answer as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_nobody_is_watching_refuses_a_held_file_and_says_who_holds_it() {
+        let farm = farm_bound(false, false, 1);
+        std::fs::write(farm.sibling_dirs[0].join("seed.txt"), "theirs").unwrap();
+        let held = edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo));
+        let chat = |mode: &str| HookInput {
+            chat_thread: true,
+            ..in_mode(held.clone(), mode)
+        };
+        let decided = |input: &HookInput| {
+            let output = guard_here(input);
+            let decision = output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|specific| specific.permission_decision);
+            (decision, said(&output))
+        };
+        for mode in ["auto", "dontAsk", BYPASS_PERMISSIONS, "a-later-mode", ""] {
+            let (decision, said) = decided(&chat(mode));
+            assert_eq!(decision, Some(PermissionDecision::Deny), "{mode}: {said}");
+            assert!(said.contains("sibling-0"), "{mode}: {said}");
+            assert!(said.contains("Ask first"), "{mode}: {said}");
+            // The person's own terminal keeps its answer.
+            let (terminal, _) = decided(&in_mode(held.clone(), mode));
+            let expected = (mode != BYPASS_PERMISSIONS).then_some(PermissionDecision::Ask);
+            assert_eq!(terminal, expected, "{mode}");
+        }
+        for mode in WATCHED_MODES {
+            let (decision, said) = decided(&chat(mode));
+            assert_eq!(decision, Some(PermissionDecision::Ask), "{mode}: {said}");
+        }
+        // A file nobody holds is not refused.
+        let free = HookInput {
+            chat_thread: true,
+            ..in_mode(
+                edit_call(&farm.repo, &format!("{}/README.md", farm.repo)),
+                "dontAsk",
+            )
+        };
+        assert_eq!(decided(&free).0, None);
+    }
+
+    #[test]
+    fn only_the_hooks_own_argument_makes_a_call_a_chats() {
+        let read = |argument| {
+            let payload = r#"{"tool_name":"Edit","chat_thread":true,"chatThread":true}"#;
+            read_for("collision-guard", argument, payload.as_bytes()).unwrap()
+        };
+        assert!(read(Some(CHAT_THREAD)).chat_thread);
+        assert!(!read(None).chat_thread);
+        assert!(!read(Some("other")).chat_thread);
+    }
+
     /// S3-08. The holder's file is new and untracked in a new directory, and
     /// absent from the asker: status without `-u` named `new/`, so the exact
     /// path never matched.
@@ -11609,7 +11988,7 @@ done
         let own = insights::snapshot(&farm.repo);
         let alone = spawn_cost(&farm.dirs, &marks);
 
-        eprintln!("git children per gitpulse_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
+        eprintln!("git children per waylode_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
         // The one `worktree list` left is the ledger's own address resolution,
         // which the asker still makes (`complete_snapshot`); no status read, and
         // nothing else, is started for the three git facets.
@@ -13729,6 +14108,15 @@ done
     }
 
     #[test]
+    fn a_session_report_names_the_agent_its_terminal_was_started_as() {
+        assert_eq!(session_meta_agent(Some("codex"), false), "codex");
+        assert_eq!(session_meta_agent(Some("agy"), false), "agy");
+        assert_eq!(session_meta_agent(Some("claude"), false), "claude");
+        assert_eq!(session_meta_agent(None, false), "claude");
+        assert_eq!(session_meta_agent(None, true), "agy");
+    }
+
+    #[test]
     fn every_event_the_plugin_can_route_produces_an_acceptable_report() {
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
@@ -15481,6 +15869,76 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        /// Antigravity has no hook before a tool runs, so its claim is written
+        /// by the report after it. A host that has one already claimed.
+        #[test]
+        fn a_finished_antigravity_edit_is_claimed_once_and_no_other_hosts_is() {
+            let serial = crate::test_support::env::env_serial();
+            let artifacts = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .set(
+                    crate::alerts::bridge::SOCKET_ENV,
+                    artifacts.path().join("hook.sock"),
+                );
+            let repo = crate::test_support::git_repo();
+            let root = std::fs::canonicalize(repo.path()).unwrap();
+            let finished = |payload: Value| {
+                // No terminal to report to: the claim does not depend on one.
+                let _ = run_notify(
+                    Some("tool_finished"),
+                    &HookInput::from_value(&payload),
+                    |_, _| Ok(()),
+                    INJECTED_TRANSPORT,
+                );
+            };
+            let agy = |tool: &str, file: &Path, error: &str| {
+                json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-session",
+                    "workspacePaths": [root.to_string_lossy()],
+                    "artifactDirectoryPath": artifacts.path().to_string_lossy(),
+                    "error": error,
+                    "toolCall": { "name": tool, "args": { "Path": file.to_string_lossy() } }
+                })
+            };
+            // Edited twice: one row, refreshed.
+            finished(agy("write_file", &root.join("src/agy.rs"), ""));
+            finished(agy("edit_file", &root.join("src/agy.rs"), ""));
+            // Nothing was edited, the edit failed, or it was no repository file.
+            finished(agy("read_file", &root.join("src/read.rs"), ""));
+            finished(agy("write_file", &root.join("src/failed.rs"), "denied"));
+            finished(agy("write_file", &artifacts.path().join("plan.md"), ""));
+            // Claude Code's guard claimed this one before the write.
+            finished(json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "claude-session",
+                "cwd": root.to_string_lossy(),
+                "tool_name": "Write",
+                "tool_input": { "file_path": root.join("src/claude.rs").to_string_lossy() }
+            }));
+
+            let read = crate::insights::claims::read_for_worktree(
+                &root,
+                crate::insights::claims::now_ms(),
+            )
+            .unwrap();
+            let rows: Vec<_> = read
+                .rows
+                .iter()
+                .map(|row| (row.session_id.as_deref(), row.path.as_str(), row.source))
+                .collect();
+            assert_eq!(
+                rows,
+                [(
+                    Some("agy-session"),
+                    "src/agy.rs",
+                    crate::insights::claims::ClaimSource::Observed
+                )]
+            );
         }
     }
 
@@ -18039,6 +18497,84 @@ done
             tool_config::cross_worktree_claim_guard(),
             SharedCheckoutGuardMode::Enforce
         );
+    }
+
+    /// The setting, through the guard itself: the test above joins the parts by
+    /// hand, so it passes with the guard ignoring what was set.
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_guard_set_to_enforce_refuses_the_edit_even_in_bypass_mode() {
+        use crate::tool_config;
+        use std::os::unix::fs::PermissionsExt;
+        let repo = crate::test_support::git_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let lanes = crate::engine::git_cli::resolve_git_common_dir(&root)
+            .unwrap()
+            .join("gitpulse")
+            .join("lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let now = crate::insights::claims::now_ms();
+        let pid = std::process::id();
+        let holder = "22222222-3333-4444-8555-666666666666";
+        let peers = serde_json::json!({ "peers": [{
+            "peer_id": "claude:other-lane",
+            "provider": "claude",
+            "surface": "cli",
+            "provider_session_id": holder,
+            "worktree_path": elsewhere.path(),
+            "turn_state": "working",
+            "pid": pid,
+            "proc_start_ns": crate::workbench::process_birth::started_unix_nanos(pid),
+            "updated_at_ms": now,
+        }]});
+        let claims = serde_json::json!({ "lanes": [{
+            "agent_id": "other-lane",
+            "branch": "feat/other",
+            "worktree_path": elsewhere.path(),
+            "sparse_cone": [],
+            "claimed_files": ["held.rs"],
+            "claimed_symbols": [],
+            "updated_at_ms": now,
+            "expires_at_ms": now + 600_000,
+            "session_id": holder,
+        }]});
+        std::fs::write(lanes.join("peers.json"), peers.to_string()).unwrap();
+        std::fs::write(lanes.join("claims.json"), claims.to_string()).unwrap();
+
+        let config = tempfile::tempdir().unwrap();
+        let tools = config.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        for (mode, expected) in [("enforce", Some(PermissionDecision::Deny)), ("ask", None)] {
+            std::fs::write(
+                &tools,
+                format!(r#"{{"version":1,"cross_worktree_claim_guard":"{mode}"}}"#),
+            )
+            .unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(tool_config::TOOL_CONFIG_ENV, &tools)
+                .invalidating(tool_config::invalidate_cache);
+            let mut edit = edit_call(
+                root.to_str().unwrap(),
+                root.join("held.rs").to_str().unwrap(),
+            );
+            edit.session_id = "session-b".into();
+            let out = guard_here(&in_mode(edit, BYPASS_PERMISSIONS));
+            assert_eq!(
+                out.hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                expected,
+                "{mode}: {}",
+                said(&out)
+            );
+            assert!(
+                said(&out).contains("other-lane"),
+                "{mode} does not name who holds the file: {}",
+                said(&out)
+            );
+        }
     }
 
     #[test]

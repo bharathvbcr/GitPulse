@@ -99,7 +99,7 @@ export interface CommitTarget {
 }
 
 /** How the current selection was created; decides what a preference flip may refetch. */
-export type SelectionKind = "file" | "commit" | "range" | "compare";
+export type SelectionKind = "file" | "commit" | "range" | "compare" | "stash";
 
 export interface FileStatus {
   path: string;
@@ -270,6 +270,14 @@ export interface RepoSession {
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
   selectedCompareBase: string | null;
+  /**
+   * The ends of a merge-base range (`selectedRangeFrom...selectedRangeTo`), set
+   * only while `selectionKind` is "range". Every other selection clears them.
+   */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
+  /** The object id of the stash entry on screen, only while `selectionKind` is "stash". */
+  selectedStash: string | null;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -365,6 +373,8 @@ export interface RepoSession {
   generation: number;
   /** True once this session's first snapshot has landed and rendered. */
   hasHydrated: boolean;
+  /** True once a branch list was read. `hasHydrated` alone can come from a status-only read, with `branches` still empty. */
+  branchesRead?: boolean;
   /** True while this session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /**
@@ -443,6 +453,11 @@ export interface RepoState {
   selectedCommitParentIndex: number | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
+  /** See the session fields: the range's ends while selectionKind is "range". */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
+  /** See the session field: the stash entry while selectionKind is "stash". */
+  selectedStash: string | null;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;
@@ -501,6 +516,8 @@ export interface RepoState {
   generation: number;
   /** True once the active session's first snapshot has landed and rendered. */
   hasHydrated: boolean;
+  /** True once a branch list was read. `hasHydrated` alone can come from a status-only read, with `branches` still empty. */
+  branchesRead?: boolean;
   /** True while the active session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /** True when the active session's last branch-stats attempt failed. */
@@ -533,6 +550,13 @@ export interface InternalState {
 export interface RepoStoreDeps {
   invoke?: InvokeFn;
   storage?: StorageLike | null;
+  /**
+   * Whether the workspace (tabs, recents) is saved to the shared storage and
+   * the recents sent to the native menu. Off in a detached popout window,
+   * which opens one repository and must not overwrite the main window's saved
+   * workspace or call the main-only `cmd_set_recent_menu`. Defaults to true.
+   */
+  persistWorkspace?: boolean;
   caseInsensitive?: boolean;
   graph?: {
     showRepo(path: string | null): void;

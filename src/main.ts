@@ -9,18 +9,25 @@ import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
+import { installPageDragBridge } from "./lib/desktop/pageDrag";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
 import { interfaceStore } from "./lib/stores/interfaceStore";
+import { hostPlatformNow } from "./lib/stores/platformStore";
+import { LAYERS } from "./lib/ui/layers";
 import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads, configureTransportInvoke } from "./lib/ipc/invoke";
 import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/bootListeners";
 import { parseStage1BenchParams } from "./lib/terminal/stage1Bench";
+import { parsePopoutQuery } from "./lib/windowing/popout";
+
+// A detached diff or terminal window loads this same entry point.
+const isPopoutMode = parsePopoutQuery(window.location.search) !== null;
 
 applyPlatformClass();
 
@@ -44,6 +51,17 @@ configureTransportInvoke(createTransportInvoke);
 if (isTauri()) {
   const stopNativeRendering = installNativeRendering();
   import.meta.hot?.dispose(stopNativeRendering);
+}
+
+// Drags inside the page (a file onto the dock, a tab along its strip). The
+// window's own file-drop handler takes them on macOS and Windows; on Linux
+// WebKitGTK gives them to the page, and the bridge stays out of the way.
+if (isTauri()) {
+  const stopPageDrags = installPageDragBridge(window, {
+    enabled: () => hostPlatformNow().os !== "linux",
+    ghostZIndex: LAYERS.TOOLTIP,
+  });
+  import.meta.hot?.dispose(stopPageDrags);
 }
 
 // Capture every failure channel (uncaught errors, unhandled rejections,
@@ -114,8 +132,10 @@ const app = stage1Bench
     });
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
-// start so a request does not wait for a dock to be opened first.
-if (isTauri() && !stage1Bench) {
+// start so a request does not wait for a dock to be opened first. Main window
+// only: these requests are broadcast, and a popout that also heard them would
+// open the browser session or spawn the agent a second time.
+if (isTauri() && !stage1Bench && !isPopoutMode) {
   const stopBrowseRequests = installBrowseRequests().catch((error: unknown) => {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;

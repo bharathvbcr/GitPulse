@@ -225,6 +225,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "written to, never read from: a sandbox test that could not run says NOT CHECKED in the CI summary, where a passing test's output is not shown; no result depends on it",
     ),
     (
+        "SHELL",
+        "names the login shell the PATH probe asks, only in the app and the terminal host; no state location",
+    ),
+    (
         "HOME",
         "rewritten to the per-process root by the constructor",
     ),
@@ -391,6 +395,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
         "MERGE_CONFLICTS_REPO",
         "opt-in benchmark driver: the repository an ignored test only reads",
+    ),
+    (
+        "FILE_HISTORY_BENCH",
+        "opt-in measurement input: the repository and file an ignored test only reads (src/engine/file_commits_tests.rs)",
     ),
     (
         "MERGE_FUZZ_SEED",

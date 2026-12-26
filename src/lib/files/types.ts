@@ -61,6 +61,11 @@ export interface FileBlob {
    * tree has no file (the index supplied the content); null for a commit read.
    */
   disk_base?: string | null;
+  /**
+   * Set when `base64` is only the start of a binary file too large to read
+   * whole. It changes when the file does; it is no base for a save.
+   */
+  prefix_stamp?: string | null;
 }
 
 /** `engine::git_cli::SavedFile`: the base a draft carries after a save. */

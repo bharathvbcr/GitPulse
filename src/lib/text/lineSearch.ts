@@ -36,6 +36,8 @@ export interface LineMatchRange {
 export interface SearchOptions {
   caseSensitive?: boolean;
   regex?: boolean;
+  /** Match only where no ASCII letter, digit or `_` touches the match, as `git grep -w` does. */
+  wholeWord?: boolean;
   /** Hard ceiling on collected matches; the result says when it was hit. */
   maxMatches?: number;
   /**
@@ -313,8 +315,9 @@ export function buildMatcher(query: string, options: SearchOptions = {}): RegExp
   // A literal query is escaped, so nesting is impossible by construction and
   // only a user-written pattern is ever refused.
   if (options.regex && hasUnboundedNesting(query)) return null;
+  const core = options.regex ? query : escapeRegExp(query);
   try {
-    return new RegExp(options.regex ? query : escapeRegExp(query), flags);
+    return new RegExp(options.wholeWord ? `(?<![A-Za-z0-9_])(?:${core})(?![A-Za-z0-9_])` : core, flags);
   } catch {
     return null;
   }

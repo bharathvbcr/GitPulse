@@ -100,6 +100,7 @@
             bind:this={inputEl}
             bind:value
             type="text"
+            aria-label={options.title}
             placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
             class="gp-field w-full"
             aria-invalid={problem ? "true" : undefined}

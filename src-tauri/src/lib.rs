@@ -22,6 +22,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod asset;
 pub mod browser;
 pub mod build_cache;
 pub mod campaigns;
@@ -37,6 +38,9 @@ pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
+// Both builds: `waylode-mcp` sends these calls and is built without the app. The
+// host that acts on them, `mavi::delegate`, is `gui`-only.
+pub mod delegation;
 #[cfg(feature = "gui")]
 pub mod desktop;
 #[cfg(not(feature = "gui"))]
@@ -46,7 +50,9 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_console;
 pub mod enterprise_policy;
+pub mod enterprise_status;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -91,6 +97,7 @@ pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
+pub mod palette;
 mod pools;
 pub mod portable_repo_id;
 pub mod preflight_policy;
@@ -135,6 +142,10 @@ pub mod work_snapshot;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
+
+// Declarative VS Code extensions share mods' safe mode, folder and audience.
+#[cfg(feature = "gui")]
+pub mod vscode_ext;
 
 #[cfg(feature = "gui")]
 use commands::*;
@@ -564,7 +575,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
         .plugin(desktop::navigation_guard())
@@ -608,6 +619,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
+            // Before any terminal is reconnected or agent hook runs: a hook in
+            // another process treats a person's mailbox message as theirs only
+            // when this broker verifies the app issued it.
+            #[cfg(unix)]
+            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
+                log::warn!(target: "alerts", "the approval broker did not start; messages sent to agents will be delivered as unverified: {error}");
+            }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is
@@ -646,6 +664,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
             workbench::external_changes::install(app.handle());
+            // Threads an agent delegates run in this app, whether or not a page
+            // has asked for them yet.
+            {
+                use tauri::Manager as _;
+                mavi::delegate::attach(app.handle(), &app.state::<mavi::MaviState>());
+            }
             // An agent's `done` is held in review until Manvi verifies it;
             // this starts that verification and settles the card.
             {
@@ -770,6 +794,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
+            // Also off the setup path: it runs the user's shell profile.
+            #[cfg(unix)]
+            engine::process::start_login_shell_path_probe();
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(e) = desktop::install_menu(app.handle()) {
@@ -864,6 +891,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     start_host_load_sampler(&sampler_app);
                 });
             }
+            // Retries stops that could not reach their runner, which the panel
+            // promises. Only the app does this, never a headless binary.
+            if let Err(error) = crate::runner::start_tick() {
+                log::warn!(target: "runner", "the remote session kill switch did not start: {error}");
+                supervisor::note_degraded("runner kill switch", &error.to_string());
+            }
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.
@@ -902,6 +935,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                                 );
                                 crate::terminal::orchestrate::execute(&terminals, &ui, call)
                             }));
+                            primary.attach_mavi_orchestrate(mavi::delegate::mailbox_sink(
+                                app.handle(),
+                            ));
                             let deliver_app = app.handle().clone();
                             primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
                                 desktop::serve_agent_deliver(&deliver_app, request)
@@ -947,13 +983,22 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_set_mode,
+            mavi::cmd_mavi_set_model,
             mavi::cmd_mavi_stop,
+            mavi::delegate::cmd_mavi_delegate,
+            mavi::delegate::cmd_mavi_delegations,
+            mavi::delegate::cmd_mavi_delegation_message,
+            mavi::delegate::cmd_mavi_delegation_stop,
+            mavi::delegate::cmd_mavi_delegation_deliver,
+            mavi::delegate::cmd_mavi_delegations_forget,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
+            mavi::cmd_mavi_history,
             mavi::cmd_mavi_file_diff,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
+            mavi::cmd_mavi_list_commands,
             mavi::cmd_mavi_summarize,
             commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
@@ -985,6 +1030,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_commit_diff,
             cmd_get_commit_file_diff,
             cmd_get_range_diff,
+            cmd_get_range_files,
             cmd_get_compare_diff,
             cmd_get_compare_files,
             cmd_get_commit_notes,
@@ -1004,7 +1050,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_unstage_file,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
+            cmd_discard_selective_patch,
+            cmd_undo_selective_discard,
             cmd_commit,
+            cmd_commit_template,
             cmd_quick_commit,
             cmd_checkout_branch,
             cmd_checkout_detached,
@@ -1012,12 +1061,17 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_create_orphan_branch,
             cmd_delete_branch,
             cmd_rename_branch,
+            cmd_set_upstream,
             cmd_force_move_branch,
             cmd_deadbranch_scan,
             cmd_deadbranch_clean,
             cmd_deadbranch_list_backups,
             cmd_deadbranch_restore,
             cmd_clone_repo,
+            cmd_cancel_clone,
+            cmd_default_clone_dir,
+            cmd_preview_clone_destination,
+            cmd_init_repo,
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_auto_resolve_conflict,
@@ -1033,10 +1087,19 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_land_resolved_proposal,
             cmd_detect_language,
             cmd_get_file_blame,
+            cmd_get_file_history,
             cmd_list_repo_files,
+            cmd_palette_warm,
+            cmd_palette_files,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_get_file_preview,
+            cmd_check_language_guards,
+            cmd_inspect_asset,
+            cmd_read_asset_bytes,
+            cmd_read_asset_texture,
+            cmd_read_asset_model,
             cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
@@ -1103,12 +1166,15 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_repo_operation_action,
             cmd_stash_list,
             cmd_stash_show,
+            cmd_stash_files,
+            cmd_stash_file_diff,
             cmd_stash_action,
             cmd_stash_clear,
             cmd_stash_backups,
             cmd_stash_bring_back,
             cmd_cherry_pick,
             cmd_revert,
+            cmd_bisect_start,
             cmd_reset,
             cmd_list_remotes,
             cmd_remote_change,
@@ -1117,6 +1183,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_discard_changes,
             cmd_preview_discard,
             cmd_discard_changes_batch,
+            cmd_add_to_gitignore,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
@@ -1127,15 +1194,26 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_checkout_pr,
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
+            cmd_github_issue_texts,
+            cmd_github_pr_page,
+            cmd_github_pr_search,
+            cmd_github_review_requests,
             cmd_github_pr_diff,
+            cmd_github_pr_files,
+            cmd_github_pr_file_diff,
+            cmd_github_pr_conversation,
             cmd_github_pr_check_annotations,
             cmd_github_pr_check_logs,
+            cmd_github_run_failed_jobs,
             cmd_github_pr_preflight,
             cmd_github_pr_order,
             cmd_github_pr_sync_refs,
             cmd_github_pr_cluster,
             cmd_github_pr_plan_dry_run,
             cmd_github_pr_execute_plan,
+            cmd_github_pr_timeline,
+            cmd_github_pr_threads,
+            cmd_github_pr_viewed_files,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,
@@ -1145,6 +1223,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_trigger_workflow,
             cmd_github_rerun_run,
             cmd_github_cancel_run,
+            cmd_github_set_default_remote,
             cmd_ci_local,
             cmd_watch_repo,
             cmd_unwatch_repo,
@@ -1191,6 +1270,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_claim_transfer,
             cmd_create_tag,
             cmd_delete_tag,
+            cmd_push_tag,
+            cmd_delete_remote_tag,
             cmd_publish_release,
             cmd_list_op_snapshots,
             cmd_undo_op_snapshot,
@@ -1264,6 +1345,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             desktop::popover::cmd_get_status_state,
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,
+            desktop::popout::cmd_open_popout_window,
             cmd_resolve_git_root,
             cmd_open_worktree_path,
             cmd_reveal_worktree_path,
@@ -1417,6 +1499,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_mods_uninstall,
             cmd_mods_approve_consent,
             cmd_mods_safe_mode,
+            cmd_vscode_extensions_list,
+            cmd_vscode_extensions_install,
+            cmd_vscode_extensions_set_enabled,
+            cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
             cmd_keybindings_read,
@@ -1430,10 +1516,14 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            cmd_integration_token_status,
+            cmd_integration_token_save,
+            cmd_integration_token_delete,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,
             cmd_runner_probe,
+            cmd_runner_rename,
             cmd_runner_remove,
             cmd_runner_approval_list,
             cmd_runner_approval_grant,
@@ -1446,6 +1536,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_runner_sessions,
             cmd_runner_stop,
             cmd_runner_bring_back,
+            cmd_runner_quarantine_list,
+            cmd_runner_quarantine_review,
+            cmd_runner_quarantine_accept,
+            cmd_runner_quarantine_reject,
             cmd_runner_cleanup,
             cmd_provision_status,
             cmd_provision_budget_set,
@@ -1480,6 +1574,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
+            cmd_isolation_signing_log,
+            cmd_enterprise_policy_status,
+            cmd_enterprise_console_open,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,
@@ -1508,6 +1605,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     reaper.stop();
                 }
                 let _ = devmap::serve::clear_mcp_client_pool();
+                #[cfg(unix)]
+                alerts::approval_broker::shutdown_desktop_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No campaign starts another agent from here on.
                 campaigns::shared_campaign_runner().shut_down();

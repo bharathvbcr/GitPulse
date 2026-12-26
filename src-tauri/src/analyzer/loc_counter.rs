@@ -395,7 +395,8 @@ pub fn comment_syntax(lang: &str) -> CommentSyntax {
         // C family and the languages that borrowed its syntax.
         "C" | "C++" | "CUDA" | "Objective-C" | "Objective-C++" | "Java" | "C#" | "Kotlin"
         | "Scala" | "Groovy" | "Swift" | "Zig" | "Solidity" | "Verilog" | "SystemVerilog"
-        | "Protocol Buffer" | "GraphQL" | "AsciiDoc" | "ReScript" => C_STYLE,
+        | "Protocol Buffer" | "GraphQL" | "AsciiDoc" | "ReScript" | "Godot Shader"
+        | "ShaderLab" | "HLSL" | "GLSL" | "WGSL" => C_STYLE,
         "Go" => GO_STYLE,
         "JavaScript" | "TypeScript" | "JSX" | "TSX" => JS_STYLE,
         "Rust" => RUST_STYLE,
@@ -405,7 +406,7 @@ pub fn comment_syntax(lang: &str) -> CommentSyntax {
         "Python" => PYTHON_STYLE,
         "Shell" | "Dockerfile" | "Makefile" | "Perl" | "PowerShell" | "Procfile" => SHELL_STYLE,
         "YAML" | "TOML" | "INI" | "Git Config" | "CMake" | "R" | "Nim" | "Crystal" | "Prisma"
-        | "Nix" | "Terraform" | "GDScript" => HASH_STYLE,
+        | "Nix" | "Terraform" | "GDScript" | "Unity Asset" => HASH_STYLE,
         "Ruby" => RUBY_STYLE,
         "Julia" => JULIA_STYLE,
         "Elixir" => ELIXIR_STYLE,
@@ -433,7 +434,7 @@ pub fn comment_syntax(lang: &str) -> CommentSyntax {
         "reStructuredText" => RST_STYLE,
 
         // Formats with no comment syntax at all.
-        "Diff" | "CSV" | "TSV" | "JSON" | "Text" => CommentSyntax::NONE,
+        "Diff" | "CSV" | "TSV" | "JSON" | "Text" | "Godot Resource" => CommentSyntax::NONE,
 
         // Unknown: assume the most common shape rather than "no comments".
         _ => C_STYLE,

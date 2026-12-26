@@ -103,11 +103,16 @@ fn main() {
 /// failure the user has to look at. The installed panic hook has already logged
 /// the fault. A worktree hook that panicked exits non-zero instead
 /// ([`hooks::worktree::exit_code_after_panic`]): for those events exit 0 means
-/// "made" or "removed", which a panic never did.
+/// "made" or "removed", which a panic never did. So does a secret scan git
+/// runs: exit 0 would let the commit or push through unread.
 fn run_guarded(decide: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
     std::panic::catch_unwind(decide).unwrap_or_else(|_| {
         log::error!(target: "hook", "waylode-hook panicked; no decision");
-        let code = hooks::worktree::exit_code_after_panic();
+        let code = if is_git_scan() {
+            1
+        } else {
+            hooks::worktree::exit_code_after_panic()
+        };
         if code == 0
             && is_agy_invocation_from(std::env::args().skip(1), hooks::is_antigravity_env())
         {
@@ -115,6 +120,15 @@ fn run_guarded(decide: impl FnOnce() -> i32 + std::panic::UnwindSafe) -> i32 {
         }
         code
     })
+}
+
+/// Whether git started this process as one of the secret scans of
+/// [`hooks::git_hooks`]. Read without `args`, which panics on an argument that
+/// is not UTF-8.
+fn is_git_scan() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|mode| mode.to_str().is_some_and(hooks::git_hooks::is_mode))
 }
 
 /// Whether this run serves Antigravity, which needs a JSON object on stdout
@@ -202,6 +216,19 @@ fn decide() -> i32 {
         "check-collisions" | "pre-push" | "install-pre-push" | "uninstall-pre-push"
     ) {
         return run_collision_cli(&subcommand, &args[1..]);
+    }
+
+    if hooks::git_hooks::is_mode(&subcommand) {
+        return match hooks::git_hooks::run(&subcommand, &args[1..], io::stdin()) {
+            Ok(()) => 0,
+            Err(refusal) => {
+                emit_stderr(format!(
+                    "{refusal}\nTo run one git command without this scan, set {}=1 for it.\n",
+                    hooks::git_hooks::SKIP_SCAN_ENV
+                ));
+                1
+            }
+        };
     }
 
     if subcommand == "plugin" {
@@ -389,7 +416,7 @@ Exec options:
   --command <cmd>             Shell command to execute (or pass as positional arg)
   --child <session-id>        Reuse an existing owned 'shell' session (default: spawn fresh shell)
   --cwd <dir>                 Subdirectory inside the repository when spawning a fresh shell
-  --timeout-ms <1..25000>     Wait ceiling in milliseconds (default: 10000)
+  --timeout-ms <1..25000>     Wait ceiling for the command in milliseconds (default: 10000); a new shell gets up to 15 s more to show its prompt
   --pattern <substring>       Wake early as soon as output contains substring
   --keep-open | --ephemeral   Keep shell open after running (default: keep open)
   --split | --no-split        Split pane when spawning a fresh shell
@@ -1336,13 +1363,18 @@ const COLLISION_CLI_USAGE: &str = "\
 Usage:
   waylode-hook check-collisions [--repo <path>] [--paths <p1,p2>] [--json]
   waylode-hook pre-push [--repo <path>] [--paths <p1,p2>] [--json]
-  waylode-hook install-pre-push [--repo <path>] [--no-activate]
+  waylode-hook install-pre-push [--repo <path>] [--secret-scan] [--no-activate]
   waylode-hook uninstall-pre-push [--repo <path>]
 
 install-pre-push sets core.hooksPath in the repository's local git config, so git
 runs the gate and then your own hooks. --no-activate writes the hook files and
 leaves core.hooksPath alone. uninstall-pre-push restores the previous
 core.hooksPath, or unsets it if there was none.
+
+--secret-scan also scans every commit, commit message and push in this repository
+for credentials, made with Waylode or not, and refuses the ones that hold any. A
+later install keeps the scan; uninstall-pre-push ends it. WAYLODE_SKIP_SECRET_SCAN=1
+leaves it out of one git command and still runs your own hooks.
 
 Local-only collision, declared-claim, symbol-claim, and committed-divergence gate.
 Zero network calls. Exits 0 when clean, 1 on active conflicts, 2 on incomplete/failed scan.
@@ -1353,6 +1385,7 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
     let mut paths_filter: Vec<String> = Vec::new();
     let mut json_output = false;
     let mut activate_hook = true;
+    let mut secret_scan = false;
 
     let mut iter = args.iter();
     while let Some(raw) = iter.next() {
@@ -1367,6 +1400,9 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
             }
             "--no-activate" if subcommand == "install-pre-push" => {
                 activate_hook = false;
+            }
+            "--secret-scan" if subcommand == "install-pre-push" => {
+                secret_scan = true;
             }
             "--repo" => match next_flag_value(flag, inline, &mut iter) {
                 Ok(v) => repo_override = Some(v),
@@ -1429,16 +1465,22 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
             &repo_root,
             exe.as_deref(),
             activate_hook,
+            secret_scan,
         ) {
             Ok(installed) => {
+                let gate = if secret_scan {
+                    "pre-push collision gate and secret scan"
+                } else {
+                    "pre-push collision gate"
+                };
                 if activate_hook {
                     emit(format!(
-                        "Installed and activated Waylode pre-push collision gate at {}\n",
+                        "Installed and activated Waylode {gate} at {}\n",
                         installed.display()
                     ));
                 } else {
                     emit(format!(
-                        "Materialized Waylode pre-push collision gate at {} (core.hooksPath unchanged)\n",
+                        "Materialized Waylode {gate} at {} (core.hooksPath unchanged)\n",
                         installed.display()
                     ));
                 }
@@ -1683,6 +1725,8 @@ mod tests {
             "install-pre-push sets core.hooksPath in the repository's local git config",
             "--no-activate writes the hook files and leaves core.hooksPath alone",
             "uninstall-pre-push restores the previous core.hooksPath, or unsets it",
+            "--secret-scan also scans every commit, commit message and push",
+            hooks::git_hooks::SKIP_SCAN_ENV,
         ] {
             assert!(help.contains(said), "{help}");
         }

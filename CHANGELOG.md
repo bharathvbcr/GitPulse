@@ -13,6 +13,126 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **A Mavi thread can hand work to other Mavi threads.** Its agent starts them with
+  `waylode_thread_delegate` on any agent you have set up, each in a worktree of its
+  own and with no more permission than its parent, or has one review what another
+  finished. Results come back to the parent as messages, and only you answer a
+  delegated thread's questions. The other tools are `waylode_thread_status`,
+  `waylode_thread_wait`, `waylode_thread_message` and `waylode_thread_stop`; they
+  need the running app. See [Mavi](docs/MAVI.md#delegating-to-other-agents).
+- **Codex and your custom ACP agents run in Mavi.** Choose the agent when you start
+  a thread. **Continue with another agent** in a thread's header moves the work to
+  a different one in the same worktree, with a recap for its first message. Only
+  Claude Code runs on an SSH host. See [Mavi](docs/MAVI.md#agents-you-can-run).
+- **Review requests from every repository in one list.** **Fleet → Review requests**
+  lists the open pull requests that ask for your review, or a team's you are in,
+  grouped by repository, with their checks and a link. It makes one GitHub read when
+  you open it and one per **Refresh**, and nothing in the background.
+- **Search pull requests on GitHub.** The pull request filter in Work → Remote only
+  matched the rows already loaded. **Search GitHub**, or Enter, now asks GitHub for
+  up to 50 matches in the chosen state, with its qualifiers: `author:`, `label:`,
+  `review-requested:@me`, `is:merged` and the others.
+- **An imported GitHub issue brings its description.** A task made from an issue held
+  only its title, link, labels and dates. It now holds the issue's own text too, up
+  to 16 KB, inside a code fence and named as untrusted, because anyone can file an
+  issue and an agent reads the task. When the text can't be read the task is still
+  created and says so.
+- **Coverage of the lines you changed.** Insights → Coverage → **Changed files**
+  marks each tracked file with uncommitted edits as covered, partial, stale
+  (edited after its report was written) or unmeasured. Untracked files are not
+  checked. The page also shows when the newest report was written, and rescans by
+  itself when a report is written, gitignored ones included.
+- **Review, accept and discard work brought back from a runner.** The review now
+  shows the diff and names lines that look like secrets. **Accept onto branch** puts
+  a branch at the work, and **Discard** deletes it; both ask in a system dialog. A
+  branch that exists moves only from the commit the review compares with, and never
+  while it is checked out. Work waiting for review is listed in the Runners panel
+  after a restart, work brought back by older versions included. Bringing back the
+  same session twice keeps both.
+- Work an agent amended or rebased on a runner can be brought back. It was refused.
+- **Runners panel.** Rename a runner, check all runners at once, pick a host from your
+  ssh config, and see why a check failed and how many places have a session open. The
+  host key is optional when ssh already trusts the host: the key ssh verified is
+  pinned and shown before you confirm.
+- **Pull requests show up where you work.** Branch rows, worktrees, Work, code
+  stacks, commits, Fleet and the header carry a chip with the pull request's
+  number, toned by its checks. Resting on one shows a card with the title, state,
+  checks, review, branches, author and size, and the age of the read it comes
+  from. A card never calls `gh`: chips appear once Work has read the repository.
+- **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
+  view, `#` and a number in the command palette, and the header chip open it
+  under **Work → Remote**, merged and closed ones included.
+- **A pull request's Conversation tab** shows its comments, reviews and inline
+  threads, with resolved, outdated and hidden ones folded. It is read when the
+  tab is first opened, and says what was left out or couldn't be read.
+- `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
+  asks, commit messages and pull request text are links to the pull request. A
+  bare number is one only when the last read of that conversation's own
+  repository lists it; an address is one whenever it names that repository.
+- **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
+  places one review thread in an agent's prompt. Neither sends anything by
+  itself, and GitHub text is marked as other people's words, never typed into a
+  plain terminal.
+- A pull request's description is rendered as Markdown, and its header shows
+  state, checks, review and merge state as labelled chips.
+
+- **Files move freely between the tree, the dock and Code.** Drag a file to a
+  terminal to type its path, to a pane's edge to open it beside the terminal, or to
+  the tab strip to open it as a tab. With the dock closed, a strip along its edge
+  takes the drop; hold there, or over a tab, and it opens so you can pick a pane. Drag a
+  file, or a Files tab from the dock, to the page to open it in Code. Each target
+  says what a drop will do. The tree's menu has the same moves for the keyboard: **Open
+  in Code**, **Open in the dock** and **Open beside the terminal**.
+- Several files or a folder dropped on the window from Finder or Explorer open
+  together, up to 20. A folder outside any repository is browsed read-only.
+- **Organization policy you can enforce and see.** An
+  administrator's `policy.json` can now lock settings: agents' MCP tool families,
+  features, the review gate, local-only browsing, the same-file guards and others.
+  **Settings → Privacy & Permissions → Organization policy**, `wl policy status` and `wl policy check <file>`
+  show what is locked and every entry that is not in force. `locked_tool_config`
+  was accepted before and did nothing. See
+  [Organization policy](docs/ORGANIZATION_POLICY.md).
+- **Open more controls in browser**, under **Organization policy**, opens a page
+  Waylode serves on this machine only. An administrator can write a `policy.json`
+  with every setting it can lock, have it checked as they type, compare it with the
+  installed one, and search and export the isolation logs. It changes nothing on the
+  machine: you install the file. `wl policy console` serves it without the app.
+- **Settings → Updates** says when your organization manages updates, and why. A
+  policy that could not be verified showed a default channel there instead.
+- A log of what Waylode's signer was asked to sign for sandboxed sessions, beside
+  the egress log. That log now shows the time and reason of each entry, and the
+  entries of terminal sessions: it was empty on macOS and Linux, where another
+  process runs them.
+- **Work on files side by side in Code → Explorer.** Split the editor into up to
+  three groups with `⌘\`, open a file's uncommitted change in a tab of its own,
+  and close, pin or move tabs from their menu.
+- **More editing commands**: comment, indent, move, copy, join and delete lines,
+  replace in a file, folding, snippets, and suggestions from the words in the file.
+  The keyboard-shortcuts window lists the keys.
+- **Language checks while you edit.** Waylode marks layout mistakes that a language
+  punishes, such as a Go `{` or `else` on its own line, and offers a fix where there
+  is only one right answer. They cover Go, Python, JavaScript, TypeScript, C, C++,
+  shell, YAML, Makefiles and JSON, and can be turned off.
+- **Changes or blame beside the code.** One side of the editor shows the lines
+  changed since the last commit, or blame as a color strip or with author and age.
+  The other side shows an overview of the whole file. Both can be switched off from
+  **Margin** in the status bar, and the command palette lists what the side can show.
+- **History of the open file.** The path bar's **History** button lists the file's
+  commits, followed across renames. Choosing one shows that version in place, and
+  **Older** and **Newer** step through them. Paths with spaces work.
+- **Viewers for tables (CSV, TSV), Jupyter notebooks, JSON, and zip and tar
+  archives.** Notebooks are not run and archives are not extracted.
+- **Themes, snippets and language settings from VS Code extensions.** Install a
+  local `.vsix` file in **Settings → VS Code extensions**. Waylode never runs
+  extension code, so commands, panels, debuggers and language servers from an
+  extension do not work. An extension stays off until you enable it.
+- **Audio, video, game files and other binaries open in Explorer.** They showed a hex
+  dump only. Sound and video play, game textures (TGA, DDS, VTF, KTX, PVR,
+  ASTC and others), Aseprite art, fonts, BMP and ICO are drawn, and 3D models (GLB,
+  STL, PLY, 3DS, Quake MD2 and MD3) can be turned and zoomed. Engine packages, ROMs,
+  archives and programs show what they are and what is inside. Every byte is behind
+  **Hex**, with a search and a jump to an offset. A binary over 8 MB opens too, where it used to fail. See [View reference](docs/VIEW_REFERENCE.md).
+- Shader, Godot, Unity, glTF and Unreal project files have a language name.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -24,6 +144,24 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - `wl workspace export --no-index` leaves out the code index, which can be rebuilt and
   can be too large for the archive.
 - The headless container image and `bootstrap.sh --from-source` include `wl`.
+- **Work → Overview is now a Dashboard of cards.** Pull requests, issues, tasks
+  with their deadlines, current agents, and local and remote branches each get a
+  card with a count, a bar and up to five rows that expand in place. Pull requests
+  and issues assigned to your GitHub account come first. The rows
+  per worktree and their filters are in the **Work in flight** card, closed until
+  you open it. Searching the command palette for "overview" still finds the page.
+- **The command palette searches everything at once.** Type in `⌘K` or the view
+  bar's field to find commands, files, branches, commits, symbols and text inside
+  files in one list. A prefix still searches one kind: `>` is commands, and `"` is
+  new and finds text. A misspelt command or file is found anyway, and so are other
+  words for a command (`preferences`, `undo`). `model.ts:42` opens the file at that
+  line, and `*.ts` and `!test` narrow a file search.
+- Before anything is typed, the palette suggests what the repository needs: conflicts
+  to resolve, files to commit, commits to push or pull.
+- In the palette, `⌘↵` opens a file in your editor, `⇧↵` copies its path, `↑` in an
+  empty field brings back earlier searches, and `Ctrl+N` / `Ctrl+P` move the
+  selection. New commands copy the branch, commit hash, path or line, stage or
+  unstage all changes, check out the default branch, and show the open file's history.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -56,6 +194,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   program or key. A program that changes, such as after `brew upgrade`, has to be
   confirmed again. With signing on, a session that cannot sign says so in its first
   line, and a commit that needs a signature fails there.
+- **Mavi threads check for other agents' work before they edit a file.** A local
+  Claude thread now runs the collision guard that agent terminals have. When
+  another worktree holds the file, a thread that asks for approvals asks you. One
+  that runs without them, Bypass included, refuses the edit and tells the agent
+  who holds the file. SSH, Codex and ACP threads, races and campaigns are not
+  covered.
 - Stash only the staged changes: the Stash form has an "Only staged changes"
   option that saves what is staged and leaves other changes in place. It is
   refused for a file that has both staged and unstaged changes, and while a
@@ -72,6 +216,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   would overwrite, so that undoing it brings them back, and refuses, naming the file,
   where it would overwrite an ignored file with other content or a file over the size
   limit.
+- **Discard selected hunks or lines, with Undo.** The Diff view offers it for
+  unstaged changes of a changed file, beside staging. It refuses when the file is no
+  longer the one the diff shows, and Undo refuses once the file has changed again;
+  it then names the Git object that still holds the lines. Undo is offered for 30
+  seconds and not after a restart.
 - **Campaigns run agents.** Under Tasks > Campaigns & Races, a campaign is a
   list of up to 8 steps that run one after the other, each with Claude Code or
   Codex in its own worktree, ending with a verifier. Only you can start one, after
@@ -156,9 +305,30 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
   `channel-manifests.yml`, which called a script that was never in this repository.
+- **Read and join a pull request's conversation.** A pull request's detail has a **Conversation** tab with its
+  comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
+  drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
+  it changed on GitHub.
+- **Review every file of a large pull request.** When a pull request's diff is over 512 KiB, or GitHub refuses to
+  send it whole, the **Files** tab lists its files 100 at a time and loads the lines GitHub left out of that list
+  per file, on demand. The files past the cut used to be missing.
+
+- **An interactive rebase can stop.** The rebase dialog has an **edit** step: the rebase
+  stops at that commit so you can amend it, and Overview offers to continue, skip or
+  abort. A conflict stops it too, where it used to undo the whole rebase. Git runs the
+  plan itself, so a stopped rebase survives a restart and a terminal can finish it.
+  New messages for later commits are kept, and stacked branches move only at the end.
+  Moving stacked branches this way needs Git 2.38 or newer.
+- **Answer a pull request's review threads in the app.** The **Files** tab shows each review thread under the line it
+  is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. Each of these
+  asks first, because it is published on GitHub.
 
 ### Changed
 
+- **Searching files in the palette no longer stalls typing in large repositories.**
+  Files are ranked in native code on another thread instead of in the window, and the
+  list is prepared before you open the palette. Text typed with no prefix now
+  searches everything; type `>` first for commands only.
 - The runners panel says that its AWS option needs a separate `gitpulse-cloud`
   helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a
@@ -313,6 +483,78 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The pull request preflight says what its impact counts leave out.** The report
+  agents get from `waylode_pr_preflight` gave its code map counts as if they were
+  whole. Its reason now names changed files the map does not know or has no use
+  recorded for, and says when the search stopped early or the map was built from
+  files that differ from the pull request's. In a change of more than 16 files, a
+  group of files the map does not know no longer discards the counts for the rest.
+  Changed files with non-ASCII names are now found in the map.
+- **An agent's call path limited to strong links is a whole path or none.**
+  `devmap_trace` with `min_rung` could return a path with its weak links missing,
+  as if it were complete. It now looks for a path made only of links that strong.
+  When there is none, it says whether weaker links connect the two, or that it
+  could not tell.
+- **The phone and the desktop speak the same protocol.** The phone's own types had
+  drifted from the desktop's, so an inbox snapshot failed, terminal output came
+  through empty and answered approvals stayed listed. Both now read one shared set
+  of event examples. Signed decisions are kept until the desktop settles them, lost
+  or reordered frames are noticed, and a dead link is replaced. Pairing a phone is
+  still not available.
+- **Runner connections end cleanly and can be taken over.** A runner tab whose link
+  drops says why and offers **Reconnect** in the same place. Opening a session that
+  another tab shows moves it. A computer that lost its link no longer locks you out
+  of a runner: starting, reconnecting or stopping a session there ends the old
+  connection, and refreshing the list never does. Runners need the updated
+  `waylode-ptyd` for this.
+- **Stopping a runner session holds.** The desktop app now retries a stop that could
+  not reach its host, and a session stopped while it is being sent never starts its
+  agent. One slow runner no longer holds up the list for the others.
+- **Personal ssh settings no longer change runner connections.** Shared connections
+  and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
+  key follows `HostKeyAlias`.
+- **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
+  on the host. "Reconnected" shows only once the host has answered, a turn cut off by
+  a drop is closed, and a changed host key is told apart from an unknown one.
+- The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
+  page refreshes while it is being worked out.
+- A refresh whose pull request listing failed keeps the list and the open pull
+  request on screen, and says how old they are.
+- A pull request with changes requested is no longer shown in green as reviewed,
+  and the author's own replies no longer count as its first review.
+- An open pull request says when newer commits arrived and can be refreshed.
+  Inline comments can't be submitted against a commit other than the one shown.
+- Submitting a code stack no longer takes a fork's pull request for your branch,
+  and its preview says when pull requests couldn't be read.
+- Opening Mavi again no longer brings back a message that was already used, and
+  handing Mavi a message keeps an unsent draft.
+- Text between two `---` lines is no longer dropped from commit messages and
+  conversations.
+- A review comment on a line holding a code fence can no longer run on into the
+  agent's instructions.
+- **Dragging a file onto the terminal dock works on macOS and Windows.** The
+  window's own handler for files from Finder and Explorer also took every drag
+  that began inside Waylode, so a file lifted from the tree, a terminal tab or a
+  pane header could be put down nowhere. Linux was not affected.
+- Clicking a file in the sidebar's Explorer while the dock is expanded shows it.
+  It opened in Code, behind the dock. With **Auto** it now opens beside the
+  terminal, and with **Code** the dock makes room for the page.
+- A click on a file whose pointer moves a few pixels opens the file instead of
+  starting a drag that goes nowhere (macOS and Windows).
+- On a Retina display, a file from Finder lands on the pane under the pointer. It
+  landed at half the distance from the window's corner.
+- Dropping a file of the open repository on the window opens it. It did nothing.
+- A path dropped on a terminal is written relative to the folder the shell is in,
+  or in full when the shell does not report its folder, and quoted for the shell
+  that reads it (`cmd.exe` and PowerShell differ). A file name with a backslash on macOS or Linux is no
+  longer changed.
+- A file from a worktree's tree opens from that worktree in the dock and in Code,
+  not the same path in the repository in front.
+- Files open in the dock follow a file moved or renamed in the tree, unless they
+  have unsaved edits.
+- Opening a file with a very long line, such as a minified bundle, no longer freezes
+  the code viewer. A line over 2,000 characters is drawn without colour, and
+  ⌘-click (Ctrl-click) on it looks up the name under the pointer.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
@@ -322,6 +564,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
   preview. The style policy now ships as written; scripts are still restricted.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
+- **Landing branches, predicting merges and the pre-push check work with Git
+  2.39 to 2.48.** Those versions hold back the answers Waylode waited for, so each
+  of these ran until its time limit and then failed. Waylode now starts one Git
+  process for each merge there. Git 2.49 or newer still does them all in one.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
@@ -425,6 +671,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - The file tree of another worktree (the terminal dock's, or a moved Explorer)
   creates, renames and deletes files in that worktree, and opens nothing from it
   in the repository in front.
+- The nightly benchmark's `ledger_burst` check no longer fails at random. When the
+  30 ms grouping wait was removed and the benchmark switched to appends that wait
+  for their commit, the check was set to 75% fewer database commits, which left
+  almost no margin: a commit groups only the appends already waiting, and on
+  unchanged code the median cut ran from 74% to 81% and crossed the line on macOS.
+  The check now asks for at least three appends per commit in the best of its
+  rounds and two and a half at the median, so it still fails if grouping stops or
+  weakens in most rounds.
 - A right-click in a terminal names the file under the pointer also after new
   output, and an open tab menu no longer closes by itself.
 - A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
@@ -456,12 +710,36 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   stopwords to the store, which made "crash in the login" demand words starting "in" and
   "the", and it finds "dependency" for "dependencies".
 
-- **The nightly benchmark job finishes inside its time limit again.** It
-  built each benchmark in its own `cargo bench` call, so 55 of its 67 minutes
-  on Linux were spent compiling and the job was cut off before the last
-  benchmark ran. Every benchmark is now built in one call before any runs,
-  and the PTY helper comes out of that same build instead of a separate
-  28-minute release build; the measured code is unchanged.
+- **The nightly benchmark workflow's four reasons for never passing since
+  14 November are fixed.**
+  - macOS jobs failed with `mapfile: command not found`: macOS runs bash 3.2.
+    The bench list is now read with a loop bash 3.2 runs, and a contract test
+    keeps bash-4-only constructs out of the workflow.
+  - `terminal_pty` and `idle_wakeups` failed on every run: the benchmark
+    harness scrubs `WAYLODE_PTYD` before `main`, so the exported daemon path
+    never reached them. They now use the daemon Cargo builds for them.
+  - Linux ran out of time: each benchmark was linked in its own `cargo bench`
+    call (55 of 67 minutes), after a separate 28-minute build of the PTY
+    helper that the benchmarks never used. All benchmarks are now built in
+    one call before any run, and the limit allows for the cold build.
+  - Building them in parallel then ran the runner out of memory (a 10 GB
+    library compile beside two more), so the job lost its runner. Cargo now
+    runs two jobs at a time.
+
+  - `watcher` stopped at its first check: it still expected 8 planned
+    watches on a `.git` folder after linked-worktree folders became watched
+    too (3 more in its fixture). It now expects 11, and its later checks run.
+  - `real_repo_commit_graph` measured this repository at whatever commit was
+    checked out. In CI that was a one-commit shallow clone, so its GitPulse
+    rows walked 1 commit instead of 5,000, and on a full clone every new
+    commit would have changed its counts. It now fetches a pinned commit
+    (the one its baselines were taken at) the way it already fetches its
+    pinned 100k-commit repository, and stops if fewer than 5,000 commits come
+    back.
+
+  macOS, which only compares counters, builds without LTO: its fully
+  optimised build of the PTY helper alone took 71-80 minutes there. Linux
+  still measures the shipped release profile.
 
 - **A release tag named `undefined` no longer counts as the release of every
   untagged commit** in the DORA lead-time report.
@@ -547,9 +825,34 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   directory, inside a checkout's agent settings other than directly in
   `.claude/worktrees/`, at a link, or at a path with a `.` or `..` part. In a bare
   repository, worktrees beside git's own files work as before.
+- **Refreshing a stack whose branches have not moved is fast again.** Reading the
+  branch list in-process skipped the ref cache, so every refresh counted each
+  branch's commits ahead and behind again. The list is kept again until a
+  branch, the remote branches, `HEAD` or the config change: refreshing 20
+  stacked branches takes about 2 ms instead of 19 ms when nothing moved, and
+  about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
+  for a moment, or a remote branch that points at a tag, is now listed by git
+  instead of being left out or shown with the tagged commit's details.
 
 ### Security
 
+- **Landing a branch scans it for credentials.** The land queue and lane merges
+  that Waylode builds without a checkout run no commit hook, and nothing scanned
+  what they added. A branch whose commits hold a credential is now refused, with
+  the file and line, and the other branches in the batch still land. A squash is
+  judged on its net change, so a key that was added and deleted again does not
+  stop it. If a finding is not a real credential, merge the branch in a checkout.
+- **The secret scan can run as Git hooks.** `waylode-hook install-pre-push
+  --secret-scan` makes Git refuse a commit, commit message or push that holds a
+  credential, also when you or an agent run Git in a shell. Your own hooks still
+  run, and `waylode-hook uninstall-pre-push` ends it.
+
+- **A managed isolation floor no longer reads as absent when it cannot be reached.**
+  A dangling symbolic link or an unreadable directory counted as "no floor", so
+  sessions started without it. They are refused now.
+- Denied and writable paths written with `~/` hold in Waylode's own sandbox. They
+  were compared as written and matched nothing.
+- `wl update apply` asks the organization's policy before it fetches anything.
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as

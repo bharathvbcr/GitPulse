@@ -16,6 +16,10 @@ import { featureStore } from "../features/featureStore";
 import { loadGithubAlerts, maybeNotifyGithubAlerts } from "../health/githubAlerts";
 import { isTauri } from "../platform";
 import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+import { warmFiles } from "../palette/files";
+import { preparePalette } from "../palette/prepare";
+import { trackRecentFiles } from "../palette/recentFiles";
+import { readBackgroundDocument } from "../runtime/foreground";
 import { startIdleShedder, stopIdleShedder } from "../runtime/idleShedderWiring";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
@@ -33,6 +37,7 @@ import {
   getUpdaterChannelStatus,
   onUpdaterStatusChanged,
 } from "../updates/updaterClient";
+import { parsePopoutQuery } from "../windowing/popout";
 
 export interface PostMountBootOptions {
   track: (dispose: () => void) => void;
@@ -54,10 +59,23 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   });
   track(() => stopIdleShedder());
 
+  // ⌘K answers at once: its code is loaded and the open repository's files are
+  // indexed before it is pressed. A detached diff or terminal has no palette.
+  if (typeof window === "undefined" || !parsePopoutQuery(window.location?.search ?? "")) {
+    track(trackRecentFiles(repoStore));
+    track(preparePalette(repoStore, {
+      warm: warmFiles,
+      loadPalette: () => import("../components/CommandPalette.svelte"),
+      onScreen: () => !readBackgroundDocument(),
+    }));
+  }
+
   // Window geometry is remembered like everything else about a session.
   // Detached from runBootSequence: a slow monitor enumeration must not delay
   // the workspace restoring, and a refusal here is never fatal.
-  void installWindowStatePersistence(isTauri()).then(
+  // A popout keeps its own geometry, apart from the main window's.
+  const popout = parsePopoutQuery(typeof window === "undefined" ? "" : (window.location?.search ?? ""));
+  void installWindowStatePersistence(isTauri(), undefined, undefined, popout?.kind ?? "main").then(
     (dispose) => track(dispose),
     (error) => diagnostics.warn("boot:window-state", error),
   );

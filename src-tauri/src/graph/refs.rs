@@ -159,15 +159,16 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
         return Ok(HiddenHistory::default());
     }
 
+    // One past the cap, so that a listing that was cut is told from a whole one.
     let listed = match crate::engine::gix_refs::for_each_ref_oids(&repo, &["refs/"])? {
         crate::engine::gix_refs::GixRead::Value(rows) => rows
             .into_iter()
-            .take(HIDDEN_REF_SCAN_CAP)
+            .take(HIDDEN_REF_SCAN_CAP + 1)
             .map(|(name, _)| name)
             .collect::<Vec<_>>()
             .join("\n"),
         crate::engine::gix_refs::GixRead::Fallback(_) => {
-            let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
+            let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP + 1);
             crate::engine::ref_cache::git_text(
                 &repo,
                 all_refs,
@@ -183,7 +184,8 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces: ref_scope::hidden_ref_namespaces(listed.lines()),
+        namespaces: ref_scope::hidden_ref_namespaces(listed.lines().take(HIDDEN_REF_SCAN_CAP)),
+        namespaces_truncated: listed.lines().count() > HIDDEN_REF_SCAN_CAP,
     })
 }
 
@@ -656,5 +658,52 @@ mod tests {
             .decorations
             .iter()
             .any(|d| d.is_head && d.name == "main"));
+    }
+
+    /// A listing that ends exactly at the cap is whole; one ref more and the
+    /// namespaces are only those of the refs before it.
+    #[test]
+    fn a_hidden_ref_listing_past_its_cap_is_reported_as_cut() {
+        use std::io::Write as _;
+
+        let dir = init_repo();
+        let git = |args: &[&str]| crate::test_support::git_stdout(dir.path(), args);
+        let tree = git(&["rev-parse", "main^{tree}"]);
+        let hidden = git(&["commit-tree", "-m", "hidden", tree.trim()]);
+        let hidden = hidden.trim();
+        let create = |refs: std::ops::Range<usize>, last: Option<&str>| {
+            let mut child = Command::new("git")
+                .args(["update-ref", "--stdin"])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .spawn_locked()
+                .expect("spawn update-ref");
+            let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
+            for name in refs.map(|n| format!("refs/pull/{n}/head")) {
+                writeln!(stdin, "create {name} {hidden}").unwrap();
+            }
+            if let Some(name) = last {
+                writeln!(stdin, "create {name} {hidden}").unwrap();
+            }
+            stdin.flush().unwrap();
+            drop(stdin);
+            assert!(child.wait().unwrap().success());
+        };
+        let path = dir.path().to_str().unwrap();
+
+        // `refs/heads/main` is one of the refs that are read.
+        create(0..HIDDEN_REF_SCAN_CAP - 1, None);
+        let whole = probe_hidden_history(path).unwrap();
+        assert_eq!(whole.commits, 1);
+        assert!(!whole.namespaces_truncated);
+        assert_eq!(
+            whole.namespaces.get("refs/pull"),
+            Some(&(HIDDEN_REF_SCAN_CAP - 1))
+        );
+
+        create(0..0, Some("refs/zzz/last"));
+        let cut = probe_hidden_history(path).unwrap();
+        assert!(cut.namespaces_truncated);
+        assert_eq!(cut.namespaces, whole.namespaces, "the last one is not read");
     }
 }

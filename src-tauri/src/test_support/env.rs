@@ -507,6 +507,7 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        "GIT_EDITOR",
         // Names an external verifier whose verdict is added to every companion
         // check, so a developer's own build could fail or stall those tests.
         "DC_COMPAT_BINARY",
@@ -607,6 +608,10 @@ pub(crate) mod hermetic {
         (
             "WAYLODE_BENCH_FETCH_100K",
             "lets `real_repo_commit_graph` fetch that repository, or stops it",
+        ),
+        (
+            "WAYLODE_BENCH_GITPULSE_REPO",
+            "where `real_repo_commit_graph` keeps the pinned GitPulse history it walks",
         ),
         (
             "WAYLODE_SOAK_WINDOW_MS",

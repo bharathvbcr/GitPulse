@@ -142,7 +142,7 @@
 | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ? | ? | ? | ? |
-| Import from other tools | ◐† | ? | ? | ? | ? | ? | ? |
+| Import from other tools | ✅† | ? | ? | ? | ? | ? | ? |
 
 ### Pricing, licensing and privacy: Git clients
 
@@ -266,7 +266,7 @@
 | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-| Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 
 ### Pricing, licensing and privacy: agent workbenches
 
@@ -390,7 +390,7 @@
 | Windows | ❌ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ |
 | Settings sync | ◐† | ✅ | ? |
-| Import from other tools | ◐† | ✅ | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ |
 
 ### Pricing, licensing and privacy: code editors
 
@@ -413,7 +413,7 @@ One table per product. Unverified cells are listed by name under it.
 | Capability | | Evidence | Source, date checked |
 | --- | :---: | --- | --- |
 | Stage hunks and lines | ✅ | The diff view stages and unstages single hunks and selected lines, by button or key. | [Diff view: staging, comments, LFS](../../src/lib/components/DiffViewer.svelte) 2026-12-25<br>[Staging commands](../../src-tauri/src/commands/staging.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Interactive rebase | ✅ | A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit. | [Rebase planner dialog](../../src/lib/components/RebaseModal.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
+| Interactive rebase | ✅ | A dialog reorders, squashes, fixes up, rewords and drops commits, and can stop at one to amend it; a conflict leaves the rebase paused, to continue or abort. Both stops are on main, not in a published release. | [Rebase planner dialog](../../src/lib/components/RebaseModal.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Built-in conflict editor | ✅ | An editor shows both sides per conflict and accepts either, both or custom text; very large or binary files need a whole-side choice. | [Conflict editor](../../src/lib/components/ConflictEditor.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Undo Git operations | ◐ | A user can reset to an earlier HEAD position after a commit, merge or reset, and restore a just-deleted branch from its notice; there is no single undo command, and the app records operation snapshots for only a few of its own Git actions. | [HEAD moves and operation snapshots](../../src/lib/components/ReflogViewer.svelte) 2026-12-25<br>[Undo for deleted branches](../../src/lib/repos/branchUndo.ts) 2026-12-25<br>[Commit actions menu](../../src/lib/components/CommitActionsMenu.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25 |
 | Worktree management | ✅ | A panel creates, opens, locks, moves, repairs and removes worktrees. | [Worktrees panel and Land Queue](../../src/lib/components/WorktreesPanel.svelte) 2026-12-25<br>[Worktree commands](../../src-tauri/src/commands/worktrees.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
@@ -472,7 +472,7 @@ One table per product. Unverified cells are listed by name under it.
 | Windows | ❌ | The published release holds macOS files only; Windows installers are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Linux | ❌ | The published release holds macOS files only; Linux packages are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Settings sync | ◐† | Settings move between machines only by manually exporting and importing JSON. | [Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Import from other tools | ◐† | Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
+| Import from other tools | ✅† | Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
 | Usable at no cost | ✅ | Free, with no paid tier needed for the desktop app; agent plans are paid for separately. | [Licence file](../../LICENSE) 2026-12-25<br>[Package manifest with licence and version](../../package.json) 2026-12-25 |
 | Free for commercial and private repositories | ✅ | The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories. | [Licence file](../../LICENSE) 2026-12-25 |
 | Works without an account | ✅ | The desktop app opens and works without a vendor account; GitHub features use the user's own gh sign-in. | [README release status](../../README.md) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |

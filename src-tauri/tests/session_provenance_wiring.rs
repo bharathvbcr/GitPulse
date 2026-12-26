@@ -264,6 +264,8 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             Some(ctx_commit),
             None,
             None,
+            None,
+            None,
         )
         .await
         .expect("cmd_commit with session");
@@ -283,6 +285,8 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             None,
             None,
             Some(ctx_quick),
+            None,
+            None,
         )
         .await
         .expect("cmd_quick_commit with session");
@@ -300,6 +304,8 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             None,
             None,
             None,
+            None,
+            None,
         )
         .await
         .expect("cmd_commit without session");
@@ -309,6 +315,8 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
         waylode_lib::commands::cmd_quick_commit(
             repo_str.clone(),
             "chore: compat quick commit without session".to_string(),
+            None,
+            None,
             None,
             None,
             None,

@@ -196,6 +196,7 @@ describe("composerDraftStore", () => {
       newWorktree: true,
       agent: "claude",
       model: "claude-sonnet-4-6",
+      effort: "high",
       mode: "edit",
       attachments: [binaryImage, ...manyFiles],
     };
@@ -222,6 +223,7 @@ describe("composerDraftStore", () => {
     expect(hydrated.newWorktree).toBe(true);
     expect(hydrated.agent).toBe("claude");
     expect(hydrated.model).toBe("claude-sonnet-4-6");
+    expect(hydrated.effort).toBe("high");
     expect(hydrated.mode).toBe("edit");
     expect(hydrated.attachments).toHaveLength(MAX_PERSISTED_ATTACHMENTS);
     expect(hydrated.attachments[0].path).toBe("/repo/src/file-0.ts");
@@ -361,5 +363,16 @@ describe("composerDraftStore", () => {
         Object.defineProperty(globalThis, "window", { configurable: true, value: prevWindow });
       }
     }
+  });
+
+  it("names the place of each inline comment being written, in the scopes asked for", () => {
+    const store = createComposerDraftStore();
+    const key = diffCommentDraftKey("pr:/r:7:aaa", "src/a b.ts", "new", 4, 4);
+    store.set(key, { kind: "diff-comment", note: "half" });
+    store.set(diffCommentDraftKey("pr:/r:71:aaa", "x", "old", 1, 1), { kind: "diff-comment", note: "other" });
+    store.set("diff-comment:pr:/r:7:odd", { kind: "diff-comment", note: "no place" });
+    expect(store.diffComments("pr:/r:7:")).toEqual([
+      { key, scopeKey: "pr:/r:7:aaa", filePath: "src/a b.ts", side: "new", startLine: 4, endLine: 4, note: "half" },
+    ]);
   });
 });

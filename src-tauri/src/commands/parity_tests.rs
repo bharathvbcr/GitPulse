@@ -293,6 +293,12 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("rename branch");
     seen.assert_run_as_judged("rename branch", 1);
 
+    for upstream in [Some("refs/remotes/origin/main".to_string()), None] {
+        let (result, seen) = fx.observe(cmd_set_upstream(repo.clone(), "feat/c".into(), upstream));
+        result.expect("set upstream");
+        seen.assert_run_as_judged("set upstream", 1);
+    }
+
     let (result, seen) = fx.observe(cmd_force_move_branch(
         repo.clone(),
         "feat/b".into(),
@@ -336,6 +342,23 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("delete tag");
     seen.assert_run_as_judged("delete tag", 1);
 
+    let (result, seen) = fx.observe(cmd_push_tag(
+        repo.clone(),
+        "origin".into(),
+        "noted".into(),
+        None,
+    ));
+    result.expect("push tag");
+    seen.assert_run_as_judged("push tag", 1);
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(
+        repo.clone(),
+        "origin".into(),
+        "noted".into(),
+    ));
+    result.expect("delete remote tag");
+    seen.assert_run_as_judged("delete remote tag", 1);
+
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),
         "v1.0.0".into(),
@@ -364,6 +387,17 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     ));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        repo.clone(),
+        one_line_patch(),
+        TWO_LINES.into(),
+    ));
+    let token = result.expect("discard a selected line").output;
+    seen.assert_run_as_judged("discard selective patch", 1);
+    let (result, seen) = fx.observe(cmd_undo_selective_discard(repo.clone(), token));
+    result.expect("undo the discard");
+    seen.assert_run_as_judged("undo selective discard", 1);
 
     // Run orphan creation on a clean fixture so switching to an unborn HEAD
     // does not disturb earlier steps.
@@ -452,6 +486,14 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     assert_blocked(result);
     seen.assert_nothing_mutated("rename branch");
 
+    let (result, seen) = fx.observe(cmd_set_upstream(
+        repo.clone(),
+        "keep".into(),
+        Some("refs/remotes/origin/main".into()),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("set upstream");
+
     let (result, seen) = fx.observe(cmd_force_move_branch(
         repo.clone(),
         "keep".into(),
@@ -481,6 +523,23 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     let (result, seen) = fx.observe(cmd_delete_tag(repo.clone(), "keep-tag".into()));
     assert_blocked(result);
     seen.assert_nothing_mutated("delete tag");
+
+    let (result, seen) = fx.observe(cmd_push_tag(
+        repo.clone(),
+        "origin".into(),
+        "keep-tag".into(),
+        None,
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("push tag");
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(
+        repo.clone(),
+        "origin".into(),
+        "keep-tag".into(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("delete remote tag");
 
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),
@@ -528,6 +587,14 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+        TWO_LINES.into(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("discard selective patch");
 
     assert!(
         git_out(fx.path(), &["diff", "--cached", "--name-only"])
@@ -695,6 +762,44 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
 
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bisect_starts_with_the_judged_line_and_not_at_all_when_denied() {
+    let start = |fx: &Fixture| {
+        fx.observe(cmd_bisect_start(
+            fx.repo.clone(),
+            "HEAD".into(),
+            "HEAD~2".into(),
+        ))
+    };
+    let two_more = |fx: &Fixture| {
+        for line in ["two\n", "three\n"] {
+            std::fs::write(fx.path().join("app.txt"), line).unwrap();
+            git(fx.path(), &["commit", "-qam", "feat: more"]);
+        }
+    };
+
+    let fx = Fixture::new(ALLOW);
+    two_more(&fx);
+    let (result, seen) = start(&fx);
+    result.expect("bisect starts");
+    seen.assert_run_as_judged("bisect start", 1);
+    drop(fx);
+
+    let fx = Fixture::new(DENY);
+    two_more(&fx);
+    let (result, seen) = start(&fx);
+    assert_blocked(result);
+    assert!(
+        !seen
+            .spawned
+            .iter()
+            .any(|argv| argv.first().is_some_and(|verb| verb == "bisect")),
+        "a refused bisect still ran: {:#?}",
+        seen.spawned
+    );
 }
 
 #[cfg(unix)]

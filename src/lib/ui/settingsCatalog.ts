@@ -5,7 +5,7 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
-import type { InterfacePrefs } from "../stores/interfaceStore";
+import { DEFAULT_INTERFACE_PREFS, type InterfacePrefs } from "../stores/interfaceStore";
 
 /**
  * A host capability a setting cannot work without.
@@ -109,6 +109,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
   { id: "compiler-cache", section: "agents", label: "Compiler cache for agent terminals", keywords: "compiler cache rust cargo rustc wrapper sccache build dependencies disk clear worktree" },
+  { id: "spend-breakers", section: "agents", label: "Spend circuit breakers", keywords: "spend budget cost usd dollars cap daily session circuit breaker runaway limit tokens" },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
@@ -738,6 +739,36 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "integration-gitlab",
+    section: "integrations",
+    label: "GitLab token",
+    keywords: "gitlab forge personal access token pat keychain credential secret merge request self-hosted host login sign in",
+  },
+  {
+    id: "integration-bitbucket",
+    section: "integrations",
+    label: "Bitbucket token",
+    keywords: "bitbucket forge app password token keychain credential secret pull request login sign in",
+  },
+  {
+    id: "integration-linear",
+    section: "integrations",
+    label: "Linear API key",
+    keywords: "linear issue tracker api key token keychain credential secret import issues",
+  },
+  {
+    id: "integration-jira",
+    section: "integrations",
+    label: "Jira API token",
+    keywords: "jira atlassian issue tracker api token keychain credential secret site import issues",
+  },
+  {
+    id: "organization-policy",
+    section: "permissions",
+    label: "Organization policy",
+    keywords: "organization organisation enterprise company managed policy administrator admin locked enforced pinned mirror policy.json mdm",
+  },
+  {
     id: "permissions-environment",
     section: "permissions",
     label: "App install & signing identity",
@@ -790,6 +821,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "mods",
     label: "Installed mods & Safe Mode",
     keywords: "mods plugin extension safe mode css palette command slot sha256 consent enable install bundle",
+  },
+  {
+    id: "extensions-manager",
+    section: "extensions",
+    label: "VS Code extensions",
+    keywords: "vscode visual studio code vsix extension plugin marketplace theme snippet language install enable uninstall consent",
   },
   {
     id: "terminal-dock",
@@ -907,42 +944,28 @@ export const SECTION_RESET_FIELDS: Partial<
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 
+/** Whether two preference values are the same, looking inside lists and records. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameValue(left[key], right[key]))
+  );
+}
+
+/** Whether "Reset section" would change anything: any field it resets is off its default. */
 export function isSectionModified(
   section: SettingsSectionId,
   prefs: InterfacePrefs,
 ): boolean {
-  switch (section) {
-    case "views":
-      return (
-        prefs.hiddenViews.length > 0 ||
-        prefs.hiddenSections.length > 0 ||
-        prefs.hiddenSurfaces.length > 0 ||
-        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
-      );
-    case "layout":
-      return (
-        prefs.sidebarSide !== "left" ||
-        prefs.zenMode ||
-        prefs.statusBarMode !== "full" ||
-        !prefs.statusBarWidgets.language ||
-        !prefs.statusBarWidgets.cadence ||
-        !prefs.statusBarWidgets.host_load ||
-        !prefs.statusBarWidgets.manvi
-      );
-    case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
-    case "appearance":
-      return (
-        prefs.accent !== "blue" ||
-        prefs.customAccent !== "" ||
-        prefs.uiFontScale !== 1 ||
-        prefs.density !== "comfortable" ||
-        prefs.backdrop !== "none" ||
-        prefs.customTheme !== null
-      );
-    default:
-      return false;
-  }
+  return (SECTION_RESET_FIELDS[section] ?? []).some(
+    (field) => !sameValue(prefs[field], DEFAULT_INTERFACE_PREFS[field]),
+  );
 }
 
 /**

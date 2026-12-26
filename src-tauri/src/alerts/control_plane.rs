@@ -29,7 +29,7 @@ use super::approval_broker::{
 };
 use super::{HubStateRead, HubStateSnapshot, SessionAlertStatus, StandingAttention};
 
-/// Single-owner lock file inside Waylode's config directory (`0600` in `0700`).
+/// Single-owner lock file beside the broker socket it guards (`0600` in `0700`).
 pub const LOCK_NAME: &str = "control-plane.lock";
 
 /// Which process currently owns `control-plane.lock` and the local control sockets.
@@ -59,21 +59,21 @@ pub struct ControlPlaneLock {
 }
 
 impl ControlPlaneLock {
-    /// Attempts to claim single ownership of `config_dir/control-plane.lock`
+    /// Attempts to claim single ownership of `lock_dir/control-plane.lock`
     /// without blocking. Returns `Ok(None)` when another live process already
     /// holds the lock.
     pub fn try_acquire(
-        config_dir: &Path,
+        lock_dir: &Path,
         mode: ControlPlaneOwnerMode,
         broker_socket: &Path,
     ) -> Result<Option<Self>, String> {
         #[cfg(unix)]
-        crate::local_socket::private_dir(config_dir)?;
+        crate::local_socket::private_dir(lock_dir)?;
         #[cfg(not(unix))]
-        std::fs::create_dir_all(config_dir)
-            .map_err(|e| format!("could not create {}: {e}", config_dir.display()))?;
+        std::fs::create_dir_all(lock_dir)
+            .map_err(|e| format!("could not create {}: {e}", lock_dir.display()))?;
 
-        let path = config_dir.join(LOCK_NAME);
+        let path = lock_dir.join(LOCK_NAME);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -152,10 +152,10 @@ impl Drop for ControlPlaneLock {
     }
 }
 
-/// Inspects the recorded owner in `config_dir/control-plane.lock`, if readable
+/// Inspects the recorded owner in `lock_dir/control-plane.lock`, if readable
 /// and valid. Does not acquire the lock.
-pub fn inspect_owner(config_dir: &Path) -> Option<ControlPlaneOwner> {
-    let path = config_dir.join(LOCK_NAME);
+pub fn inspect_owner(lock_dir: &Path) -> Option<ControlPlaneOwner> {
+    let path = lock_dir.join(LOCK_NAME);
     let file = crate::fs_entry::open_private_record_readonly(&path).ok()??;
     let mut buf = Vec::new();
     file.take(8 * 1024).read_to_end(&mut buf).ok()?;

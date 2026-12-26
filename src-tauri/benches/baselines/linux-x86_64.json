@@ -5,27 +5,27 @@
   "arch": "x86_64",
   "benches": {
     "admission": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.31,
+      "load1": 2.2,
       "rows": {
         "bare Command, cwd in a repository": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2624376,
+          "min_ns": 716780,
           "counters": {}
         },
         "bare Command, no cwd": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2501006,
+          "min_ns": 711341,
           "counters": {}
         },
         "null A: require_git_safe, explicit grant": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 75458,
+          "min_ns": 23590,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -35,7 +35,7 @@
         "null A: resolve_repo_git_safe, explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 199141,
+          "min_ns": 42026,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -46,7 +46,7 @@
         "null A: spawn, explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2718049,
+          "min_ns": 761150,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -56,7 +56,7 @@
         "null B: require_git_safe, explicit grant": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 74879,
+          "min_ns": 22148,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -66,7 +66,7 @@
         "null B: resolve_repo_git_safe, explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 200170,
+          "min_ns": 42029,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -77,7 +77,7 @@
         "null B: spawn, explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2692884,
+          "min_ns": 776646,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -87,7 +87,7 @@
         "require_git_safe: explicit grant": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 86056,
+          "min_ns": 21130,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -97,7 +97,7 @@
         "require_git_safe: folder, depth 3": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 168501,
+          "min_ns": 40720,
           "counters": {
             "depth": 3,
             "expect": 2,
@@ -107,7 +107,7 @@
         "require_git_safe: folder, depth 8": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 230375,
+          "min_ns": 54445,
           "counters": {
             "depth": 8,
             "expect": 2,
@@ -117,7 +117,7 @@
         "require_git_safe: inert, 0 worktrees": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 236147,
+          "min_ns": 54309,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -127,7 +127,7 @@
         "require_git_safe: inert, 32 worktrees": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 507075,
+          "min_ns": 103162,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -137,7 +137,7 @@
         "require_git_safe: inert, 4095 worktrees": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 31072018,
+          "min_ns": 6033880,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -147,7 +147,7 @@
         "require_git_safe: refused": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 213197,
+          "min_ns": 39032,
           "counters": {
             "depth": 0,
             "expect": 4,
@@ -157,7 +157,7 @@
         "resolve_repo_git_safe: explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 245998,
+          "min_ns": 50661,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -168,7 +168,7 @@
         "resolve_repo_git_safe: explicit grant, config needs Git": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 3845865,
+          "min_ns": 1113900,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -179,7 +179,7 @@
         "resolve_repo_git_safe: inert, 0 worktrees": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 398349,
+          "min_ns": 91715,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -190,7 +190,7 @@
         "resolve_repo_git_safe: inert, 4095 worktrees": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 29628644,
+          "min_ns": 6120284,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -201,7 +201,7 @@
         "spawn: explicit grant": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2655143,
+          "min_ns": 769486,
           "counters": {
             "depth": 0,
             "expect": 1,
@@ -211,7 +211,7 @@
         "spawn: folder, depth 3": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2952842,
+          "min_ns": 786726,
           "counters": {
             "depth": 3,
             "expect": 2,
@@ -221,7 +221,7 @@
         "spawn: folder, depth 8": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 3170228,
+          "min_ns": 818617,
           "counters": {
             "depth": 8,
             "expect": 2,
@@ -231,7 +231,7 @@
         "spawn: inert, 0 worktrees": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2963898,
+          "min_ns": 809763,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -241,7 +241,7 @@
         "spawn: inert, 32 worktrees": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2996528,
+          "min_ns": 856713,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -251,7 +251,7 @@
         "spawn: inert, 4095 worktrees": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 33405941,
+          "min_ns": 7277984,
           "counters": {
             "depth": 0,
             "expect": 3,
@@ -261,7 +261,7 @@
         "spawn: no cwd": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2699532,
+          "min_ns": 719900,
           "counters": {
             "depth": 0,
             "expect": 6,
@@ -271,7 +271,7 @@
         "spawn: no repository": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2898835,
+          "min_ns": 723977,
           "counters": {
             "depth": 0,
             "expect": 5,
@@ -281,7 +281,7 @@
         "spawn: refused": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 297716,
+          "min_ns": 67253,
           "counters": {
             "depth": 0,
             "expect": 4,
@@ -291,15 +291,15 @@
       }
     },
     "alerts_worker_throughput": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.31,
+      "load1": 2.2,
       "rows": {
         "hook state reports": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 742078736,
+          "min_ns": 311521142,
           "counters": {
             "drained": 1,
             "notices": 50000,
@@ -309,7 +309,7 @@
         "renderer answers": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 200019842,
+          "min_ns": 100477292,
           "counters": {
             "drained": 1,
             "notices": 50000,
@@ -319,15 +319,15 @@
       }
     },
     "analyzer_scans": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.37,
+      "load1": 2.18,
       "rows": {
         "coverage cold scan, early hits in large sources": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 93950455,
+          "min_ns": 30846182,
           "counters": {
             "files": 300
           }
@@ -335,7 +335,7 @@
         "coverage scan cache hit": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 45658226,
+          "min_ns": 18163048,
           "counters": {
             "files": 2000
           }
@@ -343,7 +343,7 @@
         "deps scan, hung auditor": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1001416556,
+          "min_ns": 1001192892,
           "counters": {
             "audit_complete": 0
           }
@@ -351,7 +351,7 @@
         "file_coverage cache hit": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 43962040,
+          "min_ns": 16743543,
           "counters": {
             "lines": 100
           }
@@ -359,35 +359,35 @@
       }
     },
     "churn_spawns": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.26,
+      "load1": 2,
       "rows": {
         "branch_stats after a default-branch advance unrelated to 32 branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 29766519,
+          "min_ns": 1643495,
           "counters": {
-            "ahead_behind": 1,
+            "ahead_behind": 0,
             "branches": 32,
-            "git_processes": 9,
-            "merge_base": 1,
+            "git_processes": 0,
+            "merge_base": 0,
             "shortstat": 0
           }
         }
       }
     },
     "command_timings": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.97,
+      "load1": 1.84,
       "rows": {
         "catch_up cold": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 235284295,
+          "min_ns": 59077043,
           "counters": {
             "recorded": 485,
             "reflog_entries": 10,
@@ -398,7 +398,7 @@
         "catch_up steady": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 126668537,
+          "min_ns": 35304435,
           "counters": {
             "recorded": 0,
             "reflog_entries": 0,
@@ -409,7 +409,7 @@
         "commit details": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 277847,
+          "min_ns": 76386,
           "counters": {
             "git_processes": 1,
             "parents": 1
@@ -418,7 +418,7 @@
         "docs refresh": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1011524,
+          "min_ns": 256452,
           "counters": {
             "notes": 75
           }
@@ -426,35 +426,35 @@
         "hook collision guard contended": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 73523968,
+          "min_ns": 18855596,
           "counters": {
             "asked": 1,
-            "git_processes": 23
+            "git_processes": 20
           }
         },
         "hook collision guard uncontended": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 64513912,
+          "min_ns": 17339344,
           "counters": {
             "asked": 0,
-            "git_processes": 19
+            "git_processes": 18
           }
         },
         "insights snapshot": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 174503407,
+          "min_ns": 41520087,
           "counters": {
             "facets_ok": 11,
-            "git_processes": 6,
+            "git_processes": 0,
             "worktrees": 18
           }
         },
         "language stats": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14938269,
+          "min_ns": 20201664,
           "counters": {
             "candidate_files": 600,
             "git_processes": 2,
@@ -465,51 +465,51 @@
         "list_branches cold": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 31503758,
+          "min_ns": 7475903,
           "counters": {
-            "git_processes": 7,
-            "listing_processes": 2,
+            "git_processes": 0,
+            "listing_processes": 0,
             "rows": 229
           }
         },
         "list_tags cold": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1810029,
+          "min_ns": 475396,
           "counters": {
-            "git_processes": 6,
-            "listing_processes": 2,
+            "git_processes": 1,
+            "listing_processes": 1,
             "rows": 60
           }
         },
         "list_worktrees full": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 177115569,
+          "min_ns": 58596296,
           "counters": {
-            "git_processes": 24,
+            "git_processes": 0,
             "worktrees": 18
           }
         },
         "list_worktrees listing": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 13354463,
+          "min_ns": 963127,
           "counters": {
-            "git_processes": 1,
+            "git_processes": 0,
             "worktrees": 18
           }
         },
         "ownership cold": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 273263147,
+          "min_ns": 75357327,
           "counters": {}
         },
         "ownership warm": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 8772594,
+          "min_ns": 2358647,
           "counters": {
             "scanned_files": 128
           }
@@ -517,7 +517,7 @@
         "pulse signed 0": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 20921948,
+          "min_ns": 6061015,
           "counters": {
             "commits": 500,
             "git_processes": 2,
@@ -527,7 +527,7 @@
         "pulse signed 50": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 21666380,
+          "min_ns": 6173729,
           "counters": {
             "commits": 500,
             "git_processes": 2,
@@ -537,7 +537,7 @@
         "pulse signed 500": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 21845073,
+          "min_ns": 6419094,
           "counters": {
             "commits": 500,
             "git_processes": 2,
@@ -547,7 +547,7 @@
         "pulse unsigned 25000": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 270385332,
+          "min_ns": 123462090,
           "counters": {
             "commits": 25000,
             "git_processes": 2
@@ -556,7 +556,7 @@
         "pulse unsigned 500": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 10947262,
+          "min_ns": 4556181,
           "counters": {
             "commits": 500,
             "git_processes": 2
@@ -565,7 +565,7 @@
         "pulse unsigned 5000": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 57345840,
+          "min_ns": 25774062,
           "counters": {
             "commits": 5000,
             "git_processes": 2
@@ -574,33 +574,55 @@
         "tip counts cold 2000 refs": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 103471693,
+          "min_ns": 33935094,
           "counters": {
             "tips": 41
+          }
+        },
+        "work_snapshot baseline (50 wt)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 92555042,
+          "counters": {
+            "bindings_found": 10,
+            "git_processes": 2,
+            "ops_probed": 50,
+            "worktrees": 50
+          }
+        },
+        "work_snapshot composite (50 wt)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 51853537,
+          "counters": {
+            "bindings_found": 10,
+            "git_processes": 2,
+            "ops_probed": 50,
+            "worktrees": 50
           }
         },
         "worktree divergence cold": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 64571540,
+          "min_ns": 25641872,
           "counters": {
-            "git_processes": 14,
-            "listing_processes": 2,
+            "git_processes": 0,
+            "listing_processes": 0,
             "worktrees": 8
           }
         }
       }
     },
     "commit_graph_history": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.82,
+      "load1": 1.58,
       "rows": {
         "ahead_behind 50k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 23139217,
+          "min_ns": 9503457,
           "counters": {
             "bytes": 1018,
             "lines": 21
@@ -609,7 +631,7 @@
         "ahead_behind 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 311741796,
+          "min_ns": 152253633,
           "counters": {
             "bytes": 1018,
             "lines": 21
@@ -618,7 +640,7 @@
         "ahead_behind 50k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 23006898,
+          "min_ns": 10407241,
           "counters": {
             "bytes": 1018,
             "lines": 21
@@ -627,7 +649,7 @@
         "ahead_behind 5k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 6750515,
+          "min_ns": 2058087,
           "counters": {
             "bytes": 998,
             "lines": 21
@@ -636,7 +658,7 @@
         "ahead_behind 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 33782817,
+          "min_ns": 15264733,
           "counters": {
             "bytes": 998,
             "lines": 21
@@ -645,7 +667,7 @@
         "ahead_behind 5k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 6898285,
+          "min_ns": 2060704,
           "counters": {
             "bytes": 998,
             "lines": 21
@@ -654,7 +676,7 @@
         "blame 50k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 81205415,
+          "min_ns": 37104478,
           "counters": {
             "bytes": 13922,
             "lines": 509
@@ -663,7 +685,7 @@
         "blame 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 345482919,
+          "min_ns": 166103183,
           "counters": {
             "bytes": 13922,
             "lines": 509
@@ -672,7 +694,7 @@
         "blame 50k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 154937467,
+          "min_ns": 72221842,
           "counters": {
             "bytes": 13922,
             "lines": 509
@@ -681,7 +703,7 @@
         "blame 5k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14962930,
+          "min_ns": 5192088,
           "counters": {
             "bytes": 13882,
             "lines": 509
@@ -690,7 +712,7 @@
         "blame 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 36505171,
+          "min_ns": 16017549,
           "counters": {
             "bytes": 13882,
             "lines": 509
@@ -699,7 +721,7 @@
         "blame 5k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 19848776,
+          "min_ns": 6984263,
           "counters": {
             "bytes": 13882,
             "lines": 509
@@ -717,7 +739,7 @@
         "history_page_deep 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 314240203,
+          "min_ns": 152058774,
           "counters": {
             "bytes": 13230,
             "lines": 101
@@ -744,7 +766,7 @@
         "history_page_deep 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 32775791,
+          "min_ns": 15471875,
           "counters": {
             "bytes": 13129,
             "lines": 101
@@ -771,7 +793,7 @@
         "history_page_first 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 312856769,
+          "min_ns": 156930743,
           "counters": {
             "bytes": 13230,
             "lines": 101
@@ -798,7 +820,7 @@
         "history_page_first 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 34946441,
+          "min_ns": 15888940,
           "counters": {
             "bytes": 13129,
             "lines": 101
@@ -816,7 +838,7 @@
         "path_log 50k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 71759299,
+          "min_ns": 33096021,
           "counters": {
             "bytes": 6496,
             "lines": 50
@@ -825,7 +847,7 @@
         "path_log 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 434623053,
+          "min_ns": 216879364,
           "counters": {
             "bytes": 6496,
             "lines": 50
@@ -834,7 +856,7 @@
         "path_log 50k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 181199404,
+          "min_ns": 84110395,
           "counters": {
             "bytes": 6496,
             "lines": 50
@@ -843,7 +865,7 @@
         "path_log 5k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14303513,
+          "min_ns": 4879600,
           "counters": {
             "bytes": 6447,
             "lines": 50
@@ -852,7 +874,7 @@
         "path_log 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 43604627,
+          "min_ns": 20113107,
           "counters": {
             "bytes": 6447,
             "lines": 50
@@ -861,7 +883,7 @@
         "path_log 5k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 21528428,
+          "min_ns": 8315645,
           "counters": {
             "bytes": 6447,
             "lines": 50
@@ -870,7 +892,7 @@
         "rev_list_count 50k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 11776374,
+          "min_ns": 4081711,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -879,7 +901,7 @@
         "rev_list_count 50k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 77128540,
+          "min_ns": 38164713,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -888,7 +910,7 @@
         "rev_list_count 50k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 12050788,
+          "min_ns": 4136310,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -897,7 +919,7 @@
         "rev_list_count 5k graph+bloom": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 5157705,
+          "min_ns": 1486387,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -906,7 +928,7 @@
         "rev_list_count 5k graph-off": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 11623068,
+          "min_ns": 4768256,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -915,7 +937,7 @@
         "rev_list_count 5k graph-on": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 4976286,
+          "min_ns": 1507983,
           "counters": {
             "bytes": 2,
             "lines": 1
@@ -924,7 +946,7 @@
         "window 100k graph-off old: 20 git log --skip walks (read only)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 13620887320,
+          "min_ns": 6700136083,
           "counters": {
             "rows": 100001
           }
@@ -932,7 +954,7 @@
         "window 100k graph-off shipped: one cold walk (read and parse)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1059565881,
+          "min_ns": 501315576,
           "counters": {
             "rows": 100001
           }
@@ -940,7 +962,7 @@
         "window 100k graph-on old: 20 git log --skip walks (read only)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 2527073749,
+          "min_ns": 866551578,
           "counters": {
             "rows": 100001
           }
@@ -948,7 +970,7 @@
         "window 100k graph-on shipped: one cold walk (read and parse)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1839268355,
+          "min_ns": 536395276,
           "counters": {
             "rows": 100001
           }
@@ -956,42 +978,51 @@
       }
     },
     "divergence_50_worktrees": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.11,
+      "load1": 1.18,
       "rows": {
         "committed_divergence_for_path (50 wt, clean)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 36436716,
+          "min_ns": 5526799,
           "counters": {
             "diverged": 0,
             "git_spawns": 3
+          },
+          "metrics": {
+            "noise_floor_ns": 41654
           }
         },
         "committed_divergence_for_path (50 wt, touched)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 44888984,
+          "min_ns": 7476375,
           "counters": {
             "diverged": 2,
             "git_spawns": 4
+          },
+          "metrics": {
+            "noise_floor_ns": 41654
           }
         },
         "committed_divergence_for_repo (50 wt)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 82435054,
+          "min_ns": 14319334,
           "counters": {
             "diverged": 2,
             "git_spawns": 4
+          },
+          "metrics": {
+            "noise_floor_ns": 41654
           }
         },
         "noise_floor null A (clean path)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 34675680,
+          "min_ns": 5421361,
           "counters": {
             "diverged": 0
           }
@@ -999,7 +1030,7 @@
         "noise_floor null B (clean path)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 35183383,
+          "min_ns": 5379707,
           "counters": {
             "diverged": 0
           }
@@ -1007,15 +1038,15 @@
       }
     },
     "fleet_coordination": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.26,
+      "load1": 1.18,
       "rows": {
         "plain_git_100_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1325968152,
+          "min_ns": 341843166,
           "counters": {
             "branches": 100,
             "collisions_caught_before_landing": 0,
@@ -1024,12 +1055,18 @@
             "lost_or_conflicting_work": 20,
             "setup_steps": 200,
             "worktrees": 100
+          },
+          "metrics": {
+            "cpu_ms": 351.039,
+            "rss_kib": 82544,
+            "disk_bytes": 391719,
+            "noise_floor_ns": 4545
           }
         },
         "plain_git_10_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 126528228,
+          "min_ns": 30044090,
           "counters": {
             "branches": 10,
             "collisions_caught_before_landing": 0,
@@ -1038,12 +1075,18 @@
             "lost_or_conflicting_work": 2,
             "setup_steps": 20,
             "worktrees": 10
+          },
+          "metrics": {
+            "cpu_ms": 31.531000000000002,
+            "rss_kib": 81704,
+            "disk_bytes": 67265,
+            "noise_floor_ns": 4446
           }
         },
         "plain_git_50_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 619792241,
+          "min_ns": 155599206,
           "counters": {
             "branches": 50,
             "collisions_caught_before_landing": 0,
@@ -1052,88 +1095,112 @@
             "lost_or_conflicting_work": 10,
             "setup_steps": 100,
             "worktrees": 50
+          },
+          "metrics": {
+            "cpu_ms": 161.661,
+            "rss_kib": 82456,
+            "disk_bytes": 212613,
+            "noise_floor_ns": 8998
           }
         },
         "waylode_100_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 20668334060,
+          "min_ns": 2077142587,
           "counters": {
             "attributed_commits": 100,
             "branches": 100,
             "collisions_caught_before_landing": 128,
-            "git_processes": 2324,
+            "git_processes": 917,
             "landed_branches": 80,
             "lanes_updated": 100,
             "lost_or_conflicting_work": 20,
             "setup_steps": 100,
             "worktrees": 100
+          },
+          "metrics": {
+            "cpu_ms": 2577.0429999999997,
+            "rss_kib": 82544,
+            "disk_bytes": 4505696,
+            "noise_floor_ns": 4545
           }
         },
         "waylode_10_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1701260495,
+          "min_ns": 242392736,
           "counters": {
             "attributed_commits": 10,
             "branches": 10,
             "collisions_caught_before_landing": 2,
-            "git_processes": 244,
+            "git_processes": 122,
             "landed_branches": 8,
             "lanes_updated": 10,
             "lost_or_conflicting_work": 2,
             "setup_steps": 10,
             "worktrees": 10
+          },
+          "metrics": {
+            "cpu_ms": 254.77,
+            "rss_kib": 83116,
+            "disk_bytes": 685439,
+            "noise_floor_ns": 4446
           }
         },
         "waylode_50_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 9504365764,
+          "min_ns": 966238047,
           "counters": {
             "attributed_commits": 50,
             "branches": 50,
             "collisions_caught_before_landing": 90,
-            "git_processes": 1173,
+            "git_processes": 477,
             "landed_branches": 40,
             "lanes_updated": 50,
             "lost_or_conflicting_work": 10,
             "setup_steps": 50,
             "worktrees": 50
+          },
+          "metrics": {
+            "cpu_ms": 1179.659,
+            "rss_kib": 82456,
+            "disk_bytes": 2322607,
+            "noise_floor_ns": 8998
           }
         }
       }
     },
     "git_inprocess_reads": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.75,
+      "load1": 1.18,
       "rows": {
         "active refresh (12 cycles)": {
           "n": 1,
           "time_gated": false,
-          "min_ns": 2092304996,
+          "min_ns": 59235000,
           "counters": {}
         },
         "idle refresh (12 cycles)": {
           "n": 1,
           "time_gated": false,
-          "min_ns": 1374708998,
+          "min_ns": 47504996,
           "counters": {}
         }
       }
     },
     "graph_diff": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 2.45,
+      "load1": 1.88,
       "rows": {
         "lane_solver linear 100k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 203552734,
+          "min_ns": 23287017,
           "counters": {
             "connections": 99999,
             "merges": 0,
@@ -1144,7 +1211,7 @@
         "lane_solver linear 10k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14761627,
+          "min_ns": 1505319,
           "counters": {
             "connections": 9999,
             "merges": 0,
@@ -1155,7 +1222,7 @@
         "lane_solver merge-heavy 100k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 184508312,
+          "min_ns": 19014480,
           "counters": {
             "connections": 83000,
             "merges": 16600,
@@ -1166,7 +1233,7 @@
         "lane_solver merge-heavy 10k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14125604,
+          "min_ns": 1688405,
           "counters": {
             "connections": 8330,
             "merges": 1666,
@@ -1174,10 +1241,32 @@
             "width": 4
           }
         },
+        "lane_solver owned linear 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 41201795,
+          "counters": {
+            "connections": 99999,
+            "merges": 0,
+            "rows": 100000,
+            "width": 1
+          }
+        },
+        "lane_solver owned merge-heavy 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 40832547,
+          "counters": {
+            "connections": 83000,
+            "merges": 16600,
+            "rows": 99601,
+            "width": 4
+          }
+        },
         "word_diff 100 chars": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 17892,
+          "min_ns": 7533,
           "counters": {
             "changed_segments": 4,
             "input_bytes": 210,
@@ -1188,7 +1277,7 @@
         "word_diff 10000 chars": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1529581,
+          "min_ns": 602948,
           "counters": {
             "changed_segments": 74,
             "input_bytes": 20477,
@@ -1199,7 +1288,7 @@
         "word_diff 60000 chars": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 8474,
+          "min_ns": 2733,
           "counters": {
             "changed_segments": 2,
             "input_bytes": 122619,
@@ -1210,106 +1299,142 @@
       }
     },
     "graph_hit_path": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.54,
+      "load1": 1.88,
       "rows": {
+        "100k/100k cold new-stale": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 520463509,
+          "counters": {}
+        },
+        "100k/100k cold old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 519086142,
+          "counters": {}
+        },
+        "100k/100k moved new-spliced": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 5842185,
+          "counters": {}
+        },
+        "100k/100k moved old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 524223029,
+          "counters": {}
+        },
+        "100k/100k warm new-hit": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 2851429,
+          "counters": {}
+        },
+        "100k/100k warm old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 514144692,
+          "counters": {}
+        },
         "100k/30k cold new-stale": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 879858310,
+          "min_ns": 379086912,
           "counters": {}
         },
         "100k/30k cold old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 864839458,
+          "min_ns": 378466003,
           "counters": {}
         },
-        "100k/30k moved new-moved": {
+        "100k/30k moved new-spliced": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 869134594,
+          "min_ns": 21813604,
           "counters": {}
         },
         "100k/30k moved old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 851719413,
+          "min_ns": 381197010,
           "counters": {}
         },
         "100k/30k warm new-hit": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 24257208,
+          "min_ns": 977771,
           "counters": {}
         },
         "100k/30k warm old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 878255519,
+          "min_ns": 375037175,
           "counters": {}
         },
         "6k/5k cold new-stale": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 74783088,
+          "min_ns": 33171035,
           "counters": {}
         },
         "6k/5k cold old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 72675659,
+          "min_ns": 33309559,
           "counters": {}
         },
-        "6k/5k moved new-moved": {
+        "6k/5k moved new-spliced": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 75471000,
+          "min_ns": 7553509,
           "counters": {}
         },
         "6k/5k moved old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 76874606,
+          "min_ns": 33039366,
           "counters": {}
         },
         "6k/5k warm new-hit": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2081320,
+          "min_ns": 716964,
           "counters": {}
         },
         "6k/5k warm old": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 15963786,
+          "min_ns": 6620021,
           "counters": {}
         }
       }
     },
     "graph_spawns": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.94,
+      "load1": 0.81,
       "rows": {
         "graph default page 5k (S4-04)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 67158111,
+          "min_ns": 30639170,
           "counters": {
-            "git_processes": 11,
+            "git_processes": 2,
             "rows": 5000
           }
         },
         "stack refresh 20 branches beyond the window (S4-03)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 29055895,
+          "min_ns": 26252707,
           "counters": {
-            "git_processes": 10,
+            "git_processes": 2,
             "nodes": 21,
             "parented": 19
           }
@@ -1327,109 +1452,564 @@
       }
     },
     "graph_window": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.79,
+      "load1": 0.83,
       "rows": {
+        "ab 100k 100-consecutive single-tip + window_hash": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 16440007,
+          "counters": {
+            "blocks": 392,
+            "rows": 100000,
+            "session_bytes": 55354219
+          }
+        },
+        "ab 100k 16-lane full solve_with_row_hints (palette=12)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 40582746,
+          "counters": {
+            "rows": 100000,
+            "session_bytes": 54052699
+          }
+        },
+        "ab 100k 16-lane prefix-only single-tip (palette=12)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 393261,
+          "counters": {
+            "converged_at": 1,
+            "rows": 100000,
+            "session_bytes": 54056068,
+            "viewport_rows": 250
+          }
+        },
+        "ab 100k full solve_with_hints": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 38842848,
+          "counters": {
+            "rows": 100000,
+            "session_bytes": 55351663
+          }
+        },
+        "ab 100k full solve_with_row_hints": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 43155537,
+          "counters": {
+            "rows": 100000,
+            "session_bytes": 55351663
+          }
+        },
+        "ab 100k prefix-only multi-tip": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 245522,
+          "counters": {
+            "converged_at": 11,
+            "rows": 100000,
+            "session_bytes": 55355093
+          }
+        },
+        "ab 100k prefix-only null-a": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 139012,
+          "counters": {
+            "converged_at": 1,
+            "session_bytes": 55351663
+          }
+        },
+        "ab 100k prefix-only null-b": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 85021,
+          "counters": {
+            "converged_at": 1,
+            "session_bytes": 55351663
+          }
+        },
+        "ab 100k prefix-only single-tip": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 368206,
+          "counters": {
+            "converged_at": 1,
+            "rows": 100000,
+            "session_bytes": 55354936
+          }
+        },
+        "ab 100k prefix-only single-tip + window_hash": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 251132,
+          "counters": {
+            "converged_at": 1,
+            "rows": 100000,
+            "session_bytes": 55354936
+          }
+        },
+        "assemble 100-branch bounded-32": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 27482,
+          "counters": {
+            "peak_lanes": 32,
+            "rows": 33
+          }
+        },
+        "assemble 100-branch uncapped": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 90487,
+          "counters": {
+            "peak_lanes": 100,
+            "rows": 101
+          }
+        },
         "assemble 100k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 237826579,
+          "min_ns": 33577737,
           "counters": {
             "connections": 108332,
+            "crossings": 0,
             "rows": 100000
+          }
+        },
+        "assemble 100k bounded-linear": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 66155664,
+          "counters": {
+            "connections": 33334,
+            "rows": 25002
+          }
+        },
+        "assemble 100k coarsened": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 90010729,
+          "counters": {
+            "connections": 25001,
+            "rows": 25002
           }
         },
         "assemble 30k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 58601259,
+          "min_ns": 6047158,
           "counters": {
             "connections": 32499,
+            "crossings": 0,
             "rows": 30000
           }
         },
         "assemble 5k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 8669084,
+          "min_ns": 775958,
           "counters": {
             "connections": 5415,
+            "crossings": 0,
             "rows": 5000
           }
         },
         "decode 100k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 917651880,
+          "min_ns": 2150706,
           "counters": {
-            "payload_bytes": 52395766
+            "payload_bytes": 11189204
+          }
+        },
+        "decode 100k bounded-linear": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4205799,
+          "counters": {
+            "payload_bytes": 5075773
+          }
+        },
+        "decode 100k coarsened": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 5889968,
+          "counters": {
+            "payload_bytes": 5767476
           }
         },
         "decode 30k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 273327121,
+          "min_ns": 563772,
           "counters": {
-            "payload_bytes": 15711050
+            "payload_bytes": 3349212
           }
         },
         "decode 5k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 40381736,
+          "min_ns": 113803,
           "counters": {
-            "payload_bytes": 2614229
+            "payload_bytes": 554196
+          }
+        },
+        "noise_floor null A (5k solve_sparse)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 1649181,
+          "counters": {
+            "rows": 5000
+          }
+        },
+        "noise_floor null B (5k solve_sparse)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 1659533,
+          "counters": {
+            "rows": 5000
           }
         },
         "serialize 100k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 120260306,
+          "min_ns": 26272316,
           "counters": {
-            "payload_bytes": 52395766,
+            "payload_bytes": 11189204,
             "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "serialize 100k bounded-linear": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 8156649,
+          "counters": {
+            "payload_bytes": 5075773,
+            "rows": 25002
+          }
+        },
+        "serialize 100k coarsened": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 9872524,
+          "counters": {
+            "payload_bytes": 5767476,
+            "rows": 25002
           }
         },
         "serialize 30k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 37122841,
+          "min_ns": 5826594,
           "counters": {
-            "payload_bytes": 15711050,
+            "payload_bytes": 3349212,
             "rows": 30000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
           }
         },
         "serialize 5k": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 6105495,
+          "min_ns": 840218,
           "counters": {
-            "payload_bytes": 2614229,
+            "payload_bytes": 554196,
+            "rows": 5000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "serialize_sparse 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 26067216,
+          "counters": {
+            "payload_bytes": 11189204,
+            "rows": 100000,
+            "segments": 8334
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "serialize_sparse 30k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 6386177,
+          "counters": {
+            "payload_bytes": 3349212,
+            "rows": 30000,
+            "segments": 2501
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "serialize_sparse 5k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 895434,
+          "counters": {
+            "payload_bytes": 554196,
+            "rows": 5000,
+            "segments": 417
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_dense 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 37359149,
+          "counters": {
+            "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_dense 30k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 6820970,
+          "counters": {
+            "rows": 30000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_dense 5k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 869800,
+          "counters": {
+            "rows": 5000
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_sparse 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 17862954,
+          "counters": {
+            "rows": 100000,
+            "segments": 8334
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_sparse 30k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 4264429,
+          "counters": {
+            "rows": 30000,
+            "segments": 2501
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_sparse 5k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 500724,
+          "counters": {
+            "rows": 5000,
+            "segments": 417
+          },
+          "metrics": {
+            "noise_floor_ns": 10352
+          }
+        },
+        "solve_with_hints 100k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 86817386,
+          "counters": {
+            "connections": 108333,
+            "crossings": 0,
+            "nodes_moved": 0,
+            "rows": 100000
+          }
+        },
+        "solve_with_hints 30k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 19257949,
+          "counters": {
+            "connections": 32500,
+            "crossings": 0,
+            "nodes_moved": 0,
+            "rows": 30000
+          }
+        },
+        "solve_with_hints 5k": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 2749510,
+          "counters": {
+            "connections": 5416,
+            "crossings": 0,
+            "nodes_moved": 0,
             "rows": 5000
           }
         },
         "unchanged payload serialize": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 12318,
+          "min_ns": 3883,
           "counters": {
-            "payload_bytes": 233
+            "payload_bytes": 228
+          }
+        },
+        "viewport_slice decode 100k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 15112,
+          "counters": {
+            "payload_bytes": 28706,
+            "rows": 250
+          }
+        },
+        "viewport_slice decode 30k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 15251,
+          "counters": {
+            "payload_bytes": 28555,
+            "rows": 250
+          }
+        },
+        "viewport_slice decode 5k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 13798,
+          "counters": {
+            "payload_bytes": 28303,
+            "rows": 250
+          }
+        },
+        "viewport_slice json decode 100k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 620084,
+          "counters": {
+            "payload_bytes": 131399,
+            "rows": 250
+          }
+        },
+        "viewport_slice json decode 30k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 574279,
+          "counters": {
+            "payload_bytes": 131306,
+            "rows": 250
+          }
+        },
+        "viewport_slice json decode 5k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 568508,
+          "counters": {
+            "payload_bytes": 131042,
+            "rows": 250
+          }
+        },
+        "viewport_slice json serialize 100k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 190997,
+          "counters": {
+            "crossing_edges": 2,
+            "payload_bytes": 131399,
+            "rows": 250
+          }
+        },
+        "viewport_slice json serialize 30k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 180526,
+          "counters": {
+            "crossing_edges": 1,
+            "payload_bytes": 131306,
+            "rows": 250
+          }
+        },
+        "viewport_slice json serialize 5k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 171453,
+          "counters": {
+            "crossing_edges": 1,
+            "payload_bytes": 131042,
+            "rows": 250
+          }
+        },
+        "viewport_slice serialize 100k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 169087,
+          "counters": {
+            "crossing_edges": 2,
+            "dense_approx_bytes_est": 61151655,
+            "payload_bytes": 28706,
+            "rows": 250,
+            "session_approx_bytes": 55351663
+          }
+        },
+        "viewport_slice serialize 30k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 136328,
+          "counters": {
+            "crossing_edges": 1,
+            "dense_approx_bytes_est": 18338082,
+            "payload_bytes": 28555,
+            "rows": 250,
+            "session_approx_bytes": 16598082
+          }
+        },
+        "viewport_slice serialize 5k (250 rows)": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 129265,
+          "counters": {
+            "crossing_edges": 1,
+            "dense_approx_bytes_est": 3052345,
+            "payload_bytes": 28303,
+            "rows": 250,
+            "session_approx_bytes": 2762361
           }
         }
       }
     },
     "host_load": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.15,
+      "load1": 0.84,
       "rows": {
         "host probe": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 174211,
+          "min_ns": 40550,
           "counters": {
             "sampled": 1
           }
@@ -1437,7 +2017,7 @@
         "publish + read": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 45391,
+          "min_ns": 5320,
           "counters": {
             "published": 1
           }
@@ -1445,7 +2025,7 @@
         "scan (churn)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 4957748,
+          "min_ns": 1486173,
           "counters": {
             "churn_children": 4,
             "ok": 1
@@ -1454,7 +2034,7 @@
         "scan (cold)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 3923847,
+          "min_ns": 1087834,
           "counters": {
             "ok": 1
           }
@@ -1462,7 +2042,7 @@
         "scan (warm)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 3143701,
+          "min_ns": 847369,
           "counters": {
             "ok": 1
           }
@@ -1470,15 +2050,15 @@
       }
     },
     "idle_trim_soak": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.15,
+      "load1": 2.11,
       "rows": {
         "noise_floor null A (idle window)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 20228470,
+          "min_ns": 20081289,
           "counters": {
             "tabs": 6
           }
@@ -1486,7 +2066,7 @@
         "noise_floor null B (idle window)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 20190393,
+          "min_ns": 20086892,
           "counters": {
             "tabs": 6
           }
@@ -1494,36 +2074,42 @@
         "post_hibernation run_idle_trim": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 120008,
+          "min_ns": 39596,
           "counters": {
             "docs_vault_evicted": 6,
             "os_allocator_trimmed": 1,
             "tabs": 6
+          },
+          "metrics": {
+            "noise_floor_ns": 5603
           }
         },
         "pre_hibernation multi_tab_active": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 161105649,
+          "min_ns": 155094823,
           "counters": {
             "active_watchers": 6,
             "keep_awake_polls": 3,
             "sampler_ticks": 3,
             "tabs": 6
+          },
+          "metrics": {
+            "noise_floor_ns": 5603
           }
         }
       }
     },
     "idle_wakeups": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 3.49,
+      "load1": 0.84,
       "rows": {
         "idle 0 sessions": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500112446,
+          "min_ns": 1500089029,
           "counters": {
             "sessions": 0
           }
@@ -1531,7 +2117,7 @@
         "idle 1 child wait": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500169921,
+          "min_ns": 1500083714,
           "counters": {
             "children": 1
           }
@@ -1539,7 +2125,7 @@
         "idle 1 sessions": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500110248,
+          "min_ns": 1500095166,
           "counters": {
             "sessions": 1
           }
@@ -1547,7 +2133,7 @@
         "idle 24 watches": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500200319,
+          "min_ns": 1500081811,
           "counters": {
             "watches": 24
           }
@@ -1555,7 +2141,7 @@
         "idle 32 sessions": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500109912,
+          "min_ns": 1500090302,
           "counters": {
             "sessions": 32
           }
@@ -1563,7 +2149,7 @@
         "idle 8 sessions": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500128283,
+          "min_ns": 1500077172,
           "counters": {
             "sessions": 8
           }
@@ -1571,7 +2157,7 @@
         "idle 8 watches": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500170996,
+          "min_ns": 1500088104,
           "counters": {
             "watches": 8
           }
@@ -1579,7 +2165,7 @@
         "idle alerts bridge": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500157876,
+          "min_ns": 1500101823,
           "counters": {
             "bridge": 1
           }
@@ -1587,23 +2173,31 @@
         "idle external_changes (hidden)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500179743,
+          "min_ns": 1500084526,
           "counters": {
-            "rounds": 0
+            "polled": 0
           }
         },
         "idle external_changes (visible)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500211212,
+          "min_ns": 1500094085,
           "counters": {
-            "rounds": 1
+            "polled": 1
           }
         },
         "idle host-load sampler": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1500227115,
+          "min_ns": 1500091625,
+          "counters": {
+            "sampler": 1
+          }
+        },
+        "idle host-load sampler (hibernated)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500078307,
           "counters": {
             "sampler": 1
           }
@@ -1611,15 +2205,15 @@
       }
     },
     "leak_scan": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.83,
+      "load1": 0.09,
       "rows": {
         "engine 4 MiB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 731645240,
+          "min_ns": 219350386,
           "counters": {
             "hits": 48,
             "lines": 48054
@@ -1628,7 +2222,7 @@
         "parse_patch 4 MiB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 4785442,
+          "min_ns": 2183606,
           "counters": {
             "added_lines": 44800,
             "bytes": 3965656,
@@ -1638,7 +2232,7 @@
         "push range 20 commits": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 61187175,
+          "min_ns": 18934507,
           "counters": {
             "bytes": 91895,
             "commits": 20,
@@ -1648,7 +2242,7 @@
         "push range 20 commits (null pair)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 62851694,
+          "min_ns": 17515728,
           "counters": {
             "bytes": 91895,
             "commits": 20,
@@ -1658,7 +2252,7 @@
         "push range 500 commits": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 858518355,
+          "min_ns": 310729506,
           "counters": {
             "bytes": 2327945,
             "commits": 500,
@@ -1668,7 +2262,7 @@
         "staged typical": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 27224681,
+          "min_ns": 9627895,
           "counters": {
             "bytes": 87024,
             "inputs": 24,
@@ -1678,7 +2272,7 @@
         "staged typical (null pair)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 26777532,
+          "min_ns": 8581514,
           "counters": {
             "bytes": 87024,
             "inputs": 24,
@@ -1688,7 +2282,7 @@
         "staged with binary": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 66889293,
+          "min_ns": 27029490,
           "counters": {
             "bytes": 348123,
             "inputs": 25,
@@ -1698,7 +2292,7 @@
         "staged with streamed 24 MiB binary": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 3026090959,
+          "min_ns": 1516378752,
           "counters": {
             "bytes": 25152528,
             "inputs": 25,
@@ -1708,15 +2302,15 @@
       }
     },
     "ledger_burst": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.18,
+      "load1": 0.23,
       "rows": {
         "baseline_direct_sync": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 437394477,
+          "min_ns": 45578519,
           "counters": {
             "agents": 10,
             "events": 1000
@@ -1725,7 +2319,7 @@
         "batched_sync_wal": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 181400572,
+          "min_ns": 19882255,
           "counters": {
             "agents": 10,
             "events": 1000
@@ -1734,7 +2328,7 @@
         "isolated_single_append_batched": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 16744927,
+          "min_ns": 1245462,
           "counters": {
             "agents": 1,
             "events": 25
@@ -1743,15 +2337,15 @@
       }
     },
     "live_index": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.8,
+      "load1": 0.23,
       "rows": {
         "edit storm 40 ticks": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 9750369664,
+          "min_ns": 9750212158,
           "counters": {
             "ticks": 40
           }
@@ -1759,15 +2353,15 @@
       }
     },
     "mcp_protocol": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.68,
+      "load1": 0.14,
       "rows": {
         "codeintel status": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 52723532,
+          "min_ns": 27426702,
           "counters": {
             "facets_ok": 1
           }
@@ -1775,43 +2369,43 @@
         "completion/complete": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 48052,
+          "min_ns": 23177,
           "counters": {}
         },
         "prompts/list": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 42501,
+          "min_ns": 17907,
           "counters": {}
         },
         "resources/list": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 20543,
+          "min_ns": 10535,
           "counters": {}
         },
         "resources/read server/manifest": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 13792202,
+          "min_ns": 7006339,
           "counters": {}
         },
         "resources/templates/list": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 84777,
+          "min_ns": 38347,
           "counters": {}
         },
         "server/discover": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 21475,
+          "min_ns": 10839,
           "counters": {}
         },
         "tools/call collision_risk": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 36918587,
+          "min_ns": 7629939,
           "counters": {
             "facets_ok": 1
           }
@@ -1819,22 +2413,22 @@
         "tools/call insights": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 62731403,
+          "min_ns": 8684895,
           "counters": {
             "facets_ok": 11,
-            "git_processes": 6
+            "git_processes": 0
           }
         },
         "tools/call rejected argument": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 80328,
+          "min_ns": 48381,
           "counters": {}
         },
         "tools/call sessions": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 3121601,
+          "min_ns": 1357650,
           "counters": {
             "facets_ok": 8,
             "git_processes": 0
@@ -1843,13 +2437,13 @@
         "tools/list": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 7906525,
+          "min_ns": 3504184,
           "counters": {}
         },
         "validate (accepting)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 4777,
+          "min_ns": 2928,
           "counters": {
             "violations": 0
           }
@@ -1857,7 +2451,7 @@
         "validate (rejecting)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 6501,
+          "min_ns": 4392,
           "counters": {
             "violations": 4
           }
@@ -1865,15 +2459,15 @@
       }
     },
     "notify_stdin_bench": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.62,
+      "load1": 0.14,
       "rows": {
         "inside 0 B": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 57899690,
+          "min_ns": 5919894,
           "counters": {
             "calls": 20,
             "reports_acked": 0,
@@ -1883,7 +2477,7 @@
         "inside 100 KiB": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 58223220,
+          "min_ns": 6394684,
           "counters": {
             "calls": 20,
             "reports_acked": 20,
@@ -1893,7 +2487,7 @@
         "inside 4 MiB": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 69143008,
+          "min_ns": 11737320,
           "counters": {
             "calls": 20,
             "reports_acked": 20,
@@ -1903,7 +2497,7 @@
         "outside 0 B": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 57227661,
+          "min_ns": 5580962,
           "counters": {
             "calls": 20,
             "reports_acked": 0,
@@ -1913,7 +2507,7 @@
         "outside 100 KiB": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 56654745,
+          "min_ns": 5530307,
           "counters": {
             "calls": 20,
             "reports_acked": 0,
@@ -1923,7 +2517,7 @@
         "outside 4 MiB": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 56776278,
+          "min_ns": 5629176,
           "counters": {
             "calls": 20,
             "reports_acked": 0,
@@ -1933,15 +2527,15 @@
       }
     },
     "probe_and_mcp_pool": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.25,
+      "load1": 0.13,
       "rows": {
         "ai_status_after_reused_harness_warm_sweep": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 12762,
+          "min_ns": 3028,
           "counters": {
             "discovery_sweeps": 0,
             "harness_probes": 1
@@ -1950,7 +2544,7 @@
         "ai_status_before_duplicate_probe": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 691233,
+          "min_ns": 124489,
           "counters": {
             "discovery_sweeps": 1,
             "harness_probes": 2
@@ -1959,7 +2553,7 @@
         "call_mcp_tool_after_pooled_cold_plus_warm_x5": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 24807758,
+          "min_ns": 6778684,
           "counters": {
             "devmap_mcp_spawns": 1
           }
@@ -1967,7 +2561,7 @@
         "call_mcp_tool_after_pooled_warm_only_x5": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 22524979,
+          "min_ns": 6146263,
           "counters": {
             "devmap_mcp_spawns": 0
           }
@@ -1975,7 +2569,7 @@
         "call_mcp_tool_before_uncached_x5": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 36138949,
+          "min_ns": 9744450,
           "counters": {
             "devmap_mcp_spawns": 5
           }
@@ -1983,31 +2577,31 @@
         "verified_store_binary_after_cached_x5": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 2851543,
+          "min_ns": 1171268,
           "counters": {
-            "dcstore_spawns": 1
+            "dcstore_spawns": 2
           }
         },
         "verified_store_binary_before_uncached_x5": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 14439530,
+          "min_ns": 5854366,
           "counters": {
-            "dcstore_spawns": 5
+            "dcstore_spawns": 10
           }
         }
       }
     },
     "process_spawn": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.15,
+      "load1": 0.13,
       "rows": {
         "changed PATH + absolute executable": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2106150,
+          "min_ns": 519191,
           "counters": {
             "reaped": 1
           }
@@ -2015,7 +2609,7 @@
         "changed PATH + bare executable": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 5842018,
+          "min_ns": 3581640,
           "counters": {
             "reaped": 1
           }
@@ -2023,7 +2617,7 @@
         "plain spawn (no process group)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1998125,
+          "min_ns": 417434,
           "counters": {
             "reaped": 1
           }
@@ -2031,7 +2625,7 @@
         "pre_exec setpgid [slow]": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2185995,
+          "min_ns": 551974,
           "counters": {
             "reaped": 1
           }
@@ -2039,7 +2633,7 @@
         "process_group(0) + pre_exec fchdir [admission]": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2182802,
+          "min_ns": 533299,
           "counters": {
             "reaped": 1
           }
@@ -2047,7 +2641,7 @@
         "process_group(0) [procguard]": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1857473,
+          "min_ns": 404898,
           "counters": {
             "reaped": 1
           }
@@ -2055,10 +2649,10 @@
       }
     },
     "real_repo_commit_graph": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.15,
+      "load1": 1.93,
       "rows": {
         "gitpulse assemble": {
           "n": 3,
@@ -2092,7 +2686,7 @@
           "time_gated": true,
           "min_ns": 159164322,
           "counters": {
-            "payload_bytes": 3053587
+            "payload_bytes": 3053386
           }
         },
         "gitpulse lane_solve": {
@@ -2119,7 +2713,7 @@
           "time_gated": true,
           "min_ns": 201234116,
           "counters": {
-            "payload_bytes": 3053587,
+            "payload_bytes": 3053386,
             "rows": 5000
           }
         },
@@ -2150,86 +2744,110 @@
         "oss_100k assemble": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 735852982,
+          "min_ns": 100755167,
           "counters": {
             "connections": 39838,
             "rows": 27415
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k binary_encode_dense": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 453244049,
+          "min_ns": 38435573,
           "counters": {
             "payload_bytes": 12068062,
             "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k binary_encode_sparse": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 388189310,
+          "min_ns": 36409792,
           "counters": {
             "payload_bytes": 12068062,
             "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k decode": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 931541060,
+          "min_ns": 94823146,
           "counters": {
-            "payload_bytes": 16308068
+            "payload_bytes": 16309454
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k lane_solve": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 354231594,
+          "min_ns": 45192723,
           "counters": {
             "connections": 112433,
             "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k lane_solve_sparse": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 265945046,
+          "min_ns": 25217527,
           "counters": {
             "connections": 112433,
             "rows": 100000,
             "segments": 1350
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k serialize": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1088256507,
+          "min_ns": 13113950,
           "counters": {
-            "payload_bytes": 16308068,
+            "payload_bytes": 16309454,
             "rows": 27415
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         },
         "oss_100k walk": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 423333030,
+          "min_ns": 45173216,
           "counters": {
             "rows": 100000
+          },
+          "metrics": {
+            "noise_floor_ns": 63
           }
         }
       }
     },
     "repo_read": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.67,
+      "load1": 0.13,
       "rows": {
         "blame 20k lines x 41 commits, get_file_blame (--porcelain read and parse)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 289700056,
+          "min_ns": 125857253,
           "counters": {
             "bytes": 1841627,
             "lines": 20000
@@ -2238,7 +2856,7 @@
         "blame 20k lines x 41 commits, git --line-porcelain read only (old format, no parse)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 804331266,
+          "min_ns": 238434251,
           "counters": {
             "bytes": 6529805
           }
@@ -2246,7 +2864,7 @@
         "get_file_blob 1 KB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 407534,
+          "min_ns": 111523,
           "counters": {
             "bytes": 1024
           }
@@ -2254,7 +2872,7 @@
         "get_file_blob 1 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 4513350,
+          "min_ns": 1563967,
           "counters": {
             "bytes": 1048576
           }
@@ -2262,7 +2880,7 @@
         "get_file_blob 8 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 33058364,
+          "min_ns": 14113906,
           "counters": {
             "bytes": 8388608
           }
@@ -2270,7 +2888,7 @@
         "get_file_blob_view 1 KB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 205562,
+          "min_ns": 45916,
           "counters": {
             "bytes": 1024
           }
@@ -2278,7 +2896,7 @@
         "get_file_blob_view 1 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 3546959,
+          "min_ns": 1455119,
           "counters": {
             "bytes": 1048576
           }
@@ -2286,7 +2904,7 @@
         "get_file_blob_view 8 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 28106263,
+          "min_ns": 12100520,
           "counters": {
             "bytes": 8388608
           }
@@ -2294,7 +2912,7 @@
         "get_status 10k files clean": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 41310880,
+          "min_ns": 10005588,
           "counters": {
             "git_processes": 0,
             "rows": 0
@@ -2303,7 +2921,7 @@
         "get_status 10k files dirty": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 137440801,
+          "min_ns": 35681304,
           "counters": {
             "git_processes": 1,
             "rows": 500
@@ -2312,7 +2930,7 @@
         "get_status 1k files clean": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 10687755,
+          "min_ns": 4775094,
           "counters": {
             "git_processes": 0,
             "rows": 0
@@ -2321,7 +2939,7 @@
         "get_status 1k files dirty": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 33783410,
+          "min_ns": 8754129,
           "counters": {
             "git_processes": 1,
             "rows": 50
@@ -2330,7 +2948,7 @@
         "history window 20k, four git log --skip walks (old read, bytes only)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 537807924,
+          "min_ns": 241492343,
           "counters": {
             "bytes": 2609373
           }
@@ -2338,7 +2956,7 @@
         "history window 20k, read_commit_history_paged cold (one walk, parsed)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 203830834,
+          "min_ns": 88336267,
           "counters": {
             "rows": 20001
           }
@@ -2346,7 +2964,7 @@
         "redact::text 4 fields": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 154756042,
+          "min_ns": 45988269,
           "counters": {
             "bytes": 204000
           }
@@ -2354,7 +2972,7 @@
         "redact::text 7 fields": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 318206573,
+          "min_ns": 85052348,
           "counters": {
             "bytes": 448000
           }
@@ -2362,7 +2980,7 @@
         "redact::text transcript edit": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 195384886,
+          "min_ns": 55823370,
           "counters": {
             "bytes": 388000
           }
@@ -2370,7 +2988,7 @@
         "save_edited_text 1 KB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 11841329,
+          "min_ns": 553569,
           "counters": {
             "bytes": 1024
           }
@@ -2378,7 +2996,7 @@
         "save_edited_text 1 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 15387612,
+          "min_ns": 2748166,
           "counters": {
             "bytes": 1048576
           }
@@ -2386,7 +3004,7 @@
         "save_edited_text 8 MB": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 56363341,
+          "min_ns": 21219769,
           "counters": {
             "bytes": 8388608
           }
@@ -2394,7 +3012,7 @@
         "transcript_pass 100k lines": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 24978948389,
+          "min_ns": 6509038787,
           "counters": {
             "recorded": 100000,
             "transcripts": 1
@@ -2403,7 +3021,7 @@
         "transcript_pass 10k cwds": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 2465793005,
+          "min_ns": 649840251,
           "counters": {
             "recorded": 10000,
             "transcripts": 1
@@ -2412,7 +3030,7 @@
         "transcript_pass 10k departed cwds": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 2957960196,
+          "min_ns": 765566337,
           "counters": {
             "recorded": 10000,
             "transcripts": 1
@@ -2421,15 +3039,15 @@
       }
     },
     "sqlite_contention_ab": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.06,
+      "load1": 1.63,
       "rows": {
         "fts_baseline_reopen_truncate": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 332824654,
+          "min_ns": 19468618,
           "counters": {
             "batches": 20,
             "ddl_runs": 21,
@@ -2441,7 +3059,7 @@
         "fts_fixed_cached_passive": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 78662446,
+          "min_ns": 5877536,
           "counters": {
             "batches": 20,
             "ddl_runs": 2,
@@ -2453,19 +3071,19 @@
         "noise_floor_null_a": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 111,
+          "min_ns": 33,
           "counters": {}
         },
         "noise_floor_null_b": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 107,
+          "min_ns": 33,
           "counters": {}
         },
         "queue_mutex_baseline_held": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 13286144,
+          "min_ns": 1343866,
           "counters": {
             "checkouts": 1
           }
@@ -2473,7 +3091,7 @@
         "queue_mutex_fixed_released": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 6502,
+          "min_ns": 224,
           "counters": {
             "checkouts": 1
           }
@@ -2481,7 +3099,7 @@
         "sampler_ticks_baseline_uncached": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 39900858,
+          "min_ns": 6219134,
           "counters": {
             "sqlite_opens": 100,
             "ticks": 100
@@ -2490,7 +3108,7 @@
         "sampler_ticks_fixed_cached": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 4576633,
+          "min_ns": 573069,
           "counters": {
             "sqlite_opens": 1,
             "ticks": 100
@@ -2499,7 +3117,7 @@
         "workbench_polls_baseline_uncached": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 201130582,
+          "min_ns": 41688625,
           "counters": {
             "polls": 100,
             "sqlite_opens": 100
@@ -2508,7 +3126,7 @@
         "workbench_polls_fixed_pooled": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 15854404,
+          "min_ns": 2223585,
           "counters": {
             "polls": 100,
             "sqlite_opens": 1
@@ -2517,59 +3135,65 @@
       }
     },
     "startup_boot": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": null,
+      "load1": 1.63,
       "rows": {
         "baseline: sync pre-WebView setup": {
           "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
+          "time_gated": true,
+          "min_ns": 124393,
           "counters": {
             "fixture_mods": 8,
             "fixture_trust_entries": 16,
             "sync_disk_tasks": 2
-          }
-        },
-        "post-fix: deferred pre-WebView setup": {
-          "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "fixture_mods": 8,
-            "fixture_trust_entries": 16,
-            "sync_disk_tasks": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 20
           }
         },
         "baseline_uncoalesced_boot": {
           "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
+          "time_gated": true,
+          "min_ns": 2813439,
           "counters": {
             "ipc_count": 6
           }
         },
         "coalesced_boot_snapshot": {
           "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
+          "time_gated": true,
+          "min_ns": 2811168,
           "counters": {
             "ipc_count": 1
+          }
+        },
+        "post-fix: deferred pre-WebView setup": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 141,
+          "counters": {
+            "fixture_mods": 8,
+            "fixture_trust_entries": 16,
+            "sync_disk_tasks": 0
+          },
+          "metrics": {
+            "noise_floor_ns": 20
           }
         }
       }
     },
     "terminal_pty": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.92,
+      "load1": 1.63,
       "rows": {
         "echo during flood": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 555628,
+          "min_ns": 98447,
           "counters": {
             "keystrokes": 12
           }
@@ -2577,7 +3201,7 @@
         "echo idle": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 639463,
+          "min_ns": 232851,
           "counters": {
             "keystrokes": 12
           }
@@ -2585,7 +3209,7 @@
         "flood 16 MiB": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 459092293,
+          "min_ns": 128388469,
           "counters": {
             "bytes_received": 16777216
           }
@@ -2593,15 +3217,51 @@
       }
     },
     "watcher": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.66,
+      "load1": 1.58,
       "rows": {
+        "common_dir_hub 50-worktree git noise burst": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 104464,
+          "counters": {
+            "descriptors": 11,
+            "events": 500,
+            "excluded_dirs": 6,
+            "wakeups": 0,
+            "worktrees": 50
+          }
+        },
+        "common_dir_hub 50-worktree ref fan-out burst": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 91585,
+          "counters": {
+            "coalesced_drops": 1444,
+            "events": 110,
+            "filtered_drops": 3880,
+            "wakeups": 176,
+            "worktrees": 50
+          }
+        },
+        "multiplex_50_worktrees_dispatch_and_vouch 10000-event burst": {
+          "n": 3,
+          "time_gated": true,
+          "min_ns": 26240605,
+          "counters": {
+            "events": 10000,
+            "invalidated": 10,
+            "streams": 1,
+            "vouched_idle": 40,
+            "worktrees": 50
+          }
+        },
         "record_event_signal 10000-event burst": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 34414393,
+          "min_ns": 11267985,
           "counters": {
             "admitted": 7000,
             "dropped": 3000,
@@ -2614,15 +3274,15 @@
       }
     },
     "work_snapshot_50_worktrees": {
-      "commit": "5e8b3bbae62d643c00e4ce07754cb1baada940d1",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.88,
+      "load1": 1.58,
       "rows": {
         "legacy double scan (dirty + collision_risk, 50 wt)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 67415263,
+          "min_ns": 50264490,
           "counters": {
             "overlaps": 1,
             "status_scans": 100
@@ -2631,7 +3291,7 @@
         "single_pass build_work_snapshot (50 wt)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 48229494,
+          "min_ns": 37890482,
           "counters": {
             "overlaps": 1,
             "status_scans": 50
@@ -2640,15 +3300,15 @@
       }
     },
     "worktree_create": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 2.01,
+      "load1": 1.58,
       "rows": {
         "clone_ignored_caches (all caches)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2651029319,
+          "min_ns": 533413980,
           "counters": {
             "caches": 1
           }
@@ -2656,13 +3316,13 @@
         "cp -c -R node_modules (baseline)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 1417466514,
+          "min_ns": 288264260,
           "counters": {}
         },
         "create e2e (share_cache)": {
           "n": 3,
           "time_gated": false,
-          "min_ns": 2979860577,
+          "min_ns": 600934298,
           "counters": {
             "phases_seen": 2
           }
@@ -2670,37 +3330,37 @@
       }
     },
     "worktree_teardown": {
-      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "commit": "1e09a65e152f47422d18e1eae9ad49d4b6fd4a5c",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.66,
+      "load1": 1.49,
       "rows": {
         "merge_and_teardown 0 entries (control)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 173279522,
+          "min_ns": 49068686,
           "counters": {
             "branch_deleted": 1,
             "entries": 0,
-            "git_processes": 39,
+            "git_processes": 36,
             "worktree_removed": 1
           }
         },
         "merge_and_teardown 100k (total)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1244277395,
+          "min_ns": 294693442,
           "counters": {
             "branch_deleted": 1,
             "entries": 100000,
-            "git_processes": 39,
+            "git_processes": 36,
             "worktree_removed": 1
           }
         },
         "teardown remove 100k (lock-held)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 11990565,
+          "min_ns": 8057534,
           "counters": {
             "entries": 100000,
             "git_processes": 5,

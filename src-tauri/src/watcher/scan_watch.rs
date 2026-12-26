@@ -387,7 +387,7 @@ impl ScanWatches {
         let watched: HashSet<String> = self.mux.scan_watched_roots().into_iter().collect();
         let scan_only_watched = self.mux.scan_only_watched_roots();
         let tab_roots: HashSet<String> = self.tabs.watched_roots().into_iter().collect();
-        let active_tab_streams = self.tabs.stream_count();
+        let active_tab_streams = self.tabs.stream_count() + self.tabs.coverage_stream_count();
         let scan_only_groups = self.mux.scan_only_group_count();
         let stream_cap =
             self.controller

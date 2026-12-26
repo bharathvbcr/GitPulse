@@ -4229,7 +4229,12 @@ fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
         "watchdog must wake and continue overdue process within WATCHDOG_EVERY"
     );
     assert!(wake_start.elapsed() < WATCHDOG_EVERY);
-    assert!(passes.load(Ordering::SeqCst) >= 1);
+    // The signal is sent inside the pass and the pass is counted after it, so
+    // seeing the signal does not mean the count is there yet.
+    assert!(
+        crate::test_support::wait_until(WATCHDOG_EVERY, || passes.load(Ordering::SeqCst) >= 1),
+        "the pass that sent the signal was never counted"
+    );
 
     watch.stop();
     handle.join().expect("watchdog thread joins cleanly");

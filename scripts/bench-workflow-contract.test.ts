@@ -18,7 +18,12 @@ interface MatrixEntry {
   os: string;
   runner_class?: string;
   baseline?: string;
+  profile_lto?: string;
+  profile_codegen_units?: string;
 }
+
+/** One pair of matching YAML quotes off a scalar: `"off"` and `off` are the same value. */
+const unquote = (value: string): string => value.replace(/^(["'])(.*)\1$/, "$2");
 
 /** Parse `matrix.include` entries from `.github/workflows/benches.yml`. */
 function parseMatrixInclude(yaml: string): MatrixEntry[] {
@@ -35,12 +40,12 @@ function parseMatrixInclude(yaml: string): MatrixEntry[] {
     const itemMatch = /^\s*-\s+([a-z_]+):\s*(.+?)\s*$/.exec(line);
     if (itemMatch) {
       if (current?.os) entries.push(current as MatrixEntry);
-      current = { [itemMatch[1]]: itemMatch[2] };
+      current = { [itemMatch[1]]: unquote(itemMatch[2]) };
       continue;
     }
     const kvMatch = /^\s+([a-z_]+):\s*(.+?)\s*$/.exec(line);
     if (kvMatch && current) {
-      (current as Record<string, string>)[kvMatch[1]] = kvMatch[2];
+      (current as Record<string, string>)[kvMatch[1]] = unquote(kvMatch[2]);
     }
   }
   if (current?.os) entries.push(current as MatrixEntry);
@@ -225,5 +230,64 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(soakSrc).toMatch(/\.counter\("active_watchers"/);
     expect(soakSrc).toMatch(/\.counter\("sampler_ticks"/);
     expect(soakSrc).toMatch(/\.counter\("keep_awake_polls"/);
+  });
+
+  it("keeps every run: block safe for macOS /bin/bash 3.2 and BSD tools", () => {
+    // Every macOS job that reached the bench step in December 2026 died on
+    // `mapfile: command not found` (exit 127): macOS runs /bin/bash 3.2.
+    const code = workflow
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    const bash4 = [
+      /\b(mapfile|readarray|coproc)\b/, // bash 4.0
+      /\b(declare|local|typeset)\s+-\w*[Anlu]\b/, // associative arrays, namerefs, case attributes
+      /\$\{[\w[\]@*#]+(,,?|\^\^?)[^}]*\}/, // case-changing expansions
+      /\$\{\w+@[QEPAa]\}/, // bash 4.4 transformations
+      /\[-\d+\]\}/, // negative array index (bash 4.3)
+      /\[\[\s+-v\b/, // [[ -v ]] (bash 4.2)
+      /\bwait -n\b/, // bash 4.3
+      /&>>|\|&/, // bash 4.0 redirections
+      /%\([^)]*\)T/, // printf time format (bash 4.2)
+    ];
+    const gnuOnly = [/\bsed -i\b/, /\bgrep -P\b/, /\breadlink -f\b/, /\btimeout \d/, /\bdate -d\b/, /\bstat -c\b/, /\bxargs -r\b/, /\bbase64 -w\b/];
+    for (const pattern of [...bash4, ...gnuOnly]) expect(code, String(pattern)).not.toMatch(pattern);
+  });
+
+  it("builds the timed Linux benches with the shipped release profile", () => {
+    // Linux rows are time-gated, so its benches must measure what ships. Only
+    // the counter-only macos-latest class may build with cheaper settings.
+    const cargo = readFileSync(CARGO_TOML_PATH, "utf8");
+    const release = /^\[profile\.release\]\n([\s\S]*?)(?=^\[)/m.exec(cargo)?.[1] ?? "";
+    const lto = /^lto\s*=\s*"?([a-z]+)"?/m.exec(release)?.[1];
+    const units = /^codegen-units\s*=\s*(\d+)/m.exec(release)?.[1];
+    expect(lto, "Cargo.toml [profile.release] lto").toBeTruthy();
+    expect(units, "Cargo.toml [profile.release] codegen-units").toBeTruthy();
+    const matrix = parseMatrixInclude(workflow);
+    const linux = matrix.find((entry) => entry.runner_class === "linux-x86_64");
+    expect(linux?.profile_lto).toBe(lto);
+    expect(linux?.profile_codegen_units).toBe(units);
+    for (const entry of matrix) {
+      if (entry.profile_lto === lto && entry.profile_codegen_units === units) continue;
+      const baseline = JSON.parse(readFileSync(path.join(REPO_ROOT, entry.baseline ?? ""), "utf8"));
+      expect(baseline.counter_only, `${entry.runner_class} builds another profile, so it must be counter-only`).toBe(true);
+    }
+    // `cargo bench` builds with the bench profile, which inherits release
+    // unless set itself: pin both in the Tier 1 job.
+    const tier1 = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
+    for (const profile of ["RELEASE", "BENCH"]) {
+      expect(tier1).toMatch(new RegExp(`^\\s+CARGO_PROFILE_${profile}_LTO: \\$\\{\\{ matrix\\.profile_lto \\}\\}$`, "m"));
+      expect(tier1).toMatch(
+        new RegExp(`^\\s+CARGO_PROFILE_${profile}_CODEGEN_UNITS: \\$\\{\\{ matrix\\.profile_codegen_units \\}\\}$`, "m"),
+      );
+    }
+  });
+
+  it("hands the PTY benches the daemon Cargo built for them", () => {
+    // The hermetic test environment scrubs WAYLODE_PTYD / GITPULSE_PTYD before
+    // main, so an exported path never reached terminal_pty or idle_wakeups and
+    // both failed on every run until the harness named the daemon itself.
+    const common = readFileSync(path.join(BENCHES_DIR, "common", "mod.rs"), "utf8");
+    expect(common).toMatch(/binary:\s*Some\(env!\("CARGO_BIN_EXE_waylode-ptyd"\)\.into\(\)\)/);
   });
 });

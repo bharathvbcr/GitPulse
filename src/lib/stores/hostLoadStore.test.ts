@@ -289,6 +289,20 @@ describe("hostLoadStore", () => {
     expect(get(hostLoadSettings)?.hook_mode).toBe("advise");
   });
 
+  it("reads what is saved before a change made ahead of the first read", async () => {
+    const saved = { ...DEFAULT_HOST_LOAD_SETTINGS, enabled: false, profile: "compact" as const };
+    vi.mocked(invoke).mockResolvedValueOnce(saved);
+    vi.mocked(invoke).mockImplementationOnce(async (_cmd, args) => (args as { settings: unknown }).settings);
+    await updateHostLoadSettings({ govern_launches: false });
+    expect(lastSave()).toEqual(["cmd_host_load_settings_save", { settings: { ...saved, govern_launches: false } }]);
+  });
+
+  it("saves nothing when what is saved cannot be read", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("tools.json is unreadable"));
+    await expect(updateHostLoadSettings({ govern_launches: false })).rejects.toThrow("tools.json is unreadable");
+    expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toEqual(["cmd_host_load_settings"]);
+  });
+
   it("reads the settings once however many rows ask at the same time", async () => {
     vi.mocked(invoke).mockClear();
     vi.mocked(invoke).mockResolvedValue({ enabled: true, govern_launches: true, hook_mode: "enforce", leases: DEFAULT_LEASES, idle: DEFAULT_IDLE, thresholds: DEFAULT_THRESHOLDS });

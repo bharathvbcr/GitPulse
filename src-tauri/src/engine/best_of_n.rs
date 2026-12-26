@@ -10,7 +10,7 @@
 //! comparison matrix, and promotes the selected winner while cleanly retiring
 //! every losing candidate worktree and branch.
 
-use crate::ci_local::{redefined_checks, run_ci_local_for, CiLocalReport};
+use crate::ci_local::{redefined_checks, run_ci_local_since, CiLocalReport};
 use crate::engine::git_cli::{
     git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
 };
@@ -168,7 +168,12 @@ pub struct CiVerdictSummary {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    /// Every step that ran passed. Read with [`Self::narrowed`]: the tests may
+    /// have been only a part of the suite.
     pub all_passed: bool,
+    /// Only the tests the changes reach were run, not the whole suite.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub narrowed: bool,
     pub duration_ms: u64,
     pub summary: String,
     /// Why this run is no verdict: the candidate changes what its check runs.
@@ -180,7 +185,10 @@ pub struct CiVerdictSummary {
 impl CiVerdictSummary {
     pub fn from_report(report: &CiLocalReport) -> Self {
         let all_passed = report.failed == 0 && report.passed > 0;
-        let summary = if all_passed {
+        let narrowed = report.test_scope.is_narrowed();
+        let summary = if all_passed && narrowed {
+            format!("{} passed (0 failed, affected tests only)", report.passed)
+        } else if all_passed {
             format!("{} passed (0 failed)", report.passed)
         } else if report.failed > 0 {
             format!("{} failed, {} passed", report.failed, report.passed)
@@ -192,6 +200,7 @@ impl CiVerdictSummary {
             failed: report.failed,
             skipped: report.skipped,
             all_passed,
+            narrowed,
             duration_ms: report.total_duration_ms,
             summary,
             own_checks: None,
@@ -256,6 +265,8 @@ pub struct CandidateScore {
 ///
 /// Tiering:
 /// - `ci.all_passed == true`: base +1000.0 (always outranks failed/unverified)
+/// - the same with `ci.narrowed`: base +800.0, below any full pass. It still
+///   counts as passed, so it can still be promoted
 /// - `ci == None` (unverified): base +200.0
 /// - `ci.all_passed == false`: base +0.0 minus 100.0 per failed step
 /// - Tie-breakers (bounded penalties so they never overturn CI status):
@@ -265,6 +276,7 @@ pub struct CandidateScore {
 pub fn score_candidate(metrics: &CandidateMetrics) -> CandidateScore {
     let (base, ci_passed, verdict_label) = match &metrics.ci {
         Some(ci) if ci.own_checks.is_some() => (200.0, None, "own_checks"),
+        Some(ci) if ci.all_passed && ci.narrowed => (800.0, Some(true), "ci_passed_affected"),
         Some(ci) if ci.all_passed => (1000.0, Some(true), "ci_passed"),
         Some(ci) => (-(ci.failed as f64 * 100.0), Some(false), "ci_failed"),
         None => (200.0, None, "ci_pending"),
@@ -333,6 +345,9 @@ pub struct ComparisonRow {
     pub status: CandidateStatus,
     pub ci_passed: Option<bool>,
     pub ci_summary: String,
+    /// See [`CiVerdictSummary::narrowed`].
+    #[serde(default)]
+    pub ci_narrowed: bool,
     /// See [`CiVerdictSummary::own_checks`].
     #[serde(default)]
     pub own_checks: Option<String>,
@@ -433,6 +448,9 @@ pub struct BestOfNCandidateResult {
     pub worktree_path: String,
     pub status: String,
     pub ci_passed: Option<bool>,
+    /// See [`CiVerdictSummary::narrowed`].
+    #[serde(default)]
+    pub ci_narrowed: bool,
     /// See [`CiVerdictSummary::own_checks`].
     #[serde(default)]
     pub own_checks: Option<String>,
@@ -493,6 +511,7 @@ impl BestOfNRace {
                     worktree_path: c.worktree_path.clone(),
                     status: c.status.as_str().to_string(),
                     ci_passed: c.score.ci_passed,
+                    ci_narrowed: c.metrics.ci.as_ref().is_some_and(|ci| ci.narrowed),
                     own_checks: c.metrics.ci.as_ref().and_then(|ci| ci.own_checks.clone()),
                     edits_withheld: c.edits_withheld.clone(),
                     files_changed: c.metrics.diff.files_changed,
@@ -1637,7 +1656,7 @@ impl BestOfNCoordinator {
         Ok(updated)
     }
 
-    /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
+    /// Runs `ci_local::run_ci_local_since` inside a candidate worktree and records
     /// its verification score and updated diff metrics.
     pub fn verify_candidate_with_ci(
         &self,
@@ -1691,7 +1710,7 @@ impl BestOfNCoordinator {
         let _ = save_race(&snapshot);
         self.emit_race_updated(&snapshot);
 
-        let report = match run_ci_local_for(&wt_path, Some(&prompt)) {
+        let report = match run_ci_local_since(&wt_path, Some(&prompt), &base_oid) {
             Ok(report) => report,
             Err(err) => {
                 let restored = {
@@ -2025,7 +2044,7 @@ impl BestOfNCoordinator {
             branch_deleted: teardown.branch_deleted,
             branch_error: teardown.branch_error,
             hook_error: None,
-            hook_notice: None,
+            hook_notice: teardown.left.hook_error.or(teardown.left.hook_notice),
             cleanup_error: teardown.left.cleanup_error,
             sweep_problems: teardown.left.sweep_problems,
             candidate_oid: Some(landed.batch_tip),
@@ -2800,6 +2819,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             branch: c.branch.clone(),
             status: c.status,
             ci_passed: c.score.ci_passed,
+            ci_narrowed: c.metrics.ci.as_ref().is_some_and(|ci| ci.narrowed),
             own_checks: c.metrics.ci.as_ref().and_then(|ci| ci.own_checks.clone()),
             edits_withheld: c.edits_withheld.clone(),
             ci_summary: c
@@ -2843,7 +2863,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
         title: race.title.clone(),
         prompt: race.prompt.clone(),
         recommended_winner_id,
-        tie_break_rule: "ci_passed > unverified > ci_failed; then lower diff churn, lower USD cost, faster duration".to_string(),
+        tie_break_rule: "ci_passed > affected tests passed > unverified > ci_failed; then lower diff churn, lower USD cost, faster duration".to_string(),
         rows,
     }
 }
@@ -3823,6 +3843,8 @@ mod tests {
             None,
             &CandidateConsent(()),
         );
+        // Its rivals hold the same files dirty: guarded, only the first could work.
+        assert!(!request.takes_collision_guard());
         let args = claude_args(&request).expect("arguments");
         assert!(args
             .windows(2)
@@ -3930,6 +3952,61 @@ mod tests {
         });
         assert!(pass_clean.composite_score > pass_bloated.composite_score);
         assert!(pass_bloated.composite_score > fail_cheap.composite_score);
+    }
+
+    #[test]
+    fn a_pass_of_the_affected_tests_ranks_between_a_full_pass_and_no_run() {
+        let mut report = ci_report(2, 0, 2_000);
+        report.test_scope = CiTestScope {
+            mode: "affected".into(),
+            reason: "running 1 test file(s) reached by the changed-file set".into(),
+            seeds: vec!["src/lib.rs".into()],
+            test_files: vec!["src/lib_test.rs".into()],
+            fail_closed: false,
+        };
+        let narrowed = CiVerdictSummary::from_report(&report);
+        assert!(narrowed.all_passed && narrowed.narrowed);
+        assert!(
+            narrowed.summary.contains("affected tests only"),
+            "{}",
+            narrowed.summary
+        );
+        let full = CiVerdictSummary::from_report(&ci_report(2, 0, 2_000));
+        assert!(full.all_passed && !full.narrowed);
+        assert!(!full.summary.contains("affected"), "{}", full.summary);
+
+        // The worst the tie-breakers can take from one, the least from the next.
+        let worst = |ci| {
+            score_candidate(&CandidateMetrics {
+                ci,
+                diff: DiffMetrics {
+                    files_changed: 90,
+                    insertions: 9_000,
+                    deletions: 9_000,
+                },
+                duration_ms: 86_400_000,
+                cost_usd: 90.0,
+                ..CandidateMetrics::default()
+            })
+        };
+        let best = |ci| {
+            score_candidate(&CandidateMetrics {
+                ci,
+                ..CandidateMetrics::default()
+            })
+        };
+        assert!(
+            worst(Some(full)).composite_score > best(Some(narrowed.clone())).composite_score,
+            "a full pass outranks any affected-only one"
+        );
+        let affected = worst(Some(narrowed));
+        assert!(affected.composite_score > best(None).composite_score);
+        assert_eq!(affected.ci_passed, Some(true), "it can still be promoted");
+        assert!(affected.rationale.starts_with("ci_passed_affected;"));
+
+        report.failed = 1;
+        let failed = CiVerdictSummary::from_report(&report);
+        assert_eq!(best(Some(failed)).ci_passed, Some(false));
     }
 
     #[test]
@@ -4269,7 +4346,7 @@ mod tests {
             )
             .expect("create race");
 
-        // Remove candidate 1's worktree so `run_ci_local_for` fails cleanly.
+        // Remove candidate 1's worktree so `run_ci_local_since` fails cleanly.
         std::fs::remove_dir_all(&race.candidates[0].worktree_path).unwrap();
 
         assert!(

@@ -8,7 +8,7 @@ The three [comparison tables](#comparison-agent-workbenches) are drawn from the 
 
 Waylode (also called "Whale") is built for the agentic era. It gives the same information and the same tools to the people and to the agents doing the work.
 
-Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (105 tools: 92 `waylode_*` and 13 `devmap_*`, or 92 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app.
+Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (110 tools: 97 `waylode_*` and 13 `devmap_*`, or 97 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app.
 
 | Chat-centred agent apps | Waylode |
 |---|---|
@@ -131,7 +131,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 |  | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-|  | Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
@@ -235,7 +235,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Windows | ❌ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ |
 |  | Settings sync | ◐† | ✅ | ? |
-|  | Import from other tools | ◐† | ✅ | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ◐ | ✅ |

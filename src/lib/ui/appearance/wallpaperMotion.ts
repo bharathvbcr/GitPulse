@@ -20,14 +20,16 @@
  * arriving, so a last "plugged in, quiet" pulse cannot keep a video playing
  * after the sampler went away.
  *
- * Drawing: while it may move, one fixed layer under `body` (app.css,
- * `.gp-wallpaper-motion`) holds either the built-in's static textures, which
- * app.css moves with transform and opacity only, or the reader's video,
- * muted and looping, whose poster is the stored still. `data-backdrop-motion`
- * on the root hands the picture from `body` to the layer; the layer's first
- * frame is the still, so the hand-over is not visible. When movement stops the
- * video is paused and its decoder released, and the layer is removed.
+ * Drawing: while it may move, one fixed layer under `body`
+ * (styles/wallpaperMotion.css, `.gp-wallpaper-motion`) holds either the
+ * built-in's static textures, which that stylesheet moves with transform and
+ * opacity only, or the reader's video, muted and looping, whose poster is the
+ * stored still. `data-backdrop-motion` on the root hands the picture from
+ * `body` to the layer; the layer's first frame is the still, so the hand-over
+ * is not visible. When movement stops the video is paused and its decoder
+ * released, and the layer is removed.
  */
+import "../../styles/wallpaperMotion.css";
 import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";

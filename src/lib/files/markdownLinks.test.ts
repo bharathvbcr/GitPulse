@@ -283,6 +283,24 @@ describe("handleMarkdownClick", () => {
     handleMarkdownClick(textNode, context());
     expect(textNode.preventDefault).not.toHaveBeenCalled();
   });
+
+  it("emits checkbox index events only when onToggleCheckbox is explicitly enabled", () => {
+    const checkbox = element(
+      { type: "checkbox", "data-task-index": "2", "data-task-checked": "false" },
+      ['input[type="checkbox"][data-task-index]'],
+    );
+    // Read-only default: click is ignored and not prevented.
+    const readOnlyClick = event(checkbox);
+    handleMarkdownClick(readOnlyClick, context());
+    expect(readOnlyClick.preventDefault).not.toHaveBeenCalled();
+
+    // Opt-in handler enabled: click is prevented and emits index + checked state.
+    const onToggleCheckbox = vi.fn();
+    const interactiveClick = event(checkbox);
+    handleMarkdownClick(interactiveClick, context({ onToggleCheckbox }));
+    expect(interactiveClick.preventDefault).toHaveBeenCalled();
+    expect(onToggleCheckbox).toHaveBeenCalledWith({ index: 2, checked: false, label: "" });
+  });
 });
 
 describe("findFragmentTarget", () => {

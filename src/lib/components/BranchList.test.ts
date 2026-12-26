@@ -666,9 +666,12 @@ describe("BranchList menu keyboard accessibility", () => {
   });
 });
 
-describe("BranchList tree container a11y", () => {
-  it("labels the role=tree region while keeping the deliberate design comment", () => {
-    expect(source).toMatch(/role="tree"\s*aria-label="Branches"/s);
+describe("BranchList container a11y", () => {
+  it("is a labelled region, not a tree without tree items, and keeps the design comment", () => {
+    expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
+    expect(source).not.toMatch(/role="tree(item)?"/);
+    // Arrow keys still start from the container itself.
+    expect(source).toMatch(/aria-label="Branches"\s*tabindex="0"\s*onkeydown=\{handleKeydown\}/s);
     // The non-ARIA-tree rationale must survive the change.
     expect(source).toContain("Deliberately NOT a strict ARIA tree");
   });
@@ -936,6 +939,35 @@ describe("BranchList orphan creation and force-move menu gating", () => {
     expect(forceMoveBody).toContain("repoStore.captureTarget()");
     expect(forceMoveBody).toContain("repoStore.forceMoveBranch(");
     expect(forceMoveBody).toContain("offerForceMoveUndo(");
+  });
+});
+
+describe("BranchList upstream and remote delete menu items", () => {
+  const menuStart = source.indexOf("{#if menu.branch}");
+  const menuMarkup = source.slice(menuStart, source.indexOf("{:else if menu.tag}", menuStart));
+
+  it("offers Set upstream on a local branch, and Unset only while it has one", () => {
+    const local = menuMarkup.slice(menuMarkup.indexOf("{#if !b.is_remote}"), menuMarkup.indexOf("{:else if canDeleteRemoteBranch(b)}"));
+    expect(local).toContain("runSetUpstream(b)");
+    const unset = local.slice(local.indexOf("{#if b.upstream}"));
+    expect(unset.slice(0, unset.indexOf("{/if}"))).toContain("runUnsetUpstream(b)");
+    // The item list changes height with the upstream, so the menu re-measures.
+    expect(source).toContain("|${!!b.upstream}|");
+  });
+
+  it("offers the remote delete on a remote row, named for its remote", () => {
+    const remote = menuMarkup.slice(menuMarkup.indexOf("{:else if canDeleteRemoteBranch(b)}"));
+    expect(remote).toContain("runDeleteRemote(b)");
+    expect(remote).toContain("Delete from {b.remote_name}…");
+  });
+});
+
+describe("BranchList tag menu", () => {
+  it("offers pushing a tag and deleting it from a remote", () => {
+    const start = source.indexOf("{:else if menu.tag}");
+    const tagMenu = source.slice(start, source.indexOf("{/if}", start));
+    expect(tagMenu).toMatch(/runPushTag\(t\)[\s\S]*?Push tag…/);
+    expect(tagMenu).toMatch(/runDeleteRemoteTag\(t\)[\s\S]*?Delete from remote…/);
   });
 });
 

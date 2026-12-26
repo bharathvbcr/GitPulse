@@ -39,12 +39,20 @@ const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
 /// (2026-12-07): ⌘⇧U pushes, and Next Urgent Agent is ⌘⇧J in the webview keymap.
 const PUSH_ACCEL: &str = "CmdOrCtrl+Shift+U";
 
+/// Open Repository, Search Commits and Refresh. Bound on macOS only: see
+/// [`macos_only_accel`]. The webview answers the same chords elsewhere, unless
+/// a terminal has focus (`offMacMenuChord` in `webviewShortcuts.ts`).
+const OPEN_ACCEL: &str = "CmdOrCtrl+O";
+const SEARCH_ACCEL: &str = "CmdOrCtrl+F";
+const REFRESH_ACCEL: &str = "CmdOrCtrl+R";
+
 /// A chord that is a native accelerator on macOS only.
 ///
 /// Off macOS `CmdOrCtrl` is Control, and a native accelerator takes its key
-/// before the webview does: Ctrl+Shift+U starts Unicode entry under IBus. There
-/// Push carries no accelerator and stays reachable from the menu, the palette
-/// and the webview keymap.
+/// before the webview does: Ctrl+Shift+U starts Unicode entry under IBus, and
+/// Ctrl+R, Ctrl+F and Ctrl+O are the shell's in a terminal. There these items
+/// carry no accelerator and stay reachable from the menu, the palette and the
+/// webview keymap.
 fn macos_only_accel(accel: &'static str, macos: bool) -> Option<&'static str> {
     macos.then_some(accel)
 }
@@ -268,7 +276,8 @@ pub fn build_native_menu<R: Runtime>(
         )?)?;
     }
 
-    let open_item = item(app, actions::OPEN, "Open Repository…", Some("CmdOrCtrl+O"))?;
+    let open_accel = macos_only_accel(OPEN_ACCEL, cfg!(target_os = "macos"));
+    let open_item = item(app, actions::OPEN, "Open Repository…", open_accel)?;
     let clone_item = item(
         app,
         actions::CLONE,
@@ -377,14 +386,11 @@ pub fn build_native_menu<R: Runtime>(
     let agents_item = item(app, actions::AGENTS, "Agents", Some(AGENTS_ACCEL))?;
     let terminal_item = item(app, actions::TERMINAL_DOCK, "Dock", Some("Ctrl+`"))?;
     let sep_two = PredefinedMenuItem::separator(app)?;
-    let search_item = item(
-        app,
-        actions::FOCUS_FILTER,
-        "Search Commits…",
-        Some("CmdOrCtrl+F"),
-    )?;
+    let search_accel = macos_only_accel(SEARCH_ACCEL, cfg!(target_os = "macos"));
+    let search_item = item(app, actions::FOCUS_FILTER, "Search Commits…", search_accel)?;
     let palette_item = item(app, actions::PALETTE, "Command Palette…", None)?;
-    let refresh_item = item(app, actions::REFRESH, "Refresh", Some("CmdOrCtrl+R"))?;
+    let refresh_accel = macos_only_accel(REFRESH_ACCEL, cfg!(target_os = "macos"));
+    let refresh_item = item(app, actions::REFRESH, "Refresh", refresh_accel)?;
     let sep_three = PredefinedMenuItem::separator(app)?;
     let theme_system = item(app, actions::THEME_SYSTEM, "Use System Appearance", None)?;
     let theme_light = item(app, actions::THEME_LIGHT, "Light Appearance", None)?;
@@ -774,8 +780,17 @@ mod tests {
         .map(|(owner, accel)| (owner.to_string(), resolved(accel, macos)))
         .collect();
         all.extend(
-            macos_only_accel(PUSH_ACCEL, macos)
-                .map(|accel| ("push".to_string(), resolved(accel, macos))),
+            [
+                ("push", PUSH_ACCEL),
+                ("open", OPEN_ACCEL),
+                ("search", SEARCH_ACCEL),
+                ("refresh", REFRESH_ACCEL),
+            ]
+            .into_iter()
+            .filter_map(|(owner, accel)| {
+                macos_only_accel(accel, macos)
+                    .map(|accel| (owner.to_string(), resolved(accel, macos)))
+            }),
         );
         all.extend(
             REPO_TAB_BINDINGS
@@ -857,6 +872,21 @@ mod tests {
         };
         assert_eq!(push(true).as_deref(), Some("cmd+shift+U"));
         assert_eq!(push(false), None);
+    }
+
+    /// Ctrl+R searches a shell's history, Ctrl+F moves its cursor and Ctrl+O
+    /// runs a line. A native accelerator takes the key before a terminal can.
+    #[test]
+    fn no_accelerator_takes_the_shells_open_find_or_refresh_chord_off_macos() {
+        for key in ["O", "F", "R"] {
+            let bound = |macos: bool, chord: String| {
+                bound_accelerators(macos)
+                    .iter()
+                    .any(|(_, taken)| *taken == chord)
+            };
+            assert!(bound(true, format!("cmd+{key}")), "⌘{key} is the menu's");
+            assert!(!bound(false, format!("ctrl+{key}")), "Ctrl+{key} is taken");
+        }
     }
 
     #[test]

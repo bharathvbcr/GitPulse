@@ -1056,8 +1056,7 @@ mod tests {
 
     /// A port nothing listens on: bound, then released.
     fn closed_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
+        crate::test_support::listener_on_a_port_of_its_own()
             .local_addr()
             .unwrap()
             .port()
@@ -1855,7 +1854,7 @@ mod tests {
         let (_env, _state) = state_with(None);
         clear_probe_cache();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_support::listener_on_a_port_of_its_own();
         let port = listener.local_addr().unwrap().port();
 
         // Populate global probe cache while port is listening.
@@ -1866,6 +1865,13 @@ mod tests {
         drop(listener);
         let (still_cached, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
         assert_eq!(still_cached.get(&port), Some(&true));
+        // A child another test has just forked keeps a copy of the listener
+        // until its exec. The cached answer may expire meanwhile, so it is
+        // put back before the live check is asked.
+        crate::test_support::wait_refused(([127, 0, 0, 1], port).into());
+        clear_probe_cache();
+        let (cached, _) = probe_ports(&[port], PROBE_BUDGET, |_| true);
+        assert_eq!(cached.get(&port), Some(&true));
         assert!(
             !is_port_listening(port),
             "is_port_listening must check live socket state, not cache"

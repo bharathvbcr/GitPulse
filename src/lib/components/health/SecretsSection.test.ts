@@ -66,7 +66,7 @@ describe("SecretsSection", () => {
     // scan() itself outside the join of a scan already running.
     expect(source).toContain("scheduleAutoScan({");
     expect(source).toContain("stillNeeded:");
-    expect(source).toContain("onclick={() => scan(undefined, true)}");
+    expect(source).toContain("onclick={() => scan(undefined, true, includeHistory)}");
     const effect = source.slice(source.indexOf("$effect(() => {"), source.indexOf("function recordFailure"));
     expect(effect.match(/scan\(path\)/g)).toHaveLength(2);
     expect(effect.indexOf("inflightScans.has(path)")).toBeLessThan(effect.indexOf("void scan(path)"));
@@ -84,10 +84,9 @@ describe("SecretsSection", () => {
   it("names the engines and asks Kingfisher for a second opinion only on a click", () => {
     // An automatic scan sends no `secondOpinion` argument; the Rescan click
     // sends it, and there is no second button for the same thing.
-    expect(source).toContain(
-      'invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath })',
-    );
-    expect(source).toContain("onclick={() => scan(undefined, true)}");
+    expect(source).toContain('invoke<unknown>("cmd_scan_secrets", {\n        repoPath,\n');
+    expect(source).toContain("...(secondOpinion ? { secondOpinion: true } : {}),");
+    expect(source).toContain("onclick={() => scan(undefined, true, includeHistory)}");
     expect(source).not.toContain("Deep scan with Kingfisher");
     expect(source).not.toContain("offersDeepScan");
     expect(source).toContain('data-testid="secrets-engine"');
@@ -97,6 +96,22 @@ describe("SecretsSection", () => {
     expect(source).toContain("secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath");
     // The automatic scan is still the primary one.
     expect(source).toContain("run: () => void scan(path)");
+  });
+
+  it("reads commit history only for a click that asked for it", () => {
+    expect(source).toContain("...(includeHistory ? { includeHistory: true } : {}),");
+    // Its own join key, so it never attaches to a scan that reads none.
+    expect(source).toContain("inflightScans.run(includeHistory ? key + HISTORY_KEY : key");
+    // Off by default, and off again when the repository changes.
+    expect(source).toContain("let includeHistory = $state(false);");
+    const effect = source.slice(source.indexOf("$effect(() => {"), source.indexOf("function recordFailure"));
+    expect(effect).toContain("includeHistory = false;");
+    expect(render(SecretsSection).body).toContain('data-testid="secrets-include-history"');
+    // A history row names a file in a commit, which there is no file to reveal for.
+    expect(source).toContain('finding.location !== "outside" && finding.location !== "history"');
+    // A value in the tree and in the commit that added it is two ungrouped rows,
+    // so no count of distinct values is claimed.
+    expect(source).toContain("{#if findings.length > 0 && !report.history_scanned}");
   });
 
   it("is a Health section, between the GitHub alerts and the issues", () => {

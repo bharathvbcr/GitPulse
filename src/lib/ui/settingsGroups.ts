@@ -84,6 +84,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "features", label: "Background work", settings: ["features-background"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
+  { section: "extensions", label: "Installed extensions", settings: ["extensions-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
@@ -111,7 +112,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
@@ -139,6 +140,10 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
+  { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },
+  { section: "integrations", label: "Issue trackers", settings: ["integration-linear", "integration-jira"] },
+
+  { section: "permissions", label: "Organization policy", settings: ["organization-policy"] },
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },

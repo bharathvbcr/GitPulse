@@ -7,21 +7,24 @@ use crate::isolation::apple_container::AppleContainerBackend;
 use crate::isolation::backend::{probe_all_backends, BackendProbe, ContainerBackend};
 use crate::isolation::devcontainer::{audit_devcontainer_in_repo, DevcontainerAudit};
 use crate::isolation::docker_api::OciCliBackend;
-use crate::isolation::egress_proxy::{EgressAuditEntry, EgressAuditLog};
+use crate::isolation::egress_proxy::EgressAuditEntry;
+use crate::isolation::git_signing_broker::SigningAuditEntry;
 use crate::isolation::policy::{
     enforce_posture_floor, load_policy, save_policy, ContainerRuntimeKind, EgressMode,
     EgressPolicy, IsolationPolicy, ResourceLimits,
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
 use crate::isolation::signing_profile;
+use crate::terminal::{control_async, TerminalSessions};
 use std::collections::HashSet;
 use std::path::Path;
+use tauri::State;
 
 use crate::isolation::effective::load_active_verified_floor;
 pub use crate::isolation::effective::{
     effective_isolation_policy, effective_isolation_policy_from_dir,
-    effective_isolation_policy_with_floor, global_egress_audit_log, EnforcedIsolationPolicy,
-    FloorTrustLevel,
+    effective_isolation_policy_with_floor, global_egress_audit_log, global_signing_audit_log,
+    EnforcedIsolationPolicy, FloorTrustLevel, IsolationAudit,
 };
 
 #[tauri::command(async)]
@@ -39,7 +42,8 @@ fn audit_devcontainer_for_repo(
         return Err(CommandError::plain("repo_path must not be empty"));
     }
     let repo = validate_repo(trimmed)?;
-    let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
+    // The caller may ask for more than the policy does, never for less.
+    let strict_mode = strict.unwrap_or(false) || !policy.break_glass_devcontainer;
     audit_devcontainer_in_repo(&repo, strict_mode).map_err(CommandError::plain)
 }
 
@@ -57,7 +61,13 @@ pub async fn cmd_isolation_audit_devcontainer(
 
 #[tauri::command(async)]
 pub async fn cmd_isolation_get_policy() -> Result<IsolationPolicy, IpcError> {
-    off_thread(|| effective_isolation_policy().map_err(CommandError::plain)).await
+    // As written, not as expanded for a spawn: the web view may save what it is shown.
+    off_thread(|| {
+        effective_isolation_policy_with_floor()
+            .map(|enforced| enforced.policy)
+            .map_err(CommandError::plain)
+    })
+    .await
 }
 
 const fn egress_mode_rank(mode: EgressMode) -> u8 {
@@ -369,9 +379,24 @@ fn reconcile_lanes_with_backends(
     reconcile_managed_lanes(backends, &active, current_boot_id(), allow_empty_active)
 }
 
-fn egress_audit_snapshot(log: &EgressAuditLog, limit: Option<usize>) -> Vec<EgressAuditEntry> {
-    let bounded = limit.unwrap_or(100).clamp(1, 1024);
-    log.snapshot(bounded)
+fn audit_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(100).clamp(1, 1024)
+}
+
+/// The egress and signing logs of this process and of the terminal host, which
+/// runs the brokers of every terminal session. A host that cannot answer is an
+/// error: its sessions' entries would be missing without a word.
+pub(super) fn isolation_audit(
+    sessions: &TerminalSessions,
+    limit: Option<usize>,
+) -> Result<IsolationAudit, String> {
+    let limit = audit_limit(limit);
+    let own = IsolationAudit::of_this_process(limit);
+    #[cfg(unix)]
+    let own = own.merged(sessions.hosted_isolation_audit(limit)?, limit);
+    #[cfg(not(unix))]
+    let _ = sessions; // no terminal host: this process runs the brokers
+    Ok(own)
 }
 
 #[tauri::command(async)]
@@ -437,9 +462,24 @@ pub async fn cmd_isolation_reconcile_lanes(
 
 #[tauri::command(async)]
 pub async fn cmd_isolation_egress_log(
+    state: State<'_, TerminalSessions>,
     limit: Option<usize>,
-) -> Result<Vec<EgressAuditEntry>, IpcError> {
-    off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
+) -> Result<Vec<EgressAuditEntry>, String> {
+    control_async(&state, "isolation_egress_log", move |state| {
+        isolation_audit(state, limit).map(|audit| audit.egress)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_isolation_signing_log(
+    state: State<'_, TerminalSessions>,
+    limit: Option<usize>,
+) -> Result<Vec<SigningAuditEntry>, String> {
+    control_async(&state, "isolation_signing_log", move |state| {
+        isolation_audit(state, limit).map(|audit| audit.signing)
+    })
+    .await
 }
 
 #[cfg(test)]

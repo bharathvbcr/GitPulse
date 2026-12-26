@@ -61,7 +61,7 @@ jobs:
       # Bun installs and runs the package scripts; Vitest, Vite and
       # svelte-check still execute on Node through their own shebangs.
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -167,6 +167,12 @@ jobs:
       - name: Edition Parity Check (Primary)
         if: ${{ !cancelled() }}
         run: bun run check:edition-parity -- --mode primary
+
+      # The strict design rules (docs/design/UI_RULES.md section 1). It reads
+      # only repository files, so one leg answers for all three.
+      - name: Design Lint Gate
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run design:gate
 
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
@@ -306,6 +312,7 @@ jobs:
             src-tauri/crates
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-cred-broker
             crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
@@ -318,7 +325,7 @@ jobs:
         run: cargo metadata --manifest-path crates/waylode-worktree/Cargo.toml --locked --format-version 1 > /dev/null
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -434,10 +441,11 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
-      # src-tauri/crates is a workspace of its own (waylode-core-lib and
+      # src-tauri/crates is a workspace of its own (waylode-core-lib,
+      # waylode-explorer, the file explorer's readers and models, and
       # waylode-protocol, the crypto and wire protocol crates) with its own
-      # Cargo.lock; nothing else builds it, so its known-answer tests never
-      # ran. Pure Rust with no platform code, so one OS is enough.
+      # Cargo.lock; the app builds these crates but never runs their tests.
+      # Pure Rust with no platform code, so one OS is enough.
       - name: Protocol Workspace Format Check
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo fmt --manifest-path src-tauri/crates/Cargo.toml --all -- --check
@@ -445,6 +453,17 @@ jobs:
       - name: Protocol Workspace Clippy
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy --manifest-path src-tauri/crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
+      # crates/waylode-cred-broker holds a VM's credentials in memory behind a
+      # Unix socket. It has its own Cargo.lock and nothing else builds it.
+      # Linux only: its macOS peer lookup has not been built on a runner yet.
+      - name: Credential Broker Format Check
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo fmt --manifest-path crates/waylode-cred-broker/Cargo.toml -- --check
+
+      - name: Credential Broker Clippy
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo clippy --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --all-targets -- -D warnings
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -512,12 +531,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -674,6 +693,7 @@ jobs:
             src-tauri/crates
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-cred-broker
             crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
@@ -681,12 +701,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -741,6 +761,10 @@ jobs:
       - name: Gate Proxy Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Credential Broker Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Terminal Engine Tests
         if: ${{ !cancelled() }}
@@ -826,12 +850,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1001,12 +1025,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1085,12 +1109,12 @@ jobs:
 
       # The same pin as the shards: an archive is read by the nextest that runs it.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1177,12 +1201,12 @@ jobs:
       # nextest release cannot change the partition hash or the report between
       # two pushes and move a test to a different shard.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1366,12 +1390,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1489,7 +1513,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1560,7 +1584,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1604,7 +1628,7 @@ jobs:
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
         with:
           # As the release build: cargo resolves the committed Cargo.lock.
           args: ${{ steps.bundle_args.outputs.args }} -- --locked
@@ -1678,7 +1702,7 @@ jobs:
           cache: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1692,6 +1716,13 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 ./...
+
+      # The merge-train skill's failset tool is a Go module of its own, so
+      # nothing in go/ compiles it. It has no dependencies and needs no engine.
+      - name: Go vet and test the failset tool
+        run: |
+          go -C plugins/waylode/skills/merge-train/failset vet ./...
+          go -C plugins/waylode/skills/merge-train/failset test -count=1 ./...
 
       - name: Go vet and race test with the engine
         shell: bash

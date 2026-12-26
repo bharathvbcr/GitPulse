@@ -52,6 +52,7 @@
       </div>
       <select
         class="gp-select text-xs"
+        aria-label="Default new tab"
         value={$interfaceStore.terminalLauncher}
         onchange={(e) => interfaceStore.setTerminalLauncher((e.currentTarget as HTMLSelectElement).value as any)}
       >
@@ -70,6 +71,7 @@
       </div>
       <input
         type="range"
+        aria-label="Terminal font size"
         min={TERMINAL_FONT_MIN}
         max={TERMINAL_FONT_MAX}
         step={1}
@@ -87,6 +89,7 @@
         data-size="sm"
         min={TERMINAL_SCROLLBACK_MIN}
         max={TERMINAL_SCROLLBACK_MAX}
+        aria-label="Shell scrollback rows"
         placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
         value={$interfaceStore.terminalScrollback}
         onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
@@ -102,6 +105,7 @@
         data-size="sm"
         min={TERMINAL_SCROLLBACK_MIN}
         max={TERMINAL_SCROLLBACK_MAX}
+        aria-label="Agent session scrollback rows"
         placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
         value={$interfaceStore.terminalAgentScrollback}
         onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}

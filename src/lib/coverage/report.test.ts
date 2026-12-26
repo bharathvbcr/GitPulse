@@ -775,6 +775,11 @@ describe("formatFailedCoverageDiagnostics", () => {
     expect(classifyCoverageFailure("go test ./...", detail)).toEqual({ kind: "tests_failed", generatorRan: false });
   });
 
+  it.each(["npm", "pnpm", "yarn", "bun"])("knows a %s script ran the generator", (manager) => {
+    const detail = "Test Files  1 failed | 3 passed (4)\nTests  1 failed | 9 passed (10)";
+    expect(classifyCoverageFailure(`${manager} run test:unit`, detail)).toEqual({ kind: "tests_failed", generatorRan: true });
+  });
+
   it("hints when the Gradle wrapper is not in the repository", () => {
     expect(
       coverageFailureHint(

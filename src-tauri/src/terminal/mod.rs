@@ -9,8 +9,10 @@ use crate::coverage_toolchain::{
     VENV_DIR_NAMES,
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
+use crate::engine::process::read_cancel::{is_cancelled_error, ReadCancel};
 use crate::engine::process::{
-    extended_child_path, resolve_spawn_program_with, run_captured, RunOutcome,
+    extended_child_path, resolve_spawn_program_with, run_captured, run_captured_cancellable,
+    RunOutcome,
 };
 use crate::harness::{guard_command, is_git_program, normalized_program, PolicyVerdict};
 use crate::ipc_error::CommandError;
@@ -53,7 +55,7 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -121,10 +123,23 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// Threads that release output credit on Unix. Its own pool, so slow control
+/// commands filling theirs cannot refuse or delay an acknowledgement.
+#[cfg(unix)]
+const ACK_MAX_THREADS: usize = 8;
+/// Output acknowledgements that may wait for one of those threads.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
 const CONTROL_IDLE: Duration = Duration::from_secs(5);
+
+/// The pool output acknowledgements run on (`ipc::ack_async`).
+#[cfg(unix)]
+fn ack_executor() -> Executor {
+    Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, CONTROL_IDLE)
+}
 /// Words that mark an answer as "there is no session any more". The frontend
 /// ends a tab's input on an answer carrying one (`inputQueue.ts::sessionIsGone`,
 /// matched as whole words, ignoring case) and on nothing else a backend says;
@@ -208,6 +223,9 @@ pub struct TerminalRunResult {
     pub gated: bool,
     pub policy: Option<PolicyVerdict>,
     pub timed_out: bool,
+    /// Stopped by the person before it finished: neither a pass nor a failure.
+    #[serde(default)]
+    pub cancelled: bool,
     pub exit_code: Option<i32>,
     pub stdout_tail: String,
     pub stderr_tail: String,
@@ -273,6 +291,31 @@ fn output_payload_names_the_reserved_length() {
 pub struct TerminalLossPayload {
     pub id: String,
     pub message: String,
+    /// `None`, and absent on the wire, for output that was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TerminalLossKind>,
+}
+
+/// What a `terminal-loss` that is not skipped output says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalLossKind {
+    /// The kept output is about to be replayed into the view: it must leave
+    /// any escape sequence the break cut short. Carries no message.
+    ScreenReset,
+    /// A message to show. No gap in the output goes with it.
+    Status,
+}
+
+impl TerminalLossPayload {
+    /// Output was skipped, and `message` says so.
+    pub fn skipped(id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            message: message.into(),
+            kind: None,
+        }
+    }
 }
 
 /// What a view is told when it fell behind and output was dropped for it.
@@ -1369,6 +1412,76 @@ fn prepare_os_sandbox_pty_command(
     )
 }
 
+/// Environment keys shell integration may set or clear on a default shell.
+const SHELL_INTEGRATION_ENV_KEYS: [&str; 8] = [
+    shell_integration::BASH_INTEGRATION_PATH_ENV,
+    shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV,
+    "ZDOTDIR",
+    shell_integration::USER_ZDOTDIR_ENV,
+    shell_integration::LEGACY_USER_ZDOTDIR_ENV,
+    shell_integration::ZSH_SHIM_DIR_ENV,
+    shell_integration::LEGACY_ZSH_SHIM_DIR_ENV,
+    "XDG_DATA_DIRS",
+];
+
+/// The command that runs INSIDE the OS sandbox, with shell integration already
+/// applied. Integration rewrites a bash default shell's arguments
+/// (`--rcfile <script> -i`), so it must see the shell's own argv: applied to
+/// the wrapped command it would truncate the sandbox wrapper's arguments
+/// instead and leave `bwrap --rcfile ...`.
+fn os_sandbox_inner_command(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    pty_env: &PtyEnv,
+    integration_dir: Option<&std::path::Path>,
+) -> CommandBuilder {
+    let mut inner =
+        build_pty_command(resolved_program, is_default_shell, args, env, cwd, pty_env).cmd;
+    if let Some(dir) = integration_dir {
+        shell_integration::apply_to_default_shell_in(
+            &mut inner,
+            resolved_program,
+            is_default_shell,
+            args.is_some_and(|a| !a.is_empty()),
+            dir,
+        );
+    }
+    inner
+}
+
+/// The integration directory, unless `spec` keeps the sandbox from reading it.
+/// The default macOS state directory is a protected path, and bash given an
+/// unreadable `--rcfile` silently starts with no startup files at all, so the
+/// shell then runs without integration, as an ordinary login shell. Paths are
+/// resolved as the sandbox profile resolves them.
+fn sandbox_readable_integration_dir(
+    dir: Option<std::path::PathBuf>,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+) -> Option<std::path::PathBuf> {
+    use crate::isolation::os_sandbox::canonicalize_for_sandbox;
+    dir.filter(|dir| {
+        let dir = canonicalize_for_sandbox(dir);
+        !spec
+            .deny_read
+            .iter()
+            .any(|denied| dir.starts_with(canonicalize_for_sandbox(std::path::Path::new(denied))))
+    })
+}
+
+/// Carries the shell-integration environment of the inner command over to the
+/// wrapped one, which is the process the PTY actually spawns.
+fn forward_shell_integration_env(inner: &CommandBuilder, cmd: &mut CommandBuilder) {
+    for key in SHELL_INTEGRATION_ENV_KEYS {
+        match inner.get_env(key) {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_os_sandbox_pty_command_with_fds(
     resolved_program: &str,
@@ -1382,13 +1495,23 @@ fn prepare_os_sandbox_pty_command_with_fds(
     info_fd: Option<i32>,
     block_fd: Option<i32>,
 ) -> Result<CommandBuilder, String> {
-    let mut inner_args = Vec::new();
-    if is_default_shell {
-        if let Some(flag) = login_flag(resolved_program) {
-            inner_args.push(flag.to_owned());
-        }
-    }
-    inner_args.extend(args.unwrap_or_default().iter().cloned());
+    let pty_env = PtyEnv::from_process();
+    let integration_dir = sandbox_readable_integration_dir(crate::path_layout::state_dir(), spec);
+    let inner_cmd = os_sandbox_inner_command(
+        resolved_program,
+        is_default_shell,
+        args,
+        env,
+        cwd,
+        &pty_env,
+        integration_dir.as_deref(),
+    );
+    let inner_args: Vec<String> = inner_cmd
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
 
     let wrapped = crate::isolation::os_sandbox::wrap_command_with_fds(
         resolved_program,
@@ -1403,9 +1526,11 @@ fn prepare_os_sandbox_pty_command_with_fds(
         Some(&wrapped.args),
         env,
         cwd,
-        &PtyEnv::from_process(),
+        &pty_env,
     )
     .cmd;
+    // Before the sandbox strips and scrubs below, so those still have the last word.
+    forward_shell_integration_env(&inner_cmd, &mut cmd);
 
     for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
         .iter()
@@ -1683,6 +1808,9 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Where output acknowledgements run: apart from `control`, so slow
+    /// commands (kill, context, attach, transcript) cannot hold up credit.
+    pub(in crate::terminal) ack: Executor,
     host: host::client::HostClient,
     /// Remote `waylode-ptyd` tab handles keyed by local tab session id.
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
@@ -1793,6 +1921,7 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host,
             remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(true)),
@@ -1821,6 +1950,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
@@ -1842,6 +1972,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 remote_sessions: self.remote_sessions.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
@@ -1865,6 +1996,7 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             remote_sessions: rest.remote_sessions.clone(),
             leave_running: rest.leave_running.clone(),
@@ -2090,6 +2222,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -2120,6 +2253,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
@@ -2193,6 +2327,14 @@ impl TerminalSessions {
     #[doc(hidden)]
     pub fn host_pid(&self) -> Option<u32> {
         self.host.host_pid()
+    }
+
+    /// The egress and signing logs of the sessions the terminal host holds.
+    pub(crate) fn hosted_isolation_audit(
+        &self,
+        limit: usize,
+    ) -> Result<crate::isolation::effective::IsolationAudit, String> {
+        self.host.isolation_audit(limit)
     }
 
     /// Which backend holds the PTYs: `"host"` on Unix.
@@ -3101,8 +3243,21 @@ pub(crate) fn bounded_pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// The default shell, and the home of the agent shells, that this thread's
+    /// calls start. Not the process environment: every test that starts a shell
+    /// at the same time would run this one's start-up file.
+    static START_UP_AS: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Determines the default shell for interactive sessions.
 fn default_shell() -> String {
+    #[cfg(all(test, unix))]
+    if let Some((shell, _)) = START_UP_AS.with_borrow(Clone::clone) {
+        return shell;
+    }
     let (key, fallback) = if cfg!(windows) {
         ("COMSPEC", "powershell.exe")
     } else if cfg!(target_os = "macos") {
@@ -3115,15 +3270,6 @@ fn default_shell() -> String {
         .filter(|shell| !shell.trim().is_empty())
         .unwrap_or_else(|| fallback.into())
 }
-
-/// Shells that accept `-l` as "start as a login shell".
-///
-/// A closed set rather than "append `-l` to whatever `$SHELL` names": an
-/// unknown shell handed an unknown flag fails to start at all, and a terminal
-/// that will not open is strictly worse than one with a short `PATH`.
-const LOGIN_FLAG_SHELLS: &[&str] = &[
-    "zsh", "bash", "sh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
-];
 
 /// The login flag `shell` must be started with, or `None` to start it plain.
 ///
@@ -3141,7 +3287,9 @@ fn login_flag(shell: &str) -> Option<&'static str> {
         return None;
     }
     let name = std::path::Path::new(shell).file_name()?.to_str()?;
-    LOGIN_FLAG_SHELLS.contains(&name).then_some("-l")
+    crate::engine::process::LOGIN_FLAG_SHELLS
+        .contains(&name)
+        .then_some("-l")
 }
 
 /// Terminal-identity variables the child needs that a GUI launch does not set.
@@ -4508,14 +4656,14 @@ pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
             let _ = cleanup_state.unregister_remote_session(id);
         })),
     };
-    let spawned = if create {
+    let request = if create {
         let worktree = remote_worktree.ok_or_else(|| {
             CommandError::plain("Remote worktree path is missing for waylode-ptyd spawn.")
         })?;
         let start_script = remote_start_script.ok_or_else(|| {
             CommandError::plain("Remote start.sh path is missing for waylode-ptyd spawn.")
         })?;
-        let request = SpawnRequest {
+        Some(SpawnRequest {
             session_id: remote_session_id.to_string(),
             place: Place::Repo {
                 repo_path: worktree.to_string(),
@@ -4532,21 +4680,25 @@ pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
             child_title: None,
             token_hash_hex: None,
             isolation: None,
-        };
-        client
-            .spawn(request, binding)
-            .map_err(|err| CommandError::plain(err.message))?
+        })
     } else {
-        client
-            .attach(remote_session_id, rows, cols, binding)
-            .map_err(|err| CommandError::plain(err.message))?
+        None
     };
+    // Before the call: a program that exits at once is unregistered by its exit,
+    // which can arrive before the call returns.
     state.register_remote_session(
         local_id.clone(),
-        client.handle_for(remote_session_id.to_string()),
+        client.handle_for(remote_session_id.to_string(), local_id.clone()),
     );
+    let spawned = match request {
+        Some(request) => client.spawn(request, binding),
+        None => client.attach(remote_session_id, rows, cols, binding),
+    };
     let _ = (repo_path, hints);
-    Ok(spawned)
+    spawned.map_err(|err| {
+        let _ = state.unregister_remote_session(&local_id);
+        CommandError::plain(err.message)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5314,6 +5466,7 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
             log::warn!(target: "terminal", "the terminal host could not be told the page reloaded: {error}");
             0
         });
+        let detached = detached + detach_all_remote(state);
         state.session_ledger().record_lifecycle(
             "page_reload_detach",
             serde_json::json!({ "detached": detached, "session_ids": ids }),
@@ -5324,6 +5477,39 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     {
         engine_detach_all(&state.engine)
     }
+}
+
+/// Lets go of every runner session the replaced page showed, so a tab of the new
+/// page can take it over. On a thread of its own: each is a call to its runner,
+/// and the caller is the main thread.
+#[cfg(unix)]
+fn detach_all_remote(state: &TerminalSessions) -> usize {
+    let handles: Vec<_> = state
+        .remote_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .map(|(_, handle)| handle)
+        .collect();
+    let count = handles.len();
+    if count == 0 {
+        return 0;
+    }
+    let started = crate::supervisor::spawn_one_of_many(
+        "terminal-remote-detach",
+        "runner terminal detach",
+        move || {
+            for handle in handles {
+                if let Err(error) = handle.detach() {
+                    log::warn!(target: "terminal", "a runner session could not be told its page went away: {error}");
+                }
+            }
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(target: "terminal", "runner sessions were not detached: {error}");
+    }
+    count
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
@@ -5337,6 +5523,45 @@ pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
         let_go(flow, ring);
     }
     live.len()
+}
+
+/// A window other than the main one closed, or its page is being replaced: the
+/// sessions shown in it stop waiting on it and can be shown elsewhere; sessions
+/// in other windows are untouched and none is stopped. Returns the ids detached.
+/// Which window shows a session is its sink's ([`OutputSink::in_window`]).
+pub fn detach_window_sessions(state: &TerminalSessions, window: &str) -> Vec<String> {
+    #[cfg(unix)]
+    let detached = state.host.detach_window(window);
+    #[cfg(not(unix))]
+    let detached = engine_detach_window(&state.engine, window);
+    if !detached.is_empty() {
+        state.session_ledger().record_lifecycle(
+            "window_detach",
+            serde_json::json!({ "label": window, "session_ids": detached }),
+        );
+    }
+    detached
+}
+
+#[cfg(any(not(unix), test))]
+fn engine_detach_window(engine: &Engine, window: &str) -> Vec<String> {
+    let shown: Vec<(String, Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
+        .lock_sessions()
+        .iter()
+        .filter(|(_, session)| {
+            !session.dead.load(Ordering::Acquire)
+                && !session.flow.is_detached()
+                && session.output.current().is_in_window(window)
+        })
+        .map(|(id, session)| (id.clone(), session.flow.clone(), session.ring.clone()))
+        .collect();
+    shown
+        .into_iter()
+        .map(|(id, flow, ring)| {
+            let_go(&flow, &ring);
+            id
+        })
+        .collect()
 }
 
 /// The view holding a session is gone: its reader stops waiting on that view's
@@ -5426,10 +5651,10 @@ impl Takeover {
             self.output.replace(output);
             let replay = ring.attached();
             if replay.lost_while_detached > 0 {
-                self.events.loss(TerminalLossPayload {
-                    id: self.spawned.id.clone(),
-                    message: ring::lost_notice(replay.lost_while_detached),
-                });
+                self.events.loss(TerminalLossPayload::skipped(
+                    self.spawned.id.clone(),
+                    ring::lost_notice(replay.lost_while_detached),
+                ));
             }
             let sink = self.output.current();
             replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
@@ -6240,6 +6465,9 @@ pub(crate) fn spawn_at_with_isolation(
         spawned.id.clone(),
         ledger.1,
         agent_launcher(&spawned.shell).is_some(),
+        parent_terminal
+            .clone()
+            .map(|parent| (parent, launcher_label.to_owned())),
     );
     let parent_row_id = parent_terminal
         .as_deref()
@@ -6411,6 +6639,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // program means the user's own shell, and only that starts as a login
     // shell.
     let is_default_shell = requested.is_none();
+    // The host starts the shell on a thread of its own, where `START_UP_AS` is
+    // not set, so a test's shell travels in the request like its home does.
+    #[cfg(all(test, unix))]
+    let requested = requested.or_else(|| env.as_ref()?.get("SHELL").cloned());
     let shell = requested.unwrap_or_else(default_shell);
     let inner_pty = build_pty_command(
         &shell,
@@ -6825,7 +7057,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
+    // A Waylode OS sandbox applied integration to the inner shell before
+    // wrapping; here `cmd` is the wrapper, whose arguments must stay intact.
+    if container_lane.is_none()
+        && !isolation
+            .as_ref()
+            .is_some_and(|spec| spec.owner.is_waylode_os_sandbox())
+    {
         shell_integration::apply_to_default_shell(
             &mut cmd,
             &resolved,
@@ -6934,32 +7172,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // own and is not gated.
     if launcher_kind(&resolved).is_some() {
         let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
-        // The lease-bin links are shell wrappers (`hooks::lease_wrapper`,
-        // Unix only), so elsewhere nothing is injected.
-        #[cfg(unix)]
-        let enabled = {
-            let steward_settings = crate::tool_config::manvi_steward_settings();
-            let (steward_forced, _) = crate::harness::steward::env_override_of(
-                std::env::var(crate::harness::steward::STEWARD_ENV)
-                    .ok()
-                    .as_deref(),
-            );
-            // The steward can only slow builds when Manvi is configured, so a
-            // user without Manvi keeps exactly the PATH their lease setting
-            // gives.
-            crate::hooks::lease_wrapper::should_inject_lease_bin(
-                crate::tool_config::host_load_leases().mode,
-                crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
-                    && crate::harness::steward::manvi_ready_cached(),
-            )
-        };
-        #[cfg(not(unix))]
-        let enabled = false;
         crate::sysload::sampler::notify_launch_burst();
-        let config = crate::path_layout::state_dir();
-        for (name, value) in
-            crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
-        {
+        for (name, value) in crate::sysload::lease::agent_launch_env(existing.as_deref()) {
             match value {
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),
@@ -7316,10 +7530,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     "{program_for_log} terminal: view did not acknowledge output for {}ms; skipping output until it catches up (process left running)",
                                     stall.as_millis()
                                 );
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::skipped(
+                                    sid_for_thread.clone(),
+                                    SHED_NOTICE,
+                                ));
                             }
                             return requests;
                         }
@@ -7354,10 +7568,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 log::warn!(target: "terminal", "{program_for_log} terminal: failed to send output to its view, skipping output: {error}");
                             }
                             if output_flow.shed(n) {
-                                thread_events.loss(TerminalLossPayload {
-                                    id: sid_for_thread.clone(),
-                                    message: SHED_NOTICE.into(),
-                                });
+                                thread_events.loss(TerminalLossPayload::skipped(
+                                    sid_for_thread.clone(),
+                                    SHED_NOTICE,
+                                ));
                             }
                             if to_view {
                                 answer_wait.withdraw(data)
@@ -7372,10 +7586,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 if let Err(error) = delivery {
                     if hidden.load(Ordering::Relaxed) {
                         if output_flow.shed(n) {
-                            thread_events.loss(TerminalLossPayload {
-                                id: sid_for_thread.clone(),
-                                message: SHED_NOTICE.into(),
-                            });
+                            thread_events.loss(TerminalLossPayload::skipped(
+                                sid_for_thread.clone(),
+                                SHED_NOTICE,
+                            ));
                         }
                     } else if !dead_flag.swap(true, Ordering::SeqCst) {
                         *failure = Some(error);
@@ -7896,15 +8110,19 @@ fn process_identity(pid: Option<u32>) -> Result<(u32, String), String> {
 /// `append`: a PTY that could not be logged is still a PTY the user asked for.
 /// The failure is counted and surfaced through `LedgerStatus` rather than
 /// refusing the session.
+///
+/// `opened_by` is the session that asked for a child, and what it asked for. A
+/// child is the agent's doing whatever it runs, so its row says so.
 fn record_session_spawn(
     repository: String,
     shell: String,
     session_id: String,
     args: Option<Vec<String>>,
     is_agent: bool,
+    opened_by: Option<(String, String)>,
 ) {
     let work = move || {
-        let actor_kind = if is_agent {
+        let actor_kind = if is_agent || opened_by.is_some() {
             crate::ledger::ActorKind::Agent
         } else {
             crate::ledger::ActorKind::Human
@@ -7937,7 +8155,9 @@ fn record_session_spawn(
             before_ref: None,
             after_ref: None,
             duration_ms: None,
-            detail_json: None,
+            detail_json: opened_by.map(|(parent, launcher)| {
+                serde_json::json!({ "parent_session_id": parent, "launcher": launcher }).to_string()
+            }),
             event_stamp: None,
         });
     };
@@ -9076,7 +9296,7 @@ pub fn run_terminal(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
-    run_terminal_inner(repo_path, args, timeout_secs, None)
+    run_terminal_inner(repo_path, args, timeout_secs, None, None)
 }
 
 /// Executes one command proposed by MANVI's local-model plane.
@@ -9092,10 +9312,22 @@ pub fn run_manvi_action(
     action_kind: ManviActionKind,
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
+    run_manvi_action_cancellable(repo_path, args, action_kind, timeout_secs, None)
+}
+
+/// [`run_manvi_action`] that stops, with every process it started, once
+/// `cancel` is set.
+pub(crate) fn run_manvi_action_cancellable(
+    repo_path: &str,
+    args: &[String],
+    action_kind: ManviActionKind,
+    timeout_secs: Option<u64>,
+    cancel: Option<&ReadCancel>,
+) -> Result<TerminalRunResult, CommandError> {
     validate_manvi_action(args, action_kind)?;
     let repo = validate_repo(repo_path)?;
     validate_manvi_paths(&repo, args, action_kind)?;
-    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind))
+    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind), cancel)
 }
 
 fn run_terminal_inner(
@@ -9103,6 +9335,7 @@ fn run_terminal_inner(
     args: &[String],
     timeout_secs: Option<u64>,
     manvi_action: Option<ManviActionKind>,
+    cancel: Option<&ReadCancel>,
 ) -> Result<TerminalRunResult, CommandError> {
     if args.is_empty() {
         return Err("No command provided".into());
@@ -9151,14 +9384,24 @@ fn run_terminal_inner(
         .unwrap_or(DEFAULT_RUN_TIMEOUT);
 
     let started = Instant::now();
-    let outcome = run_captured(
-        program,
-        &arg_refs[1..],
-        Some(&repo),
-        timeout,
-        &[],
-        TERMINAL_TAIL_CAP_BYTES,
-    );
+    let outcome = match cancel {
+        Some(cancel) => run_captured_cancellable(
+            program,
+            &arg_refs[1..],
+            Some(&repo),
+            timeout,
+            TERMINAL_TAIL_CAP_BYTES,
+            cancel,
+        ),
+        None => run_captured(
+            program,
+            &arg_refs[1..],
+            Some(&repo),
+            timeout,
+            &[],
+            TERMINAL_TAIL_CAP_BYTES,
+        ),
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match outcome {
@@ -9167,6 +9410,7 @@ fn run_terminal_inner(
             gated,
             policy: policy_verdict,
             timed_out: false,
+            cancelled: false,
             exit_code: Some(run.status_code),
             stdout_tail: run.stdout_tail,
             stderr_tail: run.stderr_tail,
@@ -9179,9 +9423,23 @@ fn run_terminal_inner(
             gated,
             policy: policy_verdict,
             timed_out: true,
+            cancelled: false,
             exit_code: None,
             stdout_tail: String::new(),
             stderr_tail: format!("Command timed out after {}s", dur.as_secs()),
+            truncated: false,
+            truncation_reason: None,
+            duration_ms,
+        }),
+        Err(e) if cancel.is_some() && is_cancelled_error(&e) => Ok(TerminalRunResult {
+            command: command_rendered,
+            gated,
+            policy: policy_verdict,
+            timed_out: false,
+            cancelled: true,
+            exit_code: None,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
             truncated: false,
             truncation_reason: None,
             duration_ms,
@@ -12377,6 +12635,81 @@ mod tests {
         assert!(list_sessions(&state).unwrap().is_empty());
     }
 
+    /// The defect: Unix `cmd_terminal_ack` ran on `state.control`, shared with
+    /// slow control commands (kill, context, attach, transcript), so a full
+    /// control queue refused the acknowledgement that frees the reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_saturated_control_pool_does_not_refuse_or_delay_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "read finish".into());
+        // Credit to repay, reserved on the session's own flow.
+        let flow = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .map(|s| s.flow.clone())
+            .expect("live session flow");
+        assert_eq!(flow.reserve(16, Duration::ZERO).unwrap(), Route::Deliver);
+
+        // Every control thread busy, then every queue slot taken.
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAX_PTY_SESSIONS {
+            let release = release.clone();
+            let started = started.clone();
+            state
+                .control
+                .spawn("test_slow_control", move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, wake) = &*release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = wake.wait(done).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                started.load(Ordering::SeqCst) == MAX_PTY_SESSIONS
+            }),
+            "every control thread should be busy"
+        );
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            state
+                .control
+                .spawn("test_queued_control", || Ok(()))
+                .unwrap();
+        }
+        let refused =
+            crate::rt::block_on(control_async(&state, "test_overflow", |_| Ok(()))).unwrap_err();
+        assert!(refused.contains("queue is full"), "{refused}");
+
+        let asked = Instant::now();
+        crate::rt::block_on(ack_async(&state, spawned.id.clone(), 4))
+            .expect("an acknowledgement is not refused by a full control pool");
+        assert!(
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "the acknowledgement waited on the control pool"
+        );
+        // Still the flow's own answer: more than is owed is refused.
+        let invalid = crate::rt::block_on(ack_async(&state, spawned.id.clone(), 64)).unwrap_err();
+        assert!(
+            invalid.contains("Invalid terminal output acknowledgement"),
+            "{invalid}"
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
     /// The defect: shutdown returned on a poisoned map before killing any PTY.
     #[cfg(unix)]
     #[test]
@@ -12972,6 +13305,44 @@ mod tests {
         assert_eq!(entry_rows.load(Ordering::Acquire), 40);
         assert_eq!(entry_cols.load(Ordering::Acquire), 120);
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
+    /// A closing popout lets go of the sessions it shows, whichever window
+    /// showed them first, and of nothing shown in another window.
+    #[cfg(unix)]
+    #[test]
+    fn a_window_detaches_only_the_sessions_it_shows() {
+        const POPOUT: &str = "waylode-popout-terminal-1";
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let engine = &state.test_engine;
+        let moved = spawn_script(&state, dir.path(), "sleep 300".into()).id;
+        let other = spawn_script(&state, dir.path(), "sleep 300".into()).id;
+        let show = |id: &str, window: &str| {
+            super::engine_attach_session(engine, id, 24, 80, discard().in_window(window))
+        };
+        for (id, window) in [(&moved, "main"), (&other, "main")] {
+            assert!(super::engine_detach_session(engine, id).unwrap());
+            show(id, window).unwrap();
+        }
+        assert!(super::engine_detach_window(engine, POPOUT).is_empty());
+
+        assert!(super::engine_detach_session(engine, &moved).unwrap());
+        show(&moved, POPOUT).unwrap();
+        assert!(show(&moved, "main").is_err(), "the popout still shows it");
+        assert_eq!(
+            super::engine_detach_window(engine, POPOUT),
+            [moved.as_str()]
+        );
+        assert!(
+            super::engine_detach_window(engine, POPOUT).is_empty(),
+            "already let go"
+        );
+        show(&moved, "main").unwrap();
+        assert!(show(&other, "main").is_err(), "the main window kept it");
+        for id in [&moved, &other] {
+            kill_session(&state, id, KillOrigin::Unspecified).unwrap();
+        }
     }
 
     /// The virtualenv interpreter is the one program GitPulse executes that
@@ -13997,6 +14368,92 @@ mod tests {
             ManviActionKind::Coverage,
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_run_stopped_before_it_starts_runs_nothing() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let cancel = ReadCancel::new();
+        cancel.cancel();
+        // A program that does not exist, so that starting it would be an error
+        // on every host rather than a stopped run.
+        let result = run_terminal_inner(
+            dir.path().to_str().unwrap(),
+            &["waylode-no-such-program".into()],
+            Some(5),
+            None,
+            Some(&cancel),
+        )
+        .expect("a stopped run is a result, not an error");
+        assert!(result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, None);
+    }
+
+    /// The point of Stop: a test runner's own children go with it, not only the
+    /// process the app started.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_run_ends_the_processes_it_started() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "sleep 300 & echo $! > '{p}.part'; mv '{p}.part' '{p}'; wait",
+            p = pid_file.display()
+        );
+        let cancel = ReadCancel::new();
+        let (result, child) = thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_terminal_inner(
+                    dir.path().to_str().unwrap(),
+                    &["sh".into(), "-c".into(), script],
+                    Some(60),
+                    None,
+                    Some(&cancel),
+                )
+            });
+            let started =
+                crate::test_support::wait_until(Duration::from_secs(20), || pid_file.exists());
+            // Set whatever happened, so a failure ends the run instead of
+            // holding the scope open to the run's own limit.
+            cancel.cancel();
+            let result = run.join().unwrap();
+            assert!(started, "the run never started its child");
+            let child: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            (result, child)
+        });
+        let result = result.expect("a stopped run is a result, not an error");
+        assert!(result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(20), || {
+                crate::sysload::procscan::probe_one(child).is_none()
+            }),
+            "the run's child outlived the stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stoppable_run_that_is_not_stopped_reports_its_own_exit() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        let result = run_terminal_inner(
+            dir.path().to_str().unwrap(),
+            &["sh".into(), "-c".into(), "echo out; exit 3".into()],
+            Some(30),
+            None,
+            Some(&ReadCancel::new()),
+        )
+        .expect("runs");
+        assert!(!result.cancelled && !result.timed_out);
+        assert_eq!(result.exit_code, Some(3));
+        assert_eq!(result.stdout_tail.trim(), "out");
     }
 
     #[test]
@@ -15380,6 +15837,40 @@ mod tests {
         assert_eq!(json["last_prompt_event_seq"], 0);
     }
 
+    /// A reloaded page left its runner sessions held by views nobody has, so
+    /// they could not be opened again.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_reload_lets_go_of_runner_sessions_too() {
+        struct Remote(std::sync::mpsc::Sender<()>);
+        impl RemoteTerminalHandle for Remote {
+            fn write(&self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+                Ok(())
+            }
+            fn ack(&self, _: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn detach(&self) -> Result<bool, String> {
+                self.0.send(()).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+        let state = TerminalSessions::default();
+        let (tell, detached) = std::sync::mpsc::channel();
+        for id in ["term-remote-1", "term-remote-2"] {
+            state.register_remote_session(id.into(), Arc::new(Remote(tell.clone())));
+        }
+        assert_eq!(detach_all(&state), 2);
+        for _ in 0..2 {
+            detached.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert!(state.remote_session("term-remote-1").is_none());
+        assert_eq!(detach_all(&state), 0, "each is let go of once");
+    }
+
     /// Every event an engine session reports, kept for a test to read.
     #[derive(Default)]
     struct RecordedEvents {
@@ -15752,6 +16243,38 @@ mod tests {
         assert!(std::env::split_paths(&child_path).any(|p| p == std::path::Path::new("/usr/bin")));
     }
 
+    /// The same, for a directory only the user's login shell knows.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_cli_on_the_login_shell_path_resolves_and_the_child_can_find_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("corp/tools");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A name no host can have: the real directories come first or after.
+        let agent = bin.join("waylode-login-path-agent");
+        std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let build = || {
+            build_pty_command(
+                "waylode-login-path-agent",
+                false,
+                None,
+                None,
+                home.path(),
+                &gui_launch_env(home.path()),
+            )
+        };
+        assert_eq!(build().resolved, "waylode-login-path-agent");
+
+        let built =
+            crate::engine::process::with_login_shell_path_for_test(vec![bin.clone()], build);
+        assert_eq!(built.resolved, agent.to_string_lossy());
+        let child_path = env_of(&built.cmd, "PATH").expect("child PATH is set");
+        assert!(std::env::split_paths(&child_path).any(|p| p == bin));
+    }
+
     /// A name that resolves nowhere passes through unchanged, so the spawn
     /// failure keeps naming the tool the user asked for rather than a path
     /// nothing was ever installed at.
@@ -15799,6 +16322,184 @@ mod tests {
             cmd.get_cwd().map(std::path::PathBuf::from),
             Some(home.path().to_path_buf())
         );
+    }
+
+    /// Regression: with the Contained posture a bash default shell lost the
+    /// sandbox wrapper's arguments, because integration rewrote the wrapped
+    /// command. It must rewrite the shell's own argv, before wrapping.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_applies_bash_integration_to_the_inner_shell_not_the_wrapper() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let mut inner = os_sandbox_inner_command(
+            "/bin/bash",
+            true,
+            None,
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        let inner_args: Vec<String> = inner
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let rc = inner
+            .get_env(shell_integration::BASH_INTEGRATION_PATH_ENV)
+            .and_then(|v| v.to_str())
+            .expect("bash integration path set")
+            .to_owned();
+        assert!(std::path::Path::new(&rc).starts_with(state.path()), "{rc}");
+        assert_eq!(inner_args, ["--rcfile", rc.as_str(), "-i"]);
+
+        // The wrapper keeps every argument of its own and gains the env.
+        let wrapper_args: Vec<String> = ["--unshare-pid", "--", "/bin/bash"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(inner_args)
+            .collect();
+        let mut wrapped = build_pty_command(
+            "/usr/bin/bwrap",
+            false,
+            Some(&wrapper_args),
+            None,
+            home.path(),
+            &pty_env,
+        )
+        .cmd;
+        // A key integration cleared on the inner shell is cleared on the wrapper.
+        inner.env_remove(shell_integration::USER_ZDOTDIR_ENV);
+        wrapped.env(shell_integration::USER_ZDOTDIR_ENV, "/stale");
+        forward_shell_integration_env(&inner, &mut wrapped);
+        let argv: Vec<String> = wrapped
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--unshare-pid",
+                "--",
+                "/bin/bash",
+                "--rcfile",
+                rc.as_str(),
+                "-i"
+            ]
+        );
+        let get = |key: &str| wrapped.get_env(key).and_then(|v| v.to_str());
+        assert_eq!(
+            get(shell_integration::BASH_INTEGRATION_PATH_ENV),
+            Some(rc.as_str())
+        );
+        assert_eq!(
+            get(shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV),
+            Some(rc.as_str())
+        );
+        assert_eq!(get(shell_integration::USER_ZDOTDIR_ENV), None);
+    }
+
+    /// Integration stays off for an agent CLI or a shell given explicit
+    /// arguments, and the login flag survives when no integration dir resolves.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_inner_command_leaves_non_default_launches_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let tail = |cmd: &CommandBuilder| -> Vec<String> {
+            cmd.get_argv()
+                .iter()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let custom = vec!["-c".to_owned(), "true".to_owned()];
+        let with_args = os_sandbox_inner_command(
+            "/bin/bash",
+            true,
+            Some(&custom),
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        assert_eq!(tail(&with_args), ["-l", "-c", "true"]);
+        let agent = os_sandbox_inner_command(
+            "/bin/bash",
+            false,
+            None,
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        assert!(tail(&agent).is_empty());
+        let no_dir =
+            os_sandbox_inner_command("/bin/bash", true, None, None, home.path(), &pty_env, None);
+        assert_eq!(tail(&no_dir), ["-l"]);
+    }
+
+    /// Regression: the default macOS state directory is a protected path, so a
+    /// contained bash pointed at an rcfile there would start with no startup
+    /// files. It keeps its login flag and gets no integration instead.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_keeps_a_login_bash_when_it_may_not_read_the_integration_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let mut spec = allowlist_spawn_spec(
+            crate::isolation::policy::SandboxOwner::WaylodeSeatbelt,
+            home.path(),
+        );
+        spec.deny_read = crate::isolation::policy::expand_protected_home_paths(home.path())
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        // Not created yet, as on a first launch.
+        let state = home.path().join("Library/Application Support/Waylode");
+        assert_eq!(
+            sandbox_readable_integration_dir(Some(state.clone()), &spec),
+            None
+        );
+        std::fs::create_dir_all(&state).unwrap();
+        let link = home.path().join("state-link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        for denied in [state.clone(), state.join("state"), link] {
+            let dir = sandbox_readable_integration_dir(Some(denied.clone()), &spec);
+            assert_eq!(dir, None, "{}", denied.display());
+            let inner = os_sandbox_inner_command(
+                "/bin/bash",
+                true,
+                None,
+                None,
+                home.path(),
+                &pty_env,
+                dir.as_deref(),
+            );
+            assert_eq!(inner.get_argv()[1..], ["-l"]);
+            assert!(inner
+                .get_env(shell_integration::BASH_INTEGRATION_PATH_ENV)
+                .is_none());
+        }
+
+        // A sibling that only shares a name prefix, and the Linux default, stay readable.
+        for readable in [
+            home.path()
+                .join("Library/Application Support/Waylode-other"),
+            home.path().join(".local/state/waylode"),
+        ] {
+            assert_eq!(
+                sandbox_readable_integration_dir(Some(readable.clone()), &spec),
+                Some(readable)
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { reduceFileDrop, type FileDropGesture } from "./fileDrop";
+import { droppedPaths, reduceFileDrop, type FileDropGesture } from "./fileDrop";
 
 const idle: FileDropGesture = { sawFiles: false };
 const draggingFiles: FileDropGesture = { sawFiles: true };
@@ -67,12 +67,19 @@ describe("reduceFileDrop", () => {
   });
 });
 
+describe("droppedPaths", () => {
+  it("keeps what is on disk and drops web addresses a dragged link carries", () => {
+    expect(droppedPaths(["/a", "", "https://example.com/x.png", "C:\\b"])).toEqual(["/a", "C:\\b"]);
+    expect(droppedPaths(undefined)).toEqual([]);
+  });
+});
+
 describe("nativeShell file-drop wiring", () => {
   it("routes window drag events through reduceFileDrop instead of treating every over as a repo drop", () => {
     const source = readFileSync(new URL("./nativeShell.ts", import.meta.url), "utf8");
     expect(source).toContain("reduceFileDrop");
     expect(source).toContain("decision.dropped");
-    expect(source).toContain("terminalDropZones.dropAtCssPoint");
+    expect(source).toContain("terminalDropZones.aimAtCssPoint(point)");
     expect(source).toContain("terminalDropZones.hoverCssPoint");
     expect(source).not.toContain('event.payload.type === "enter" || event.payload.type === "over"');
   });

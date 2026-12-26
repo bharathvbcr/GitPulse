@@ -4,6 +4,10 @@
 import { describe, expect, it } from "vitest";
 import {
   activateEditorTab,
+  activeEditorTab,
+  diffTabKey,
+  editorTabKey,
+  openDiffTab,
   closeEditorTabs,
   closeEditorTab,
   dirtyEditorTabPaths,
@@ -122,5 +126,23 @@ describe("editorTabs", () => {
       { path: "opened-during-wait.ts", preview: false },
     ]);
     expect(closed.active).toBe("opened-during-wait.ts");
+  });
+});
+
+describe("diff tabs", () => {
+  it("sit beside the file's own tab, each with its own key", () => {
+    let state = openDiffTab(openPinned(emptyEditorTabs(), "src/a.ts"), "src/a.ts");
+    expect(state.tabs.map(editorTabKey)).toEqual(["src/a.ts", diffTabKey("src/a.ts")]);
+    expect(activeEditorTab(state)?.kind).toBe("diff");
+    expect(openDiffTab(state, "src/a.ts").tabs).toHaveLength(2);
+    state = activateEditorTab(state, "src/a.ts");
+    expect(activeEditorTab(state)?.kind).toBeUndefined();
+    expect(closeEditorTab(state, "src/a.ts").tabs.map((tab) => tab.kind)).toEqual(["diff"]);
+  });
+
+  it("are not replaced by the next preview, and own no draft", () => {
+    const diffed = openDiffTab(emptyEditorTabs(), "src/a.ts");
+    expect(openPreview(diffed, "src/b.ts").tabs).toHaveLength(2);
+    expect(dirtyEditorTabPaths(diffed, ["src/a.ts"], dirtyAmong("src/a.ts"))).toEqual([]);
   });
 });

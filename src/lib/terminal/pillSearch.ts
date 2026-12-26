@@ -21,8 +21,12 @@ import {
 import {
   cleanTabName,
   isHandoffCapableLauncher,
+  launchChoiceKey,
   offeredSessionKind,
   sessionTypesFor,
+  withCustomLaunchers,
+  type CustomLauncherRef,
+  type LaunchChoice,
   type SessionKind,
 } from "./tabs";
 
@@ -61,6 +65,8 @@ export interface PillQuickLaunch {
   /** Workspace tab group name, when assigned on an open tab. */
   group: string | null;
   launcher: SessionKind;
+  /** The saved launcher this starts instead of a shell. */
+  customLauncher?: CustomLauncherRef;
   launcherLabel: string;
   label: string;
 }
@@ -83,6 +89,8 @@ export interface PillSearchInput {
   currentRepoPath?: string | null;
   defaultLauncher?: unknown;
   browserSessions?: boolean;
+  /** The Terminal launchers saved in Settings (`terminalLaunchers`). */
+  customLaunchers?: readonly CustomLauncherRef[];
   identity?: PathIdentityOptions;
   maxLaunches?: number;
 }
@@ -145,11 +153,11 @@ export function filterPillSessions(
 
 function launcherTokenRank(
   tokenLower: string,
-  launcher: { kind: SessionKind; label: string },
+  launcher: LaunchChoice<SessionKind>,
 ): number {
   return Math.max(
     fieldSearchRank(tokenLower, launcher.label),
-    fieldSearchRank(tokenLower, launcher.kind),
+    fieldSearchRank(tokenLower, launcher.customLauncher?.id ?? launcher.kind),
   );
 }
 
@@ -274,7 +282,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
   const tabs = Array.isArray(input.openTabs) ? input.openTabs : [];
   const recents = Array.isArray(input.recentRepos) ? input.recentRepos : [];
   const browserSessions = input.browserSessions === true;
-  const availableLaunchers = sessionTypesFor(browserSessions);
+  const availableLaunchers = withCustomLaunchers(sessionTypesFor(browserSessions), input.customLaunchers ?? []);
   const defaultKind = offeredSessionKind(input.defaultLauncher, browserSessions);
   const defaultLauncherEntry =
     availableLaunchers.find((entry) => entry.kind === defaultKind) ?? availableLaunchers[0];
@@ -327,10 +335,10 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
 
   const addCandidate = (
     repo: ResolvedLaunchRepo,
-    launcher: { kind: SessionKind; label: string },
+    launcher: LaunchChoice<SessionKind>,
     score: number,
   ) => {
-    const key = `${repo.idKey}::${launcher.kind}`;
+    const key = `${repo.idKey}::${launchChoiceKey(launcher)}`;
     const adjustedScore = score + (repo.source === "open" ? 6 : 0);
     const existing = candidates.get(key);
     if (existing) {
@@ -351,6 +359,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
         source: repo.source,
         group: repo.group,
         launcher: launcher.kind,
+        ...(launcher.customLauncher ? { customLauncher: launcher.customLauncher } : {}),
         launcherLabel: launcher.label,
         label: repo.isCurrentRepo
           ? `New ${launcher.label} session`
@@ -367,7 +376,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
 
   if (hasLeadingVerb && strippedTokens.length === 0 && currentRepo) {
     for (const launcher of availableLaunchers) {
-      addCandidate(currentRepo, launcher, launcher.kind === defaultKind ? 42 : 40);
+      addCandidate(currentRepo, launcher, launcher === defaultLauncherEntry ? 42 : 40);
     }
   }
 
@@ -384,7 +393,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
             addCandidate(
               currentRepo,
               launcher,
-              rank * 10 + (launcher.kind === defaultKind ? 2 : 0) + 1,
+              rank * 10 + (launcher === defaultLauncherEntry ? 2 : 0) + 1,
             );
           }
         }

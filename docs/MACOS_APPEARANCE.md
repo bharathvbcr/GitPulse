@@ -107,7 +107,9 @@ scroller's own edge, fading its content to whatever material is behind it.
 ### The two surfaces CSS cannot reach
 
 Everything above is one file: `src/app.css` owns the material, and every rule
-here lands in it. Two surfaces paint themselves outside CSS and each needs a
+here lands in it. (The moving wallpaper's layer is the exception: its rules are in
+`src/lib/styles/wallpaperMotion.css`, loaded only when a wallpaper may move.)
+Two surfaces paint themselves outside CSS and each needs a
 token there plus a one-line adapter at its own boundary.
 
 The **graph canvas** is a 2D context: `--bg-main` resolving to `transparent`

@@ -793,8 +793,8 @@ impl Report {
 }
 
 /// A session registry for benchmarks. On Unix every bench gets its own
-/// short-path host directory so `sun_path` stays under the OS limit and the
-/// binary is resolved via `GITPULSE_PTYD` / `bundled_binary`.
+/// short-path host directory so `sun_path` stays under the OS limit, and
+/// every bench spawns the `waylode-ptyd` Cargo built alongside it.
 pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
     #[cfg(unix)]
     {
@@ -812,7 +812,12 @@ pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
         std::fs::create_dir_all(&dir).expect("bench host dir");
         waylode_lib::terminal::TerminalSessions::with_host(
             waylode_lib::terminal::host::client::HostConfig {
-                binary: None,
+                // The daemon Cargo built for this bench, as tests/common does.
+                // The hermetic environment scrubs WAYLODE_PTYD / GITPULSE_PTYD
+                // before main, and a bench binary does not sit next to the
+                // [[bin]] targets, so `None` (resolve from the environment or
+                // beside current_exe) found no daemon on any CI run.
+                binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
                 idle_exit: Some(Duration::from_secs(3)),
                 log_dir: Some(dir.join("logs")),
                 dir,

@@ -498,3 +498,129 @@ fn the_assembled_request_passes_manvis_bytes_over_three_check() {
         "{estimate} + 900 exceeds the window"
     );
 }
+
+/// A GitHub token shape, assembled at run time so this file holds none.
+fn token() -> String {
+    format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5")
+}
+
+#[test]
+fn a_prompt_holding_a_secret_never_leaves_for_a_cloud_model() {
+    let secret = token();
+    let (cloud, calls) = fake_manvi(reply("should never be asked"), None, 200_000);
+    let diff = format!("diff --git a/a.rs b/a.rs\n+const TOKEN: &str = \"{secret}\";\n");
+
+    let error = run_with(
+        Feature::ExplainCommit,
+        "/repo",
+        Route::Manvi(cloud),
+        turn(&diff),
+        no_sweep,
+    )
+    .expect_err("a secret in the prompt must be refused");
+
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the capability call was made");
+        assert_eq!(calls[0]["dry_run"], true);
+        assert!(calls[0].get("system").is_none() && calls[0].get("user").is_none());
+    }
+    assert_eq!(
+        error.kind(),
+        crate::ipc_error::IpcErrorKind::SecretScanBlocked
+    );
+    let message = error.message();
+    assert!(message.contains("Nothing was sent to Claude API via Manvi"));
+    // No message text in these failures: it is tainted by the token (CodeQL
+    // rust/cleartext-logging).
+    assert!(message.contains("github personal access token at prompt line 3"));
+    assert!(message.contains("choose a local model"));
+    let wire = crate::ipc_error::run_command(|| Err::<(), _>(error.clone())).unwrap_err();
+    let wire = serde_json::to_string(&wire).unwrap();
+    assert!(wire.contains("\"gate\":\"ai_prompt\""));
+    assert!(!wire.contains(&secret), "the refusal echoed the secret");
+}
+
+#[test]
+fn a_secret_in_the_system_prompt_is_refused_too() {
+    let secret = token();
+    let (cloud, calls) = fake_manvi(reply("should never be asked"), None, 200_000);
+    let error = run_with(
+        Feature::ExplainCommit,
+        "/repo",
+        Route::Manvi(cloud),
+        |_| {
+            Ok(Turn {
+                system: format!("system\nkey={secret}"),
+                user: "user".into(),
+                diff: prompt::budget_diff("", 4096),
+            })
+        },
+        no_sweep,
+    )
+    .expect_err("a secret in the system prompt must be refused");
+
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(error.message().contains("at system prompt line 2"));
+    assert!(!error.message().contains(&secret));
+}
+
+#[test]
+fn a_local_model_through_manvi_is_still_asked_about_a_secret() {
+    let secret = token();
+    let mut answer = reply("A local answer.");
+    answer["provider"] = "local".into();
+    let (mut manvi, calls) = fake_manvi(answer, None, 32_768);
+    manvi.provider = "local";
+    let diff = format!("diff --git a/a.rs b/a.rs\n+const TOKEN: &str = \"{secret}\";\n");
+
+    let generation = run_with(
+        Feature::ExplainCommit,
+        "/repo",
+        Route::Manvi(manvi),
+        turn(&diff),
+        no_sweep,
+    )
+    .expect("a model on this machine is not gated");
+
+    assert_eq!(generation.text, "A local answer.");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_commit_message_with_a_staged_secret_is_refused_not_written_from_the_patch() {
+    let repo = repo_with_staged_change();
+    let secret = token();
+    std::fs::write(
+        repo.path().join("creds.env"),
+        format!("GITHUB_TOKEN={secret}\n"),
+    )
+    .unwrap();
+    std::process::Command::new("git")
+        .args(["add", "creds.env"])
+        .current_dir(repo.path())
+        .output_locked()
+        .expect("git add");
+    let (cloud, calls) = fake_manvi(reply("chore: add creds"), None, 200_000);
+
+    let error = with_isolated_tools_config(|| {
+        generate_commit_message_with(
+            &repo.path().to_string_lossy(),
+            Ok(Route::Manvi(cloud)),
+            no_sweep,
+        )
+    })
+    .expect_err("a staged secret must stop the cloud call");
+
+    assert_eq!(
+        error.kind(),
+        crate::ipc_error::IpcErrorKind::SecretScanBlocked
+    );
+    assert!(error.message().contains("github personal access token"));
+    assert!(!error.message().contains(&secret));
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls.iter().all(|call| call.get("user").is_none()),
+        "the staged secret was sent to the model"
+    );
+}

@@ -34,6 +34,17 @@ export interface UnifiedPatchFile {
   hunks: UnifiedDiffHunk[];
 }
 
+/** What is known about one file whose lines are loaded apart from the file list. */
+export interface UnifiedPatchFileState {
+  /** Its lines have not been loaded. */
+  missing?: boolean;
+  loading?: boolean;
+  error?: string | null;
+  /** Its own diff was cut; `totalBytes` is the uncut size. */
+  truncated?: boolean;
+  totalBytes?: number;
+}
+
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 

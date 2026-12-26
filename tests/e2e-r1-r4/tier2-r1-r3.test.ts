@@ -643,7 +643,7 @@ describe("[Tier 2] [R3] F5 Boundaries — Overview Conflicts & Routing Edge Case
     const paneHtml = render(WorkOverviewPane, {
       props: { loadConflict: () => new Promise<never>(() => {}) },
     }).body;
-    expect(paneHtml).toContain('aria-label="Overview"');
+    expect(paneHtml).toContain('aria-label="Dashboard"');
   });
 
   it("makes repeated rapid openConflicts() calls idempotent and single-consume", () => {

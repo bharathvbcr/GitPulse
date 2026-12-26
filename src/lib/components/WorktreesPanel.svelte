@@ -20,13 +20,13 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
-  import { invoke } from "../ipc/invoke";
+  import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { reportPanelError } from "../diagnostics/report";
   import { currentRepoPath, repoStore, type MutationOutcome, type MutationTarget } from "../stores/repoStore";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -52,13 +52,16 @@
   import Layers from "@lucide/svelte/icons/layers";
   import {
     buildBatchMergeLanes,
-    dirtyReviewQueue,
     eligibleLandWorktrees,
+    isCleanAheadWorktree,
+    laneReviewBase,
     stepReviewQueue,
+    worktreeReviewQueue,
   } from "../worktrees/reviewQueue";
   import {
     LAND_QUEUE_TRAIN_EVENT,
     planWorktreeMergeQueue,
+    selectRangeInCheckout,
     type LandQueueStatusSnapshot,
     type LandQueueTrainEvent,
     type MergeQueuePlanReport,
@@ -87,6 +90,9 @@
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import { localBranchPullRequests } from "../github/branchPullRequests";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { browserStorage } from "../repos/persist";
   import { followRelocation, notFollowedNotice, repairQuestion, unsavedIn, type MovedByHand, type RepairPreview, type Relocation } from "../worktrees/relocate";
   import { submoduleLossNote } from "../repos/submodules";
@@ -94,6 +100,7 @@
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
   import { liveRunIn } from "../workbench/liveRun";
   import { squashesByDefault } from "../workbench/attemptBranch";
+  import { existingBranches, worktreeRowTitle } from "../branches/worktreeRow";
   import { MERGE_MODES } from "../branches/mergeSelection";
   import { runStateLabel } from "../workbench/taskHandoff";
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
@@ -133,6 +140,10 @@
   let newPath = $state("");
   let newBranch = $state("");
   let startPoint = $state("");
+  /** Check out a branch that exists, instead of making one or detaching. */
+  let useExisting = $state(false);
+  let existingBranch = $state("");
+  const branchChoices = $derived(useExisting ? existingBranches($repoStore.branches, worktrees) : []);
   let cowCaches = $state(true);
   // The new worktree's DevMap index: a copy-on-write clone of the main
   // checkout's, then built for this worktree's own tree. The zero-copy pointer
@@ -240,9 +251,9 @@
   let batchPlanGuard: AsyncGuard | null = null;
   let inflight: AsyncGuard | null = null;
 
-  const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
-  const dirtyQueueIndex = $derived(
-    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
+  const reviewQueue = $derived(worktreeReviewQueue(worktrees));
+  const reviewQueueIndex = $derived(
+    reviewQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
@@ -264,6 +275,13 @@
   const generation = $derived($repoStore.generation);
   // The open tabs alone, a field store that notifies only when the list is replaced.
   const openTabsStore = repoStore.openTabs;
+  const branchesStore = repoStore.branches;
+  const pullRequestOf = $derived(
+    localBranchPullRequests($currentPullRequests.byHead, $branchesStore, {
+      defaultBranch: $repoStore.defaultBranch,
+      remote: $currentPullRequests.read?.remote,
+    }),
+  );
   $effect(() => {
     void $currentRepoPath;
     void generation;
@@ -331,6 +349,8 @@
       newPath = "";
       newBranch = "";
       startPoint = "";
+      useExisting = false;
+      existingBranch = "";
       cowCaches = true;
       seedDevmap = true;
       zeroCopyDevmap = false;
@@ -716,13 +736,13 @@
   async function create() {
     const target = repoStore.captureTarget();
     const targetPath = newPath.trim();
-    const branch = newBranch.trim();
-    const base = startPoint.trim();
+    const branch = useExisting ? "" : newBranch.trim();
+    const base = useExisting ? existingBranch : startPoint.trim();
     const sparsePaths = sparsePathsInput
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!target || !targetPath) return;
+    if (!target || !targetPath || (useExisting && !base)) return;
     const epoch = tabScope.epoch;
     isCreating = true;
     error = null;
@@ -732,7 +752,7 @@
           targetPath,
           newBranch: branch || null,
           startPoint: base || null,
-          detach: !branch,
+          detach: !useExisting && !branch,
           cowCaches,
           runHooks,
           seedDevmap,
@@ -750,6 +770,8 @@
       newPath = "";
       newBranch = "";
       startPoint = "";
+      useExisting = false;
+      existingBranch = "";
       sparsePathsInput = "";
       showAddForm = false;
       await load();
@@ -770,6 +792,27 @@
     return wt.dirty_files > 0
       ? `Discard ${wt.dirty_files} changed files? ${removeNote ? `${removeNote} ` : ""}Click again to remove`
       : "Click again to remove";
+  }
+
+  /**
+   * A worktree whose `pre_remove` hook keeps failing could otherwise never be
+   * removed here, since a clean one is never forced. Any other failure, and a
+   * declined offer, come back as they are.
+   */
+  async function offerPastFailedHook(
+    outcome: MutationOutcome<WorktreeRemoval>,
+    targetPath: string,
+    target: MutationTarget,
+  ): Promise<MutationOutcome<WorktreeRemoval>> {
+    if (outcome.ok || ipcErrorKind(outcome.cause) !== "pre_remove_hook_failed") return outcome;
+    const agreed = await askConfirm({
+      title: "Remove the worktree anyway?",
+      message: `${outcome.error}\n\nThe hook runs once more, and the worktree is removed even if it fails again. Files that are not committed there are deleted too.`,
+      confirmLabel: "Remove anyway",
+      destructive: true,
+    });
+    if (!agreed || !repoStore.targetIsActive(target)) return outcome;
+    return repoStore.removeWorktree(targetPath, true, target, true);
   }
 
   async function remove(wt: WorktreeInfo) {
@@ -829,9 +872,10 @@
       return;
     }
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+    const done = force ? outcome : await offerPastFailedHook(outcome, targetPath, target);
+    if (!done.ok) return showFailure(done, "Couldn't remove the worktree", epoch);
     // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    for (const notice of worktreeSetupNotices(done.output ?? {}, "remove")) toastStore.warning(notice);
     // T-F09: a tab on the removed directory is stranded on a deleted path,
     // active or not. Only the active one used to close; a background tab
     // stayed open, held a tab slot, and was re-reported by every workspace
@@ -1108,10 +1152,20 @@
     }
   }
 
-  async function stepDirtyWorktree(delta: 1 | -1) {
-    const next = stepReviewQueue(dirtyQueue, $currentRepoPath, delta);
+  async function stepReviewWorktree(delta: 1 | -1) {
+    const next = stepReviewQueue(reviewQueue, $currentRepoPath, delta);
     if (!next) {
-      toastStore.info("No dirty worktrees in review queue.");
+      toastStore.info("No worktrees in review queue.");
+      return;
+    }
+    if (isCleanAheadWorktree(next) && next.branch) {
+      // The branches are the repository's, the same in every worktree.
+      const base = laneReviewBase($repoStore.branches, next.branch, $repoStore.defaultBranch);
+      if (!base) {
+        toastStore.error("Couldn't tell the default branch, so there is nothing to compare this worktree with.");
+        return;
+      }
+      await selectRangeInCheckout(next.path, base, next.branch);
       return;
     }
     const opened = await repoStore.openRepo(next.path);
@@ -1358,9 +1412,9 @@
       if (seqHit?.kind === "action") {
         if (seqHit.action === "worktree.next_review" || seqHit.action === "worktree.prev_review") {
           wtBracketPrefix = null;
-          if (dirtyQueue.length > 0) {
+          if (reviewQueue.length > 0) {
             event.preventDefault();
-            void stepDirtyWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
+            void stepReviewWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
           }
           return;
         }
@@ -1375,11 +1429,11 @@
       }, 800);
       return;
     }
-    if (event.key.toLowerCase() === "l" && wtBracketPrefix && dirtyQueue.length > 0) {
+    if (event.key.toLowerCase() === "l" && wtBracketPrefix && reviewQueue.length > 0) {
       const delta = wtBracketPrefix === "]" ? 1 : -1;
       wtBracketPrefix = null;
       event.preventDefault();
-      void stepDirtyWorktree(delta);
+      void stepReviewWorktree(delta);
       return;
     }
     wtBracketPrefix = null;
@@ -1392,7 +1446,7 @@
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action === "worktree.next_review" || action === "worktree.prev_review") {
         rawEvent.preventDefault();
-        void stepDirtyWorktree(action === "worktree.next_review" ? 1 : -1);
+        void stepReviewWorktree(action === "worktree.next_review" ? 1 : -1);
       }
     };
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
@@ -1447,27 +1501,68 @@
     >
       <input
         bind:value={newPath}
+        aria-label="Worktree path"
         placeholder="/absolute/path for the worktree"
         required
         class="gp-field w-full font-mono"
       />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-        <input
-          bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
+      <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="What the worktree checks out">
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={!useExisting}
+          data-active={!useExisting ? "true" : "false"}
+          onclick={() => (useExisting = false)}
+        >
+          New branch
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={useExisting}
+          data-active={useExisting ? "true" : "false"}
+          onclick={() => (useExisting = true)}
+        >
+          Existing branch
+        </button>
       </div>
-      <LazyView
-        load={loadBranchNameSuggestion}
-        name="branch name suggestions"
-        props={{ onUse: (name: string) => (newBranch = name) }}
-      />
+      {#if useExisting}
+        <select
+          class="gp-select w-full font-mono"
+          data-size="sm"
+          bind:value={existingBranch}
+          aria-label="Branch to check out"
+          data-testid="worktree-existing-branch"
+          required
+        >
+          <option value="" disabled>Choose a branch…</option>
+          {#each branchChoices as choice (choice.name)}
+            <option value={choice.name} disabled={choice.heldBy !== null}>
+              {choice.name}{choice.heldBy === null ? "" : ` (checked out in ${choice.heldBy})`}
+            </option>
+          {/each}
+        </select>
+      {:else}
+        <div class="flex gap-1.5">
+          <input
+            bind:value={newBranch}
+            aria-label="New branch name"
+            placeholder="new branch (optional)"
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+          <input
+            bind:value={startPoint}
+            aria-label="Start point"
+            placeholder="start point"
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+        </div>
+        <LazyView
+          load={loadBranchNameSuggestion}
+          name="branch name suggestions"
+          props={{ onUse: (name: string) => (newBranch = name) }}
+        />
+      {/if}
       <input
         bind:value={sparsePathsInput}
         placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
@@ -1500,7 +1595,7 @@
             <p>This repository has no hooks file.</p>
           {:else}
             <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
+              {hooksPreview.file} runs these as shell commands in the new worktree, when merging, and before a worktree is removed:
             </p>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}
@@ -1515,8 +1610,10 @@
         </div>
       {/if}
       <div class="flex items-center justify-between">
-        <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
-        <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
+        <span class="text-micro text-textMuted">
+          {useExisting ? "A branch can be checked out in one worktree at a time." : "No branch name creates a detached checkout."}
+        </span>
+        <button type="submit" disabled={isCreating || !newPath.trim() || (useExisting && !existingBranch)} class="gp-btn" data-variant="primary" data-size="sm">
           {isCreating ? "Adding…" : "Add"}
         </button>
       </div>
@@ -1527,12 +1624,12 @@
     <div role="alert" class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
-  {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
+  {#if reviewQueue.length > 0 || eligibleLand.length > 0}
     <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edgeSoft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
-      {#if dirtyQueue.length > 0}
+      {#if reviewQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
-            Review queue: {dirtyQueueIndex >= 0 ? `${dirtyQueueIndex + 1}/` : ""}{dirtyQueue.length} dirty
+            Review queue: {reviewQueueIndex >= 0 ? `${reviewQueueIndex + 1}/` : ""}{reviewQueue.length} to review
           </span>
           <div class="flex items-center gap-1">
             <button
@@ -1540,9 +1637,9 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-prev"
-              title="Previous dirty worktree ([l)"
-              aria-label="Previous dirty worktree"
-              onclick={() => void stepDirtyWorktree(-1)}
+              title="Previous worktree to review ([l)"
+              aria-label="Previous worktree to review"
+              onclick={() => void stepReviewWorktree(-1)}
             >
               <ChevronLeft size={11} />
             </button>
@@ -1551,9 +1648,9 @@
               class="gp-icon-btn"
               data-size="sm"
               data-testid="worktree-queue-next"
-              title="Next dirty worktree (]l)"
-              aria-label="Next dirty worktree"
-              onclick={() => void stepDirtyWorktree(1)}
+              title="Next worktree to review (]l)"
+              aria-label="Next worktree to review"
+              onclick={() => void stepReviewWorktree(1)}
             >
               <ChevronRight size={11} />
             </button>
@@ -1901,6 +1998,7 @@
     {/if}
     <div class="space-y-0.5">
       {#each worktrees as wt (wt.path)}
+        {@const pr = pullRequestOf(wt.branch)}
         <div
           class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
             {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
@@ -1930,7 +2028,7 @@
           <button
             class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
             onclick={() => open(wt)}
-            title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
+            title={worktreeRowTitle(wt)}
           >
             <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
             <!-- Glyphs only, never text: the two marks small enough to share
@@ -2075,6 +2173,8 @@
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
             {/if}
+            <!-- Before the branch: the branch is what gives way to a narrow sidebar. -->
+            {#if pr}<PullRequestChip {pr} repoPath={$currentRepoPath ?? ""} inline />{/if}
             <span
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>

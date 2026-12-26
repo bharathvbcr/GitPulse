@@ -105,6 +105,16 @@ export function shownIndexId(lines: AnnotatedDiffLine[], isStaging: boolean): st
 }
 
 /**
+ * The id of the file content an unstaged diff shows, for discarding part of it.
+ * `null` where part of the change can't be discarded: the file is new or
+ * deleted (one side has no content), or the diff doesn't say.
+ */
+export function discardableWorktreeId(lines: AnnotatedDiffLine[]): string | null {
+  const id = shownIndexId(lines, false);
+  return [shownIndexId(lines, true), id].every((side) => /[1-9a-f]/.test(side)) ? id : null;
+}
+
+/**
  * Builds a `FilePatch` targeting specific line indices.
  *
  * Paths come from the diff's own ---/+++ headers when present (falling back

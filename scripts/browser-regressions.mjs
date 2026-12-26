@@ -13,7 +13,7 @@ import { createServer } from "vite";
 
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "terminal-shift", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview", "rust-terminal", "terminal-rust"]);
+export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "terminal-shift", "impact", "secrets", "markdown", "html-preview", "svg-preview", "asset-viewer", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "editor-groups", "editor-margin", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview", "mavi", "rust-terminal", "terminal-rust"]);
 
 /** `terminal-rust` is `terminal.html` on the engine the app uses by default; the page alone keeps xterm. */
 export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-rust" ? "terminal" : harness);
@@ -47,7 +47,7 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
  * headless software WebKitGTK), and `terminal` took 243-270 s under software
  * WebKitGTK before about 58 checks were added, so it and `terminal-rust` have 480.
- * `overview` runs 14 scenarios, and one that is stuck waits 40 s of its own, so it
+ * `overview` runs 15 scenarios, and one that is stuck waits 40 s of its own, so it
  * has 120 to name two of them. `rust-terminal` opens some 200 terminals: 9 to 22 s
  * on a development Mac, and 113 s there without a graphics card, so it has 480 too.
  * A page that is long by design gets its own number here; the rest keep the minute, so a hang anywhere else is

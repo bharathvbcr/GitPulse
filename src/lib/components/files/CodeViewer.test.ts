@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { MAX_HIGHLIGHT_CHARS } from "../../diff/highlight";
+import { tokenClass } from "../../files/syntaxHighlight";
 import CodeViewer from "./CodeViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -69,8 +71,10 @@ describe("CodeViewer", () => {
     expect(source).toContain("startEdit");
     expect(source).toContain("saveChanges");
     expect(source).toContain('"cmd_write_file_content"');
-    // The standalone fallback save still names the version it was handed.
-    expect(source).toContain("expectedBase: diskBase");
+    // The standalone fallback save still names a version: the one
+    // the text was made from, not the one on hand by the time it is saved.
+    expect(source).toContain("expectedBase: draftBase");
+    expect(source).not.toContain("expectedBase: diskBase");
   });
 
   it("publishes every edit to the canonical parent draft owner", () => {
@@ -168,6 +172,44 @@ describe("CodeViewer", () => {
     expect(body).toContain("package");
   });
 
+  it("asks the backend for every language it knows, not only those the script tokenizer is sure of, and names them", () => {
+    expect(source).toContain("detectLanguageHintFromPath(filePath)");
+    expect(source).toContain("const lang = highlightLanguage;");
+    const { body } = render(CodeViewer, {
+      props: { filePath: "src/Main.java", content: "class Main {}\n", readOnly: true },
+    });
+    // Java is coloured before the backend answers, so its text spans several tags.
+    expect(body.replace(/<[^>]*>/g, "")).toContain("class Main {}");
+    expect(body).toContain("JAVA");
+    expect(body).not.toContain("PLAINTEXT");
+  });
+
+  it("draws a line past the highlight limit as one plain span and still colours the lines after it", () => {
+    // Svelte's server output puts a marker on each side of a token's text.
+    const spansOf = (content: string) =>
+      [...render(CodeViewer, { props: { filePath: "bundle.js", content, readOnly: true } }).body
+        .matchAll(/<span class="(text-[^"]*?) *"><!--\[-1-->([^<]*)<!--\]--><\/span>/g)]
+        .map(([, classes, text]) => ({ classes, text }));
+    // Padded so the whole line, opener included, is exactly `length` characters.
+    const lineOf = (length: number) => "const a=1;".repeat(400).slice(0, length - 3) + " /*";
+    const drawn = (length: number) => spansOf(`const x = 1;\n${lineOf(length)}\nstill inside\n*/ const y = 2;`);
+
+    const long = drawn(MAX_HIGHLIGHT_CHARS + 1);
+    expect(long.filter(({ text }) => text.length > 100)).toEqual([
+      { classes: tokenClass("text"), text: lineOf(MAX_HIGHLIGHT_CHARS + 1) },
+    ]);
+    // The short lines keep their spans, and the comment the long line opened carries on.
+    expect(long.length).toBeLessThan(40);
+    expect(long).toContainEqual({ classes: tokenClass("comment"), text: "still inside" });
+    expect(long.filter(({ text }) => text === "const").map(({ classes }) => classes)).toEqual([
+      tokenClass("keyword"),
+      tokenClass("keyword"),
+    ]);
+
+    // At the limit the line is still coloured.
+    expect(drawn(MAX_HIGHLIGHT_CHARS).length).toBeGreaterThan(500);
+  });
+
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");
@@ -236,5 +278,76 @@ describe("CodeViewer", () => {
     expect(source).toContain('data-testid="code-symbol-pills"');
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
+  });
+});
+
+describe("CodeViewer while editing", () => {
+  it("offers the editing commands and the Tab switch only while editing", () => {
+    const reading = render(CodeViewer, { props: { filePath: "a.ts", content: "a" } }).body;
+    for (const id of ["code-editor-commands", "code-tab-mode", "code-replace", "code-editor"]) {
+      expect(source.includes(id) || id === "code-editor").toBe(true);
+      expect(reading).not.toContain(`data-testid="${id}"`);
+    }
+  });
+
+  it("keeps the caret where it is when only the number of matches changed under a draft", () => {
+    const effect = source.slice(source.indexOf("const sameSearch = "), source.indexOf("firstMatchFrom(", source.indexOf("const sameSearch = ")));
+    expect(effect).toMatch(/if \(sameSearch && untrack\(\(\) => isEditing\)[\s\S]*?return;/);
+  });
+
+  it("reads the indent style from the file", () => {
+    const bar = (content: string) => render(CodeViewer, { props: { filePath: "src/a.ts", content } }).body;
+    expect(bar("a {\n\tb\n\tc\n}")).toContain("<span>Tabs</span>");
+    expect(bar("a {\n   b\n   c\n}")).toContain("<span>Spaces: 3</span>");
+  });
+});
+
+describe("CodeViewer folding", () => {
+  const body = (content: string) => render(CodeViewer, { props: { filePath: "a.ts", content } }).body;
+
+  it("puts a named fold control on the lines that open a block, and on no other", () => {
+    const html = body("function a() {\n  b();\n  c();\n}\nd();\n");
+    expect(html.match(/data-testid="code-fold"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Fold lines 2 to 3"');
+  });
+
+  it("opens the folds hiding a line before scrolling to it", () => {
+    const scroll = source.slice(source.indexOf("unfoldTo(lineIdx);"));
+    expect(scroll.slice(0, 200)).toContain("rowOfLine(visibleRows, lineIdx)");
+  });
+});
+
+describe("CodeViewer asking an agent for an edit", () => {
+  it("hands over the selected lines through the existing callback and submits nothing", () => {
+    const handler = source.slice(source.indexOf("function askAgentToEdit()"), source.indexOf("function addSelectionToTray()"));
+    expect(handler).toContain("composeEditRequest({");
+    expect(handler).toContain("onSendSelectionToAgent(request.text, sendCheckout || undefined);");
+    expect(handler).toContain("request.omittedLines > 0");
+  });
+});
+
+describe("CodeViewer language guards and margin", () => {
+  const go = "package main\n\nfunc main() {\n}\n";
+  const body = (props: Record<string, unknown>) => render(CodeViewer, { props: { filePath: "a.txt", content: go, ...props } }).body;
+
+  it("checks a guarded file only while it is being edited", () => {
+    expect(body({ filePath: "main.go" })).not.toContain('data-testid="language-guards"');
+    expect(source).toMatch(/\{#if isEditing\}[\s\S]*<LanguageGuards[\s\S]*text=\{editDraft\}[\s\S]*\{:else\}\s*<!-- Read-Only/);
+  });
+
+  it("makes a fix through the editor's undoable route, never into a save", () => {
+    const fix = source.slice(source.indexOf("function applyGuardFix"), source.indexOf("function clampColumnForLine"));
+    expect(fix).toContain("if (!isSaving) editorSurface?.apply(edit);");
+    expect(fix).not.toContain("editDraft =");
+  });
+
+  it("offers the margin's choices in the status bar and makes an old version read-only", () => {
+    expect(body({})).toContain('data-testid="code-margin-menu"');
+    expect(body({})).toContain("<span>Edit</span>");
+    expect(body({ repoPath: "/r", revision: "c1", previousRevision: null })).not.toContain("<span>Edit</span>");
+  });
+
+  it("compares a read-only file of an unnamed folder with nothing", () => {
+    expect(source).toContain("repoPath !== undefined ? repoPath : readOnlyProp && revision === null ? null :");
   });
 });

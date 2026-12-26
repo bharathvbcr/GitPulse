@@ -1,0 +1,19 @@
+[package]
+name = "waylode-explorer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Headless file-explorer core for Waylode: tree model, editor groups, text buffer, split diff, file-format previews, and declarative VS Code extension reading"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_explorer"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Inflate for .vsix/.zip entries and .tar.gz listings. Same version and backend
+# as src-tauri/Cargo.toml, so it adds no package there.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

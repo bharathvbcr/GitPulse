@@ -587,6 +587,7 @@ impl IsolationSpawnSpec {
 /// Local/free users have NO bundle (`Option<EnterprisePostureFloor>::None`) and
 /// require zero sign-in or entitlement to choose Native, Contained, or Container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct EnterprisePostureFloor {
     pub min_posture: IsolationPosture,
     #[serde(default)]
@@ -640,16 +641,119 @@ fn domain_within_cap(domain: &str, cap_list: &[String]) -> bool {
     })
 }
 
-fn path_conflicts_with_deny_read(writable: &str, mandatory_deny_read: &[String]) -> bool {
-    let w = writable.trim().trim_end_matches('/');
-    if w.is_empty() {
-        return false;
+/// What follows the home directory in a `~`, `~/x` or `~\x` spelling, or `None`
+/// for any other path (`~user` included: another account's home is not looked up).
+fn tilde_rest(raw: &str) -> Option<&str> {
+    if raw == "~" {
+        return Some("");
     }
-    mandatory_deny_read.iter().any(|d| {
-        let d = d.trim().trim_end_matches('/');
-        !d.is_empty()
-            && (w == d || w.starts_with(&format!("{d}/")) || d.starts_with(&format!("{w}/")))
-    })
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))?;
+    // Joining a rest that starts with a separator (`~//x`) would replace the home.
+    Some(rest.trim_start_matches(std::path::is_separator))
+}
+
+/// The home directory `~` in a policy path stands for.
+pub(crate) fn policy_home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|home| home.is_absolute())
+}
+
+/// `raw` as a sandbox reads it: trimmed, with a leading `~` replaced by `home`.
+///
+/// The one owner of what `~` means in a policy path, so the path checked against
+/// the floor is the path the sandbox is given.
+fn expand_home_path(raw: &str, home: Option<&Path>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(rest) = tilde_rest(trimmed) else {
+        return Ok(trimmed.to_owned());
+    };
+    let home = home.ok_or_else(|| {
+        format!("isolation path '{trimmed}' cannot be expanded: no home directory is set")
+    })?;
+    let path = if rest.is_empty() {
+        home.to_path_buf()
+    } else {
+        home.join(rest)
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| format!("isolation path '{trimmed}' does not expand to valid UTF-8"))
+}
+
+/// Expands `~` in every path list of `policy`. The OS sandbox opens the paths
+/// as they are written, so an unexpanded entry protects or allows nothing.
+pub(crate) fn expand_policy_paths(
+    policy: &mut IsolationPolicy,
+    home: Option<&Path>,
+) -> Result<(), String> {
+    for path in policy
+        .deny_read
+        .iter_mut()
+        .chain(&mut policy.deny_write)
+        .chain(&mut policy.writable_roots)
+    {
+        *path = expand_home_path(path, home)?;
+    }
+    Ok(())
+}
+
+fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|part| part == std::path::Component::ParentDir)
+}
+
+/// Refuses a floor with a mandatory path no sandbox rule could be written for,
+/// rather than running sessions as if it were protected.
+pub(crate) fn check_mandatory_paths(
+    floor: &EnterprisePostureFloor,
+    home: Option<&Path>,
+) -> Result<(), String> {
+    for raw in &floor.mandatory_deny_read {
+        let expanded = expand_home_path(raw, home)
+            .map_err(|why| format!("enterprise floor mandatory_deny_read: {why}"))?;
+        let path = Path::new(&expanded);
+        if !path.is_absolute() {
+            return Err(format!(
+                "enterprise floor mandatory_deny_read path '{raw}' is not absolute"
+            ));
+        }
+        if has_parent_component(path) {
+            return Err(format!(
+                "enterprise floor mandatory_deny_read path '{raw}' contains '..'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `raw` in the form two policy paths are compared in, or `None` when where it
+/// leads cannot be told from its text (relative, `..`, or `~` with no home).
+fn comparable_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let expanded = expand_home_path(raw, home).ok()?;
+    let path = Path::new(&expanded);
+    // `components` drops `.`, repeated separators and a trailing one.
+    (path.has_root() && !has_parent_component(path)).then(|| path.components().collect())
+}
+
+/// Whether a writable root is inside, equal to or above a mandatory path. A
+/// path that cannot be compared counts as a conflict.
+fn path_conflicts_with_deny_read(
+    writable: &str,
+    mandatory_deny_read: &[String],
+    home: Option<&Path>,
+) -> bool {
+    let Some(writable) = comparable_path(writable, home) else {
+        return !mandatory_deny_read.is_empty();
+    };
+    mandatory_deny_read
+        .iter()
+        .any(|denied| match comparable_path(denied, home) {
+            Some(denied) => writable.starts_with(&denied) || denied.starts_with(&writable),
+            None => true,
+        })
 }
 
 /// Enforces an organization [`EnterprisePostureFloor`] over a requested [`IsolationPolicy`].
@@ -696,9 +800,11 @@ pub fn enforce_posture_floor(
             });
         }
         if !effective.writable_roots.is_empty() {
+            let home = policy_home_dir();
             let mut kept_roots = Vec::new();
             for root in effective.writable_roots {
-                if path_conflicts_with_deny_read(&root, &floor.mandatory_deny_read) {
+                if path_conflicts_with_deny_read(&root, &floor.mandatory_deny_read, home.as_deref())
+                {
                     violations.push(FloorViolation {
                         field: "writable_roots".into(),
                         rule: "enterprise.writable_root_conflicts_mandatory_deny_read".into(),
@@ -764,6 +870,7 @@ pub fn enforce_posture_floor(
 
 /// Signed offline Enterprise isolation floor bundle (verified against a pinned org key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedEnterpriseFloorBundle {
     pub org_id: String,
     pub floor: EnterprisePostureFloor,
@@ -962,16 +1069,14 @@ fn resolve_gitdir_and_common_from_dot_git(repo_root: &Path) -> (Option<PathBuf>,
 }
 
 pub(crate) fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
-    if raw == "~" {
-        return std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-        return Some(PathBuf::from(home).join(rest));
-    }
-    None
+    let rest = tilde_rest(raw)?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let home = PathBuf::from(home);
+    Some(if rest.is_empty() {
+        home
+    } else {
+        home.join(rest)
+    })
 }
 
 /// Reads `core.hooksPath` from git config (`config.worktree` and `config`, resolving
@@ -1149,7 +1254,7 @@ pub fn load_policy(config_dir: &Path) -> Result<IsolationPolicy, String> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::collections::BTreeSet;
 
     #[test]
@@ -1196,6 +1301,8 @@ mod tests {
 
     #[test]
     fn enterprise_floor_upgrades_weaker_posture_and_caps_domains() {
+        // The floor's `~` is read from HOME, which other tests replace.
+        let _env = crate::test_support::env::env_serial();
         let requested = IsolationPolicy {
             posture: IsolationPosture::Native,
             egress: EgressPolicy {
@@ -1813,5 +1920,122 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn a_floor_or_bundle_with_an_unknown_key_is_refused() {
+        let floor = json!({"min_posture": "contained", "allow_break_glass_devcontainer": false});
+        assert!(serde_json::from_value::<EnterprisePostureFloor>(floor.clone()).is_ok());
+        let mut typo = floor.clone();
+        typo["mandatory_deny_reads"] = json!(["~/.ssh"]);
+        assert!(serde_json::from_value::<EnterprisePostureFloor>(typo).is_err());
+
+        let mut bundle = json!({
+            "org_id": "acme", "floor": floor, "issued_at": 1, "expires_at": 2,
+            "key_id": "k1", "sig_ed25519_b64": "",
+        });
+        assert!(serde_json::from_value::<SignedEnterpriseFloorBundle>(bundle.clone()).is_ok());
+        bundle["note"] = json!("unsigned");
+        assert!(serde_json::from_value::<SignedEnterpriseFloorBundle>(bundle).is_err());
+
+        // The person's own policy stays tolerant of keys from another version.
+        assert!(serde_json::from_value::<IsolationPolicy>(json!({"later_field": 1})).is_ok());
+    }
+
+    /// A home directory that is absolute on the host running the test.
+    fn test_home() -> PathBuf {
+        PathBuf::from(if cfg!(windows) {
+            r"C:\Users\someone"
+        } else {
+            "/home/someone"
+        })
+    }
+
+    #[test]
+    fn policy_paths_expand_the_home_and_nothing_else() {
+        let home = test_home();
+        let under = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+        let mut policy = IsolationPolicy {
+            deny_read: vec!["~/.corp".into(), "~".into(), "~//etc".into()],
+            deny_write: vec![" ~/ro ".into(), ".git/hooks".into()],
+            writable_roots: vec!["~/work/".into(), "/tmp/ok".into(), "~other/x".into()],
+            ..Default::default()
+        };
+        let written = policy.clone();
+        expand_policy_paths(&mut policy, Some(&home)).unwrap();
+        assert_eq!(
+            policy.deny_read,
+            vec![
+                under(".corp"),
+                home.to_string_lossy().into_owned(),
+                under("etc")
+            ]
+        );
+        assert_eq!(policy.deny_write, vec![under("ro"), ".git/hooks".into()]);
+        assert_eq!(
+            policy.writable_roots,
+            vec![under("work/"), "/tmp/ok".into(), "~other/x".into()]
+        );
+
+        let mut homeless = written;
+        assert!(expand_policy_paths(&mut homeless, None)
+            .unwrap_err()
+            .contains("no home directory"));
+    }
+
+    #[test]
+    fn a_mandatory_path_without_a_sandbox_rule_is_an_error() {
+        let home = test_home();
+        let floor = |path: &str| EnterprisePostureFloor {
+            mandatory_deny_read: vec![path.to_owned()],
+            ..Default::default()
+        };
+        for good in ["~", "~/.ssh", home.to_str().unwrap()] {
+            assert_eq!(check_mandatory_paths(&floor(good), Some(&home)), Ok(()));
+        }
+        for bad in ["", ".ssh", "./x", "~root/.ssh", "~/a/../.ssh"] {
+            assert!(
+                check_mandatory_paths(&floor(bad), Some(&home)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(check_mandatory_paths(&floor("~/.ssh"), None).is_err());
+    }
+
+    #[test]
+    fn writable_roots_conflict_whatever_their_spelling() {
+        let home = test_home();
+        let deny = vec!["~/.corp".to_owned()];
+        let conflicts = |root: &str| path_conflicts_with_deny_read(root, &deny, Some(&home));
+        let spelled = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+        let root = home.ancestors().last().unwrap().to_string_lossy();
+        for bad in [
+            root.as_ref(),
+            "~",
+            "~/",
+            "~/.corp/sub",
+            "~/./.corp",
+            "~//.corp/",
+            &spelled(".corp"),
+            &spelled(".corp/sub/"),
+            &spelled("work/../.corp"),
+            home.to_str().unwrap(),
+            "relative",
+            "",
+        ] {
+            assert!(conflicts(bad), "{bad:?} must conflict");
+        }
+        for ok in ["~/.corporate", "~/work", &spelled("work"), "/srv/shared"] {
+            assert!(!conflicts(ok), "{ok:?} must not conflict");
+        }
+        // The whole file system as the mandatory path leaves nothing writable.
+        assert!(path_conflicts_with_deny_read(
+            "/srv/shared",
+            &["/".to_owned()],
+            Some(&home)
+        ));
+        // With no home, `~` could be anywhere.
+        assert!(path_conflicts_with_deny_read("/srv/shared", &deny, None));
+        assert!(!path_conflicts_with_deny_read("relative", &[], None));
     }
 }

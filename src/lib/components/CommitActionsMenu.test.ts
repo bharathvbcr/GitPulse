@@ -19,9 +19,10 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain("await createBranchAt(id, actionLabel)");
     expect(source).toContain("await resetKeepTo(id, actionLabel)");
     expect(source).toContain("await repoStore.checkoutDetached(id)");
-    expect(source).toContain("void repoStore.cherryPick([id])");
-    expect(source).toContain("void repoStore.cherryPick([id], false, true)");
-    expect(source).toContain("void repoStore.revertCommits([id])");
+    expect(source).toContain('void replayCommit("cherry-pick", id)');
+    expect(source).toContain('void replayCommit("cherry-pick", id, true)');
+    expect(source).toContain('void replayCommit("revert", id)');
+    expect(source).toContain("await startBisectFrom(id, actionLabel)");
   });
 
   it("disables author filtering when authorName is empty while keeping recovery actions enabled", () => {
@@ -42,6 +43,7 @@ describe("CommitActionsMenu", () => {
     expect(body).toContain("Cherry-pick onto current branch");
     expect(body).toContain("Cherry-pick with origin (-x)");
     expect(body).toContain("Revert this commit");
+    expect(body).toContain("Start bisect from here…");
     expect(body).toContain("Create branch here…");
     expect(body).toContain("Reset Branch Here (keep changes)…");
     expect(body).toMatch(/disabled[^>]*>[\s\S]*?Filter by this author/);

@@ -24,25 +24,21 @@ pub async fn cmd_rebase_interactive(
     onto_commit: String,
     steps: Vec<RebaseStep>,
     update_refs: Option<bool>,
-) -> Result<Guarded<()>, IpcError> {
+) -> Result<Guarded<RebaseOutcome>, IpcError> {
     off_thread(move || {
         let update_refs = update_refs.unwrap_or(false);
-        // The gate must judge the commands that actually run, and
-        // execute_rebase_sequence never runs `git rebase`: it replays the
-        // steps with checkout --detach / cherry-pick / commit --amend /
-        // branch -f (see GitWriter::execute_rebase_sequence). A rendered
-        // `git rebase …` line is a command that does not exist; worse, `-i`
-        // names an interactive session this client never opens. Derive the
-        // exact planned sequence here and put every line through the gate;
-        // a refusal on ANY of them refuses the whole rebase before the
-        // first mutation.
+        // One `git rebase -i` runs, but its line says nothing of the commits
+        // it picks, the messages it writes or the branches it moves, and a
+        // policy can be about any of those. So the gate is asked about that
+        // line and about every step git takes inside it; a refusal on ANY of
+        // them refuses the whole rebase before the first mutation.
         let planned = rebase_planned_commands(&repo_path, &onto_commit, &steps, update_refs)?;
         let fold = VerdictFold::default();
         for argv in &planned {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             fold.record(guard(&repo_path, &refs)?);
         }
-        GitWriter::execute_rebase_sequence_with_update_refs(
+        let output = GitWriter::execute_rebase_sequence_with_update_refs(
             &repo_path,
             &onto_commit,
             &steps,
@@ -52,12 +48,12 @@ pub async fn cmd_rebase_interactive(
             // Representative-verdict policy for multi-command actions: the
             // strictest pass travels with the result (Blocked can never be
             // attached — it errors out above). A single "last" verdict would
-            // surface the trailing `git checkout`, hiding an earlier warning
+            // surface the trailing `git branch -f`, hiding an earlier warning
             // or demotion on the mutating cherry-picks.
             policy: fold
                 .finish()
                 .expect("at least one planned command is always gated"),
-            output: (),
+            output,
         })
     })
     .await
@@ -196,11 +192,56 @@ pub async fn cmd_stash_list(
 
 /// Renders the diff a stash entry holds, addressed by object id.
 #[tauri::command(async)]
-pub async fn cmd_stash_show(repo_path: String, oid: String) -> Result<DiffPayload, IpcError> {
-    off_thread(move || crate::engine::stash::show(&repo_path, &oid)).await
+pub async fn cmd_stash_show(
+    repo_path: String,
+    oid: String,
+    ignore_whitespace: Option<bool>,
+    request_id: Option<String>,
+) -> Result<DiffPayload, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::engine::stash::show_with_options(
+            &repo_path,
+            &oid,
+            ignore_whitespace.unwrap_or(false),
+        )
+    })
+    .await
 }
 
-/// Applies, pops, or drops a stash entry.
+/// The files a stash entry holds, untracked ones included.
+#[tauri::command(async)]
+pub async fn cmd_stash_files(repo_path: String, oid: String) -> Result<CompareFiles, IpcError> {
+    off_thread(move || crate::engine::stash::files(&repo_path, &oid)).await
+}
+
+/// One file of [`cmd_stash_show`], for an entry too large to read whole.
+#[tauri::command(async)]
+pub async fn cmd_stash_file_diff(
+    repo_path: String,
+    oid: String,
+    file_path: String,
+    ignore_whitespace: Option<bool>,
+    request_id: Option<String>,
+) -> Result<DiffPayload, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::engine::stash::show_file(
+            &repo_path,
+            &oid,
+            &file_path,
+            ignore_whitespace.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+/// Applies, pops, or drops a stash entry, or makes a branch from it.
+///
+/// `restore_index` brings staged changes back staged, for apply and pop;
+/// `branch_name` is what the branch is called.
 ///
 /// `expected_oid` is what the client believed `index` held. The engine
 /// re-resolves the index under the repository lock and refuses on a mismatch,
@@ -213,13 +254,20 @@ pub async fn cmd_stash_action(
     action: StashAction,
     index: usize,
     expected_oid: String,
+    restore_index: Option<bool>,
+    branch_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let (policy, output) = crate::engine::stash::run_action_with(
+        let options = crate::engine::stash::StashActionOptions {
+            restore_index: restore_index.unwrap_or(false),
+            branch_name,
+        };
+        let (policy, output) = crate::engine::stash::run_action_with_options(
             &repo_path,
             action,
             index,
             &expected_oid,
+            &options,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
         Ok(Guarded { policy, output })
@@ -267,7 +315,8 @@ pub async fn cmd_stash_bring_back(
 
 // --- replaying and rewinding commits -----------------------------------
 
-/// Replays commits onto the current branch.
+/// Replays commits onto the current branch. A merge commit needs `mainline`, the
+/// 1-based parent its changes are read against.
 ///
 /// A conflict parks the repository mid-cherry-pick, which `cmd_repo_operation`
 /// then reports and the banner offers continue/skip/abort for. That is a
@@ -278,30 +327,53 @@ pub async fn cmd_cherry_pick(
     commits: Vec<String>,
     no_commit: Option<bool>,
     record_origin: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
         let record_origin = record_origin.unwrap_or(false);
-        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin)?;
+        let argv =
+            GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin, mainline)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output =
+            GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin, mainline)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// Records the inverse of the given commits as new commits.
+/// Records the inverse of the given commits as new commits, with `mainline` as
+/// for [`cmd_cherry_pick`].
 #[tauri::command(async)]
 pub async fn cmd_revert(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
+        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false, mainline)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::revert(&repo_path, &commits, no_commit, mainline)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Starts a bisect between `bad`, which has the problem, and the older `good`,
+/// which does not. The repository stays parked until the banner's good, bad,
+/// skip and end actions finish it.
+#[tauri::command(async)]
+pub async fn cmd_bisect_start(
+    repo_path: String,
+    bad: String,
+    good: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::bisect_start_argv(&bad, &good)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::bisect_start(&repo_path, &bad, &good)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -327,21 +399,20 @@ pub async fn cmd_reset(
     .await
 }
 
-/// The exact mutating commands [`GitWriter::execute_rebase_sequence`] will run
-/// for this rebase, in execution order — derived here because engine/ cannot
-/// own a shared argv builder without this file growing a second gate seam.
+/// The `git rebase -i` that [`GitWriter::execute_rebase_sequence`] will run,
+/// then what git does step by step inside it, spelled as the commands that
+/// would do the same.
 ///
 /// Mirrored decision points (keep in lockstep with the writer):
 /// - validations first (onto, steps non-empty, every step oid);
-/// - `checkout --detach <onto>`;
+/// - the rebase itself, from the argv builder the writer runs;
 /// - per step: `cherry-pick [cid|-n cid]`, plus the amend each action makes
 ///   (Squash amends preserving the message via `--amend --no-edit`, Fixup the
 ///   same, Reword amends `-m <composed> --amend`);
-/// - rollback pair that runs whenever a step fails: `cherry-pick --abort`,
-///   then `checkout -f <branch|head>` — gated proactively because they are
-///   part of what this invocation may execute;
-/// - on a branch, the success tail: `branch -f <branch> HEAD`, then
-///   `checkout <branch>` (the retry reruns the same argv).
+/// - `branch -f <branch> HEAD` for the branch rebased, when there is one, and
+///   for every stacked branch that moves with it.
+///
+/// A stop is not in the plan: continuing or aborting asks the gate again.
 ///
 /// Read-only probes (status, merge-base ancestry, symbolic-ref, log) are not
 /// gated, matching the existing fetch/status precedent. A failing reword
@@ -396,16 +467,18 @@ pub(super) fn rebase_planned_commands(
         Vec::new()
     };
 
-    let mut planned: Vec<Vec<String>> = vec![vec![
-        "git".into(),
-        "checkout".into(),
-        "--detach".into(),
-        onto_commit.into(),
-    ]];
+    let mut planned: Vec<Vec<String>> =
+        vec![
+            GitWriter::rebase_argv(onto_commit, !stacked_branches.is_empty())
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ];
 
     for step in steps {
         match &step.action {
             crate::engine::git_writer::RebaseActionKind::Pick
+            | crate::engine::git_writer::RebaseActionKind::Edit
             | crate::engine::git_writer::RebaseActionKind::Reword(_) => {
                 planned.push(vec![
                     "git".into(),
@@ -440,21 +513,10 @@ pub(super) fn rebase_planned_commands(
         }
     }
 
-    // Rollback commands: executed iff some step fails. Judged regardless so a
-    // posture that denies them refuses the whole rebase before HEAD moves.
-    planned.push(vec!["git".into(), "cherry-pick".into(), "--abort".into()]);
-    let restore_target = original_branch
-        .clone()
-        .unwrap_or_else(|| original_head.clone());
-    planned.push(vec![
-        "git".into(),
-        "checkout".into(),
-        "-f".into(),
-        restore_target,
-    ]);
-
-    // Success tail, only when the session started on a branch.
-    if let Some(branch) = original_branch {
+    for branch in original_branch
+        .iter()
+        .chain(stacked_branches.iter().map(|(branch, _)| branch))
+    {
         planned.push(vec![
             "git".into(),
             "branch".into(),
@@ -462,26 +524,6 @@ pub(super) fn rebase_planned_commands(
             branch.clone(),
             "HEAD".into(),
         ]);
-        for (stacked_branch, _old_oid) in &stacked_branches {
-            planned.push(vec![
-                "git".into(),
-                "branch".into(),
-                "-f".into(),
-                stacked_branch.clone(),
-                "HEAD".into(),
-            ]);
-        }
-        planned.push(vec!["git".into(), "checkout".into(), branch]);
-    } else {
-        for (stacked_branch, _old_oid) in &stacked_branches {
-            planned.push(vec![
-                "git".into(),
-                "branch".into(),
-                "-f".into(),
-                stacked_branch.clone(),
-                "HEAD".into(),
-            ]);
-        }
     }
 
     Ok(planned)

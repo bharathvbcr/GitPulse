@@ -49,6 +49,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+    env:
+      # As in coverage.yml: with debug info the test programs fill the Linux
+      # runner's disk, and the linker ends with a bus error at 0 MB free. Set
+      # for the job, so that it is part of the Rust cache's key.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -78,7 +83,7 @@ jobs:
           cache-on-failure: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -176,10 +181,6 @@ jobs:
       # --no-fail-fast: a suite that never ran must not read like one that
       # passed, so every binary runs even after one fails.
       - name: Rust Unit & Integration Tests (8 threads)
-        env:
-          # As in coverage.yml: with debug info the test programs fill the Linux
-          # runner's disk, and the linker ends with a bus error at 0 MB free.
-          CARGO_PROFILE_DEV_DEBUG: "0"
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then

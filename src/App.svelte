@@ -2,18 +2,19 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import type { GitHooksLostPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { CoverageArtifactsChangedPayload, GitHooksLostPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
-  import { repoMetrics } from "./lib/metrics/repoMetrics";
+  import { handleCoverageArtifactsChanged, repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
   import { onDocsRepoChanged, setDocsVaultRefreshScope } from "./lib/docs/liveVault";
+  import { refreshHeldDocuments } from "./lib/files/openDocuments";
   import { installBackgroundScope } from "./lib/async/backgroundScope";
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
@@ -38,6 +39,7 @@
   import { requestConflictsFocus } from "./lib/ui/workConflicts";
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
+  import { badgedIconLabel } from "./lib/ui/accessibleLabel";
   import {
     subscribeNativeShell,
     syncRecentMenu,
@@ -98,6 +100,7 @@
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
+  import FileDropTargets from "./lib/components/FileDropTargets.svelte";
   import {
     dismissFirstRun,
     onboardingStore,
@@ -209,7 +212,9 @@
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import { REPOSITORY_URL } from "./lib/updates/repoUrl";
   import { openExternal } from "./lib/desktop/openExternal";
-  import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
+  import { dispatchNativeMenu, type NativeEvent } from "./lib/desktop/nativeActions";
+  import { shellOwnsKey } from "./lib/keyboard/terminalFocus";
+  import { offMacMenuChord, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
@@ -244,6 +249,10 @@
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
+  // A detached diff or terminal window runs this same component around
+  // PopoutShell. It is not the main window: it must not answer a quit, arm the
+  // exit guard, drive the native menu, take the pending open or report main as
+  // ready, and its capability (capabilities/popout.json) grants none of those.
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
@@ -317,6 +326,8 @@
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
+  let workspaceEl = $state<HTMLElement | null>(null);
+  let pageEl = $state<HTMLElement | null>(null);
   const macos = isMacOS();
 
   // --- terminal dock --------------------------------------------------------
@@ -798,22 +809,25 @@
 
     // Arm the native side only after its listener exists. This prevents a
     // startup failure from trapping an exit request with nobody to answer it.
-    const exitListenReady = listen<void>("gitpulse-exit-requested", () => {
-      // Before any await: this is what tells the native side the page lives.
-      void invoke("cmd_exit_request_answer", { answer: "seen" }).catch((error) =>
-        diagnostics.warn("desktop:exit-seen", error),
-      );
-      void answerNativeExitRequest();
-    }).then(
-      (unlisten) => {
-        track(unlisten);
-        if (listeners.disposed) return;
-        void invoke("cmd_set_exit_guard_ready").catch((error) =>
-          diagnostics.warn("boot:exit-guard", error),
+    // The quit request is broadcast to every window; only main answers it.
+    const exitListenReady = isPopoutMode
+      ? Promise.resolve()
+      : listen<void>("gitpulse-exit-requested", () => {
+          // Before any await: this is what tells the native side the page lives.
+          void invoke("cmd_exit_request_answer", { answer: "seen" }).catch((error) =>
+            diagnostics.warn("desktop:exit-seen", error),
+          );
+          void answerNativeExitRequest();
+        }).then(
+          (unlisten) => {
+            track(unlisten);
+            if (listeners.disposed) return;
+            void invoke("cmd_set_exit_guard_ready").catch((error) =>
+              diagnostics.warn("boot:exit-guard", error),
+            );
+          },
+          (error) => diagnostics.warn("boot:exit-listener", error),
         );
-      },
-      (error) => diagnostics.warn("boot:exit-listener", error),
-    );
 
     // The command palette opens Diagnostics through this window event.
     const openDiagnostics = () => {
@@ -1089,8 +1103,19 @@
       }
     };
 
+    // Set once the shell's handlers are subscribed below, so a chord the menu
+    // does not bind runs the same handler, behind the same gate, as its item.
+    let runMenuItem: (event: NativeEvent) => boolean = () => false;
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
+      const menuChord = isTauri() ? offMacMenuChord(e, macos) : null;
+      if (menuChord && shellOwnsKey(e)) {
+        // The terminal has had the key; this only stops WebView2 from also
+        // reloading the page or opening its own find bar.
+        e.preventDefault();
+        return;
+      }
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -1199,6 +1224,18 @@
         focusPageSearch();
         return;
       }
+      if (menuChord && !e.defaultPrevented) {
+        // Prevented even when the item is off: WebView2 would act on the key.
+        e.preventDefault();
+        if (isImeComposition(e)) return;
+        if (menuChord === "focus-filter") {
+          // An F was the field's above; this one is typed on a layout without it.
+          if ($repoStore.currentPath) focusPageSearch();
+        } else {
+          runMenuItem({ id: menuChord, repo_path: get(repoStore).currentPath });
+        }
+        return;
+      }
       // ⌥1…⌥n selects a section of the ACTIVE view. Matched on `code` because ⌥1 on a Mac produces "¡".
       if (!isInput && $repoStore.currentPath) {
         const section = sectionForChord($repoStore.activeTab, {
@@ -1224,7 +1261,7 @@
     window.addEventListener("keydown", handleGlobalKeydown);
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
-    if (isTauri()) {
+    if (isTauri() && !isPopoutMode) {
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1356,6 +1393,10 @@
       focusFilter: () => void focusCommitSearch(),
       openRecent: (path) => void openFromExternal(path),
       openRepo: (path) => void openFromExternal(path),
+      openDropped: (paths) =>
+        void import("./lib/files/openDropped")
+          .then(({ openDroppedPaths }) => openDroppedPaths(paths))
+          .catch((error) => toastStore.error(formatError(error))),
       closeRepoTab: () => void repoStore.closeActiveTab(),
       nextRepoTab: () => void repoStore.nextTab(),
       prevRepoTab: () => void repoStore.prevTab(),
@@ -1382,6 +1423,8 @@
       // (or the watcher dirty signal forces it) and no build is in flight.
       codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
       docs: (repo: string) => onDocsRepoChanged(repo),
+      openDocuments: (repo: string, touched: RepoChange | null) =>
+        void refreshHeldDocuments(repo, touched),
     };
     track(
       repoStore.onPolledChange((repo, polled) => {
@@ -1397,14 +1440,19 @@
     };
     const bootPromise = bootCoordinator.runReadyGate(
       {
-        subscribeNativeShell,
+        subscribeNativeShell: (handlers) => {
+          runMenuItem = (event) => dispatchNativeMenu(event, handlers);
+          return subscribeNativeShell(handlers);
+        },
         bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
         applyBootSnapshot,
-        takePendingOpen,
+        takePendingOpen: isPopoutMode ? async () => null : takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace({ deferBackground: true }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
-        syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
+        syncRecentMenu: isPopoutMode
+          ? async () => undefined
+          : () => syncRecentMenu([...get(repoStore).recentRepos]),
         handleRepoChanged: (path, change) => {
           activity.noteWatcherEvent();
           const blocked = path
@@ -1412,7 +1460,7 @@
             : false;
           routeRepoChange(path, change ?? null, blocked, {
             ...fileDerivedTargets,
-            repoState: (repo) => void repoStore.handleRepoChanged(repo),
+            repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),
           });
         },
         listenRepoChanged: (changed) =>
@@ -1454,6 +1502,18 @@
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:repo-gone", err),
+    );
+
+    // A coverage report was written. Reports are usually gitignored, so
+    // `repo-changed` never carries this.
+    const coverageArtifactsListenReady = listen<CoverageArtifactsChangedPayload>("coverage-artifacts-changed", (event) => {
+      const path = event.payload?.path;
+      if (!path) return;
+      const blocked = get(repoStore).openTabs.some((tab) => tab.trustRequired === true && tab.path === path);
+      if (!blocked) handleCoverageArtifactsChanged(path);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:coverage-artifacts-changed", err),
     );
 
     // Git is pointed at a Waylode hook folder that is gone, so none of the
@@ -1522,7 +1582,9 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
-    if (isTauri()) {
+    // A popout is not main: saying so would finish main's wake and drain the
+    // events queued for it.
+    if (isTauri() && !isPopoutMode) {
       void Promise.allSettled([
         bootPromise,
         waitForBootListeners(),
@@ -1530,6 +1592,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        coverageArtifactsListenReady,
         gitHooksLostListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
@@ -1762,14 +1825,14 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
+        aria-label={badgedIconLabel("Open Diagnostics", diagnosticErrorCount, "error")}
         data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
         <Bug size={14} />
         {#if diagnosticErrorCount > 0}
           <span
-            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
+            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-onDanger text-micro leading-[15px] font-semibold text-center"
             title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
           >
             {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}
@@ -1878,6 +1941,7 @@
         {/if}
         <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
           <main
+            bind:this={workspaceEl}
             id={VIEW_PANE_ID}
             data-waylode-moddable="true"
             data-waylode-region="workspace"
@@ -1892,7 +1956,7 @@
                  per tab. The {#if} chain alone swaps panes; state lives in
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
-            <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
+            <div bind:this={pageEl} class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
@@ -2067,6 +2131,7 @@
   {#if dropActive}
     <DropOverlay />
   {/if}
+  <FileDropTargets page={pageEl} workspace={workspaceEl} dockOpen={terminalDockOpen} />
 
   <!-- Overlay widgets: repo views stay in the pane boundaries above. Prompt
        and Diagnostics are isolated so a PromptModal render crash cannot take

@@ -121,7 +121,9 @@ const verdicts = new Map(), verdictReads = [], verificationRuns = [];
 // derives each card's parent and subtask progress from these and from the
 // tasks' status, as the host's one read over `work_item_links` does.
 const parentOf = new Map(), lineageReads = [];
-let failLineage = false;
+let failOlderHistory = false, failLineage = false, failReadiness = false, omitReadinessId = "";
+/** Older revisions the fixture's store keeps for a task, newest first. */
+const pastRevisions = new Map();
 let verifyOptIn = false;
 const verifyPosts = [];
 const verifySaveCalls = [];
@@ -328,6 +330,7 @@ mockIPC(async (cmd, args) => {
     // open_subtasks are its live, unfinished children. The task sheet's Relations
     // section reads one (TaskRelations, e531cd2d6); a wave reads a batch.
     case "items.readiness": {
+      if (failReadiness && Array.isArray(input.ids)) throw {code:"store_error", message:"Fixture readiness is unavailable"};
       const live = id => tasks.some(task => task.id === id) && !deleted.has(id);
       const ref = id => { const task = tasks.find(item => item.id === id); return {id, title: task.title, status: task.status}; };
       const open = id => live(id) && ref(id).status !== "done";
@@ -346,7 +349,7 @@ mockIPC(async (cmd, args) => {
         if (!live(input.id)) throw {code:"not_found", message:`no live task ${input.id}`};
         return JSON.stringify({ok: true, item: readiness(input.id)});
       }
-      return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(live).map(readiness), truncated: false});
+      return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(id => live(id) && id !== omitReadinessId).map(readiness), truncated: false});
     }
     case "enhancements.configuration": {
       if(failConfiguration) throw {code:"worker_error",message:"Manvi temporarily unavailable"};
@@ -470,6 +473,15 @@ mockIPC(async (cmd, args) => {
       return result;
     }
     case "items.get": { if (failGetTaskId === input.id) throw {code: "transport_error", message: "Lost task read"}; const found = tasks.find(task => task.id === input.id); const result = JSON.stringify({ok: true, item: found ? { logs: "", ...found } : found}); if (holdGet) return new Promise(resolve => { releaseGet = () => resolve(result); }); return result; }
+    // Newest first below `before_revision`, as dc-store's `history` pages; two rows a page here, so Load older has work.
+    case "items.history": {
+      const now = tasks.find(item => item.id === input.id);
+      if (!now) throw {code:"not_found", message:"Fixture has no such task"};
+      if (failOlderHistory && input.before_revision) throw {code:"store_error", message:"Fixture history is unavailable"};
+      const kept = [now, ...(pastRevisions.get(input.id) ?? [])].filter(item => item.revision < (input.before_revision ?? Infinity));
+      const items = kept.slice(0, 2);
+      return JSON.stringify({ok: true, items, total: kept.length, total_exact: true, shown: items.length, next_cursor: items.at(-1)?.revision ?? 0, has_more: kept.length > items.length});
+    }
     case "items.brief.get": {
       const task = tasks.find(item => item.id === input.id);
       if (!task || deleted.has(task.id)) throw {code:"not_found", message:"Fixture has no such task"};
@@ -657,7 +669,8 @@ const fitsViewport = (el, pad = 1) => {
   return r.width > 0 && r.height > 0 && r.left >= -pad && r.top >= -pad && r.right <= innerWidth + pad && r.bottom <= innerHeight + pad;
 };
 const uncropped = (el) => Boolean(el) && el.scrollWidth <= el.clientWidth + 1;
-const openRepoPicker = async () => { if (!repoPopup()) repoToggle()?.click(); await settle(80); return repoPopup(); };
+// A sheet that was only just asked for has no picker yet.
+const openRepoPicker = async () => { await wait(() => repoToggle()); if (!repoPopup()) repoToggle().click(); await wait(() => repoPopup()); await settle(80); return repoPopup(); };
 // Dismissed the way a reader dismisses it: a pointerdown outside. The picker
 // listens on the capture phase, so this reaches it from `body`.
 const closeRepoPicker = async () => { if (repoPopup()) document.body.dispatchEvent(new PointerEvent("pointerdown", {bubbles:true})); await settle(60); };
@@ -859,7 +872,7 @@ if (params.has("check")) {
         const refusals = churn();
         const tops = [columnsTop()], cue = [];
         const sampler = setInterval(() => { tops.push(columnsTop()); cue.push(root.querySelector('[data-testid="task-board-paused"]')?.dataset.held); }, 80);
-        const rounds = [["verifications.board", "items.lineage"], null, ["items.list"], null, ["verifications.board", "items.lineage"], null];
+        const rounds = [["verifications.board", "items.lineage", "items.readiness"], null, ["items.list"], null, ["verifications.board", "items.lineage", "items.readiness"], null];
         // Each round waits for the read it is about: a refusing round until the store has refused every method it
         // names, a quiet round until a read has landed and the cue is down. Rounds of a fixed length let the reads
         // drift across them: a refusal that fell into the next round climbed the backoff to 6 s and beyond, and a streak
@@ -869,7 +882,7 @@ if (params.has("check")) {
         let parkedAnswers = 0, cueInFlight;
         for (const [index, methods] of rounds.entries()) {
           const since = Date.now(), last = index === rounds.length - 1;
-          busyFault.methods = new Set(methods ?? ["verifications.board", "items.lineage", "items.list"]);
+          busyFault.methods = new Set(methods ?? ["verifications.board", "items.lineage", "items.readiness", "items.list"]);
           busyFault.failing = methods !== null;
           if (last) listHold.left = 6;
           await emit("workbench-changed", { sequence: null, source: "external" });
@@ -1076,7 +1089,7 @@ if (params.has("check")) {
       const toolbar = header?.querySelector(":scope > [data-page-header-toolbar]");
       const named = (row, label) => Boolean(row && button(label, row));
       check("the title row holds search, Inbox, Archive, Refresh and New task",
-        Boolean(actionsRow?.querySelector("#task-search")) && ["Inbox", "Archive", "Refresh", "New task"].every(label => named(actionsRow, label)));
+        Boolean(actionsRow?.querySelector("#task-search")) && ["Inbox", "Archive"].every(label => actionsRow.querySelector(`button[aria-label^="${label}"]`)) && ["Refresh", "New task"].every(label => named(actionsRow, label)));
       check("the toolbar row is inside the header and holds the layout, view and Manvi tools",
         ["Board", "List", "Filters", "Suggest next", "Organize"].every(label => named(toolbar, label)) && Boolean(toolbar?.querySelector("[data-task-views-toggle]")));
       const controlsIn = row => row ? [...row.querySelectorAll("button, .gp-segmented")].filter(el => el.getClientRects().length && !el.parentElement.closest(".gp-segmented")) : [];
@@ -1210,6 +1223,21 @@ if (params.has("check")) {
       failLineage = false;
       await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400);
       check("the next lineage read that works clears the error and restores the marks", !root.querySelector('[data-testid="board-lineage-error"]') && card("task-1")?.querySelector('[data-testid="card-subtasks"]')?.textContent.trim() === "1 of 3 subtasks done");
+      // The same for which cards are blocked: a card whose blockers were not read must not look unblocked in silence.
+      const blocker = tasks.find(task => task.id === "task-10"), links = blocker.links;
+      const readAgain = async () => { await click("Manvi fixture"); await settle(400); await click("Global fixture"); await settle(400); };
+      const blockedMark = () => card("task-1")?.querySelector('[data-testid="card-blocked"]');
+      const readinessNote = () => root.querySelector('[data-testid="board-read-notes"] [data-testid="board-readiness-error"]');
+      blocker.links = [...(links ?? []), {kind: "blocks", item_id: "task-1"}];
+      await readAgain();
+      check("a blocked card says so, with no readiness error", Boolean(blockedMark()) && !readinessNote());
+      failReadiness = true; await readAgain();
+      check("a failed readiness read says so on the board, and no card claims a blocker", Boolean(readinessNote()) && !root.querySelector('[data-testid="card-blocked"]'));
+      failReadiness = false; omitReadinessId = "task-2"; await readAgain();
+      check("an answer that leaves a card out says so and keeps the marks it did return", Boolean(readinessNote()) && Boolean(blockedMark()));
+      omitReadinessId = ""; await readAgain();
+      check("the next readiness read that works clears the error", !readinessNote() && Boolean(blockedMark()));
+      blocker.links = links;
     }
     card("task-1").click(); await wait(editor);
     await wait(() => editor().querySelector('[data-testid="verification-chip"]'));
@@ -1383,7 +1411,7 @@ if (params.has("check")) {
       Boolean(editor()) && !repoPopup() && repoToggle()?.getAttribute("aria-expanded") === "false");
     const paneTab = id => editor()?.querySelector(`[data-sheet-tab="${id}"]`);
     check("a saved task opens on Task and draws exactly one pane",
-      [...editor().querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent"
+      [...editor().querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent,history"
       && paneTab("task").getAttribute("aria-selected") === "true"
       && [...editor().querySelectorAll(".pane")].filter(onScreen).length === 1);
     // This check used to assert the opposite for the assist: it lived behind
@@ -1420,6 +1448,29 @@ if (params.has("check")) {
     check("save remains visible while the sheet scrolls", saveRect.top >= 0 && saveRect.bottom < innerHeight);
     await click("Close task details");
     check("a clean task closes without a discard prompt", !editor() && confirmations === 0);
+    {
+      // What an agent's save changed, against the revision before it.
+      const before = tasks, now = tasks.find(task => task.id === "task-2");
+      tasks = tasks.map(task => task.id === "task-2" ? {...task, revision: 12} : task);
+      pastRevisions.set("task-2", [{...now, revision: 11, title: "The title a person wrote"}, {...now, revision: 9, title: "The title a person wrote", owner: "someone"}]);
+      card("task-2").click(); await wait(editor);
+      editor().querySelector('[data-sheet-tab="history"]').click();
+      const kept = () => editor().querySelectorAll("[data-task-revision]");
+      await wait(() => kept().length === 2);
+      const title = editor().querySelector('[data-task-revision="12"] [data-history-field="title"]');
+      check("the History tab opens on what the newest save changed",
+        title?.querySelector('[data-kind="remove"]')?.textContent.includes("The title a person wrote") && title.querySelector('[data-kind="add"]')?.textContent.includes(now.title)
+        && editor().querySelectorAll("[data-history-field]").length === 1);
+      failOlderHistory = true; await click("Load older"); await wait(() => button("Try again", editor()));
+      const heldAtFailure = kept().length;
+      failOlderHistory = false; await click("Try again"); await wait(() => kept().length === 3);
+      check("a failed Load older keeps the revisions on screen, and Try again reads the older ones", heldAtFailure === 2);
+      check("older revisions load below it, and each names what it changed",
+        editor().querySelector('[data-task-revision="11"]').textContent.includes("Owner") && editor().querySelector('[data-task-revision="9"]').textContent.includes("Oldest kept") && !button("Load older", editor()));
+      await click("Close task details"); await wait(() => !editor());
+      check("reading a task's history leaves nothing to save", !editor() && confirmations === 0);
+      tasks = before; pastRevisions.delete("task-2");
+    }
     check("closing restores focus to the task card", document.activeElement === card("task-2"));
 
     card("task-1").click(); await wait(editor);
@@ -1709,6 +1760,17 @@ if (params.has("check")) {
     check("the quick filter moves the Type select with it", root.querySelector('[aria-label="Filter by type"]')?.value === "bug");
     await click("Bugs"); await settle(400);
     check("pressing a quick filter again takes it out", search.value === "" && Boolean(card("task-1")));
+    {
+      // Cards a search finds carry the same marks as the board's own, read for the cards it shows.
+      const blocker = tasks.find(task => task.id === "task-10"), links = blocker.links;
+      verdicts.set("task-1", {ok: true, state: "passed", stale: false, record: null}); parentOf.set("task-10", "task-1");
+      blocker.links = [...(links ?? []), {kind: "blocks", item_id: "task-1"}];
+      await change(search, "Keep repository"); await settle(500);
+      check("cards found by a search show their verdict, subtasks and blockers",
+        ["card-verdict", "card-subtasks", "card-blocked"].every(mark => card("task-1")?.querySelector(`[data-testid="${mark}"]`)));
+      verdicts.delete("task-1"); parentOf.delete("task-10"); blocker.links = links;
+      await change(search, ""); await settle(400);
+    }
     await change(root.querySelector('[aria-label="Filter by priority"]'), "1", "change"); await settle(400);
     check("a Filters select writes its filter into the search, with a chip that removes it",
       search.value === "priority:high" && [...root.querySelectorAll(".query-term")].some(chip => chip.textContent.includes("priority:high")));
@@ -2542,7 +2604,7 @@ if (params.has("check")) {
     const archive = () => root.querySelector('[data-testid="task-archive"]');
     const archiveRows = () => [...root.querySelectorAll('[data-testid="task-archive-row"]')];
     const archiveSummaryText = () => root.querySelector('[data-testid="task-archive-summary"]')?.textContent.replace(/\s+/g, " ").trim();
-    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Archive");
+    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label")?.startsWith("Archive"));
     // Counted from the fixture rather than written as a literal: earlier
     // checks move tasks between columns and delete some, so a hard-coded
     // total would measure this block's position in the script, not the archive.
@@ -4116,7 +4178,7 @@ if (params.has("check")) {
       const drawn = root.textContent;
       const banned = ["GLOBAL BOARD", "WORKSPACE BOARD", "REPOSITORY BOARD", "Drop a Git repository", "Drop a task here", "Activity inbox", "Add repositories to start creating linked tasks"];
       check(`the board chrome carries none of the generic marketing labels (${banned.filter(label => drawn.includes(label)).join(", ")})`, banned.every(label => !drawn.includes(label)));
-      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"]')));
+      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('.gp-icon-btn[aria-label^="Inbox"]')));
       const urgent = card("task-2")?.querySelector('[aria-label$=" priority"]');
       check("a card names its priority for a screen reader, not by colour alone", /^High priority$/.test(urgent?.getAttribute("aria-label") ?? ""));
 
@@ -4132,7 +4194,7 @@ if (params.has("check")) {
           notice(50, "run_quarantined", "Coding agent was quarantined"),
         ];
         // (This is the notification inbox, not a board column.)
-        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"]');
+        const toggle = root.querySelector('.gp-icon-btn[aria-label^="Inbox"]');
         const inbox = () => root.querySelector('section.inbox[aria-label="Inbox"]');
         if (!inbox()) toggle.click();
         // Three notices are a pile: the front card and a button that spreads them.

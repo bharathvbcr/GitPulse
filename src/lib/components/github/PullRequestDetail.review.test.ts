@@ -5,8 +5,11 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import { unhighlight } from "../../__tests__/unhighlight";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
 import { mapReviewCommentsToGitHub } from "../../github/prActions";
+import type { PullRequestReviewThread } from "../../github/types";
+import { composerDraftStore, prReplyDraftKey } from "../../stores/composerDraftStore";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/auth.ts b/src/auth.ts",
@@ -163,5 +166,131 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     const ok = await submit("ok");
     expect(ok?.output).toContain("pullrequestreview-1");
     expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(0);
+  });
+
+  it("drops a posted comment's draft itself, for the pull request it was sent to", () => {
+    // A row closed mid-post has no draft effect left to do it.
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const run = source.slice(source.indexOf("async function run("));
+    const captured = run.indexOf("const commentKeyAtSubmit = commentDraftKey;");
+    const posted = run.indexOf("await confirmAndRunPrAction(");
+    const dropped = run.indexOf("composerDraftStore.delete(commentKeyAtSubmit);");
+    expect(captured).toBeGreaterThan(-1);
+    expect(posted).toBeGreaterThan(captured);
+    expect(dropped).toBeGreaterThan(posted);
+    expect(run).toContain('if (commentDraftKey === commentKeyAtSubmit) commentBody = "";');
+  });
+});
+
+describe("GitHub review threads on the diff", () => {
+  const thread = (over: Partial<PullRequestReviewThread> & { id: string }, body: string): PullRequestReviewThread => ({
+    path: "src/auth.ts",
+    line: 11,
+    original_line: 11,
+    start_line: null,
+    diff_side: "RIGHT",
+    is_resolved: false,
+    is_outdated: false,
+    comments_truncated: false,
+    comments: [
+      {
+        id: `${over.id}-c`,
+        author: "alice",
+        body,
+        body_truncated: false,
+        path: "src/auth.ts",
+        line: 11,
+        created_at: "2026-01-02T03:04:05Z",
+        url: "https://github.com/acme/repo/pull/42#discussion_r1",
+      },
+    ],
+    ...over,
+  });
+  const show = (reviewThreads: PullRequestReviewThread[], extra: Record<string, unknown> = {}) =>
+    unhighlight(render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        reviewThreads,
+        onReplyThread: async () => true,
+        onResolveThread: async () => true,
+        ...extra,
+      },
+    }).body);
+
+  it("draws an open thread under its line, with reply and resolve", () => {
+    const body = show([thread({ id: "PRRT_1" }, "Return a typed error.")]);
+    expect(body).not.toContain('data-testid="unified-unplaced-threads"');
+    expect(body.indexOf("Return a typed error.")).toBeGreaterThan(body.indexOf("throw new Error"));
+    expect(body.indexOf("Return a typed error.")).toBeLessThan(body.indexOf("return ok;"));
+    expect(body).toContain('data-testid="review-thread-reply-open"');
+    expect(body).toContain('data-testid="review-thread-resolve"');
+    expect(body).toMatch(/data-testid="unified-file-thread-count"[^>]*>\s*1 thread/);
+  });
+
+  it("folds a resolved thread to one line that can be reopened", () => {
+    const body = show([thread({ id: "PRRT_1", is_resolved: true }, "Rename this.")]);
+    expect(body).toContain("Resolved");
+    expect(body).toContain("alice: Rename this.");
+    expect(body).toContain("Unresolve…");
+    expect(body).not.toContain('data-testid="review-thread-reply-open"');
+  });
+
+  it("matches the side of the diff, so a line number on the other side is not mistaken for it", () => {
+    // Line 11 is an added line on the right; on the left it is the context line "return ok;".
+    const body = show([thread({ id: "PRRT_1", diff_side: "LEFT" }, "About the old line.")]);
+    expect(body).not.toContain('data-testid="unified-unplaced-threads"');
+    expect(body.indexOf("About the old line.")).toBeGreaterThan(body.indexOf("return ok;"));
+  });
+
+  it("lists every thread it cannot draw on a line above the files, with where it was", () => {
+    const body = show([
+      thread({ id: "PRRT_1", line: null, original_line: 88, is_outdated: true }, "Outdated one."),
+      thread({ id: "PRRT_2", line: 900 }, "Past the diff."),
+      thread({ id: "PRRT_3", path: "src/cut.ts", is_resolved: true }, "In a file cut from the diff."),
+      thread({ id: "PRRT_4", line: null, original_line: null }, "On the whole file."),
+    ]);
+    expect(body).toContain("4 review threads not on a line shown below (3 unresolved)");
+    for (const text of ["src/auth.ts:88", "src/auth.ts:900", "src/cut.ts:11", "On the whole file."]) {
+      expect(body).toContain(text);
+    }
+    expect(body).not.toContain('data-testid="unified-file-thread-count"');
+  });
+
+  it("lists a thread past the lines drawn so far above the files", () => {
+    const long = ["diff --git a/src/auth.ts b/src/auth.ts", "--- a/src/auth.ts", "+++ b/src/auth.ts", "@@ -0,0 +1,450 @@",
+      ...Array.from({ length: 450 }, (_, i) => `+line ${i + 1}`)].join("\n");
+    const body = show([thread({ id: "PRRT_1", line: 400 }, "Drawn."), thread({ id: "PRRT_2", line: 401 }, "Further down.")], { patch: long });
+    expect(body).toContain("1 review thread not on a line shown below (1 unresolved)");
+    expect(body.indexOf("Further down.")).toBeLessThan(body.indexOf("line 1<"));
+    expect(body.indexOf("Drawn.")).toBeGreaterThan(body.indexOf("line 400<"));
+  });
+
+  it("reads the threads again after a review whose inline comments became threads", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const run = source.slice(source.indexOf("async function run("), source.indexOf("async function checkoutInPlace("));
+    expect(run).toContain("if (submittedInline && threads !== null) void loadThreads(true);");
+  });
+
+  it("still lists threads when the diff itself has no files", () => {
+    expect(show([thread({ id: "PRRT_1" }, "Kept.")], { patch: "" })).toContain("Kept.");
+  });
+
+  it("offers an unsent reply again", () => {
+    const key = prReplyDraftKey("/repo", 42, "PRRT_1");
+    composerDraftStore.set(key, { kind: "pr-reply", body: "Half-written" });
+    const body = show([thread({ id: "PRRT_1" }, "Why?")], {
+      threadDraftKey: (id: string) => prReplyDraftKey("/repo", 42, id),
+    });
+    composerDraftStore.delete(key);
+    expect(body).toContain('data-testid="review-thread-reply-form"');
+    expect(body).toContain("Half-written");
+  });
+
+  it("sends thread actions only through the confirming path", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const action = source.slice(source.indexOf("async function runThreadAction("), source.indexOf("function replyToThread("));
+    expect(action).toContain("await confirmAndRunPrAction(repoPath, action, slug, { pr: detail })");
+    expect(action).toContain("if (busy || locked) return false;");
+    expect(action.indexOf("if (!result) return false;")).toBeLessThan(action.indexOf("onChanged("));
   });
 });

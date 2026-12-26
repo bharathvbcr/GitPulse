@@ -6,7 +6,7 @@
  *
  * Empirically challenges:
  * 1. Rapid file change storms (50 rapid edit events) - confirms only cmd_get_status is queued/executed.
- * 2. Rapid ref change storms (50 rapid ref events) - confirms only cmd_list_branches is queued/executed.
+ * 2. Rapid ref change storms (50 rapid ref events) - confirms a bounded number of full reads, tags and stash included.
  * 3. Mixed edit/ref storms - confirms facet escalation via mergeFacets to "all".
  * 4. Fault isolation - metadata facet failures (tags, stash, ops, fetch) do not crash status/branch hydration.
  * 5. Recovery from status failures - subsequent successful facet clears error cleanly.
@@ -32,6 +32,7 @@ function makeHarness(config: {
   failStatus?: boolean;
   failBranches?: boolean;
   statusDelayMs?: number;
+  operation?: unknown;
 } = {}) {
   const counters: CommandCounters = { calls: {}, history: [] };
 
@@ -117,9 +118,12 @@ function makeHarness(config: {
           entries: [
             {
               index: 0,
-              message: "WIP on main: a1b2c3d stash",
-              commit_id: "c9d0e1f2",
-              created_at: 1700000050,
+              selector: "stash@{0}",
+              oid: "c9d0e1f2",
+              subject: "WIP on main: a1b2c3d stash",
+              message: "a1b2c3d stash",
+              branch: "main",
+              timestamp: 1700000050,
             },
           ],
           truncated: false,
@@ -130,7 +134,7 @@ function makeHarness(config: {
         if (config.failMetadata) {
           throw new Error("simulated repo operation failure: permission denied");
         }
-        return null as never;
+        return (config.operation ?? null) as never;
       }
 
       case "cmd_last_fetch_at": {
@@ -238,7 +242,7 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(statsDelta, "cmd_branch_stats must not be spawned on worktree edit").toBe(0);
     });
 
-    it("50 rapid ref changes queue ONLY branches facet without status or metadata invocations", async () => {
+    it("50 rapid ref changes re-read everything a ref can move, a bounded number of times", async () => {
       vi.useFakeTimers();
       const { store, counters } = makeHarness();
 
@@ -248,6 +252,7 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       const statusBefore = counters.calls.cmd_get_status ?? 0;
       const branchesBefore = counters.calls.cmd_list_branches ?? 0;
       const tagsBefore = counters.calls.cmd_list_tags ?? 0;
+      const stashBefore = counters.calls.cmd_stash_list ?? 0;
 
       for (let i = 0; i < 50; i++) {
         const change: RepoChange = {
@@ -267,8 +272,11 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
 
       expect(branchesDelta).toBeGreaterThanOrEqual(1);
       expect(branchesDelta).toBeLessThanOrEqual(3);
-      expect(statusDelta, "cmd_get_status must NOT be called on ref changes").toBe(0);
-      expect(tagsDelta, "cmd_list_tags must NOT be called on ref changes").toBe(0);
+      // refs/tags and refs/stash are refs too, and the event does not say which moved.
+      const stashDelta = (counters.calls.cmd_stash_list ?? 0) - stashBefore;
+      expect(statusDelta).toBe(branchesDelta);
+      expect(tagsDelta).toBe(branchesDelta);
+      expect(stashDelta).toBe(branchesDelta);
     });
 
     it("Mixed change storm (worktree + refs) escalates via mergeFacets to 'all'", async () => {
@@ -313,6 +321,114 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       // Both status and branches should have run due to escalation to 'all'
       expect((counters.calls.cmd_get_status ?? 0) - statusBefore).toBeGreaterThanOrEqual(1);
       expect((counters.calls.cmd_list_branches ?? 0) - branchesBefore).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe("What a scoped watcher refresh must not leave stale", () => {
+    const edit: RepoChange = { kinds: ["worktree"], paths: ["src/file.ts"], paths_truncated: false };
+
+    async function opened(config: Parameters<typeof makeHarness>[0]) {
+      vi.useFakeTimers();
+      const h = makeHarness(config);
+      const opening = h.store.openRepo("/repo/scoped");
+      await vi.advanceTimersByTimeAsync(300);
+      await opening;
+      for (const key of Object.keys(h.counters.calls)) h.counters.calls[key] = 0;
+      return h;
+    }
+
+    async function edited(h: Awaited<ReturnType<typeof opened>>) {
+      void h.store.handleRepoChanged("/repo/scoped", edit);
+      await vi.advanceTimersByTimeAsync(500);
+      return h.counters.calls;
+    }
+
+    it("an edit advances the content revision blame, conflicts and listings re-read on", async () => {
+      const h = await opened({});
+      const before = get(h.store.contentRevisions)["/repo/scoped"];
+      const calls = await edited(h);
+      const after = get(h.store.contentRevisions)["/repo/scoped"];
+      expect(calls.cmd_list_branches).toBe(0);
+      expect(after).not.toBe(before);
+      await edited(h);
+      expect(get(h.store.contentRevisions)["/repo/scoped"]).not.toBe(after);
+    });
+
+    it("an edit during a merge re-reads the operation, whose conflict count moves with the index", async () => {
+      const h = await opened({
+        operation: {
+          kind: "Merge", current_step: null, total_steps: null, head_ref: "main", incoming_ref: "feature",
+          conflicted_paths: ["src/file.ts"], conflicted_total: 1, available: ["abort"],
+        },
+      });
+      expect((await edited(h)).cmd_repo_operation).toBe(1);
+    });
+
+    it("an edit does not clear the error of a branch read that failed", async () => {
+      const config = { failBranches: true };
+      const h = await opened(config);
+      expect(get(h.store).error).toMatch(/ambiguous argument/);
+      await edited(h);
+      expect(get(h.store).error).toMatch(/ambiguous argument/);
+      config.failBranches = false;
+      await edited(h);
+      expect(get(h.store).error).toBeNull();
+      expect(get(h.store).branches).toHaveLength(2);
+    });
+
+    it("an edit re-reads the branches a failed read left, even once a status read has cleared its error", async () => {
+      const config: Parameters<typeof makeHarness>[0] = {};
+      const h = await opened(config);
+      config.failBranches = true;
+      void h.store.handleRepoChanged("/repo/scoped", { kinds: ["refs"], paths: [], paths_truncated: false });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(get(h.store).error).toMatch(/ambiguous argument/);
+      config.failBranches = false;
+      const staged = h.store.refresh("/repo/scoped", "status");
+      await vi.advanceTimersByTimeAsync(100);
+      await staged;
+      expect(get(h.store).error).toBeNull();
+      h.counters.calls.cmd_list_branches = 0;
+      expect((await edited(h)).cmd_list_branches).toBe(1);
+      expect((await edited(h)).cmd_list_branches).toBe(1);
+    });
+
+    it("an edit re-reads a ref moved while our own write's echoes were being dropped", async () => {
+      const h = await opened({});
+      const staged = h.store.stageFile("src/file.ts");
+      await vi.advanceTimersByTimeAsync(100);
+      await staged;
+      for (const key of Object.keys(h.counters.calls)) h.counters.calls[key] = 0;
+      await h.store.handleRepoChanged("/repo/scoped", { kinds: ["refs"], paths: [], paths_truncated: false });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.counters.calls.cmd_list_tags).toBe(0);
+      expect((await edited(h)).cmd_list_tags).toBe(1);
+      // Paid once: the edit after that is a status read again.
+      expect((await edited(h)).cmd_list_tags).toBe(1);
+    });
+
+    it("an edit retries metadata that could not be read", async () => {
+      const config = { failMetadata: true };
+      const h = await opened(config);
+      expect(get(h.store).tagsFailed).toBe(true);
+      config.failMetadata = false;
+      await edited(h);
+      expect(get(h.store).tagsFailed).toBe(false);
+      expect(get(h.store).stashFailed).toBe(false);
+    });
+
+    it("a status read queued behind a running snapshot does not replace the full read already owed", async () => {
+      const config: Parameters<typeof makeHarness>[0] = {};
+      const h = await opened(config);
+      config.statusDelayMs = 100;
+      const running = h.store.refresh("/repo/scoped", "status");
+      const full = h.store.refresh("/repo/scoped");
+      const status = h.store.refresh("/repo/scoped", "status");
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all([running, full, status]);
+      expect(h.counters.calls.cmd_get_status).toBe(2);
+      expect(h.counters.calls.cmd_list_branches).toBe(1);
+      expect(h.counters.calls.cmd_list_tags).toBe(1);
     });
   });
 
@@ -373,10 +489,10 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(facetForChange({ kinds: ["worktree"], paths: ["a.ts"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["index"], paths: ["b.ts"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["documents", "ignore"], paths: [".gitignore"], paths_truncated: false })).toBe("status");
-      expect(facetForChange({ kinds: ["refs"], paths: ["heads"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["git_state"], paths: ["MERGE_HEAD"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBe("branches");
-      expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("metadata");
+      expect(facetForChange({ kinds: ["refs"], paths: ["heads"], paths_truncated: false })).toBe("all");
+      expect(facetForChange({ kinds: ["git_state"], paths: ["MERGE_HEAD"], paths_truncated: false })).toBe("all");
+      expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBe("all");
+      expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("all");
 
       // Mixed kinds classify as "all"
       expect(facetForChange({ kinds: ["worktree", "refs"], paths: [], paths_truncated: false })).toBe("all");

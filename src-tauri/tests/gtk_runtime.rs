@@ -12,6 +12,19 @@ mod hermetic_env;
 #[path = "common/nextest_list.rs"]
 mod nextest_list;
 
+/// Ends the web process behind `webview` through WebKitGTK itself, which emits
+/// `web-process-terminated` as it does for a crash.
+#[cfg(target_os = "linux")]
+fn end_web_process(webview: &tauri::webview::PlatformWebview) {
+    use gtk::glib::object::ObjectType;
+    extern "C" {
+        fn webkit_web_view_terminate_web_process(web_view: *mut std::ffi::c_void);
+    }
+    let view = webview.inner();
+    // SAFETY: `view` is a live WebKitWebView for the call, on the GTK thread.
+    unsafe { webkit_web_view_terminate_web_process(view.as_ptr().cast()) };
+}
+
 #[cfg(target_os = "linux")]
 fn main() {
     if nextest_list::answer_list("gtk_runtime", true) {
@@ -28,7 +41,7 @@ fn main() {
     };
     use std::time::Duration;
     use tauri::{webview::PageLoadEvent, RunEvent, WebviewUrl, WindowEvent};
-    use waylode_lib::desktop::{install_menu, set_recent_menu, DesktopState};
+    use waylode_lib::desktop::{install_menu, set_recent_menu, webcrash, DesktopState};
 
     // Exercise both directions, empty input, UTF-8, exhaustion and oversized
     // skips in the iterator affected by RUSTSEC-2024-0429. Run in release mode
@@ -60,8 +73,16 @@ fn main() {
     gtk::init().expect("GTK runtime test requires a display (use xvfb-run)");
     let evaluated = Arc::new(AtomicBool::new(false));
     let observed = evaluated.clone();
+    let terminated = Arc::new(AtomicBool::new(false));
+    let reported = terminated.clone();
+    let crashed = AtomicBool::new(false);
     let app = tauri::Builder::default()
         .manage(DesktopState::default())
+        .on_web_content_process_terminate(move |webview| {
+            println!("gtk_runtime: web process of {} terminated", webview.label());
+            reported.store(true, Ordering::SeqCst);
+            webcrash::on_terminated(webview);
+        })
         .register_uri_scheme_protocol("gtk-migration", |_, _| {
             tauri::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
@@ -84,7 +105,16 @@ fn main() {
             })
             .on_document_title_changed(move |window, title| {
                 println!("gtk_runtime: title {title:?}");
-                if title == "GTK migration: λ / 日本語" {
+                if title != "GTK migration: λ / 日本語" {
+                    return;
+                }
+                // The first page's web process is ended, so only a page the
+                // crash handler reloaded can set this title again.
+                if !crashed.swap(true, Ordering::SeqCst) {
+                    window
+                        .with_webview(|webview| end_web_process(&webview))
+                        .expect("reach the native WebKit view");
+                } else {
                     observed.store(true, Ordering::SeqCst);
                     window.close().expect("close the WebKit window");
                 }
@@ -141,14 +171,18 @@ fn main() {
     assert_eq!(code, 0, "native event loop exited successfully");
     notified.expect("watchdog still waiting");
     assert!(
+        terminated.load(Ordering::SeqCst),
+        "the ended web process reached the termination hook"
+    );
+    assert!(
         evaluated.load(Ordering::SeqCst),
-        "WebKit executed JavaScript"
+        "WebKit executed JavaScript in the page reloaded after its crash"
     );
     assert!(
         destroyed.load(Ordering::SeqCst),
         "native window was destroyed"
     );
-    println!("gtk_runtime: GLib iterators, WebKit JavaScript, menus, transient window and lifecycle passed");
+    println!("gtk_runtime: GLib iterators, WebKit JavaScript, menus, transient window, crash reload and lifecycle passed");
 }
 
 #[cfg(not(target_os = "linux"))]

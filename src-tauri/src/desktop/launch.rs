@@ -181,6 +181,7 @@ pub fn attach(app: &tauri::AppHandle) {
                 crate::terminal::orchestrate::AppOrchestrateUiSink::new(orchestrate_app.clone());
             crate::terminal::orchestrate::execute(&terminals, &ui, call)
         }));
+        primary.attach_mavi_orchestrate(crate::mavi::delegate::mailbox_sink(app));
         let forwarded = app.clone();
         primary.attach(move |request| super::answer_forwarded(&forwarded, request));
         let deliver_app = app.clone();

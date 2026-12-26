@@ -145,6 +145,22 @@
   }
 
   /**
+   * The find bar's highlight colours, from the same reader. They are theme
+   * roles held to 4.5:1 on the terminal's surface, so a match shows in both
+   * appearances and under a custom palette.
+   */
+  export function buildSearchDecorations(v: (name: string, fallback: string) => string) {
+    const match = hexColor(v("--color-warn", "#b79538"));
+    const active = hexColor(v("--accent-color", "#809eff"));
+    return {
+      matchBorder: match,
+      matchOverviewRuler: match,
+      activeMatchBorder: active,
+      activeMatchColorOverviewRuler: active,
+    };
+  }
+
+  /**
    * Whether two palettes are the same colours. Setting a theme on xterm
    * rebuilds its colour set and refreshes the glyph atlas whether or not
    * anything changed, so an unchanged palette is not set again.
@@ -354,9 +370,11 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere } from "../keyboard/terminalFocus";
+  import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
+  import { offMacMenuChord } from "../ui/webviewShortcuts";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -382,9 +400,9 @@
   import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
-  import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
+  import { createTitleCoalescer, launcherLabel, tabLauncherLabel, type CustomLauncherRef, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
-  import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
+  import { agentProvider, AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
   import { agentEvents } from "../terminal/agentEvents";
   import { checkTranscripts } from "../terminal/transcripts";
@@ -416,7 +434,9 @@
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
-  import { isRunnerSession } from "../terminal/runnerSessions";
+  import { isRunnerSession, runnerSessionIdFor } from "../terminal/runnerSessions";
+  import { reconnectRunnerTab } from "../terminal/runnerReconnect";
+  import { reconnectRunnerSession } from "../runners/client";
   import { afterPendingWrites, createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
@@ -499,6 +519,7 @@
   } from "../terminal/commandBlocks";
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
+  import { absoluteIn } from "../files/fileDrag";
   import {
     agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
     terminalViewChord, terminalSearchSummary,
@@ -528,6 +549,7 @@
     initialPrompt,
     initialAutoWake = false,
     purpose,
+    customLauncher,
     startDir,
     taskRunId,
     resume,
@@ -552,6 +574,7 @@
     onInsertInNewShell,
     onAgentStatus,
     onPtyInput,
+    arrivedByFocus,
     initialCommand,
     insertCommand,
     broadcasting = false,
@@ -579,6 +602,8 @@
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
     purpose?: "commit";
+    /** The saved launcher this `shell` session runs instead of the login shell (`cmd_terminal_spawn`'s `customLauncherId`). */
+    customLauncher?: CustomLauncherRef;
     /** Directory below the checkout to start in; absent starts at its root. */
     startDir?: string;
     taskRunId?: string;
@@ -644,6 +669,8 @@
     onRevealDirectory?: (dirPath: string) => void;
     /** Optional broadcast hook fired when the user types into this PTY. */
     onPtyInput?: (data: string, binary: boolean) => void;
+    /** Whether this tab is being shown because focus moved into its pane: showing it then leaves focus there. */
+    arrivedByFocus?: () => boolean;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -945,9 +972,14 @@
     if (nativeSessionId) sessionActivity.title(nativeSessionId, stabilized);
   }, 150);
 
-  function termTheme(): Record<string, string> {
+  /** Reads the root's CSS tokens, with a fallback for one that is missing. */
+  function tokenReader(): (name: string, fallback: string) => string {
     const css = getComputedStyle(document.documentElement);
-    return buildTermTheme((name, fallback) => css.getPropertyValue(name).trim() || fallback);
+    return (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+  }
+
+  function termTheme(): Record<string, string> {
+    return buildTermTheme(tokenReader());
   }
 
   /** The palette on the terminal now, so an unchanged one is not set again. */
@@ -1620,7 +1652,7 @@
   function showAgain(): Promise<boolean> {
     for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
     return lifecycle?.reattach({
-      settled() { acks.flush(); return acksAnswered; },
+      settled() { acks.flush(); return acks.answered(); },
       holds: async (sessionId) => {
         const listed = await invoke<unknown>("cmd_terminal_sessions");
         return Array.isArray(listed) && listed.some((row) => parseListing(row)?.id === sessionId);
@@ -1754,9 +1786,10 @@
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (!isTerminalReplyOnly(data)) firstCommand.typed();
+      // Before the ask below is marked answered: an answer typed here is not broadcast.
+      onPtyInput?.(data, false);
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);
@@ -1935,12 +1968,14 @@
     });
     // Fired for the keys xterm writes to the PTY. In screen reader mode it
     // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
-    // the terminal and every written key would reach the window shortcuts.
+    // the terminal and every written key would reach the window shortcuts, and
+    // WebView2 would reload the page on the shell's own Ctrl+R.
     // The Rust engine is never used in that mode.
     if (!(created instanceof RustTerminal)) created.onKey(({ domEvent }) => {
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
+      if (offMacMenuChord(domEvent)) domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
@@ -1968,16 +2003,15 @@
   /**
    * Released credit is owed here and sent once per frame (or at once past
    * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Teardown
-   * flushes it synchronously.
+   * flushes it synchronously. One the backend refused before running it is
+   * sent again (`createAckCoalescer`); one that fails for good is a warning,
+   * not the end of keyboard input to a process that is still running.
    */
-  const acks = createAckCoalescer((sessionId, bytes) => {
-    const answered = invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
-    });
-    acksAnswered = Promise.all([acksAnswered, answered]).then(() => {});
+  const acks = createAckCoalescer((sessionId, bytes) => invoke("cmd_terminal_ack", { sessionId, bytes }), undefined, {
+    onError(sessionId, err) {
+      if (lifecycle?.isCurrent(sessionId)) lifecycle.warn(`Output acknowledgement failed: ${describeError(err, "terminal")}`);
+    },
   });
-  /** Settles when every acknowledgement sent so far has been answered. */
-  let acksAnswered: Promise<void> = Promise.resolve();
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -2149,7 +2183,7 @@
     // passes through here, gets the same ones.
     const prompt = takeResumePrompt();
     const args = resume
-      ? resumeArgs(resume.sessionId, prompt, kind === "agy" ? "agy" : "claude")
+      ? resumeArgs(resume.sessionId, prompt, agentProvider(kind) ?? "claude")
       : agentPromptArgs(kind, initialPrompt) ?? [];
     return kind === "shell" ? {} : { program: kind, args };
   }
@@ -2253,7 +2287,7 @@
       if (disposed || hostedId !== conversation || nativeSessionId !== terminalId || hostedLive) return;
       const answer = answers.get(conversation) ?? { state: "unknown" as const, reason: "no answer" };
       if (answer.state === "absent") hostedClaude.forget(conversation);
-      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, launcher === "agy" ? "agy" : "claude", answer);
+      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, agentProvider(launcher) ?? "claude", answer);
       if (resolved.offer) {
         resumeOffer = resolved.offer;
         offerTerminal = terminalId;
@@ -2289,11 +2323,37 @@
    * `attachSpawned` (set for nothing else), or, after a reload or from
    * Sessions, known by its id (`runnerSessions`). Such a tab has no restart: the only start this
    * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
-   * run a local agent under the runner's title. Reconnecting is the runners
-   * panel's, which hands over a new tab.
+   * run a local agent under the runner's title. Reconnecting opens a new tab:
+   * the runners panel's, or `reconnectRunner` below in this one's place.
    */
   const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));
-  const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
+  /** The runner session this tab shows, when the hand-over named it. */
+  const runnerSessionId = untrack(() => (runnerAdopted ? runnerSessionIdFor(attachSessionId) : null));
+  const RUNNER_NO_RESTART = runnerSessionId
+    ? "This tab showed a remote runner session, so it is not restarted here. Use Reconnect once it has ended."
+    : "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
+  /** Nothing is attached here any more; a lost chunk or a failed close is an error with the session still held. */
+  let runnerDetached = $state(false);
+  let runnerReconnecting = $state(false);
+
+  /** Attaches to the runner's session again, in a new tab that takes this one's place. Never starts an agent. */
+  async function reconnectRunner() {
+    if (!runnerSessionId || !runnerDetached || runnerReconnecting) return;
+    runnerReconnecting = true;
+    warning = null;
+    try {
+      await reconnectRunnerTab({
+        runnerSessionId,
+        reconnect: reconnectRunnerSession,
+        open: (terminal) => terminalLaunchRequests.requestAttach(repoPath, { terminal, launcher, runnerSessionId, replacesTabId: tabId }),
+        describe: (cause) => describeError(cause, "terminal"),
+      });
+    } catch (cause: unknown) {
+      warning = describeError(cause, "terminal");
+    } finally {
+      runnerReconnecting = false;
+    }
+  }
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2314,7 +2374,7 @@
 
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: tabLauncherLabel({ launcher, customLauncher }), launcher, customLauncher: Boolean(customLauncher), bus: ptyBus, registry: terminalSessions,
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2366,8 +2426,8 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
-            const provider = launcher === "agy" ? "agy" : "claude";
+          const provider = agentProvider(launcher);
+          if (provider && !taskRunId) {
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
               fork,
@@ -2412,6 +2472,7 @@
             purpose: purpose ?? null,
             prompt: initialPrompt ?? null,
             overrideConflicts: overridePreflightConflicts,
+            customLauncherId: customLauncher?.id ?? null,
             onOutput,
           }));
         },
@@ -2423,7 +2484,11 @@
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
       idle: async (sessionId) => {
-        if (launcher !== "shell") return false;
+        // A saved launcher is the terminal's own process, so the host sees no
+        // job under it and would report a working agent as an idle shell.
+        if (launcher !== "shell" || customLauncher) return false;
+        // Taken over from Sessions, a saved launcher's tab says only `shell`.
+        if (attachSessionId && !isShellProgram(shellPath)) return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
         return context !== null && isProvablyIdle(context);
@@ -2462,6 +2527,7 @@
             stopAgentMeta = null;
           }
           exited = status === "exited";
+          runnerDetached = exited || (status === "error" && !lifecycle?.isCurrent(nativeSessionId));
           if (exited) {
             // A server the session ran ended with it; nothing is left to preview.
             devServer.reset();
@@ -2505,11 +2571,12 @@
           stopAgentMeta = agentEvents.subscribeAgentMeta(spawned.id, (meta) => {
             if (disposed || nativeSessionId !== spawned.id) return;
             if (meta.artifact_dir) agentArtifactDir = meta.artifact_dir;
-            if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+            const provider = agentProvider(launcher);
+            if (provider && !taskRunId) {
               const bound = hostedClaude.bindAgentMeta({
                 terminalId: spawned.id,
                 sessionId: meta.conversation_id,
-                provider: meta.agent === "agy" || launcher === "agy" ? "agy" : "claude",
+                provider: meta.agent === "agy" ? "agy" : provider,
                 repoPath: workPath,
                 startDir: startDir ?? null,
                 mode: permissionMode,
@@ -2528,7 +2595,7 @@
           if (spawned.id !== attachSessionId) harnessStore.recordAction({
             repoPath,
             kind: "terminal-session",
-            label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
+            label: `${tabLauncherLabel({ launcher, customLauncher })} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
             ok: true,
           });
           // Not while the user is typing somewhere else — a rename field, a
@@ -2723,7 +2790,7 @@
    * conversation continues. Its task lists both, so both link back to it.
    */
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
-  const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
+  const startingLabel = $derived(`Starting ${tabLauncherLabel({ launcher, customLauncher })}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
   const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
@@ -3100,6 +3167,19 @@
     });
   }
 
+  /** Paths as this session's program reads them from the folder it is in. "" when none can be written safely. */
+  export function formatPaths(paths: readonly string[]): string {
+    const startedAt = startDir ? absoluteIn(workPath, startDir) : workPath;
+    return formatDroppedPathsForSession(paths, {
+      launcher,
+      repoPath: workPath,
+      // An agent stays where it started. A shell that does not report its folder may have left it.
+      cwd: activeOsc7Path ?? (launcher === "shell" ? null : startedAt),
+      windows: get(hostPlatform).os === "windows",
+      shell: shellPath || null,
+    });
+  }
+
   export function isLive(): boolean {
     return !disposed && !exited;
   }
@@ -3107,7 +3187,7 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    typeRaw(data, binary);
+    typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
     return true;
   }
 
@@ -3170,6 +3250,9 @@
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
     if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+    // Focus the reader put on one of this pane's controls, or on a text field in it, stays there.
+    // Asked untracked: an effect calls this, and following the panel's tab here would take focus again on every new title.
+    else if (untrack(() => arrivedByFocus?.()) || isTypingBesideTerminal(document.activeElement, container?.closest("[data-pane-id]"))) return;
     else if (findOpen) findInput?.focus();
     else term?.focus();
   }
@@ -3238,10 +3321,7 @@
     const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
-      decorations: {
-        matchBorder: "#b79538", matchOverviewRuler: "#b79538",
-        activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
-      },
+      decorations: buildSearchDecorations(tokenReader()),
     };
     let found = false;
     suppressSelectToCopy = true;
@@ -3538,10 +3618,7 @@
         )
         .then((savedPath) => {
           if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
-          const formatted = formatDroppedPathsForSession([savedPath], {
-            launcher,
-            repoPath: workPath,
-          });
+          const formatted = formatPaths([savedPath]);
           insertText(formatted, { focus: true });
         })
         .catch((err) => {
@@ -3568,10 +3645,7 @@
           .then((paths) => {
             if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
             if (paths.length > 0) {
-              const formatted = formatDroppedPathsForSession(paths, {
-                launcher,
-                repoPath: workPath,
-              });
+              const formatted = formatPaths(paths);
               insertText(formatted, { focus: true });
               return;
             }
@@ -3804,7 +3878,8 @@
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
       // Before `lifecycle` goes: nothing owed waits for a frame this view
-      // will not see, and a failure is still reported against the session.
+      // will not see. A process kept running is still repaid by a send that
+      // has to be made again; nothing is reported once `lifecycle` is gone.
       acks.flush();
       if (nativeSessionId) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
       stopAgentMeta?.();
@@ -4434,6 +4509,12 @@
   });
 </script>
 
+{#snippet reconnectButton()}
+  <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-reconnect-runner" onclick={() => void reconnectRunner()} disabled={runnerReconnecting} title="Attach to this session on its runner again">
+    <RotateCw size={12} class={runnerReconnecting ? "animate-spin" : ""} /> Reconnect
+  </button>
+{/snippet}
+
 <div class="h-full w-full flex flex-col min-h-0 min-w-0">
   <!-- Mounted from the start, so the text that lands in it later is announced;
        a status inserted together with its words is mostly left unread. The
@@ -4646,6 +4727,8 @@
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
             <RotateCw size={12} /> Try again
           </button>
+        {:else if runnerSessionId && runnerDetached}
+          {@render reconnectButton()}
         {:else}
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
             <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
@@ -4664,9 +4747,12 @@
           <span class="text-textMuted text-meta" data-testid="terminal-resume-unavailable">{transcriptNote}</span>
         {/if}
         {#if resumeOffer}
-          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : launcher === "codex" ? "Resume this Codex conversation with codex resume, in the same directory and permission mode" : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
             <RotateCw size={12} /> Resume
           </button>
+        {/if}
+        {#if runnerSessionId}
+          {@render reconnectButton()}
         {/if}
         <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart

@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 215 contracts over
- * 570 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
+ * 648 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -121,10 +121,22 @@ export const CONTRACTS = Object.freeze([
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
   { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
+  // Structured file previews (`cmd_get_file_preview`): the variants of the
+  // tagged `FilePreview`, whose Rust side is the headless explorer crate.
+  { label: "file-preview", rustPath: rust("..", "crates", "waylode-explorer", "src", "formats", "mod.rs"), tsPath: ts("files", "preview", "types.ts"), structs: ["TablePreview", "NotebookPreview", "NotebookCell", "NotebookOutput", "ArchivePreview", "ArchiveEntry"] },
+  // Language guards (`cmd_check_language_guards`): offsets drive the one-step fix.
+  { label: "language-guards", rustPath: rust("..", "crates", "waylode-explorer", "src", "guards.rs"), tsPath: ts("files", "guards", "types.ts"), structs: ["GuardReport", "GuardFinding", "GuardFix"] },
+  // One file's commits (`cmd_get_file_history`): paths and revisions a version is opened by.
+  { label: "file-history", rustPath: rust("engine", "file_commits.rs"), tsPath: ts("files", "history", "types.ts"), structs: ["FileHistoryEntry", "FileHistoryPage"] },
+  // Declarative VS Code extensions (`cmd_vscode_extensions_*`): what one
+  // contributes, and the consent state the person enables it by.
+  { label: "vscode-contributions", rustPath: rust("..", "crates", "waylode-explorer", "src", "vscode", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionContributions", "ExtensionTheme", "ExtensionSnippet", "ExtensionLanguage"] },
+  { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
+  { label: "diff-coverage", rustPath: rust("analyzer", "diff_coverage.rs"), tsPath: DEFAULT_TS_SOURCE, structs: ["ChangedFileCoverage", "DiffCoverageSummary"] },
   { label: "terminal", rustPath: TERMINAL_RUST_SOURCE, tsPath: TERMINAL_TS_SOURCE, structs: TERMINAL_STRUCTS },
   // Whether Claude Code saved a hosted conversation (`cmd_terminal_conversations`):
   // Resume is offered only when `transcript` reads "found".
@@ -151,14 +163,20 @@ export const CONTRACTS = Object.freeze([
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
   { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
-  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff"] },
+  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the
   // thread's terminal children stopped, and the protected ones left running.
   { label: "mavi-thread-children", rustPath: rust("commands", "terminals.rs"), tsPath: ts("mavi", "childTabs.svelte.ts"), structs: ["MaviThreadChildrenClosed"] },
   // Asked before a terminal tab is ended to move its conversation into Mavi:
   // "elsewhere" must never read as "found", or the tab ends for nothing.
+  // Work a thread handed to other threads (`cmd_mavi_delegat*` and the
+  // `mavi-delegation` event). `impact_available`, `run_full_suite` and `review`
+  // are how the page says "unknown" and "not verified": a field read under a
+  // stale name would show unread work as clean.
+  { label: "mavi-delegation", rustPath: rust("delegation.rs"), tsPath: ts("mavi", "delegation.ts"), structs: ["DelegationReview", "DelegationOverlap", "DelegationScope", "DelegationOutcome", "DelegationRecord", "Delegation", "DelegateRequest", "DelegateAgent", "DelegationList"] },
   { label: "mavi-history", rustPath: rust("mavi", "history.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviConversationCheck"] },
+  { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },
   { label: "ledger", rustPath: rust("ledger", "mod.rs"), tsPath: ts("ledger", "types.ts"), structs: ["LedgerEvent", "LedgerStatus", "LedgerAppended", "LedgerSync"], flattenFrom: rust("ledger", "freshness.rs") },
   // Flattened into `LedgerStatus`, and the `ledger_freshness` of a change context.
@@ -191,6 +209,7 @@ export const CONTRACTS = Object.freeze([
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
   { label: "status", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["FileStatus", "BranchStatsReport", "DiffPayload"] },
   { label: "file-content", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("files", "types.ts"), structs: ["BlameLine", "FileBlob"] },
+  { label: "asset", rustPath: rust("asset", "mod.rs"), tsPath: ts("files", "assets.ts"), structs: ["AssetFact", "AssetEntry", "AssetListing", "AssetInspection"] },
   { label: "folder-browse", rustPath: rust("engine", "folder_browse.rs"), tsPath: ts("files", "explorerFolder.ts"), structs: ["ResolvedPathTarget", "FolderFileListing"] },
   { label: "file-write", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("files", "types.ts"), structs: ["SavedFile"] },
   { label: "markdown-render", rustPath: rust("markdown", "mod.rs"), tsPath: ts("files", "markdevRender.ts"), structs: ["RenderedMarkdown", "MarkdownHeading", "FrontmatterField"] },
@@ -207,6 +226,9 @@ export const CONTRACTS = Object.freeze([
   // A commit refused for want of an identity offers to set one from these;
   // a renamed field would prefill nothing and look like "no identity".
   { label: "git-identity", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitIdentity"] },
+  // Where a clone would land: a renamed `problem` would show a destination that
+  // cannot take the clone as free.
+  { label: "clone-destination", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "cloneDestination.ts"), structs: ["CloneDestinationPreview"] },
   { label: "git-preflight", rustPath: rust("engine", "git_cli", "preflight.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitPreflight"] },
   { label: "insights", rustPath: rust("insights", "mod.rs"), tsPath: ts("insights", "types.ts"), structs: [
     "WorktreeSummary", "AgentKindCount", "AgentSummary", "WorktreeFacet", "ChangesFacet",
@@ -241,8 +263,10 @@ export const CONTRACTS = Object.freeze([
   { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus"] },
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
-  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff"] },
+  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "FailedRunJob", "FailedRunJobsReport"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch"] },
+  { label: "github-review-requests", rustPath: rust("github", "inbox_sync.rs"), tsPath: ts("github", "types.ts"), structs: ["ReviewRequest", "ReviewRequestInbox"] },
+  { label: "github-pr-conversation", rustPath: rust("github", "pr_conversation.rs"), tsPath: ts("github", "types.ts"), structs: ["PrIssueComment", "PrReviewEntry", "PrThreadComment", "PrReviewThread", "PullRequestConversation"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
@@ -365,6 +389,7 @@ export const CONTRACTS = Object.freeze([
   // Rust field would otherwise surface as a silently `undefined` property in
   // the operation banner, the stash list, or the remotes panel.
   { label: "repo-operation", rustPath: rust("engine", "repo_op.rs"), tsPath: ts("repos", "operation.ts"), structs: ["RepoOperation"] },
+  { label: "rebase-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseOutcome"] },
   { label: "stash-options", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashSaveOptions"] },
   { label: "file-delete", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("files", "types.ts"), structs: ["DeleteOutcome"] },
   { label: "checkout-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["CheckoutOutcome"] },
@@ -372,17 +397,19 @@ export const CONTRACTS = Object.freeze([
   { label: "restore-loss", rustPath: rust("engine", "restore_loss.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["RestoreLoss"] },
   { label: "rebase-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseRangeCommit"] },
   { label: "content-search", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentMatch", "ContentSearchReport", "ContentSearchOptions"] },
+  { label: "palette-files", rustPath: rust("palette", "index.rs"), tsPath: ts("palette", "files.ts"), structs: ["PaletteContext", "PaletteFileHit", "PaletteFileReport"] },
   { label: "stash-clear", rustPath: rust("engine", "stash_clear.rs"), tsPath: ts("repos", "stashBackup.ts"), structs: ["StashBackup", "StashBackups", "StashesCleared", "StashesBroughtBack"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList", "PruneTagsPreview"] },
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
+  { label: "coverage-artifact-events", rustPath: rust("watcher", "coverage_watch.rs"), tsPath: ts("repos", "events.ts"), structs: ["CoverageArtifactsChangedPayload"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },
   { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },
   { label: "native-events", rustPath: rust("desktop", "mod.rs"), tsPath: ts("desktop", "nativeActions.ts"), structs: ["NativeEvent"] },
-  { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelDeadSymbol", "CodeintelResponse", "CodeintelStatus"] },
+  { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelDeadSymbol", "CodeintelResponse", "CodeintelCoverageGaps", "CodeintelStatus"] },
   // Regression suspects. A named row rather than an entry on the unchecked
   // list: every field here is one the UI reads to tell a refusal apart from a
   // finding — `scope` going missing, `body_changed` narrowing from three
@@ -392,7 +419,9 @@ export const CONTRACTS = Object.freeze([
   // The query envelope's freshness object lives in the vendored query model
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
-  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
+  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness", "UnresolvedNamesakes", "UnresolvedSite"] },
+  { label: "codeintel-exclusions", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-analyze", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DeadEvidence", "ExcludedPopulation", "ExcludedLanguage"] },
+  { label: "codeintel-dead-clusters", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-analyze", "src", "dead_clusters.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DeadClusterReport"] },
   { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.
@@ -452,13 +481,16 @@ export const CONTRACTS = Object.freeze([
   { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
   { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
   { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
+  { label: "isolation-signing-log", rustPath: rust("isolation", "git_signing_broker.rs"), tsPath: ts("isolation", "types.ts"), structs: ["SigningAuditEntry"] },
+  { label: "enterprise-policy", rustPath: rust("enterprise_status.rs"), tsPath: ts("enterprise", "types.ts"), structs: ["EnterprisePolicyStatus", "EnterpriseFloorStatus"] },
+  { label: "enterprise-locks", rustPath: rust("enterprise_policy", "locks.rs"), tsPath: ts("enterprise", "types.ts"), structs: ["LockedSetting"] },
   // Remote runners (spec 004): the Runners panel reads probe results, approvals,
   // sessions and budgets from these, and a renamed field would read as a runner
   // that is not ready, an approval that is gone, or a budget of nothing.
   // ApprovalView is not here; see UNCHECKED in scripts/ipc-type-coverage-contract.test.ts.
   { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
   { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
-  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview", "RunnerSecretFinding", "RunnerQuarantineEntry", "RunnerQuarantineAccepted"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   // The channel updater's status, staged payload and swap results. An install
@@ -487,8 +519,9 @@ export const CONTRACTS = Object.freeze([
   { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
   { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
   { label: "forge", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeNoteReceipt", "ForgeRepoRef"] },
+  { label: "forge-credentials", rustPath: rust("github", "forge", "credentials.rs"), tsPath: ts("forge", "client.ts"), structs: ["IntegrationTokenStatus"] },
   { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask"] },
-  { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit"] },
+  { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit", "TranscriptFtsSearchResponse"] },
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
@@ -642,6 +675,15 @@ function normalizeRustType(type) {
   if (vector) return `${normalizeRustType(vector[1])}[]`;
   const array = /^\[(.*);\d+\]$/.exec(compact);
   if (array) return `${normalizeRustType(array[1])}[]`;
+  // serde writes a tuple as a JSON array, so `(String, String)` is read the way
+  // `normalizeTsType` reads `[string, string]`: one element type is `string[]`,
+  // and a mixed tuple stays a tuple.
+  const tuple = /^\((.+)\)$/.exec(compact);
+  if (tuple) {
+    const elements = splitTopLevel(tuple[1], ",").map(normalizeRustType);
+    if (elements.every((element) => element === elements[0])) return `${elements[0]}[]`;
+    return `[${elements.join(",")}]`;
+  }
   // A string-keyed map is a JSON object on the wire, whichever map type and
   // module path wrote it. Only `String` keys: serde writes other key types
   // as strings too, but TypeScript would then claim a key type it never gets.

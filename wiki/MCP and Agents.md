@@ -1,6 +1,6 @@
 # MCP and Agents
 
-`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 92 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
+`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 97 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
 
 It exposes Waylode-owned surfaces (worktrees, ledger, collisions) and selected **DevCouncil** modules (in-process DevMap code graph, task/lease reads). Policy and agent hosting go through **Manvi**, not this server.
 
@@ -119,7 +119,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **105 tools** on `main` (`92 waylode_*` + `13 devmap_*`, or 92 with `WAYLODE_MCP_NO_DEVMAP=1`); all 92 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **110 tools** on `main` (`97 waylode_*` + `13 devmap_*`, or 97 with `WAYLODE_MCP_NO_DEVMAP=1`); all 97 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -148,6 +148,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **105 tool
 | `waylode_host_load` | Read-only snapshot of machine pressure, memory/swap/disk/thermal readings, governor admission tier, pressure-relief supervisor status, and `recommended_max_workers` for throttling parallel fan-out |
 | `waylode_browser_open` | Ask the running desktop app over the single-instance mailbox to open a local address in a supervised Browser session (refuses untrusted repos and non-loopback URLs) |
 | `waylode_terminal_spawn` / `_open_file` / `_list` / `_wait` / `_read` / `_send` / `_close` / `waylode_terminal_adopt_pool` | Supervised PTY sessions inside Waylode's terminal dock: spawn shells (`model`, `mode`, `settings` options for agent children) or open files (`_open_file`), list, wait on output/exit, read bounded buffers, send input, close, and adopt an `outlive_parent` worker pool using its one-time `pool_token` (`waylode_terminal_adopt_pool`) |
+| `waylode_thread_delegate`, `waylode_thread_status`, `waylode_thread_wait`, `waylode_thread_message`, `waylode_thread_stop` | From a Mavi thread only: hand work or a review to other Mavi threads, each in a worktree of its own, read or wait for their results, send them more, and stop them. Results also arrive in the parent thread on their own; only the person answers a delegated thread's requests |
 | `waylode_kickoff_agent`, `waylode_agent_register` / `waylode_agent_deregister` / `_peers` / `_send` / `_inbox` / `_wait`, `waylode_session_teardown` | Orchestrate supervised agent sessions (`waylode_kickoff_agent`), manage peer registrations and bounded peer-to-peer A2A messaging across worktrees (including idempotent wrap-up deregistration via `waylode_agent_deregister`), and safely tear down idle/kickoff terminal sessions or managed runs on wrap-up (`waylode_session_teardown`) |
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
 | `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |

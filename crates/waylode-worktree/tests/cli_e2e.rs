@@ -409,6 +409,11 @@ fn cli_help_version_invalid_args_and_untrusted_refusal() {
             .contains("REPOSITORY_TRUST_REQUIRED"),
         "expected trust refusal, got: {err_json}"
     );
+    // The crate is built without the desktop code, but it still sends a person
+    // to the app, not to a command a desktop install does not have.
+    let refusal = err_json["error"].as_str().unwrap();
+    assert!(refusal.contains("in Waylode and trust it"), "{refusal}");
+    assert!(!refusal.contains("waylode-mcp trust"), "{refusal}");
 }
 
 /// A plain `create` (build caches shared, the default) from an indexed main
@@ -1004,6 +1009,7 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
     // 5. Cross-file edits + `compile-overlay` + 3-layer `radar`!
     // Agent A edits `packages/app/main.rs`; Agent B edits `packages/shared/lib.rs`.
     // Zero overlapping file paths, yet 1-hop CSR graph links `run_app -> shared_helper`!
+    // B changes the declaration: a body edit alone does not concern the caller.
     fs::write(
         wt_a_target.join("packages/app/main.rs"),
         "pub fn run_app() { shared_helper(); /* lane-a edit */ }\n",
@@ -1011,7 +1017,7 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
     .unwrap();
     fs::write(
         wt_b_target.join("packages/shared/lib.rs"),
-        "pub fn shared_helper() { /* lane-b edit */ }\n",
+        "pub fn shared_helper(context: u32) { /* lane-b edit */ }\n",
     )
     .unwrap();
 

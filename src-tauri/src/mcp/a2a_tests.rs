@@ -652,7 +652,7 @@ fn register_forgery_target(repo: &str, sid: &str, role: &str) {
 #[test]
 fn an_mcp_caller_cannot_send_as_a_person_by_choosing_a_reserved_sender_name() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666666";
+    let sid = "66666666-6666-4666-8666-666666666667";
     register_forgery_target(&repo, sid, "forgery-victim");
 
     for name in [
@@ -884,7 +884,7 @@ fn no_mcp_message_tool_accepts_a_name_reserved_for_a_person() {
 #[test]
 fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "77777777-7777-4777-8777-777777777777";
+    let sid = "77777777-7777-4777-8777-777777777778";
     register_forgery_target(&repo, sid, "hop-victim");
 
     // A caller that names hop 0 must still be a hop-1 peer message.
@@ -1222,6 +1222,78 @@ fn system_steward_mailbox_isolation_respects_common_dir_since_seq_and_spoof_guar
         .is_err(),
         "untrusted peer must not withdraw reserved steward thread"
     );
+}
+
+/// One session id can be open in two repositories. What a peer or a teammate
+/// sent it in one must not be shown, or used up, in the other.
+#[test]
+fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() {
+    use crate::agent_mailbox::EnvelopeProvenance;
+    let (_dir_a, repo_a) = trusted_git_repo();
+    let (_dir_b, repo_b) = trusted_git_repo();
+    let sid = "5d0c7c52-7a0e-4d0e-9a5b-6f1f0c2b7e91";
+    register_forgery_target(&repo_a, sid, "coder-a");
+    register_forgery_target(&repo_b, sid, "coder-b");
+    let mb = Mailbox::at_default().expect("mailbox");
+    let peer = |msg_id: &str| EnvelopeProvenance::PeerAgent {
+        msg_id: msg_id.into(),
+        from_peer: "agy:peer-a".into(),
+        provider: "agy".into(),
+        branch: "main".into(),
+        thread_key: "thread-iso".into(),
+        hop: 1,
+        max_hops: 6,
+        truncated_in_bus: false,
+        repo_root: repo_a.clone(),
+    };
+    let teammate = |msg_id: &str| EnvelopeProvenance::TeammatePeerAgent {
+        msg_id: msg_id.into(),
+        space_id: "sp-1".into(),
+        from_member: "alice".into(),
+        from_device: "dev-1".into(),
+        from_peer: "claude:alice".into(),
+        provider: "claude".into(),
+        branch: "main".into(),
+        thread_key: "thread-iso".into(),
+        hop: 1,
+        max_hops: 6,
+        handoff_id: "handoff-1".into(),
+        allow_auto_wake: true,
+        repo_root: repo_a.clone(),
+    };
+    let sent = [
+        ("iso-peer", peer("iso-peer")),
+        ("iso-teammate", teammate("iso-teammate")),
+    ];
+    for (id, provenance) in sent.clone() {
+        mb.deposit_with_provenance(sid, id, "for repo A", provenance, SystemTime::now())
+            .expect("deposit");
+    }
+    let inbox = |repo: &str, peer: &str| -> Vec<String> {
+        handle_tool_call(
+            "waylode_agent_inbox",
+            &json!({ "repo_path": repo, "for_peer": peer, "include_broadcasts": false, "ack": true }),
+        )
+        .expect("inbox")["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| m["msg_id"].as_str().expect("msg_id").to_owned())
+            .collect()
+    };
+
+    assert_eq!(inbox(&repo_b, "coder-b"), Vec::<String>::new());
+    for (id, _) in &sent {
+        assert_eq!(
+            mb.status(sid, id),
+            crate::agent_mailbox::Delivery::Pending,
+            "{id} was used up by the other repository"
+        );
+    }
+    // The control: the repository they were sent in does get both.
+    let mut own = inbox(&repo_a, "coder-a");
+    own.sort();
+    assert_eq!(own, ["iso-peer", "iso-teammate"]);
 }
 
 #[test]
@@ -2037,7 +2109,7 @@ fn paging_an_inbox_by_next_since_seq_returns_every_bus_row_when_the_page_is_cut(
 #[test]
 fn a_send_at_its_hop_limit_is_deposited_but_never_auto_wakes_and_says_so() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa24";
     register_inbox_peer(&repo, sid, "limit-target");
     let sent = send_json(
         &repo,
@@ -3615,7 +3687,7 @@ fn a_peer_listing_whose_worktree_listing_failed_is_not_ok_and_says_why() {
 #[test]
 fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666666";
+    let sid = "66666666-6666-4666-8666-666666666668";
     handle_tool_call(
         "waylode_agent_register",
         &json!({

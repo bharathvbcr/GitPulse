@@ -32,7 +32,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,10 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const MAX_STDERR_LINES: usize = 200;
+/// Events held for a reader that has fallen behind. The stdout reader never
+/// waits, so an event past this is lost: a burst of text chunks is far more
+/// than a few hundred.
+const EVENT_QUEUE: usize = 4096;
 
 /// Launch specification for an ACP-capable agent subprocess.
 #[derive(Debug, Clone)]
@@ -264,7 +268,10 @@ impl AcpShared {
     }
 
     fn push_stderr(&self, line: &str) {
-        let redacted: String = dc_redact::redact_secrets(line).chars().take(2000).collect();
+        let redacted: String = crate::ledger::redact::full_text(line)
+            .chars()
+            .take(2000)
+            .collect();
         let mut tail = self
             .stderr_tail
             .lock()
@@ -285,7 +292,7 @@ impl AcpShared {
         let frame = match parse_incoming_frame(trimmed) {
             Ok(frame) => frame,
             Err(_) => {
-                let redacted = dc_redact::redact_secrets(trimmed);
+                let redacted = crate::ledger::redact::full_text(trimmed);
                 let _ = self.events_tx.try_send(AcpEvent::DiagnosticLine(redacted));
                 return;
             }
@@ -442,12 +449,9 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    /// Spawns an ACP agent child process strictly via
-    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
-    pub fn spawn(
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Result<Self, AcpError> {
+    /// The command [`Self::spawn`] runs. Its builds take the build leases a
+    /// terminal agent's take.
+    fn launch_command(config: &AcpLaunchConfig) -> std::process::Command {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -473,6 +477,17 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns an ACP agent child process strictly via
+    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    pub fn spawn(
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
+        let mut cmd = Self::launch_command(&config);
 
         let (mut child, registration) =
             procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
@@ -496,7 +511,7 @@ impl AcpClient {
             }
         };
 
-        let (events_tx, events_rx) = mpsc::channel(256);
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(AcpShared {
             config,
             writer: Arc::new(tokio::sync::Mutex::new(Box::pin(stdin))),
@@ -660,6 +675,14 @@ impl AcpClient {
         self.events_rx.lock().await.recv().await
     }
 
+    /// How many events are queued that [`Self::next_event`] has not returned.
+    /// A turn's answer and its last text arrive on different paths, so the
+    /// answer is not the end of the turn until this is 0.
+    pub(crate) fn events_waiting(&self) -> usize {
+        let events = &self.shared.events_tx;
+        events.max_capacity() - events.capacity()
+    }
+
     /// Lists currently queued manual permission requests.
     pub fn open_permissions(&self) -> Vec<AcpPendingPermission> {
         self.shared
@@ -690,6 +713,20 @@ impl AcpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|(_, registration)| registration.pid())
+    }
+
+    /// How the child ended, once: `None` while it runs, and after its end has
+    /// been told. Never blocks and never stops anything.
+    pub(crate) fn poll_exit(&self) -> Option<std::io::Result<ExitStatus>> {
+        let mut held = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, registration) = held.as_mut()?;
+        let ended = registration.poll(|| child.try_wait()).transpose()?;
+        // Reaped, or lost track of: either way there is nothing left to stop.
+        held.take();
+        Some(ended)
     }
 
     /// Shuts down the ACP child process (if spawned) and closes pending calls.
@@ -831,7 +868,7 @@ mod tests {
             R: AsyncRead + Unpin + Send + 'static,
             W: AsyncWrite + Unpin + Send + 'static,
         {
-            let (events_tx, events_rx) = mpsc::channel(256);
+            let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
             let shared = Arc::new(AcpShared {
                 config,
                 writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),
@@ -1146,6 +1183,19 @@ mod tests {
         let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(r2["method"], "session/cancel");
         assert_eq!(r2["params"]["sessionId"], "sess-cancel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acp_agents_builds_take_leases() {
+        let serial = crate::test_support::env::env_serial();
+        let (home, _env, bin) = crate::test_support::lease_links(&serial);
+        let mut config = AcpLaunchConfig::new("mock-acp", home.path());
+        config.env.insert("PATH".to_owned(), "/own/bin".to_owned());
+        assert_eq!(
+            crate::test_support::command_path(&AcpClient::launch_command(&config)).unwrap(),
+            [bin, "/own/bin".into()]
+        );
     }
 
     #[test]

@@ -1,8 +1,13 @@
 //! End-to-end commit-graph pipeline benchmark on REAL repositories:
-//!   1. `gitpulse` — this repository checkout (`CARGO_MANIFEST_DIR/..`), and
+//!   1. `gitpulse` — this repository's history at `PINNED_GITPULSE_SHA`, and
 //!   2. `oss_100k` — a pinned 100k-commit open-source repository checkout
-//!      (`python/cpython` at `PINNED_OSS_SHA`, fetched outside the git tree so
-//!      repository clone size never grows).
+//!      (`python/cpython` at `PINNED_OSS_SHA`).
+//!
+//! Both are treeless bare clones fetched outside the git tree, so repository
+//! clone size never grows, and both walk a pinned commit: every counter this
+//! bench reports (rows, connections, segments, payload_bytes) is a function of
+//! the walked history, so walking the checkout's moving HEAD made each new
+//! commit change them, and a depth-1 CI checkout walked a single row.
 //!
 //! Measures every stage of the commit-graph pipeline separately in interleaved
 //! A/B rounds:
@@ -23,8 +28,11 @@
 //! Environment variables:
 //!   - `WAYLODE_BENCH_100K_REPO`: path to the pinned 100k-commit bare/working repo
 //!     (defaults to `<TMPDIR>/waylode-bench-repos/cpython-100k.git`).
-//!   - `WAYLODE_BENCH_FETCH_100K=1`: fetch the pinned repo outside the git tree if
-//!     the path does not exist yet.
+//!   - `WAYLODE_BENCH_GITPULSE_REPO`: path to a GitPulse repo holding the full
+//!     history of `PINNED_GITPULSE_SHA` (defaults to
+//!     `<TMPDIR>/waylode-bench-repos/gitpulse-pinned.git`).
+//!   - `WAYLODE_BENCH_FETCH_100K=1`: fetch either pinned repo outside the git
+//!     tree if it is missing (the default; `0` makes a missing repo an error).
 
 mod common;
 
@@ -34,17 +42,87 @@ use std::time::Instant;
 use common::fixture::{git, trust_repo};
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::engine::git_cli::git_text;
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::graph::{
     assemble_commit_graph, encode_graph_binary, encode_solved_graph_binary, CommitGraphPayload,
     GraphNotes, GraphPayloadMeta, LaneSolver, MainlineHint, RawCommitNode, RefScope,
 };
+use waylode_lib::procguard::LockedSpawn;
 
 const PINNED_OSS_REPO_URL: &str = "https://github.com/python/cpython.git";
 const PINNED_OSS_SHA: &str = "15127ca74f5ccb458382a539979896c88fc92340";
 const OSS_WINDOW_ROWS: usize = 100_000;
+const PINNED_GITPULSE_REPO_URL: &str = "https://github.com/bharathvbcr/GitPulse.git";
+/// A commit on `main` (the merge of #2280) with 6569 ancestors, and the commit
+/// every committed baseline's `gitpulse` rows were seeded at (`meta.commit`).
+/// Move it only together with a re-seed of those rows.
+const PINNED_GITPULSE_SHA: &str = "62bb6e0b2648c2a1a239dcd93143e43e972f6742";
 const GITPULSE_WINDOW_ROWS: usize = 5_000;
+
+fn fetch_allowed() -> bool {
+    std::env::var("WAYLODE_BENCH_FETCH_100K")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true)
+}
+
+/// Plain `git`, not `git_text`: it runs before the repo is trusted. No lazy
+/// fetch, so a partial clone cannot answer yes by fetching the lone commit.
+fn has_commit(repo: &Path, sha: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output_locked()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn default_gitpulse_repo_path() -> PathBuf {
+    if let Ok(path) = std::env::var("WAYLODE_BENCH_GITPULSE_REPO") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    std::env::temp_dir()
+        .join("waylode-bench-repos")
+        .join("gitpulse-pinned.git")
+}
+
+/// A bare, treeless clone of every ancestor of `PINNED_GITPULSE_SHA` (about
+/// 3.5 MB). No `--depth`: the walk is `--topo-order`, which may not emit a
+/// commit before all of its children, so a window cut from a shallow history
+/// can differ from the same window of the full one.
+fn ensure_gitpulse_repo(dest: &Path) -> PathBuf {
+    if !dest.join("HEAD").exists() {
+        assert!(
+            fetch_allowed(),
+            "pinned GitPulse repo not found at {} (set WAYLODE_BENCH_GITPULSE_REPO or WAYLODE_BENCH_FETCH_100K=1)",
+            dest.display()
+        );
+        std::fs::create_dir_all(dest).expect("create pinned GitPulse repo dir");
+        git(dest, &["init", "-q", "--bare"]);
+    }
+    if !has_commit(dest, PINNED_GITPULSE_SHA) {
+        assert!(
+            fetch_allowed(),
+            "{} lacks pinned commit {PINNED_GITPULSE_SHA} (set WAYLODE_BENCH_FETCH_100K=1)",
+            dest.display()
+        );
+        git(
+            dest,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--filter=tree:0",
+                PINNED_GITPULSE_REPO_URL,
+                &format!("+{PINNED_GITPULSE_SHA}:refs/heads/main"),
+            ],
+        );
+    }
+    trust_repo(dest);
+    dest.to_path_buf()
+}
 
 fn default_oss_repo_path() -> PathBuf {
     if let Ok(path) = std::env::var("WAYLODE_BENCH_100K_REPO") {
@@ -62,11 +140,8 @@ fn ensure_oss_repo(dest: &Path) -> PathBuf {
         trust_repo(dest);
         return dest.to_path_buf();
     }
-    let allow_fetch = std::env::var("WAYLODE_BENCH_FETCH_100K")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
     assert!(
-        allow_fetch,
+        fetch_allowed(),
         "pinned 100k-commit repo not found at {} (set WAYLODE_BENCH_100K_REPO or WAYLODE_BENCH_FETCH_100K=1)",
         dest.display()
     );
@@ -90,16 +165,15 @@ fn ensure_oss_repo(dest: &Path) -> PathBuf {
     dest.to_path_buf()
 }
 
-fn rev_for_repo(repo: &Path, preferred_sha: Option<&str>) -> String {
-    if let Some(sha) = preferred_sha {
-        if git_text(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok() {
-            return sha.to_string();
-        }
-    }
-    git_text(repo, &["rev-parse", "HEAD"])
-        .expect("rev-parse HEAD")
-        .trim()
-        .to_string()
+/// The pinned commit, or a panic: falling back to HEAD would measure some
+/// other history under the same row names.
+fn pinned_rev(repo: &Path, sha: &str) -> String {
+    assert!(
+        has_commit(repo, sha),
+        "{} does not contain pinned commit {sha}; delete it to refetch",
+        repo.display()
+    );
+    sha.to_string()
 }
 
 fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
@@ -118,18 +192,13 @@ fn main() {
     waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let mut report = Report::new("real_repo_commit_graph");
 
-    let gitpulse_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repo root")
-        .canonicalize()
-        .expect("canonical repo root");
-    trust_repo(&gitpulse_repo);
+    let gitpulse_repo = ensure_gitpulse_repo(&default_gitpulse_repo_path());
     let gitpulse_path = gitpulse_repo.to_str().expect("utf-8").to_string();
-    let gitpulse_rev = rev_for_repo(&gitpulse_repo, None);
+    let gitpulse_rev = pinned_rev(&gitpulse_repo, PINNED_GITPULSE_SHA);
 
     let oss_repo = ensure_oss_repo(&default_oss_repo_path());
     let oss_path = oss_repo.to_str().expect("utf-8").to_string();
-    let oss_rev = rev_for_repo(&oss_repo, Some(PINNED_OSS_SHA));
+    let oss_rev = pinned_rev(&oss_repo, PINNED_OSS_SHA);
 
     // Pre-walk once for parity + downstream stage inputs.
     let gp_commits = GitReader::read_commit_history_paged(
@@ -141,7 +210,12 @@ fn main() {
         RefScope::Named,
     )
     .expect("walk GitPulse commits");
-    assert!(!gp_commits.is_empty(), "GitPulse walk must return commits");
+    assert!(
+        gp_commits.len() >= GITPULSE_WINDOW_ROWS,
+        "pinned GitPulse repo returned only {} commits (expected >= {GITPULSE_WINDOW_ROWS}); is {} shallow?",
+        gp_commits.len(),
+        gitpulse_repo.display()
+    );
     let oss_commits = GitReader::read_commit_history_paged(
         &oss_path,
         0,

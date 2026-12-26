@@ -52,6 +52,10 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "unit enum, not a struct: cmd_set_post_land_restack answers with the saved mode; enum-variant-contract.test.ts compares its variants with the TypeScript union of the same name" },
   ],
   [
+    "FilePreview",
+    { reason: "internally tagged enum, not a struct; the structs its variants carry are the file-preview contract, and `the_wire_shape_is_a_kind_beside_the_fields` in waylode-explorer pins the `kind` tag" },
+  ],
+  [
     "TranscriptRead",
     { reason: "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test" },
   ],
@@ -73,7 +77,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ],
   [
     "ClaudeCredentialStatus",
-    { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
+    { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error, key_store_available, key_store_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
   ],
   [
     "GraphVizLoad",

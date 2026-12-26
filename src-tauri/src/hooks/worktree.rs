@@ -934,6 +934,8 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
                 notes.push(cleanup);
             }
             notes.extend(removal.sweep_problems);
+            notes.extend(removal.hook_error);
+            notes.extend(removal.hook_notice);
         }
         Err(error) => {
             return Finished::failed(notes, format!("git failed: {}", error.into_message()))

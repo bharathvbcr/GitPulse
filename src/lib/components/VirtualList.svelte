@@ -7,6 +7,8 @@
     clampScrollTop,
     computeWindow,
     ensureNonEmptyWindow,
+    nextRowSlots,
+    NO_ROW_SLOTS,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -44,11 +46,14 @@
      */
     scrollTop?: number;
     /**
-     * Stable identity for a row. Without it rows are reused by index: scroll
-     * and a row's DOM node simply shows whatever item now sits at that slot,
-     * which is right for passive rows but wrong for rows holding focus or
-     * state tied to their item (a stage button whose file just left the list
-     * would be handed the next file, and a second Space would act on it).
+     * Stable identity for a row. Without it a row's DOM node belongs to its
+     * index: it stays with that index while scrolling, is reused for another
+     * one once it leaves the window (the scroller then takes any focus it
+     * held), and shows whatever item the list puts at that index. Each row must
+     * then be one element. That is right for passive rows but wrong for rows holding
+     * focus or state tied to their item (a stage button whose file just left
+     * the list would be handed the next file, and a second Space would act on
+     * it).
      * With it a row's node follows its key, a removed item's node (and focus)
      * goes with it, and its neighbours keep theirs. Keys must be unique among
      * items and are ignored when `items` is not given.
@@ -81,6 +86,7 @@
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
+  let band: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
@@ -108,6 +114,12 @@
       : null
   );
 
+  // Un-keyed rows are keyed by the slot they are drawn in, so scrolling rewrites
+  // only the rows that enter, in the nodes of the rows that left.
+  let heldSlots = NO_ROW_SLOTS;
+  let rowSlots = $derived((heldSlots = nextRowSlots(heldSlots, win)));
+  let rowIndexes = $derived(rowSlots.slots.map((_, i) => rowSlots.start + i));
+
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
   }
@@ -124,6 +136,35 @@
     });
   });
 
+  // Focus inside an un-keyed row, followed across a move of the window. A row
+  // that leaves gives its focus to the scroller: left in place it would sit on
+  // another row, and dropped to the body it would take the keys away from the
+  // tree or viewer around the list. A row that stays may still have been moved
+  // in the DOM by a long jump, which drops its focus, so it is given back.
+  let drawn = NO_ROW_SLOTS;
+  let focused: { element: HTMLElement; row: number } | null = null;
+  $effect.pre(() => {
+    if (keyedRows || rowSlots === drawn) return;
+    const start = drawn.start;
+    drawn = rowSlots;
+    const element = document.activeElement;
+    if (!band || !(element instanceof HTMLElement) || !band.contains(element)) return;
+    const position = Array.from(band.children).findIndex((child) => child.contains(element));
+    if (position !== -1) focused = { element, row: start + position };
+  });
+  $effect(() => {
+    const { start, slots } = rowSlots;
+    const el = scroller;
+    if (!focused || !el) return;
+    const { element, row } = focused;
+    focused = null;
+    const stays = row >= start && row < start + slots.length;
+    const active = document.activeElement;
+    if (active !== document.body && (stays || active !== element)) return;
+    if (!stays) el.tabIndex = -1;
+    (stays ? element : el).focus({ preventScroll: true });
+  });
+
   // Honor an externally written scroll position (split-pane sync). The guard
   // breaks the feedback loop with our own scroll events.
   $effect(() => {
@@ -137,17 +178,21 @@
 {#snippet body()}
   {#if virtualize}
     <div style="height: {total * rowHeight}px; position: relative;">
+      <!-- A recycled node changes place among the rows, and the browser's scroll
+           anchoring would follow it and move the list. -->
       <div
+        bind:this={band}
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
         style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style:overflow-anchor={keyedRows ? undefined : "none"}
       >
         {#if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}
             {@render row(r.item, r.index)}
           {/each}
         {:else}
-          {#each { length: win.end - win.start } as _, i}
-            {@render row(items?.[win.start + i], win.start + i)}
+          {#each rowIndexes as index (rowSlots.slots[index - rowSlots.start])}
+            {@render row(items?.[index], index)}
           {/each}
         {/if}
       </div>

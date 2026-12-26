@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// The Diff view's two-commit comparison: what the store records and sends,
+// The Diff view's two-commit comparison and merge-base range: what the store records and sends,
 // and that every other selection clears it.
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
@@ -148,5 +148,94 @@ describe("compare selection", () => {
     expect(state.selectedDiff).toBeNull();
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCompareBase).toBe("base1");
+  });
+});
+
+describe("range selection", () => {
+  it("records the two ends apart from the file, and narrows to one file of the range", async () => {
+    const { store, calls } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range");
+    await store.selectRangeDiff("main", "feat/auth");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: { repoPath: "/r/range", from: "main", to: "feat/auth", filePath: null, ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({
+      selectionKind: "range",
+      selectedRangeFrom: "main",
+      selectedRangeTo: "feat/auth",
+      selectedFilePath: null,
+      selectedCommitId: null,
+    });
+    await store.selectRangeFileDiff("main", "feat/auth", "src/a.ts");
+    expect(calls.at(-1)?.args).toMatchObject({ from: "main", to: "feat/auth", filePath: "src/a.ts" });
+    expect(get(store)).toMatchObject({
+      selectionKind: "range",
+      selectedRangeFrom: "main",
+      selectedRangeTo: "feat/auth",
+      selectedFilePath: "src/a.ts",
+    });
+  });
+
+  it("a stash entry is read by its object id, whole and one file at a time", async () => {
+    const { store, calls } = makeStore(() => patch("x"));
+    await store.openRepo("/r/stash");
+    const oid = "a".repeat(40);
+    await store.selectStashDiff(oid);
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_stash_show",
+      args: { repoPath: "/r/stash", oid, ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({
+      selectionKind: "stash",
+      selectedStash: oid,
+      selectedFilePath: null,
+      selectedCommitId: null,
+      activeTab: "history",
+    });
+    await store.selectStashFileDiff(oid, "src/a.ts");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_stash_file_diff",
+      args: { repoPath: "/r/stash", oid, filePath: "src/a.ts", ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({ selectionKind: "stash", selectedStash: oid, selectedFilePath: "src/a.ts" });
+    const before = calls.length;
+    store.setIgnoreWhitespace(true);
+    await Promise.resolve();
+    expect(calls.slice(before)).toEqual([
+      { cmd: "cmd_stash_file_diff", args: { repoPath: "/r/stash", oid, filePath: "src/a.ts", ignoreWhitespace: true } },
+    ]);
+    for (const next of [
+      () => store.selectCommitDiff("c1"),
+      () => store.selectRangeDiff("main", "feat"),
+      () => store.previewUncommitted(),
+      async () => store.inspectCommitInHistory("c1"),
+      async () => store.selectFilePath("a.ts"),
+    ]) {
+      await store.selectStashDiff(oid);
+      expect(get(store).selectedStash).toBe(oid);
+      await next();
+      expect(get(store).selectedStash).toBeNull();
+    }
+  });
+
+  it("is cleared by every other kind of selection", async () => {
+    const { store } = makeStore(() => patch("x"));
+    await store.openRepo("/r/range-clear");
+    for (const [label, next] of [
+      ["commit", () => store.selectCommitDiff("c1")],
+      ["compare", () => store.selectCompareDiff("base1", "target1")],
+      ["worktree file", () => store.selectFileDiff("a.ts")],
+      ["uncommitted", () => store.previewUncommitted()],
+      ["inspect", async () => store.inspectCommitInHistory("c1")],
+      ["file path", async () => store.selectFilePath("a.ts")],
+    ] as const) {
+      await store.selectRangeFileDiff("main", "feat", "src/a.ts");
+      expect(get(store).selectedRangeTo, label).toBe("feat");
+      await next();
+      expect(get(store).selectedRangeFrom, label).toBeNull();
+      expect(get(store).selectedRangeTo, label).toBeNull();
+      expect(get(store).selectionKind, label).not.toBe("range");
+    }
   });
 });

@@ -495,12 +495,12 @@
     return { Custom: value };
   }
 
-  /** Choices are reusable only for an identical source document, including EOLs. */
+  /** Choices are reusable only for an identical source document, including EOLs. The ancestor read from the index is not in the source. */
   export function sameConflictSource(next: ConflictDocument, current: ConflictDocument): boolean {
     const source = (doc: ConflictDocument) => JSON.stringify({
       ...doc,
       segments: doc.segments.map((segment) => segment.Conflict
-        ? { Conflict: { ...segment.Conflict, resolution: "Unresolved" } }
+        ? { Conflict: { ...segment.Conflict, stage_base: undefined, resolution: "Unresolved" } }
         : segment),
     });
     return source(next) === source(current);
@@ -1848,6 +1848,7 @@
         {#if proposalItems.length > 0}
           <select
             class="gp-select"
+            aria-label="Conflict proposal"
             data-testid="proposal-ref-select"
             bind:value={selectedProposalRef}
           >
@@ -1863,6 +1864,7 @@
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
           bind:value={selectedProposalRef}
+          aria-label="Proposal ref"
           placeholder="refs/gitpulse/proposals/…"
         />
         <button
@@ -1902,6 +1904,7 @@
                 class="gp-field w-44 font-mono text-meta"
                 data-testid="proposal-target-branch-input"
                 bind:value={proposalTargetBranch}
+                aria-label="Target branch"
                 placeholder="Target branch (e.g. main)"
               />
             {/if}
@@ -2195,6 +2198,7 @@
               {#each parsedDoc.segments.filter(segment => segment.Conflict ? Math.floor(segment.Conflict.chunk_index / PAGE_SIZE) === blockPage : blockPage === 0) as segment, segmentIndex (segmentIndex)}
                 {#if segment.Conflict}
                   {@const chunk = segment.Conflict}
+                  {@const ancestor = chunk.base_content ?? chunk.stage_base}
                   <section class="conflict-block" class:active-block={activeChunk === chunk.chunk_index} class:resolved-block={chunk.resolution !== "Unresolved"}
                     data-conflict-index={chunk.chunk_index} tabindex="-1" aria-label={`Conflict ${chunk.chunk_index + 1}`}>
                     <div class="block-heading">
@@ -2203,7 +2207,7 @@
                         <button class="gp-icon-btn" data-size="sm" title="Reset this conflict" aria-label={`Reset conflict ${chunk.chunk_index + 1}`} disabled={isSaving || chunk.resolution === "Unresolved"} onclick={() => setChunkResolution(chunk.chunk_index, "Unresolved")}><RotateCcw size={12} /></button></div>
                     </div>
                     <ConflictComparison {chunk} disabled={isSaving} choose={(choice) => setChunkResolution(chunk.chunk_index, choice)} />
-                    {#if chunk.base_content !== undefined && chunk.base_content !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{chunk.base_content || "(Empty ancestor)"}</pre></details>{/if}
+                    {#if ancestor !== undefined && ancestor !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{ancestor || "(Empty ancestor)"}</pre></details>{/if}
                     <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
                       <summary>Custom resolution <span>Write the exact replacement</span></summary>
                       <div class="custom-body"><textarea class="gp-field-multi" rows={4} maxlength={1024 * 1024} aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`} placeholder="Type the exact content this conflict should resolve to…" disabled={isSaving}
@@ -2569,13 +2573,13 @@
   .source-code { overflow: auto; padding: 10px 12px; margin: 0; font-size: var(--text-meta); line-height: 1.8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; user-select: text; }
   .custom-resolution, .base-context { background: rgb(var(--c-surface-hover) / .3); }
   .custom-resolution > summary, .base-context > summary { padding: 11px 12px; }
-  .custom-resolution summary span { margin-left: 8px; font-size: var(--text-micro); opacity: .8; }
+  .custom-resolution summary span { margin-left: 8px; font-size: var(--text-micro); color: rgb(var(--c-text-faint)); }
   .custom-body { padding: 0 12px 10px; }
   textarea { width: 100%; resize: vertical; min-height: 78px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); line-height: 1.7; user-select: text; }
   .custom-footer { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 6px; color: rgb(var(--c-text-muted)); font-size: var(--text-micro); margin-top: 5px; }
   .unchanged-context { margin: 0 0 14px; }
   .unchanged-context summary { padding: 5px 2px; font-size: var(--text-micro); }
-  .unchanged-context summary span { margin-left: 8px; opacity: .7; }
+  .unchanged-context summary span { margin-left: 8px; color: rgb(var(--c-text-faint)); }
   .result-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: rgb(var(--c-surface) / .35); }
   .result-heading { display: flex; justify-content: space-between; align-items: center; padding: 17px 16px 6px; }
   .result-heading strong { display: block; font-size: var(--text-xs); font-weight: 500; margin-top: 4px; }

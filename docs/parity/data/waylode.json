@@ -612,7 +612,7 @@
     },
     "git.interactive_rebase": {
       "status": "yes",
-      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit.",
+      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits, and can stop at one to amend it; a conflict leaves the rebase paused, to continue or abort. Both stops are on main, not in a published release.",
       "sources": [
         "rebase",
         "app",
@@ -1138,8 +1138,8 @@
       "unreleased": true
     },
     "platform.import": {
-      "status": "partial",
-      "note": "Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported.",
+      "status": "yes",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"

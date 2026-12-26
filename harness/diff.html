@@ -100,6 +100,7 @@ const stagingCalls=[];
 fixtures.cmd_get_file_diff=async a=>{calls.push(a);if(delayMs)await new Promise(r=>setTimeout(r,delayMs));return answer;};
 fixtures.cmd_stage_selective_patch=a=>{stagingCalls.push({kind:"stage",...a});return {policy:null,output:""};};
 fixtures.cmd_unstage_selective_patch=a=>{stagingCalls.push({kind:"unstage",...a});return {policy:null,output:""};};
+fixtures.cmd_discard_selective_patch=a=>{stagingCalls.push({kind:"discard",...a});return {policy:null,output:"token:1"};};
 // Impact answers are per target so a check can hold one back; blobs are per path.
 const impactAnswers={}, cancels=[], blobCalls=[];
 const unavailableImpact={source_freshness:{fresh:null,reason:"fixture"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false};
@@ -266,6 +267,12 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  buttons("Stage selected")[0].click();await until(()=>stagingCalls.length===1,"selection stage");
  check("Stage Selected marks only the selected line as the one to stage",()=>stagingCalls[0].kind==="stage"&&selectedIn(stagingCalls[0]).join()==="old two");
  stagingCalls.length=0;
+ check("a diff that does not say which content it shows offers no discard",()=>hunkButtons("Discard hunk").length===0);
+ const [diffLine,...restOfDiff]=twoHunks().split("\n");
+ await open({text:[diffLine,"index 422c2b7..19ad5dd 100644",...restOfDiff].join("\n"),truncated:false});
+ hunkButtons("Discard hunk")[1].click();await until(()=>stagingCalls.length===1,"hunk discard");
+ check("Discard Hunk sends exactly that hunk's changed lines and the content the diff shows",()=>stagingCalls[0].kind==="discard"&&stagingCalls[0].worktreeId==="19ad5dd"&&selectedIn(stagingCalls[0]).join()==="old forty,new forty");
+ stagingCalls.length=0;
  await open({text:twoHunks(),truncated:false},{staged:true});
  check("a staged file offers Unstage Hunk and never Stage Hunk",()=>hunkButtons("Unstage hunk").length===2&&hunkButtons("Stage hunk").length===0);
  lineBoxes()[0].click();await tick();await wait();
@@ -377,6 +384,23 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("Next change goes to the block of change 150 lines on, not to a nearer line",()=>from>0&&atSecond>from+1500);
  button("Previous change").click();await twoFrames();await wait(250);
  check("Previous change comes back to the first block, above where the reader was",()=>pane.scrollTop<from);
+ // --- a staging drag whose row is scrolled out of the list ---------------
+ // The list drops that row, so its pointerup never comes; the browser says so
+ // with a lostpointercapture on the document. Synthetic pointers cannot be
+ // captured, so the capture itself is stubbed.
+ {
+  await open({text:twoHunks(),truncated:false});
+  const capture=Element.prototype.setPointerCapture;Element.prototype.setPointerCapture=()=>{};
+  let started=false;
+  try{
+    const changed=()=>lineBoxes().map(box=>box.closest('[role="presentation"]'));
+    changed()[0].dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,pointerId:7}));await tick();
+    started=text().includes("1 line selected");
+    document.dispatchEvent(new PointerEvent("lostpointercapture",{bubbles:true,pointerId:7}));
+    changed().at(-1).dispatchEvent(new PointerEvent("pointerenter",{pointerId:7}));await tick();
+  }finally{Element.prototype.setPointerCapture=capture;}
+  check("a staging drag ends when its pointer capture is lost, so moving over other lines selects nothing more",()=>started&&text().includes("1 line selected"));
+ }
  // --- a refresh does not take the reader's place away --------------------
  await open({text:longHunk(),truncated:false});
  const placed=scroller();

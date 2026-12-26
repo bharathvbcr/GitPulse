@@ -164,6 +164,11 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
 /// updates git after a failed probe is re-checked on the next call.
 pub fn git_preflight() -> GitPreflight {
     static PASSED: Mutex<Option<GitPreflight>> = Mutex::new(None);
+    // A test driving another git asks that one, and leaves no answer behind.
+    #[cfg(test)]
+    if super::test_git_path_is_set() {
+        return probe_git();
+    }
     if let Some(passed) = PASSED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -171,6 +176,14 @@ pub fn git_preflight() -> GitPreflight {
     {
         return passed;
     }
+    let answer = probe_git();
+    if answer.status == GitPreflightStatus::Ok {
+        *PASSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
+    }
+    answer
+}
+
+fn probe_git() -> GitPreflight {
     let result =
         run_bounded(git_command(None, &["version"]), "git", PROBE_TIMEOUT, None).map(|run| {
             CapturedOutput {
@@ -180,11 +193,7 @@ pub fn git_preflight() -> GitPreflight {
                 status_code: run.status_code,
             }
         });
-    let answer = assess(classify_tool_probe("git", result));
-    if answer.status == GitPreflightStatus::Ok {
-        *PASSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
-    }
-    answer
+    assess(classify_tool_probe("git", result))
 }
 
 /// Whether `preflight`'s git may run a clone (`submodules` false) or any
@@ -268,6 +277,15 @@ pub(crate) const COMMIT_GRAPH_CHANGED_PATHS: (u32, u32, u32) = (2, 27, 0);
 /// [`MIN_GIT_VERSION`], which is still the hard `git worktree list -z` floor.
 pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
+/// `git merge-tree --stdin` that answers each merge as it is asked. Git 2.39 to
+/// 2.48 takes the option but keeps its answers until its input ends (no flush
+/// after a record: absent in the v2.48.1 tag's `builtin/merge-tree.c`, present
+/// in v2.49.0's), so a caller that waits for one answer before asking for the
+/// next waits forever. An optional row: below it each merge gets its own
+/// process. A caller that writes every merge and then closes the input is not
+/// held up.
+pub(crate) const MERGE_TREE_STDIN_ANSWERS: (u32, u32, u32) = (2, 49, 0);
+
 /// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
 /// pointers so linked worktrees survive moving a workspace volume to a new
 /// mount path. Git records it in the shared `.git/config`: it sets
@@ -331,6 +349,11 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
     GitFeature {
         name: "merge-tree --write-tree",
         min: MERGE_TREE_WRITE_TREE,
+        hard: false,
+    },
+    GitFeature {
+        name: "merge-tree --stdin (one answer at a time)",
+        min: MERGE_TREE_STDIN_ANSWERS,
         hard: false,
     },
     GitFeature {
@@ -562,6 +585,28 @@ mod tests {
         let answer = git_preflight();
         assert_eq!(answer.status, GitPreflightStatus::Ok, "{answer:?}");
         assert!(answer.version.unwrap().starts_with("git version "));
+    }
+
+    /// The releases on either side of the flush, which the v2.48.1 and v2.49.0
+    /// tags of git's `builtin/merge-tree.c` show.
+    #[test]
+    fn a_git_before_2_49_is_not_asked_for_one_merge_answer_at_a_time() {
+        let says = |line: &str| supports(&preflight_of(line), MERGE_TREE_STDIN_ANSWERS);
+        for held in ["2.38.0", "2.39.5 (Apple Git-154)", "2.43.0", "2.48.1"] {
+            assert!(!says(&format!("git version {held}")), "{held}");
+        }
+        for answers in ["2.49.0", "2.50.1 (Apple Git-155)", "2.55.0.windows.1"] {
+            assert!(says(&format!("git version {answers}")), "{answers}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_test_that_drives_another_git_is_told_about_that_git() {
+        let own = git_preflight();
+        let other = super::super::with_git_that_holds_merge_answers(git_preflight);
+        assert_eq!(other.version.as_deref(), Some("git version 2.48.1"));
+        assert_eq!(git_preflight(), own);
     }
 
     fn preflight_of(line: &str) -> GitPreflight {

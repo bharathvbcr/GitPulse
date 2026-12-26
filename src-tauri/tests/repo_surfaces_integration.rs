@@ -736,6 +736,7 @@ fn a_refused_submodule_transport_is_reported_rather_than_swallowed() {
         &SubmoduleChange::Update {
             path: None,
             recursive: false,
+            remote: false,
         },
         allow,
     )
@@ -771,6 +772,7 @@ fn naming_a_path_that_is_not_a_submodule_is_refused() {
         &SubmoduleChange::Update {
             path: Some("not/a/submodule".into()),
             recursive: false,
+            remote: false,
         },
         allow,
     )
@@ -813,7 +815,7 @@ fn cherry_picks_a_commit_onto_the_current_branch() {
     let picked = git_out(dir, &["rev-parse", "HEAD"]);
     run_git(dir, &["checkout", "main"]);
 
-    GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false).unwrap();
+    GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false, None).unwrap();
     assert!(dir.join("b.txt").exists());
     assert_eq!(
         repo_op::detect(dir).unwrap(),
@@ -833,7 +835,8 @@ fn a_conflicting_cherry_pick_parks_the_repository_for_the_recovery_banner() {
     run_git(dir, &["checkout", "main"]);
     commit(dir, "f.txt", "main\n", "main");
 
-    let err = GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false).unwrap_err();
+    let err =
+        GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false, None).unwrap_err();
     assert!(!err.message().is_empty());
     // The parked state is the supported outcome — the banner offers the exit.
     let parked = repo_op::detect(dir).unwrap().expect("must be parked");
@@ -848,7 +851,7 @@ fn reverting_a_commit_undoes_its_change() {
     commit(dir, "f.txt", "v2\n", "c2");
     let target = git_out(dir, &["rev-parse", "HEAD"]);
 
-    GitWriter::revert(&dir.to_string_lossy(), &[target], false).unwrap();
+    GitWriter::revert(&dir.to_string_lossy(), &[target], false, None).unwrap();
     assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "v1\n");
 }
 
@@ -866,7 +869,8 @@ fn a_replay_refuses_to_start_on_top_of_a_parked_operation() {
     commit(dir, "f.txt", "main\n", "main");
     try_git(dir, &["merge", "--no-edit", "side"]);
 
-    let err = GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false).unwrap_err();
+    let err =
+        GitWriter::cherry_pick(&dir.to_string_lossy(), &[picked], false, false, None).unwrap_err();
     assert!(
         err.contains("merge is in progress"),
         "got: {err}",
@@ -883,8 +887,8 @@ fn a_replay_refuses_to_start_on_top_of_a_parked_operation() {
 fn an_empty_commit_list_is_refused() {
     let repo = init_repo();
     commit(repo.path(), "f.txt", "a\n", "c1");
-    let err =
-        GitWriter::cherry_pick(&repo.path().to_string_lossy(), &[], false, false).unwrap_err();
+    let err = GitWriter::cherry_pick(&repo.path().to_string_lossy(), &[], false, false, None)
+        .unwrap_err();
     assert!(
         err.contains("No commits"),
         "got: {err}",
@@ -902,7 +906,8 @@ fn a_hostile_revision_never_reaches_git() {
                 &repo.path().to_string_lossy(),
                 &[rev.to_string()],
                 false,
-                false
+                false,
+                None
             )
             .is_err(),
             "revision {rev:?} must be refused"

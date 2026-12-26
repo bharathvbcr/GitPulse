@@ -64,6 +64,6 @@ describe("FleetView hidden cost", () => {
     expect(source).toMatch(/active = true/);
     expect(source).toMatch(/createSurfaceActivity\(\(\) => active\)/);
     const gated = source.match(/surface\.derive\(/g) ?? [];
-    expect(gated).toHaveLength(3);
+    expect(gated).toHaveLength(4);
   });
 });

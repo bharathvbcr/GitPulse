@@ -244,6 +244,20 @@ export const WaylodeCrypto = {
     return signed;
   },
 
+  /** Denials tapped on an Android notification and not signed yet. Empty on iOS. */
+  async listPendingDenials(): Promise<
+    Array<{ ticket_id: string; decision: "deny" | "deny_and_interrupt" }>
+  > {
+    const stored = (await resolveNativeBinding().listPendingDenials?.()) ?? {};
+    return Object.entries(stored).flatMap(([ticket_id, decision]) =>
+      decision === "deny" || decision === "deny_and_interrupt" ? [{ ticket_id, decision }] : [],
+    );
+  },
+
+  async forgetPendingDenial(ticketId: string): Promise<void> {
+    await resolveNativeBinding().forgetPendingDenial?.(ticketId);
+  },
+
   async verifyApprovalDecision(
     params: VerifyApprovalDecisionParams,
   ): Promise<ApprovalDecisionKind> {

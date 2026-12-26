@@ -3,7 +3,7 @@ contact_links:
   - name: Security vulnerability
     url: https://github.com/bharathvbcr/GitPulse/security/advisories/new
     about: Do not open a public issue. Report privately here; the disclosure process is in docs/SECURITY.md.
-  - name: Question or help using GitPulse
+  - name: Question or help using Waylode
     url: https://github.com/bharathvbcr/GitPulse/discussions/new?category=q-a
     about: Ask in Q&A. Answers can be marked accepted, so the next person finds one.
   - name: Idea or open-ended proposal

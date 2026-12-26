@@ -10,6 +10,7 @@
 //!   SHA-256 `payload_digest`, and `idempotency_key` matching `dc-store/src/workbench/queue_outbox.sql`.
 
 use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
+use crate::github::{sanitize_gh_body, sanitize_gh_title};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -18,6 +19,10 @@ use sha2::{Digest, Sha256};
 
 pub const LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
 pub const JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
+/// The account Linear's one saved token is kept under.
+pub(super) const LINEAR_ACCOUNT: &str = "linear";
+pub(super) const LINEAR_TOKEN_ENVS: &[&str] = &["LINEAR_API_KEY"];
+pub(super) const JIRA_TOKEN_ENVS: &[&str] = &["JIRA_API_TOKEN"];
 const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 /// Supported external issue trackers.
@@ -92,9 +97,29 @@ pub struct WorkbenchImportedTask {
     pub outbox_seed: WorkbenchOutboxSeed,
 }
 
+/// The issue with the text a tracker sent made safe to show, by the rules inbound
+/// GitHub issues get, and a link kept only when it is a plain public https one.
+fn displayable(issue: &TrackerIssue) -> TrackerIssue {
+    TrackerIssue {
+        key: sanitize_gh_title(&issue.key),
+        title: sanitize_gh_title(&issue.title),
+        description: sanitize_gh_body(&issue.description),
+        labels: issue
+            .labels
+            .iter()
+            .map(|label| sanitize_gh_title(label))
+            .collect(),
+        url: validate_https_api_base(&issue.url)
+            .map(|url| url.to_string())
+            .unwrap_or_default(),
+        ..issue.clone()
+    }
+}
+
 /// Maps a normalized [`TrackerIssue`] into a [`WorkbenchImportedTask`] with a schema-17
 /// `work_outbox` seed.
 pub fn map_tracker_issue_to_workbench_task(issue: &TrackerIssue) -> WorkbenchImportedTask {
+    let issue = &displayable(issue);
     let status = map_tracker_status(&issue.status_raw).to_string();
     let priority = map_tracker_priority(&issue.priority_raw).to_string();
     let mut labels = issue.labels.clone();
@@ -191,10 +216,10 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
-    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
+    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, LINEAR_ACCOUNT, LINEAR_TOKEN_ENVS)
         .ok_or_else(|| {
             CommandError::from(
-                "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
+                "Linear import requires a token saved in Settings → Integrations or the LINEAR_API_KEY environment variable",
             )
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
@@ -354,6 +379,11 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
 // Jira REST v3 Client & Parser
 // ---------------------------------------------------------------------------
 
+/// The account a Jira token is kept under: the site's host.
+pub(super) fn jira_account(base: &url::Url) -> String {
+    base.host_str().unwrap_or("jira").to_string()
+}
+
 /// Fetches issues from Jira Cloud REST v3 (`/rest/api/3/search/jql`) with SSRF validation.
 pub fn fetch_jira_issues(
     site_base_url: &str,
@@ -362,11 +392,11 @@ pub fn fetch_jira_issues(
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
-    let host = base.host_str().unwrap_or("jira").to_string();
+    let host = jira_account(&base);
     let token =
-        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"]).ok_or_else(|| {
+        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, JIRA_TOKEN_ENVS).ok_or_else(|| {
             CommandError::from(format!(
-                "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN"
+                "Jira import for {host} requires a token saved in Settings → Integrations or JIRA_API_TOKEN"
             ))
         })?;
 
@@ -546,6 +576,37 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_text_and_unsafe_links_do_not_reach_the_task_board() {
+        let issue = TrackerIssue {
+            tracker: TrackerKind::Linear,
+            external_id: "raw-1".to_string(),
+            key: "RAW-1\u{202E}".to_string(),
+            title: "Fix\u{7} auth\u{202E}".to_string(),
+            description: "Line 1\n\tLine 2\u{202E}\u{1b}[31m".to_string(),
+            status_raw: "started".to_string(),
+            priority_raw: "High".to_string(),
+            labels: vec!["auth\u{2066}".to_string()],
+            assignee: None,
+            url: "javascript:alert(1)".to_string(),
+            updated_at: "2026-03-02T09:00:00Z".to_string(),
+        };
+        let task = map_tracker_issue_to_workbench_task(&issue);
+        assert_eq!(task.external_key, "RAW-1");
+        assert_eq!(task.title, "[RAW-1] Fix auth");
+        assert_eq!(task.description, "Line 1\n\tLine 2[31m");
+        assert_eq!(task.labels, ["auth", "tracker:linear"]);
+        assert_eq!(task.external_url, "");
+        assert_eq!(task.outbox_seed.canonical_payload["title"], "Fix auth");
+
+        let linked = TrackerIssue {
+            url: "https://linear.app/acme/issue/RAW-1".to_string(),
+            ..issue
+        };
+        let task = map_tracker_issue_to_workbench_task(&linked);
+        assert_eq!(task.external_url, linked.url);
+    }
 
     #[test]
     fn parses_linear_graphql_and_maps_to_schema17_outbox() {

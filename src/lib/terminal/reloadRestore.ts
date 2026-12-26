@@ -17,14 +17,26 @@
  * restore, which restored tabs wait until first shown. The component only
  * calls them.
  *
- * A tab is restored only when it was a tab of THIS dock at the reload (it is
- * in the saved strip) AND its session is still adopted by this page. A task
+ * A terminal tab is restored only when it was a tab of THIS dock at the reload
+ * (it is in the saved strip) AND its session is still adopted by this page. A
+ * file or snippet tab runs no process, so being in the strip is enough: it is
+ * reopened from what it saved about itself. A browser tab is not saved: a
+ * reload closes it (docs/TERMINAL.md). A task
  * terminal, an agent child nobody opened a tab for, and a session some other
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
 import { storableAddress } from "../browser/browserSession";
-import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
+import {
+  LAUNCHERS,
+  openAttachedChildTab,
+  openFileTab,
+  openSnippetTab,
+  setTabTitle,
+  type LauncherKind,
+  type TabState,
+  type TerminalTab,
+} from "./tabs";
 import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
 
 /** Where the terminal tabs' names, pins and splits of a repository are kept. */
@@ -52,6 +64,11 @@ function isSessionLauncher(launcher: string): launcher is LauncherKind {
   return LAUNCHERS.some((entry) => entry.kind === launcher);
 }
 
+/** A file or snippet pane: it runs no process, so it is restored from its own record. */
+function isFileLauncher(launcher: string): launcher is "file" {
+  return launcher === "file";
+}
+
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
 export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: string | null | undefined): PersistedSplitLeafMeta {
   const url = tab.url ? storableAddress(tab.url) : null;
@@ -64,6 +81,7 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
     ...(tab.pinned ? { pinned: true } : {}),
     ...(tab.kept ? { kept: true } : {}),
     ...(backendId ? { backendSessionId: backendId } : {}),
+    ...(tab.customLauncher ? { customLauncher: tab.customLauncher } : {}),
     ...(tab.parentSessionId ? { parentSessionId: tab.parentSessionId } : {}),
     ...(tab.filePath ? { filePath: tab.filePath } : {}),
     ...(tab.revealLine != null ? { revealLine: tab.revealLine } : {}),
@@ -77,9 +95,20 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
 }
 
 /**
- * The strip to save: terminal tabs that have a backend session and have not
- * ended, in strip order. Null when there are none, so the saved value does not
- * claim a strip that nothing could restore.
+ * Whether a saved split leaf may pair with the tab that carries its id. Tab ids
+ * start over with each page, so a leaf that saved a session is that tab only
+ * when the tab holds the same session; otherwise its name, title and place in
+ * the split would land on whatever fresh tab took the number.
+ */
+export function leafKeepsTab(meta: PersistedSplitLeafMeta | undefined, backendId: string | null | undefined): boolean {
+  return !meta?.backendSessionId || meta.backendSessionId === backendId;
+}
+
+/**
+ * The strip to save, in strip order: terminal tabs that have a backend session
+ * and have not ended, and the file and snippet tabs beside them (a folder pane
+ * is left out: its record does not say it is one). Null when there are none,
+ * so the saved value does not claim a strip that nothing could restore.
  */
 export function buildTabStrip(
   tabs: readonly TerminalTab[],
@@ -91,9 +120,16 @@ export function buildTabStrip(
   const leaves: Record<string, PersistedSplitLeafMeta> = {};
   const seen = new Set<string>();
   tabs.forEach((tab, slotIndex) => {
+    if (order.length >= MAX_STRIP_ENTRIES) return;
+    if (isFileLauncher(tab.launcher)) {
+      if (tab.folderMode) return;
+      order.push(tab.id);
+      leaves[tab.id] = leafMetaForTab(tab, slotIndex, null);
+      return;
+    }
     if (!isSessionLauncher(tab.launcher) || hasEnded(tab)) return;
     const backendId = backendIdOf(tab);
-    if (!backendId || seen.has(backendId) || order.length >= MAX_STRIP_ENTRIES) return;
+    if (!backendId || seen.has(backendId)) return;
     seen.add(backendId);
     order.push(tab.id);
     leaves[tab.id] = leafMetaForTab(tab, slotIndex, backendId);
@@ -149,11 +185,15 @@ export function parsePersistedTabStrip(raw: string | null | undefined): Persiste
   return { activeId, order, leaves };
 }
 
-/** One tab to bring back. `eager` tabs attach now; the rest when first shown. */
+/**
+ * One tab to bring back. `eager` tabs attach now; the rest when first shown.
+ * A file or snippet tab has no session (`sessionId` is null) and is always
+ * eager: there is nothing to take over later.
+ */
 export interface RestoreTab {
   readonly oldId: string;
-  readonly sessionId: string;
-  readonly launcher: LauncherKind;
+  readonly sessionId: string | null;
+  readonly launcher: LauncherKind | "file";
   readonly meta: PersistedSplitLeafMeta;
   readonly title: string | undefined;
   readonly eager: boolean;
@@ -189,25 +229,34 @@ export function planReloadRestore(input: {
   const bySession = new Map<string, AdoptedFact>();
   for (const fact of available) if (!bySession.has(fact.sessionId)) bySession.set(fact.sessionId, fact);
 
-  const kept: Array<{ oldId: string; fact: AdoptedFact; meta: PersistedSplitLeafMeta }> = [];
+  const kept: Array<{ oldId: string; fact: AdoptedFact | null; launcher: LauncherKind | "file"; meta: PersistedSplitLeafMeta }> = [];
   const dropped: string[] = [];
   const usedSessions = new Set<string>();
   const usedOldIds = new Set<string>();
   for (const oldId of strip.order) {
     const meta = strip.leaves[oldId];
-    const sessionId = meta?.backendSessionId;
-    if (!meta || !sessionId || usedOldIds.has(oldId) || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
+    if (!meta || usedOldIds.has(oldId) || kept.length >= maxTabs) {
+      dropped.push(oldId);
+      continue;
+    }
+    if (isFileLauncher(meta.launcher)) {
+      usedOldIds.add(oldId);
+      kept.push({ oldId, fact: null, launcher: meta.launcher, meta });
+      continue;
+    }
+    const sessionId = meta.backendSessionId;
+    if (!sessionId || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
       dropped.push(oldId);
       continue;
     }
     const fact = bySession.get(sessionId);
-    if (!fact || !belongsHere(fact, meta) || kept.length >= maxTabs) {
+    if (!fact || !belongsHere(fact, meta)) {
       dropped.push(oldId);
       continue;
     }
     usedOldIds.add(oldId);
     usedSessions.add(sessionId);
-    kept.push({ oldId, fact, meta });
+    kept.push({ oldId, fact, launcher: fact.launcher, meta });
   }
   if (kept.length === 0) return { tabs: [], activeOldId: null, dropped };
 
@@ -216,13 +265,13 @@ export function planReloadRestore(input: {
   return {
     activeOldId,
     dropped,
-    tabs: kept.map(({ oldId, fact, meta }) => ({
+    tabs: kept.map(({ oldId, fact, launcher, meta }) => ({
       oldId,
-      sessionId: fact.sessionId,
-      launcher: fact.launcher,
+      sessionId: fact?.sessionId ?? null,
+      launcher,
       meta,
-      title: fact.title,
-      eager: oldId === activeOldId || splitLeafIds.has(oldId),
+      title: fact?.title,
+      eager: fact === null || oldId === activeOldId || splitLeafIds.has(oldId),
     })),
   };
 }
@@ -238,19 +287,45 @@ export interface RestoredStrip {
 /**
  * Builds the tab state for a plan through `openAttachedChildTab`, so a restored
  * tab is the same kind of tab a reload's split leaves and agent children
- * already are: it carries `attachSessionId` and takes its session over.
+ * already are: it carries `attachSessionId` and takes its session over, and
+ * keeps the checkout it was hosted in so the next reload still knows it is
+ * this dock's. File and snippet tabs are reopened in place from their saved
+ * record, the way the split hydration reopens such a leaf.
  */
 export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
   let state: TabState = { tabs: [], activeId: null };
   const idMap = new Map<string, string>();
   const deferred = new Set<string>();
   for (const entry of plan.tabs) {
+    if (entry.launcher === "file") {
+      const opened = entry.meta.snippet
+        ? openSnippetTab(state, {
+            title: entry.meta.snippet.title,
+            content: entry.meta.snippet.content,
+            reuseExisting: false,
+            focus: false,
+          })
+        : openFileTab(state, {
+            filePath: entry.meta.filePath,
+            checkout: entry.meta.checkout,
+            line: entry.meta.revealLine ?? null,
+            column: entry.meta.revealColumn ?? null,
+            reuseExisting: false,
+            focus: false,
+          });
+      if (!opened.id) continue;
+      state = opened.state;
+      idMap.set(entry.oldId, opened.id);
+      continue;
+    }
+    if (!entry.sessionId) continue;
     const parentSessionId = entry.meta.parentSessionId;
     const opened = openAttachedChildTab(state, {
       sessionId: entry.sessionId,
       parentSessionId,
       launcher: entry.launcher,
       title: parentSessionId ? (entry.title ?? null) : null,
+      checkout: entry.meta.checkout,
       focus: false,
     });
     if (!opened.id) continue;
@@ -322,5 +397,11 @@ export function mergeRestoredTabs(
 
 /** Whether a saved strip is worth holding the dock empty for until adoption has listed sessions. */
 export function stripWorthWaitingFor(strip: PersistedTabStrip | null): boolean {
-  return strip !== null && strip.order.some((id) => Boolean(strip.leaves[id]?.backendSessionId));
+  return (
+    strip !== null &&
+    strip.order.some((id) => {
+      const meta = strip.leaves[id];
+      return meta !== undefined && (Boolean(meta.backendSessionId) || isFileLauncher(meta.launcher));
+    })
+  );
 }

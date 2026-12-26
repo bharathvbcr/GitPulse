@@ -2,11 +2,12 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import Cloud from "@lucide/svelte/icons/cloud";
   import Cpu from "@lucide/svelte/icons/cpu";
   import Download from "@lucide/svelte/icons/download";
   import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
@@ -19,8 +20,10 @@
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
+  import RunnerReach from "./RunnerReach.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
+    VM_LIFETIME_HOURS,
     VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
@@ -42,13 +45,17 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
+    listRunnerQuarantine,
     listRunnerSessions,
     listRunners,
+    reviewRunnerQuarantine,
     probeRunner,
     reconnectRunnerSession,
     removeRunner,
+    renameRunner,
     saveCloudVmsConfig,
     setProvisionBudget,
     startRunnerSession,
@@ -62,12 +69,23 @@
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
+    type RunnerQuarantineEntry,
     type RunnerSession,
     startSigninChoices,
     type RunnerStatus,
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import {
+    MAX_PARALLEL_CHECKS,
+    pinInputError,
+    reachFailure,
+    runLimited,
+    settledRunners,
+    suggestedHosts,
+    type ReachFailure,
+  } from "./reach";
+  import { maviClient } from "../../mavi/client";
   import type { TerminalSpawned } from "../../terminal/runResult";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
@@ -78,6 +96,8 @@
     terminal: TerminalSpawned;
     launcher: RunnerLauncher;
     title: string;
+    /** The runner session it shows, so its tab can reconnect it. */
+    runnerSessionId?: string;
   }
 
   let {
@@ -105,6 +125,19 @@
   let newAlias = $state("");
   let newLabel = $state("");
   let newHostKey = $state("");
+  let newHostCa = $state("");
+  /** Hosts ssh already knows, offered while the alias is typed. */
+  let sshHosts = $state<string[]>([]);
+  const hostSuggestions = $derived(suggestedHosts(sshHosts, runners));
+
+  /** Failed checks by runner. The backend keeps the last good probe, so a host that is down is only known here. */
+  let reach = $state<Record<string, ReachFailure>>({});
+  /** Runners being checked now; several can be at once. */
+  let probing = $state<ReadonlySet<string>>(new Set());
+  let checkingAll = $state(false);
+
+  let renamingId = $state<string | null>(null);
+  let renameLabel = $state("");
 
   // Start session form
   let startRunnerId = $state("");
@@ -115,7 +148,10 @@
   let startAccount = $state("");
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
-  let lastBringBack = $state<SnapshotReview | null>(null);
+  /** The review on screen and the repository its work is in, which stays when the open one changes. */
+  let openReview = $state<{ repoPath: string; review: SnapshotReview } | null>(null);
+  /** Brought-back work of the open repository that waits for a review; null when it could not be read. */
+  let quarantine = $state<RunnerQuarantineEntry[] | null>([]);
 
   // Cloud VMs config & budget form
   let budgetCapDollars = $state("50");
@@ -131,6 +167,9 @@
   let vmSize = $state<(typeof VM_SIZES)[number]>("medium");
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
+  /** Blank uses the configured lifetime, else 24 hours (`DEFAULT_MAX_LIFETIME_S`). */
+  let vmMaxLifetimeHours = $state("");
+  const defaultLifetimeHours = $derived(Math.ceil((cloudConfig?.max_lifetime_s ?? 24 * 3600) / 3600));
   // Only used when the configured instance type is one Waylode has no price for.
   // `<input type="number">` binds a number, or null once cleared.
   let vmHourlyCents = $state<string | number | null>("");
@@ -138,9 +177,12 @@
 
   /** Switching repositories starts a new read; an older one must not draw over it. */
   let refreshTicket = 0;
+  /** Counts changes to the runners' rows, so a slow refresh does not undo one made meanwhile. */
+  let runnerEdits = 0;
 
   async function refreshAll() {
     const ticket = ++refreshTicket;
+    const edits = runnerEdits;
     loading = true;
     error = null;
     try {
@@ -151,14 +193,17 @@
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      // The sessions read asks every host, which takes a while when one is down.
+      const settled = await settledRunners(nextRunners, edits !== runnerEdits, listRunners);
       if (ticket !== refreshTicket) return;
+      const labels = new Map(settled.map((r) => [r.id, r.label]));
       status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
+      runners = settled;
+      sessions = nextSessions.map((s) => ({ ...s, runner_label: labels.get(s.runner_id) ?? s.runner_label }));
       budget = nextBudget;
       cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
+      if (!startRunnerId && settled[0]) {
+        startRunnerId = settled[0].id;
       }
       if (nextCfg) {
         cfgRegion = nextCfg.region || "us-east-1";
@@ -174,12 +219,24 @@
     } finally {
       if (ticket === refreshTicket) loading = false;
     }
+    void refreshQuarantine();
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();
   }
 
+  async function refreshQuarantine() {
+    const repo = $currentRepoPath;
+    const listed = repo ? await listRunnerQuarantine(repo).catch(() => null) : [];
+    if (repo === $currentRepoPath) quarantine = listed;
+  }
+
   $effect(() => {
     if (active) void refreshAll();
+  });
+
+  $effect(() => {
+    // Suggestions only: a failed read leaves the field to be typed.
+    if (active) void maviClient.sshHosts().then((list) => (sshHosts = list)).catch(() => {});
   });
 
   onMount(() => {
@@ -192,21 +249,33 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    const pinError = pinInputError(newHostKey, newHostCa, isValidHostPublicKeyFormat);
+    if (pinError) {
+      error = pinError;
       return;
     }
+    // A CA line is taken from either field; `pinInputError` refused both at once.
+    const routed = routeAddRunnerHostKey(newHostKey);
+    const hostPublicKey = routed.hostPublicKey;
+    const hostCaLine = routed.hostCaLine ?? (newHostCa.trim() || null);
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const how = hostPublicKey
+        ? "with the host key you pinned"
+        : hostCaLine
+          ? "with the host CA you pinned"
+          : "with the host key you confirmed. If the dialog said none is pinned, approving this host needs its key pasted";
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
+      runnerEdits++;
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      newHostCa = "";
+      notice = `Added SSH runner "${added.label}" ${how}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -214,14 +283,90 @@
     }
   }
 
+  /** The host answered since its last failed check. */
+  function clearReach(runnerId: string) {
+    const { [runnerId]: _cleared, ...rest } = reach;
+    reach = rest;
+  }
+
+  /** Checks one runner and keeps the outcome on its row, so checks running together never overwrite each other. */
+  async function checkRunner(runnerId: string) {
+    if (probing.has(runnerId)) return null;
+    probing = new Set([...probing, runnerId]);
+    try {
+      const probe = await probeRunner(runnerId);
+      runnerEdits++;
+      runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
+      clearReach(runnerId);
+      return probe;
+    } catch (err) {
+      reach = { ...reach, [runnerId]: reachFailure(err) };
+      return null;
+    } finally {
+      probing = new Set([...probing].filter((id) => id !== runnerId));
+    }
+  }
+
   async function handleProbe(runnerId: string) {
-    busyId = `probe:${runnerId}`;
+    error = null;
+    notice = null;
+    const probe = await checkRunner(runnerId);
+    if (probe) notice = probeNotice(probe);
+  }
+
+  /** Only ever on a click: each check runs commands on the host. */
+  async function handleCheckAll() {
+    if (checkingAll) return;
+    checkingAll = true;
     error = null;
     notice = null;
     try {
-      const probe = await probeRunner(runnerId);
-      runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
-      notice = probeNotice(probe);
+      await runLimited(runners.map((r) => r.id), MAX_PARALLEL_CHECKS, async (id) => { await checkRunner(id); });
+    } finally {
+      checkingAll = false;
+    }
+  }
+
+  function startRename(runner: RunnerView) {
+    renamingId = runner.id;
+    renameLabel = runner.label;
+  }
+
+  /** Closes the form and hands the keyboard back to the row's rename button. */
+  function endRename() {
+    const id = renamingId;
+    renamingId = null;
+    void tick().then(() => document.getElementById(`runner-rename-${id}`)?.focus());
+  }
+
+  function escapeRename(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    endRename();
+  }
+
+  function focusRename(input: HTMLInputElement) {
+    input.focus();
+    input.select();
+  }
+
+  async function handleRename(event: SubmitEvent, runnerId: string) {
+    event.preventDefault();
+    if (!renameLabel.trim()) {
+      error = "Enter a name for the runner.";
+      return;
+    }
+    busyId = `rename:${runnerId}`;
+    error = null;
+    notice = null;
+    try {
+      const renamed = await renameRunner(runnerId, renameLabel);
+      runnerEdits++;
+      runners = runners.map((r) => (r.id === runnerId ? { ...r, label: renamed.label } : r));
+      sessions = sessions.map((s) => (s.runner_id === runnerId ? { ...s, runner_label: renamed.label } : s));
+      if (renamingId === runnerId) endRename();
+      // The approvals name the runner too.
+      void refreshApprovals();
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -235,6 +380,7 @@
     notice = null;
     try {
       await removeRunner(runnerId);
+      runnerEdits++;
       runners = runners.filter((r) => r.id !== runnerId);
       if (startRunnerId === runnerId) startRunnerId = runners[0]?.id ?? "";
       notice = "Removed runner.";
@@ -271,6 +417,7 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      clearReach(started.session.runner_id);
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
@@ -296,6 +443,7 @@
         terminal,
         launcher,
         title: `${launcher} · ${session?.runner_label || terminal.id}`,
+        runnerSessionId: session?.id,
       });
     } catch (err) {
       error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
@@ -308,6 +456,7 @@
     try {
       const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      if (session) clearReach(session.runner_id);
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
       await showTerminalTab(session, term, $currentRepoPath ?? "");
     } catch (err) {
@@ -336,7 +485,11 @@
     error = null;
     try {
       const review = await bringBackRunnerSession(sessionId);
-      lastBringBack = review;
+      openReview = {
+        repoPath: sessions.find((s) => s.id === sessionId)?.repo_path || ($currentRepoPath ?? ""),
+        review,
+      };
+      void refreshQuarantine();
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
@@ -344,6 +497,28 @@
     } finally {
       busyId = null;
     }
+  }
+
+  async function handleReview(id: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busyId = `review:${id}`;
+    error = null;
+    try {
+      openReview = { repoPath: repo, review: await reviewRunnerQuarantine(repo, id) };
+    } catch (err) {
+      error = formatError(err);
+      void refreshQuarantine();
+    } finally {
+      busyId = null;
+    }
+  }
+
+  /** The reviewed work was accepted or discarded, so its entry is gone. */
+  function handleSettled(message: string) {
+    openReview = null;
+    notice = message;
+    void refreshQuarantine();
   }
 
   async function handleCleanup(sessionId: string) {
@@ -430,6 +605,8 @@
       monthly_budget_cap_cents: capCents,
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
+      // Not in this form: kept, since it sets what each VM reserves.
+      max_lifetime_s: cloudConfig?.max_lifetime_s ?? null,
     };
     busyId = "save-cloud-cfg";
     error = null;
@@ -467,6 +644,7 @@
         region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
         idle_destroy_after_s: idle.value,
         estimated_hourly_cents: estimate.value,
+        max_lifetime_s: vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) * 3600 : null,
       });
       vmAlias = "";
       vmLabel = "";
@@ -551,10 +729,25 @@
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
     <!-- Left column: SSH Runners + Add + Launch -->
     <div class="flex flex-col gap-3">
-      <h4 class="gp-label flex items-center gap-1.5">
-        <Server size={12} />
-        <span>BYOK SSH Runners ({runners.length})</span>
-      </h4>
+      <div class="flex items-center justify-between gap-2">
+        <h4 class="gp-label flex items-center gap-1.5">
+          <Server size={12} />
+          <span>BYOK SSH Runners ({runners.length})</span>
+        </h4>
+        {#if runners.length > 0}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={checkingAll}
+            onclick={() => void handleCheckAll()}
+            data-testid="runners-check-all"
+          >
+            <Wrench size={11} />
+            <span>Check all</span>
+          </button>
+        {/if}
+      </div>
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -564,8 +757,14 @@
             placeholder="SSH Host alias (e.g. devbox)"
             bind:value={newAlias}
             aria-label="SSH Host alias"
+            list="runner-ssh-hosts"
+            autocomplete="off"
+            spellcheck="false"
             data-testid="runner-alias-input"
           />
+          <datalist id="runner-ssh-hosts">
+            {#each hostSuggestions as host (host)}<option value={host}></option>{/each}
+          </datalist>
           <input
             type="text"
             class="gp-field"
@@ -577,13 +776,21 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Host public key (optional, e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…) or @cert-authority line"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
+          aria-label="Pinned SSH host public key or host CA line"
           data-testid="runner-hostkey-input"
         />
+        <input
+          type="text"
+          class="gp-field font-mono text-micro"
+          placeholder="Host CA line (optional, e.g. @cert-authority devbox ssh-ed25519 AAAA…)"
+          bind:value={newHostCa}
+          aria-label="SSH host CA line"
+          data-testid="runner-hostca-input"
+        />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Leave blank to use your known hosts, or to check the fingerprint in a native dialog (no TOFU). A host behind a proxy needs its key pasted.</span>
           <button
             type="submit"
             class="gp-btn"
@@ -600,7 +807,7 @@
 
       {#if runners.length === 0}
         <p class="text-meta text-textMuted" data-testid="runners-empty">
-          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host key above.
+          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias above.
         </p>
       {:else}
         <ul class="flex flex-col gap-2">
@@ -608,9 +815,28 @@
             <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="runner-row">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="text-xs font-medium text-textPrimary truncate">
-                    {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
-                  </div>
+                  {#if renamingId === runner.id}
+                    <form
+                      class="flex items-center gap-1"
+                      onsubmit={(event) => void handleRename(event, runner.id)}
+                    >
+                      <input
+                        type="text"
+                        class="gp-field"
+                        bind:value={renameLabel}
+                        use:focusRename
+                        onkeydown={escapeRename}
+                        aria-label={`New name for ${runner.label}`}
+                        data-testid="runner-rename-input"
+                      />
+                      <button type="submit" class="gp-btn" data-size="sm" onkeydown={escapeRename} disabled={busyId === `rename:${runner.id}`}>Save</button>
+                      <button type="button" class="gp-btn" data-size="sm" onkeydown={escapeRename} onclick={endRename}>Cancel</button>
+                    </form>
+                  {:else}
+                    <div class="text-xs font-medium text-textPrimary truncate">
+                      {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
+                    </div>
+                  {/if}
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
@@ -618,12 +844,23 @@
                     type="button"
                     class="gp-btn"
                     data-size="sm"
-                    disabled={busyId === `probe:${runner.id}`}
+                    disabled={probing.has(runner.id)}
                     onclick={() => void handleProbe(runner.id)}
                     data-testid="runner-probe-btn"
                   >
                     <Wrench size={11} />
                     <span>Probe</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    onclick={() => startRename(runner)}
+                    aria-label={`Rename runner ${runner.label}`}
+                    id={`runner-rename-${runner.id}`}
+                    data-testid="runner-rename-btn"
+                  >
+                    <Pencil size={12} />
                   </button>
                   <button
                     type="button"
@@ -638,11 +875,9 @@
                   </button>
                 </div>
               </div>
+              <RunnerReach failure={reach[runner.id] ?? null} probe={runner.last_probe} />
               {#if runner.last_probe}
                 <div class="flex flex-wrap items-center gap-1.5 text-micro">
-                  <span class="gp-chip" data-tone={runner.last_probe.ready ? "ok" : "warn"}>
-                    {runner.last_probe.ready ? "Ready" : "Check failed"}
-                  </span>
                   {#if runner.last_probe.os || runner.last_probe.arch}
                     <span class="text-textMuted font-mono">
                       {runner.last_probe.os ?? "?"}/{runner.last_probe.arch ?? "?"}
@@ -744,14 +979,14 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
+            <span class="font-medium text-textPrimary">Reserved for <span data-testid="cloud-budget-period">{budget.period_ym}</span> (UTC) / cap</span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Each VM reserves its whole maximum lifetime at launch, at the hourly price from Waylode's table or the value you typed. Teardown in the same UTC month returns the unused hours, and each UTC month starts from zero. It is not AWS billing.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -801,6 +1036,15 @@
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
           <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
         </div>
+        <select class="gp-select" bind:value={vmMaxLifetimeHours} aria-label="VM maximum lifetime" data-testid="vm-max-lifetime-select">
+          <option value="">Maximum lifetime: {defaultLifetimeHours}h (default)</option>
+          {#each VM_LIFETIME_HOURS as hours (hours)}
+            <option value={String(hours)}>Maximum lifetime: {hours}h</option>
+          {/each}
+        </select>
+        <p class="text-micro text-textMuted" data-testid="vm-lifetime-note">
+          Launch reserves all {vmMaxLifetimeHours || defaultLifetimeHours}h against the monthly cap; choose a shorter lifetime to reserve less.
+        </p>
         <div class="flex justify-end">
           <button
             type="submit"
@@ -828,7 +1072,7 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd} · {formatCentsUsd(vm.reserved_cents)} reserved · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
@@ -890,6 +1134,11 @@
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
+              {#if session.attached}
+                <span class="gp-chip" data-tone="warn" title="Reconnect adds one more view: each shows the same screen and can type into it" data-testid="runner-session-attached">
+                  Open in {session.attached} {session.attached === 1 ? "place" : "places"}
+                </span>
+              {/if}
               <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session.id)} disabled={busyId === `reconnect:${session.id}`}>
                 <RotateCcw size={11} />
                 <span>Reconnect</span>
@@ -913,7 +1162,41 @@
     {/if}
   </div>
 
-  {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+  {#if quarantine === null}
+    <p class="text-meta text-textMuted" data-testid="runner-quarantine-unread">
+      Couldn't read the work waiting for review. Refresh to try again.
+    </p>
+  {:else if quarantine.length > 0}
+    <div class="flex flex-col gap-2" data-testid="runner-quarantine-list">
+      <h4 class="gp-label">Waiting for review ({quarantine.length})</h4>
+      <ul class="flex flex-col gap-1.5">
+        {#each quarantine as entry (entry.id)}
+          <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
+            <span class="text-micro text-textMuted font-mono truncate">{entry.lane} · {entry.tip_oid.slice(0, 8)}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busyId === `review:${entry.id}`}
+              onclick={() => void handleReview(entry.id)}
+              aria-label={`Review ${entry.lane} at ${entry.tip_oid.slice(0, 8)}`}
+            >
+              Review
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
+  {#if openReview}
+    {#key openReview.review.id}
+      <BringBackReview
+        review={openReview.review}
+        repoPath={openReview.repoPath}
+        onSettled={handleSettled}
+        onClose={() => (openReview = null)}
+      />
+    {/key}
   {/if}
 </section>

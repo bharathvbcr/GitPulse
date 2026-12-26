@@ -20,6 +20,12 @@
 //!   git releases its own locks, a grace, then SIGKILL, exactly as for a
 //!   timeout. There is no second kill path here.
 //!
+//! One command that is not a read uses the same registry: a Manvi action
+//! (`cmd_manvi_run_action`) registers its `run_id` here, so the panel's Stop
+//! reaches it through `cmd_cancel_read`. It takes its flag with
+//! [`ReadScope::flag`] and never enters the scope, so the policy gate that runs
+//! before the command is not itself cancelled.
+//!
 //! The frontend decides when a request has no caller left (the last interested
 //! caller of a call it joined with others has gone). The backend adds the same
 //! rule for reads it joined itself: a shared read is cancelled only when every
@@ -237,6 +243,12 @@ impl ReadScope {
             id: Some(id.to_string()),
             cancel: Some(cancel),
         }
+    }
+
+    /// This request's flag, for a runner that polls it directly rather than
+    /// through the scope [`Self::enter`] puts in force.
+    pub(crate) fn flag(&self) -> Option<&ReadCancel> {
+        self.cancel.as_ref()
     }
 
     /// Puts this request's flag in force on the current thread. A thread the

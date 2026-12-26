@@ -7,6 +7,7 @@ import {
   clampPaneHeight,
   fitPaneHeight,
   nudgedPaneHeight,
+  nudgedPaneWidth,
   startPaneDrag,
   type PaneBounds,
 } from "./paneHeight";
@@ -66,6 +67,14 @@ describe("nudgedPaneHeight", () => {
   });
 });
 
+describe("nudgedPaneWidth", () => {
+  it("grows on ArrowLeft, shrinks on ArrowRight, and ignores other keys", () => {
+    expect(nudgedPaneWidth("ArrowLeft", 400, 24)).toBe(424);
+    expect(nudgedPaneWidth("ArrowRight", 400, 24)).toBe(376);
+    expect(nudgedPaneWidth("ArrowUp", 400, 24)).toBeNull();
+  });
+});
+
 describe("startPaneDrag", () => {
   function handle() {
     const target = new EventTarget();
@@ -73,7 +82,7 @@ describe("startPaneDrag", () => {
     const releasePointerCapture = vi.fn();
     return Object.assign(target, { setPointerCapture, releasePointerCapture });
   }
-  function pointerDown(target: EventTarget, init: { button?: number; clientY?: number } = {}) {
+  function pointerDown(target: EventTarget, init: { button?: number; clientX?: number; clientY?: number } = {}) {
     const preventDefault = vi.fn();
     const event = { button: 0, clientY: 500, pointerId: 7, currentTarget: target, preventDefault, ...init };
     return { event: event as unknown as PointerEvent, preventDefault };
@@ -110,6 +119,21 @@ describe("startPaneDrag", () => {
     fire(target, "pointermove", 5_000);
     expect(handlers.onHeight).toHaveBeenLastCalledWith(100);
     expect(handlers.onEnd).not.toHaveBeenCalled();
+  });
+
+  it("sizes a pane by its left edge along x alone, left growing it", () => {
+    const target = handle();
+    const { event } = pointerDown(target, { clientX: 800, clientY: 500 });
+    const handlers = { onHeight: vi.fn(), onEnd: vi.fn() };
+    expect(startPaneDrag(event, 300, BOUNDS, handlers, "left")).toBe(true);
+    const move = (clientX: number, clientY: number) =>
+      target.dispatchEvent(Object.assign(new Event("pointermove"), { clientX, clientY }));
+    move(750, 10);
+    expect(handlers.onHeight).toHaveBeenLastCalledWith(350);
+    move(900, 10);
+    expect(handlers.onHeight).toHaveBeenLastCalledWith(200);
+    move(0, 500);
+    expect(handlers.onHeight).toHaveBeenLastCalledWith(500);
   });
 
   it.each(["pointerup", "pointercancel"])("ends once on %s, releases capture and stops listening", (type) => {

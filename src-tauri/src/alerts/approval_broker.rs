@@ -1794,6 +1794,87 @@ pub fn query_human_issuance_via_default_socket(
     query_human_issuance_via_socket(&path, session_id, request_id, text_sha256)
 }
 
+/* ── Desktop process-wide broker lifecycle ───────────────────────────────── */
+
+/// The desktop app's broker, its socket server and the control-plane lease
+/// that makes this process the one owner of that socket.
+#[cfg(unix)]
+struct DesktopBroker {
+    broker: Arc<ApprovalBroker>,
+    server: ApprovalBrokerServer,
+    _lock: crate::alerts::control_plane::ControlPlaneLock,
+}
+
+#[cfg(unix)]
+static DESKTOP_BROKER: Mutex<Option<DesktopBroker>> = Mutex::new(None);
+
+/// Starts the desktop process's [`ApprovalBroker`] and serves it at
+/// [`default_socket_path`], so a `waylode-hook` in another process can verify
+/// that a `HumanConfirmed` mailbox message was issued by this app.
+///
+/// The broker answers from the process-wide issuance ledger, scoped to the
+/// default mailbox, which is where the app's own deposits are recorded. Remote
+/// approval stays inactive, so permission requests are still bypassed to the
+/// native prompt. Calling it again while a broker is running does nothing.
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "gui")), allow(dead_code))]
+pub fn start_desktop_broker() -> Result<(), String> {
+    let mut slot = DESKTOP_BROKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return Ok(());
+    }
+    let socket_path =
+        default_socket_path().ok_or_else(|| "there is no Waylode runtime directory".to_owned())?;
+    let mailbox_root = crate::agent_mailbox::Mailbox::default_root()
+        .ok_or_else(|| "there is no Waylode state directory".to_owned())?;
+    // The lease lives beside the socket it guards. `bind_private` already needs
+    // that directory private and free of symlinks, so the lease cannot fail
+    // where the socket would have bound. The configuration directory may be
+    // reached through a symlink, and a lease there would refuse it.
+    let socket_dir = socket_path.parent().ok_or_else(|| {
+        format!(
+            "the approval broker socket path has no directory: {}",
+            socket_path.display()
+        )
+    })?;
+    let lock = crate::alerts::control_plane::ControlPlaneLock::try_acquire(
+        socket_dir,
+        crate::alerts::control_plane::ControlPlaneOwnerMode::Desktop,
+        &socket_path,
+    )?
+    .ok_or_else(|| "control-plane.lock is held by another process".to_owned())?;
+    let broker = Arc::new(ApprovalBroker::new(
+        "host-desktop",
+        mailbox_root,
+        default_presence_provider(),
+        Arc::new(TrustedApprovalKeyStore::new()),
+    ));
+    let server = ApprovalBrokerServer::bind_and_start(socket_path, Arc::clone(&broker))?;
+    *slot = Some(DesktopBroker {
+        broker,
+        server,
+        _lock: lock,
+    });
+    Ok(())
+}
+
+/// Stops the desktop broker's socket server and releases its control-plane
+/// lease. Does nothing when no broker was started.
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "gui")), allow(dead_code))]
+pub fn shutdown_desktop_broker() {
+    let taken = DESKTOP_BROKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(mut desktop) = taken {
+        desktop.server.shutdown();
+        desktop.broker.release_all_holds("desktop_shutdown");
+    }
+}
+
 /// Sends a `register_or_attach` request from `waylode-hook permission-bridge`
 /// and waits up to `wait_budget` for the broker's [`HookBrokerReply`].
 ///
