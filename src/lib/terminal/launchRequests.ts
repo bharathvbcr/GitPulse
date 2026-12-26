@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@ import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { agentProvider, type AgentProvider } from "./hostedAgent";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
@@ -61,9 +62,9 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(sessionId: string, prompt?: string, provider: AgentProvider = "claude"): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -86,6 +87,8 @@ interface LaunchRequest {
    */
   reference?: string;
   referenceCheckout?: string;
+  /** The text holds what other people wrote (a CI log, review comments): only an agent's tab may take it. */
+  referenceOutside?: boolean;
   /** Absent for a plain session; a literal CLI argument when present. */
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
@@ -108,6 +111,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** The saved launcher a `shell` launch runs instead of the login shell. */
+  customLauncher?: CustomLauncherRef;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
   attachTerminal?: TerminalSpawned;
   complete(error?: string): void;
@@ -201,22 +206,25 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
       // for every launcher, which is what makes "new shell" fit this channel.
       agentPromptArgs(launcher, prompt);
+      if (options?.customLauncher && launcher !== "shell") {
+        throw new Error("A custom launcher takes the place of a shell, not of another launcher.");
+      }
       if (options?.resume) {
         if (options.resume.fork) {
           if (launcher !== "claude" || !isSessionId(options.resume.sessionId)) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          !agentProvider(launcher)
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,
@@ -249,6 +257,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
       );
@@ -322,15 +331,16 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * session `repoPath`'s terminal panel would send it to, unsubmitted. Resolves
      * once the panel has inserted it; rejects with the reason when no session
      * could take it, the panel never claimed it, or `signal` aborted. `checkout`
-     * is the checkout of the file the text is about.
+     * is the checkout of the file the text is about. `outside` text was written
+     * by others, so a plain terminal, where it could run, is never given it.
      */
-    async requestReference(repoPath: string, reference: string, checkout: string, signal?: AbortSignal): Promise<void> {
+    async requestReference(repoPath: string, reference: string, checkout: string, signal?: AbortSignal, options: { outside?: boolean } = {}): Promise<void> {
       if (!reference.trim()) throw new Error("There is nothing to send.");
       if (new TextEncoder().encode(reference).length > AGENT_MESSAGE_MAX_BYTES) {
         throw new Error(`The text is longer than the ${AGENT_MESSAGE_MAX_BYTES} bytes that can be sent to an agent.`);
       }
       return enqueue(
-        { repoPath, launcher: "reference", reference, referenceCheckout: checkout },
+        { repoPath, launcher: "reference", reference, referenceCheckout: checkout, ...(options.outside ? { referenceOutside: true } : {}) },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
       );
@@ -414,10 +424,10 @@ export function claimedFileOpen(
  * treats any other request as a session to open.
  */
 export function claimedReference(
-  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout">,
-): { text: string; checkout: string } | null {
+  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout" | "referenceOutside">,
+): { text: string; checkout: string; outside?: true } | null {
   if (request.launcher !== "reference" || !request.reference) return null;
-  return { text: request.reference, checkout: request.referenceCheckout ?? "" };
+  return { text: request.reference, checkout: request.referenceCheckout ?? "", ...(request.referenceOutside ? { outside: true } : {}) };
 }
 
 export const AGENT_KICKOFF_EVENT = "gitpulse-agent-kickoff";

@@ -109,6 +109,10 @@ pub async fn cmd_get_file_diff(
 /// with the read's own end is not a failure. The answer says whether a live
 /// read was signalled, which no caller needs to act on.
 ///
+/// Also stops a Manvi action by the `run_id` it was started with
+/// (`cmd_manvi_run_action`); there the caller does read the answer, and asks
+/// again while its run has neither registered nor ended.
+///
 /// Reads nothing and writes nothing in the repository, so it is not guarded.
 #[tauri::command(async)]
 pub fn cmd_cancel_read(request_id: String) -> bool {
@@ -159,25 +163,39 @@ pub async fn cmd_get_commit_file_diff(
     .await
 }
 
+/// What `to` changed since its merge base with `from` (`from...to`); with
+/// `file_path`, that one file of it.
 #[tauri::command(async)]
 pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    file_path: Option<String>,
     ignore_whitespace: Option<bool>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff_with_options(
-            &repo_path,
-            &from,
-            &to,
-            ignore_whitespace.unwrap_or(false),
-        )
+        let ignore_ws = ignore_whitespace.unwrap_or(false);
+        match file_path {
+            Some(path) => GitReader::get_range_file_diff_with_options(
+                &repo_path, &from, &to, &path, ignore_ws,
+            ),
+            None => GitReader::get_range_diff_with_options(&repo_path, &from, &to, ignore_ws),
+        }
     })
     .await
+}
+
+/// The files [`cmd_get_range_diff`] changes, with their counts.
+#[tauri::command(async)]
+pub async fn cmd_get_range_files(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<CompareFiles, IpcError> {
+    off_thread(move || GitReader::get_range_files(&repo_path, &from, &to)).await
 }
 
 /// The direct change between two commits, `from..to` (see
@@ -309,14 +327,23 @@ pub async fn cmd_verify_tag_signature(
     off_thread(move || verify_tag_signature(&repo_path, &tag_name)).await
 }
 
+/// File text at `commit_id`, or without one from the working tree, or from the
+/// index when `from_index` is set.
 #[tauri::command(async)]
 pub async fn cmd_get_file_content(
     repo_path: String,
     file_path: String,
     commit_id: Option<String>,
+    from_index: Option<bool>,
 ) -> Result<String, IpcError> {
-    off_thread(move || GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref()))
-        .await
+    off_thread(move || {
+        if commit_id.is_none() && from_index == Some(true) {
+            GitReader::get_staged_file_content(&repo_path, &file_path)
+        } else {
+            GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref())
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -423,8 +450,27 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    ignore_whitespace: Option<bool>,
+    ignore_revs: Option<bool>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    let options = BlameOptions {
+        ignore_whitespace: ignore_whitespace.unwrap_or(false),
+        ignore_revs: ignore_revs.unwrap_or(false),
+    };
+    off_thread(move || {
+        GitReader::get_file_blame_with(&repo_path, &file_path, revision.as_deref(), options)
+    })
+    .await
+}
+
+/// The newest commits that changed one file, followed through its renames.
+#[tauri::command(async)]
+pub async fn cmd_get_file_history(
+    repo_path: String,
+    file_path: String,
+    limit: usize,
+) -> Result<FileHistoryPage, IpcError> {
+    off_thread(move || GitReader::get_file_history(&repo_path, &file_path, limit)).await
 }
 
 #[tauri::command(async)]

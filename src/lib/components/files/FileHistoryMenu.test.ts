@@ -31,6 +31,13 @@ describe("FileHistoryMenu", () => {
     expect(source).toContain('aria-label="Restore {name} at {c.id.slice(0, 7)}"');
   });
 
+  it("opens a commit at the name the file had in it, and restores only under the present name", () => {
+    expect(source).toContain("onclick={() => openChange(c.id, c.path)}");
+    expect(source).toContain("Renamed from {c.renamedFrom}");
+    const restore = source.indexOf("data-file-history-restore=");
+    expect(source.lastIndexOf("{#if c.path === path}", restore)).toBeGreaterThan(source.indexOf("Renamed from {c.renamedFrom}"));
+  });
+
   it("preserves keyboard arrow navigation across commit rows", () => {
     expect(source).toContain('button[data-file-history-commit]');
     expect(source).toContain("group-hover/row:opacity-100 group-focus-within/row:opacity-100");

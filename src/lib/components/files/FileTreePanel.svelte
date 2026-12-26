@@ -92,7 +92,7 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { runBatchDiscard } from "../../files/discardFlow";
+  import { runBatchDiscard, runFileDiscard } from "../../files/discardFlow";
   import { toastStore } from "../../stores/toastStore";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
@@ -1347,16 +1347,7 @@
   async function discardFile(path: string) {
     closeContextMenu();
     if (isOverrideRepo) return;
-    // The repository this file belongs to, held across the confirm.
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    await runFileDiscard({ store: repoStore, ask: askConfirm, say: toastStore.add, path });
   }
 
   // Only the open checkout's changes are listed: a tree of another folder offers no discard.

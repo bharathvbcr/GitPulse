@@ -22,13 +22,10 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
+use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -354,6 +351,247 @@ pub(crate) fn parse_remote_fingerprint_answer(
     }))
 }
 
+/// The largest file copied to a host as an attachment.
+const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+/// The most copied to a host for one message.
+const MAX_UPLOAD_TURN_BYTES: u64 = 50 * 1024 * 1024;
+/// How long copying one file may take, connection included.
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
+const UPLOAD_DIR_PREFIX: &str = "mavi-attachments.";
+/// Marks the line that names the upload directory, since a login shell may
+/// print lines of its own first.
+const UPLOAD_DIR_MARK: &str = "MAVI_UPLOAD_DIR ";
+
+/// The directory on the host that holds what one thread attached. `mktemp`
+/// makes it, so no other account on that machine can have prepared it or read
+/// what is in it.
+#[derive(Debug, Default)]
+pub(crate) struct Uploads {
+    dir: Option<String>,
+    /// How many files were copied, for a name none of them shares.
+    files: u64,
+    /// The thread has ended: nothing more is copied for it.
+    closed: bool,
+}
+
+/// `name` as a plain file name: ASCII letters, digits, `.`, `_` and `-`, at
+/// most 100 bytes, never starting with a dot or a dash.
+fn upload_name(name: &str) -> String {
+    let safe: String = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() => c,
+            '.' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    let safe = safe.trim_start_matches(['.', '-']);
+    // The end is kept: it holds the extension.
+    let from = safe.char_indices().rev().nth(99).map_or(0, |(at, _)| at);
+    let safe = &safe[from..];
+    if safe.is_empty() {
+        "attachment".into()
+    } else {
+        safe.into()
+    }
+}
+
+/// Whether `dir`, as the host printed it, is an upload directory [`Uploads`]
+/// may name to the agent and remove.
+fn valid_upload_dir(dir: &str) -> bool {
+    let last = dir.rsplit('/').next().unwrap_or_default();
+    dir.starts_with('/')
+        && valid_remote_dir(dir)
+        && !dir.chars().any(char::is_control)
+        && dir.split('/').all(|part| part != "..")
+        && last
+            .strip_prefix(UPLOAD_DIR_PREFIX)
+            .is_some_and(|rest| !rest.is_empty())
+}
+
+/// The POSIX script that writes its input to `name` in the upload directory
+/// and prints that directory. `dir` is used when it is still there and this
+/// account's own; otherwise a new one is made, readable by this account only.
+/// A link that drops ends the input early, and nobody is left to hear which
+/// directory that was, so anything but `size` bytes is removed again here.
+fn upload_script(dir: Option<&str>, name: &str, size: usize) -> String {
+    format!(
+        r#"umask 077; new=; d={}; if [ -z "$d" ] || [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then d=$(mktemp -d "${{TMPDIR:-/tmp}}/{UPLOAD_DIR_PREFIX}XXXXXXXXXX") && d=$(cd "$d" && pwd -P) || exit 94; new=1; fi; f="$d"/{}; cat >"$f" && [ "$(($(wc -c <"$f")))" -eq {size} ] || {{ rm -f -- "$f"; [ -z "$new" ] || rm -rf -- "$d"; exit 95; }}; printf '{UPLOAD_DIR_MARK}%s\n' "$d""#,
+        quote(dir.unwrap_or_default()),
+        quote(name)
+    )
+}
+
+/// The POSIX script that removes an upload directory this account owns.
+fn remove_uploads_script(dir: &str) -> String {
+    format!(
+        r#"d={}; [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] && rm -rf -- "$d"; exit 0"#,
+        quote(dir)
+    )
+}
+
+/// The upload directory [`upload_script`] printed.
+fn parse_upload_dir(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(UPLOAD_DIR_MARK))
+        .filter(|dir| valid_upload_dir(dir))
+        .map(str::to_owned)
+}
+
+/// The content of the file at `path`, or why it is not copied. `left` is what
+/// the message may still copy.
+fn read_for_upload(path: Option<&str>, left: u64) -> Result<Vec<u8>, &'static str> {
+    const UNREADABLE: &str = "File not found or unreadable.";
+    const TOO_LARGE: &str = "Not copied to the host: the file is larger than 20 MiB.";
+    let path = path.ok_or(UNREADABLE)?;
+    let meta = std::fs::metadata(path).map_err(|_| UNREADABLE)?;
+    if meta.is_dir() {
+        return Err("Not copied to the host: folders are not copied, only files.");
+    }
+    if !meta.is_file() {
+        return Err(UNREADABLE);
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_UPLOAD_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| UNREADABLE)?;
+    let size = bytes.len() as u64;
+    if size > MAX_UPLOAD_BYTES {
+        return Err(TOO_LARGE);
+    }
+    if size > left {
+        return Err("Not copied to the host: a message copies at most 50 MiB.");
+    }
+    Ok(bytes)
+}
+
+impl Uploads {
+    /// Copies one attachment to `host`. `sent` counts what the message has
+    /// copied so far. A file that cannot be copied is named with the reason; a
+    /// host that cannot be reached or written to is an error.
+    pub(crate) fn copy(
+        &mut self,
+        host: &str,
+        path: Option<&str>,
+        name: &str,
+        sent: &mut u64,
+    ) -> Result<super::wire::HostFile, String> {
+        use super::wire::HostFile;
+        self.copy_with(path, name, sent, |script, bytes| {
+            write_remote(host, &in_sh(script), bytes)
+                .map_err(|why| format!("Couldn't copy {name} to {host}: {why}"))
+        })
+        .map(|copied| match copied {
+            Ok(path) => HostFile::At(path),
+            Err(why) => HostFile::NotCopied(why.into()),
+        })
+    }
+
+    /// [`Uploads::copy`] with `run` in place of ssh: it runs a script with
+    /// input and answers what it printed.
+    fn copy_with(
+        &mut self,
+        path: Option<&str>,
+        name: &str,
+        sent: &mut u64,
+        run: impl FnOnce(&str, &[u8]) -> Result<String, String>,
+    ) -> Result<Result<String, &'static str>, String> {
+        if self.closed {
+            return Err("The agent has ended. Start or resume the thread.".into());
+        }
+        let bytes = match read_for_upload(path, MAX_UPLOAD_TURN_BYTES.saturating_sub(*sent)) {
+            Ok(bytes) => bytes,
+            Err(why) => return Ok(Err(why)),
+        };
+        self.files += 1;
+        let file = format!("{}-{}", self.files, upload_name(name));
+        let printed = run(
+            &upload_script(self.dir.as_deref(), &file, bytes.len()),
+            &bytes,
+        )?;
+        let dir = parse_upload_dir(&printed).ok_or_else(|| {
+            format!("Couldn't copy {name}: the host did not say where it put it.")
+        })?;
+        *sent += bytes.len() as u64;
+        let path = format!("{}/{file}", dir.trim_end_matches('/'));
+        self.dir = Some(dir);
+        Ok(Ok(path))
+    }
+
+    /// [`Uploads::close`] when there is no directory to remove; `false`, and
+    /// nothing closed, when there is one.
+    pub(crate) fn close_if_unused(&mut self) -> bool {
+        self.closed |= self.dir.is_none();
+        self.dir.is_none()
+    }
+
+    /// Nothing more is copied. Answers the directory to remove, once.
+    pub(crate) fn close(&mut self) -> Option<String> {
+        self.closed = true;
+        self.dir.take()
+    }
+}
+
+/// Removes an upload directory from `host`, as far as it can be reached.
+pub(crate) fn remove_uploads(host: &str, dir: &str) -> Result<(), String> {
+    let script = in_sh(&remove_uploads_script(dir));
+    match run_remote(host, &script, PROBE_DEADLINE, 4096)? {
+        (true, _, _) => Ok(()),
+        (false, _, _) => Err("the host did not answer".into()),
+    }
+}
+
+/// Runs `remote` on `host` as [`run_remote`] does, with `input` on its stdin,
+/// and answers what it printed, or in one sentence why it failed.
+fn write_remote(host: &str, remote: &str, input: &[u8]) -> Result<String, String> {
+    use crate::engine::process::{self, Incomplete};
+    if !valid_host(host) {
+        return Err("that is not a host name ssh accepts here.".into());
+    }
+    let program = process::find_external_tool("ssh")
+        .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
+    let args = ssh_args(host, remote);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = process::build_capture_command(
+        &program,
+        &refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    confine_env(&mut cmd);
+    let run =
+        process::run_bounded_capped(cmd, "ssh", UPLOAD_DEADLINE, Some(input), MAX_PROBE_OUTPUT)
+            .map_err(|e| e.message().to_string())?;
+    if matches!(run.incomplete, Some(Incomplete::Deadline { .. })) {
+        return Err("the host took too long to answer.".into());
+    }
+    if run.success {
+        return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    if run.status_code == 255 {
+        return Err(classify_probe(Some(255), "", &stderr).1);
+    }
+    let first = stderr.lines().find(|l| !l.trim().is_empty());
+    Err(first
+        .unwrap_or("the host refused it.")
+        .chars()
+        .take(300)
+        .collect())
+}
+
 /// The full ssh argument list for running `remote` on `host`.
 pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
@@ -363,55 +601,17 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     args
 }
 
-/// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
-pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
+/// The concrete hosts in the person's `~/.ssh/config` and the files it
+/// `Include`s, or none when it is absent.
+pub(crate) fn list_hosts() -> Vec<String> {
+    list_hosts_in(None)
 }
 
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+/// [`list_hosts`] for the home directory `home`, or the person's own when it is
+/// `None`. The transport's parser reads the config, so its caps on files,
+/// depth and size hold here too.
+fn list_hosts_in(home: Option<&Path>) -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(home)
 }
 
 /// What a probe of a host and directory found.
@@ -817,9 +1017,187 @@ mod tests {
     }
 
     #[test]
-    fn config_hosts_lists_concrete_aliases_once() {
-        let text = "Host *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n";
-        assert_eq!(config_hosts(text), vec!["devbox", "gpu-1", "build"]);
+    fn hosts_from_included_config_files_are_listed_once() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(list_hosts_in(Some(home.path())).is_empty());
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh_dir.join("config.d")).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nHost *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh_dir.join("config.d/work.conf"),
+            "Host work\nHost gpu-1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            list_hosts_in(Some(home.path())),
+            vec!["work", "gpu-1", "devbox", "build"]
+        );
+    }
+
+    #[test]
+    fn an_upload_name_is_a_plain_file_name() {
+        for (name, safe) in [
+            ("stack.log", "stack.log"),
+            ("../../etc/passwd", "passwd"),
+            (r"C:\Users\me\my report (1).pdf", "my_report__1_.pdf"),
+            ("..hidden$(id);'x'.txt", "hidden__id___x_.txt"),
+            ("-rf", "rf"),
+            ("...", "attachment"),
+            ("", "attachment"),
+        ] {
+            assert_eq!(upload_name(name), safe, "{name}");
+        }
+        let long = format!("{}.log", "a".repeat(300));
+        assert_eq!(upload_name(&long).len(), 100);
+        assert!(upload_name(&long).ends_with(".log"));
+    }
+
+    #[test]
+    fn only_an_upload_directory_is_named_or_removed() {
+        let printed = "Welcome\nMAVI_UPLOAD_DIR /tmp/mavi-attachments.Ab12\n";
+        assert_eq!(
+            parse_upload_dir(printed).as_deref(),
+            Some("/tmp/mavi-attachments.Ab12")
+        );
+        for bad in [
+            "",
+            "/tmp/mavi-attachments.Ab12",
+            "MAVI_UPLOAD_DIR /tmp",
+            "MAVI_UPLOAD_DIR /tmp/mavi-attachments.",
+            "MAVI_UPLOAD_DIR mavi-attachments.Ab12",
+            "MAVI_UPLOAD_DIR /tmp/../mavi-attachments.Ab12",
+        ] {
+            assert_eq!(parse_upload_dir(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_copied_is_said_without_reaching_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(path("small"), b"12345").unwrap();
+        std::fs::File::create(path("huge"))
+            .unwrap()
+            .set_len(MAX_UPLOAD_BYTES + 1)
+            .unwrap();
+        let mut uploads = Uploads::default();
+        let mut why = |path: Option<String>, mut sent: u64| {
+            uploads
+                .copy_with(path.as_deref(), "a", &mut sent, |_, _| {
+                    panic!("nothing is sent")
+                })
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(why(None, 0).contains("not found"));
+        assert!(why(Some(path("missing")), 0).contains("not found"));
+        assert!(why(Some(path("")), 0).contains("folders are not copied"));
+        assert!(why(Some(path("huge")), 0).contains("20 MiB"));
+        assert!(why(Some(path("small")), MAX_UPLOAD_TURN_BYTES - 4).contains("50 MiB"));
+        // Once the thread has ended nothing is copied, whatever the file is.
+        assert_eq!(uploads.close(), None);
+        assert!(uploads
+            .copy_with(Some(&path("small")), "a", &mut 0, |_, _| {
+                panic!("nothing is sent")
+            })
+            .is_err());
+    }
+
+    /// The scripts, run here as the host would run them: one private directory
+    /// for the thread, a file per attachment, a new directory when the old one
+    /// is gone, and nothing left after the end.
+    #[cfg(unix)]
+    #[test]
+    fn uploads_share_one_private_directory_until_the_thread_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let tmp = base.path().join("it's tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let source = base.path().join("note.txt");
+        std::fs::write(&source, b"first\n").unwrap();
+        let source = source.to_string_lossy().into_owned();
+        // Its input comes from a file, so the shell needs no pipe pumped here.
+        // `output_locked` would close that input.
+        let run = |script: &str, bytes: &[u8]| {
+            let input = base.path().join("input");
+            std::fs::write(&input, bytes).unwrap();
+            let out = Command::new("sh")
+                .args(["-c", &in_sh(script)])
+                .env("TMPDIR", &tmp)
+                .stdin(std::fs::File::open(&input).unwrap())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let mut uploads = Uploads::default();
+        let mut sent = 0;
+        let mut copy = |uploads: &mut Uploads| {
+            uploads
+                .copy_with(Some(&source), "my note.txt", &mut sent, run)
+                .unwrap()
+                .unwrap()
+        };
+        let first = copy(&mut uploads);
+        let second = copy(&mut uploads);
+        assert!(first.ends_with("/1-my_note.txt"), "{first}");
+        assert!(second.ends_with("/2-my_note.txt"), "{second}");
+        let dir = Path::new(&first).parent().unwrap().to_path_buf();
+        assert_eq!(Path::new(&second).parent().unwrap(), dir);
+        assert_eq!(std::fs::read(&second).unwrap(), b"first\n");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(Path::new(&first)), 0o600);
+
+        // A host that cleaned its temporary files gets a new directory, even
+        // with a symbolic link left under the old name.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let third = copy(&mut uploads);
+        let new_dir = Path::new(&third).parent().unwrap().to_path_buf();
+        assert_ne!(new_dir, dir);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(sent, 18);
+
+        // A link that dropped part-way leaves nothing behind on the host: not
+        // the new directory, and not the cut file in one already in use.
+        let dropped = |dir: Option<&str>, tmp: &Path| {
+            let out = Command::new("sh")
+                .args(["-c", &in_sh(&upload_script(dir, "cut", 99))])
+                .env("TMPDIR", tmp)
+                .stdin(std::fs::File::open(&source).unwrap())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
+                .unwrap();
+            assert_eq!(out.status.code(), Some(95));
+            assert!(out.stdout.is_empty());
+        };
+        dropped(None, &elsewhere);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        dropped(new_dir.to_str(), &elsewhere);
+        assert!(!new_dir.join("cut").exists());
+        assert!(Path::new(&third).exists());
+
+        let remove = uploads.close().unwrap();
+        assert_eq!(Path::new(&remove), new_dir);
+        run(&remove_uploads_script(&remove), b"").unwrap();
+        assert!(!new_dir.exists());
+        assert_eq!(uploads.close(), None);
     }
 
     #[test]
@@ -1404,9 +1782,9 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
                 (format!("{dir}/new.txt"), "??".to_string())
             ]
         );
-        assert_eq!(
-            resume.err().as_deref(),
-            Some("Claude Code saved no conversation with this id on the host.")
+        assert!(
+            matches!(resume, Ok(super::super::history::RemoteLoad::Absent)),
+            "{resume:?}"
         );
     }
 }

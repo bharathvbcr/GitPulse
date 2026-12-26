@@ -18,6 +18,15 @@ describe("requestReference: text for the recipient session, from outside the pan
     await expect(sent).resolves.toBeUndefined();
   });
 
+  it("marks text that other people wrote, so the panel can refuse a plain terminal", async () => {
+    const requests = createTerminalLaunchRequests();
+    const sent = requests.requestReference("/repo", "log", "/repo", undefined, { outside: true });
+    const claimed = requests.take("/repo");
+    expect(claimed && claimedReference(claimed)).toEqual({ text: "log", checkout: "/repo", outside: true });
+    claimed?.complete();
+    await sent;
+  });
+
   it("rejects with the panel's reason when no session could take it, so the caller can say so", async () => {
     const requests = createTerminalLaunchRequests();
     const sent = requests.requestReference("/repo", "@a.ts ", "/repo");

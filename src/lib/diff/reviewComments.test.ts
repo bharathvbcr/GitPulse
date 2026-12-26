@@ -3,15 +3,21 @@
 
 import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
+import { flushPendingWrites } from "../async/deferredWrite";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import {
+  createReviewCommentsStore,
   describeReviewCommentDispatch,
   dispatchReviewCommentsToAgent,
   formatReviewCommentsForAgent,
+  MAX_STORED_REVIEW_COMMENT_CHARS,
+  MAX_STORED_REVIEW_COMMENT_SCOPES,
+  MAX_STORED_REVIEW_COMMENTS,
   NO_REVIEW_COMMENT_SEND_PROGRESS,
   partitionReviewCommentsForAgent,
   planReviewCommentSend,
   recordReviewCommentSend,
+  REVIEW_COMMENTS_STORAGE_KEY,
   reviewCommentsStore,
   reviewSendProgressStore,
   sendReviewQueue,
@@ -357,6 +363,15 @@ describe("a queue sent in batches", () => {
     expect(last?.message).not.toContain("all");
   });
 
+  it("names the thread a batch went back to, still without calling it sent", async () => {
+    const box = messageBox();
+    const outcome = await sendReviewQueue(queue, { ...options("mavi:thread"), thread: "Fix the parser" }, box.deps);
+    expect(outcome?.message).toContain("Placed batch 1 of 3");
+    expect(outcome?.message).toContain("“Fix the parser”");
+    expect(outcome?.message).toContain("when you send that message");
+    expect(outcome?.message).not.toContain("Start the thread");
+  });
+
   it("does not count a message the batch was taken out of", async () => {
     const box = messageBox();
     await sendReviewQueue(queue, options("mavi:replaced"), box.deps);
@@ -371,5 +386,135 @@ describe("a queue sent in batches", () => {
     expect(get(reviewSendProgressStore)["term:queue"]).toBeUndefined();
     await sendReviewQueue(queue, options("term:queue", "terminal"), box.deps);
     expect(get(reviewSendProgressStore)["term:queue"]?.batches).toBe(1);
+  });
+});
+
+describe("the stored queue", () => {
+  const scope = "diff:/repo\u0000\u0000";
+  const input = (note: string, scopeKey = scope, snippet = "") => ({ scopeKey, filePath: "src/a.ts", startLine: 5, endLine: 8, snippet, note });
+  const notes = (store: ReturnType<typeof createReviewCommentsStore>, key = scope) => store.forScope(key).map((c) => c.note);
+
+  function memoryStorage(initial?: string) {
+    const data = new Map<string, string>(initial === undefined ? [] : [[REVIEW_COMMENTS_STORAGE_KEY, initial]]);
+    return {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => void data.set(key, value)),
+    };
+  }
+
+  it("brings unsent comments back after a reload, as they were last edited", () => {
+    const storage = memoryStorage();
+    const first = createReviewCommentsStore(storage);
+    const kept = first.add({ ...input("draft", scope, "+ init();"), side: "old" })!;
+    const removed = first.add(input("removed"))!;
+    first.add(input("cleared", "pr:/repo:7:abc"));
+    first.update(scope, kept.id, "reworded");
+    flushPendingWrites();
+    first.remove(scope, removed.id);
+    first.clearScope("pr:/repo:7:abc");
+    flushPendingWrites();
+
+    const second = createReviewCommentsStore(storage);
+    expect(get(second)).toEqual({ [scope]: [{ ...kept, note: "reworded" }] });
+  });
+
+  it("saves a burst once, after the delay", () => {
+    vi.useFakeTimers();
+    try {
+      const storage = memoryStorage();
+      const store = createReviewCommentsStore(storage);
+      for (let i = 0; i < 20; i += 1) store.add(input(`note ${i}`));
+      expect(storage.setItem).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(storage.setItem).toHaveBeenCalledTimes(1);
+      expect(notes(createReviewCommentsStore(storage))).toHaveLength(20);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("takes stored comments along when the worktree moves", () => {
+    const storage = memoryStorage();
+    const store = createReviewCommentsStore(storage);
+    store.add(input("why?"));
+    flushPendingWrites();
+    store.follow("/repo", "/moved");
+    flushPendingWrites();
+    const reloaded = createReviewCommentsStore(storage);
+    expect(Object.keys(get(reloaded))).toEqual(["diff:/moved\u0000\u0000"]);
+    expect(reloaded.forScope("diff:/moved\u0000\u0000")[0]).toMatchObject({ note: "why?", scopeKey: "diff:/moved\u0000\u0000" });
+  });
+
+  it("does not erase what another window saved", () => {
+    const storage = memoryStorage();
+    const main = createReviewCommentsStore(storage);
+    const shared = main.add(input("shared"))!;
+    flushPendingWrites();
+    const popout = createReviewCommentsStore(storage);
+    popout.add(input("from the popout"));
+    popout.add(input("other scope", "diff:/other\u0000\u0000"));
+    flushPendingWrites();
+    main.add(input("from main"));
+    main.remove(scope, shared.id);
+    flushPendingWrites();
+
+    const reloaded = createReviewCommentsStore(storage);
+    expect(notes(reloaded)).toEqual(["from the popout", "from main"]);
+    expect(notes(reloaded, "diff:/other\u0000\u0000")).toEqual(["other scope"]);
+  });
+
+  it("bounds what is stored to the newest comments, not the queue on screen", () => {
+    const storage = memoryStorage();
+    const store = createReviewCommentsStore(storage);
+    for (let i = 0; i < MAX_STORED_REVIEW_COMMENT_SCOPES + 6; i += 1) store.add(input("n", `scope-${i}`));
+    // Changing an old scope makes it a recent one.
+    store.add(input("again", "scope-0"));
+    flushPendingWrites();
+    let reloaded = createReviewCommentsStore(storage);
+    expect(Object.keys(get(reloaded))).toHaveLength(MAX_STORED_REVIEW_COMMENT_SCOPES);
+    expect(notes(reloaded, "scope-0")).toEqual(["n", "again"]);
+    expect(notes(reloaded, "scope-6")).toEqual([]);
+    expect(notes(store, "scope-6")).toEqual(["n"]);
+
+    for (let i = 0; i < MAX_STORED_REVIEW_COMMENTS + 50; i += 1) store.add(input(`big ${i}`));
+    flushPendingWrites();
+    reloaded = createReviewCommentsStore(storage);
+    expect(notes(reloaded)).toHaveLength(MAX_STORED_REVIEW_COMMENTS);
+    expect(notes(reloaded)[0]).toBe("big 50");
+    expect(notes(store)).toHaveLength(MAX_STORED_REVIEW_COMMENTS + 50);
+  });
+
+  it("bounds the stored size of long snippets", () => {
+    const storage = memoryStorage();
+    const store = createReviewCommentsStore(storage);
+    const snippet = "x".repeat(MAX_STORED_REVIEW_COMMENT_CHARS / 4);
+    for (let i = 0; i < 6; i += 1) store.add(input(`n${i}`, scope, snippet));
+    flushPendingWrites();
+    expect(notes(createReviewCommentsStore(storage))).toEqual(["n3", "n4", "n5"]);
+    expect(notes(store)).toHaveLength(6);
+  });
+
+  it("starts empty on corrupt storage and skips malformed entries", () => {
+    for (const raw of ["{not json", "[]", "null", "7"]) {
+      expect(get(createReviewCommentsStore(memoryStorage(raw)))).toEqual({});
+    }
+    const good = comment(3, "good");
+    const raw = JSON.stringify({ s: [null, 4, {}, { ...good, note: " " }, { ...good, startLine: 0 }, { ...good, id: "" }, good], t: "no", u: [] });
+    expect(get(createReviewCommentsStore(memoryStorage(raw)))).toEqual({ s: [{ ...good, scopeKey: "s" }] });
+  });
+
+  it("keeps the queue in memory when storage is full, and saves it once there is room", () => {
+    const storage = memoryStorage();
+    storage.setItem.mockImplementationOnce(() => {
+      throw new Error("QuotaExceededError");
+    });
+    const store = createReviewCommentsStore(storage);
+    store.add(input("first"));
+    expect(flushPendingWrites()).toEqual([]);
+    expect(notes(store)).toEqual(["first"]);
+    expect(notes(createReviewCommentsStore(storage))).toEqual([]);
+    store.add(input("second"));
+    flushPendingWrites();
+    expect(notes(createReviewCommentsStore(storage))).toEqual(["first", "second"]);
   });
 });

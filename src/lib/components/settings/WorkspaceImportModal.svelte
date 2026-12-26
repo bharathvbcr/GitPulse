@@ -14,6 +14,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { modalDismiss } from "../modalGuard";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
 
@@ -51,10 +52,16 @@
     await repoStore.openRepo(path);
     onClose?.();
   }
+
+  const dismiss = modalDismiss(() => onClose?.());
 </script>
 
 {#if isOpen}
   <div
+    role="presentation"
+    onpointerdown={dismiss.onpointerdown}
+    onclick={dismiss.onclick}
+    onkeydown={dismiss.onkeydown}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
@@ -64,6 +71,7 @@
       use:trapFocus
       role="dialog"
       aria-modal="true"
+      tabindex="-1"
       aria-labelledby="workspace-importer-title"
       class="gp-card w-full max-w-2xl max-h-[82vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}

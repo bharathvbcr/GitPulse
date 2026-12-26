@@ -44,6 +44,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("secrets/report.rs", 1, "slice of a Vec<&str> (`parts`), not a str"),
     ("terminal/ring.rs", 1, "slice of a `&[u8]` ring chunk, not a str"),
     ("storage/mod.rs", 1, "slice of a Vec<Component> (`parts`), not a str"),
+    ("github/mod.rs", 1, "slice of a Vec<char> (`after`), not a str; `tail` counts characters of `after[head..]`, so the end is never before `head`"),
 ];
 
 /// file (relative to `vendored/`) -> (matches, "upstream DevCouncil" verdict).

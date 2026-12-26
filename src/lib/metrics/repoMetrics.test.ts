@@ -11,7 +11,7 @@ vi.mock("../diagnostics/report", async (importOriginal) => ({
 
 const { invoke } = await import("../ipc/invoke");
 const { reportPanelError } = await import("../diagnostics/report");
-const { coverageMetric, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
+const { coverageMetric, handleCoverageArtifactsChanged, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
 
 const invokeMock = vi.mocked(invoke);
 const reportMock = vi.mocked(reportPanelError);
@@ -47,6 +47,35 @@ describe("what each metric measures", () => {
 
   it("registers exactly the three metrics the repo-changed listener revalidates", () => {
     expect(repoMetrics.metrics.map((metric) => metric.name)).toEqual(["loc", "coverage", "storage"]);
+  });
+
+  it("remeasures only coverage, past the cost floor, when a report is written", async () => {
+    invokeMock.mockResolvedValue({ stats: [], truncated: false, scan: { truncated: false } });
+    handleCoverageArtifactsChanged(REPO);
+    expect(invokeMock).not.toHaveBeenCalled();
+    for (const metric of [locMetric, coverageMetric, storageMetric]) await metric.refresh(REPO, { force: true });
+    invokeMock.mockClear();
+    // Nobody is looking at it: say it is out of date, scan nothing.
+    handleCoverageArtifactsChanged(REPO);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(coverageMetric.snapshot(REPO).stale).toBe("repository-changed");
+
+    const unsubscribe = coverageMetric.subscribe(REPO, () => {});
+    handleCoverageArtifactsChanged(REPO);
+    await vi.waitFor(() => expect(coverageMetric.snapshot(REPO).stale).toBeNull());
+    expect(invokeMock.mock.calls).toEqual([["cmd_scan_coverage", { repoPath: REPO }]]);
+
+    // Nor while the window is hidden or another repository is in front.
+    invokeMock.mockClear();
+    repoMetrics.setScope({ activeKey: REPO, retainedKeys: [REPO], visible: false });
+    try {
+      handleCoverageArtifactsChanged(REPO);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(coverageMetric.snapshot(REPO).stale).toBe("repository-changed");
+    } finally {
+      unsubscribe();
+      repoMetrics.setScope(null);
+    }
   });
 });
 

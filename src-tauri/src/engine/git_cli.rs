@@ -24,7 +24,7 @@ use super::process::{
     take_post_action_credit, SpawnGate, POST_ACTION_CREDIT_SPAWNS,
 };
 use crate::diff::{Expect, WriteFailure};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod hooks;
 pub use hooks::{
-    cancel as cancel_hooked_git, is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
+    cancel as cancel_hooked_git, cancel_remote as cancel_remote_git,
+    is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
 };
 
 mod preflight;
@@ -68,7 +69,7 @@ pub struct ResolvedRepo {
 /// everything that is not plainly Git or a read: a script, an install, an agent,
 /// a copy of the repository's caches.
 pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require(&canonical)?;
     Ok(canonical)
 }
@@ -78,7 +79,7 @@ pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
 /// (`repository_trust::TrustScope::Inert`). A caller that does anything else
 /// stays on [`validate_repo`], which an inert repository does not satisfy.
 pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require_git_safe(&canonical)?;
     Ok(canonical)
 }
@@ -91,6 +92,12 @@ pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> 
 /// Discovery never invokes Git.
 /// Always returns the canonical path.
 pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
+    validate_repo_path_typed(repo_path).map_err(CommandError::into_message)
+}
+
+/// [`validate_repo_path`], with a directory that is no repository reported as
+/// [`IpcErrorKind::NotAGitRepository`].
+fn validate_repo_path_typed(repo_path: &str) -> Result<PathBuf, CommandError> {
     if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(|c| c.is_control())
     {
         return Err("Invalid repository path".into());
@@ -103,12 +110,15 @@ pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("Cannot access path '{}': {}", repo_path, e))?;
     if !canonical.is_dir() {
-        return Err(format!("Not a directory: {}", canonical.display()));
+        return Err(format!("Not a directory: {}", canonical.display()).into());
     }
     if is_git_repository(&canonical) {
         return Ok(canonical);
     }
-    Err(format!("Not a Git repository: {}", canonical.display()))
+    Err(CommandError::typed(
+        IpcErrorKind::NotAGitRepository,
+        format!("Not a Git repository: {}", canonical.display()),
+    ))
 }
 
 pub(crate) fn is_git_repository(canonical: &Path) -> bool {
@@ -690,7 +700,7 @@ impl FileWriteError {
         }
     }
 
-    fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
+    pub(crate) fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
         match failure {
             WriteFailure::AlreadyExists => Self::AlreadyExists {
                 message: format!("'{path}' already exists"),
@@ -1077,6 +1087,11 @@ fn git_command_with_env(
         // partial clone is then an error instead of a fetch from the remote.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
+    GIT_VARIABLES.with_borrow(|set| {
+        for (name, value) in set {
+            cmd.env(name, value);
+        }
+    });
     // Git resolves its own helpers through the child's PATH, so a GUI launch
     // handed them the same minimal `/usr/bin:/bin:/usr/sbin:/sbin` that hid
     // `gh` and `cargo` from us: `gpg` for a signed commit, the interpreter a
@@ -1165,6 +1180,74 @@ pub(crate) fn git_text_once_with_config(
         return Ok(text_from_bytes(run.stdout));
     }
     let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnosis.is_empty() {
+        return Err(format!("git {sub} failed with status {}", run.status_code).into());
+    }
+    Err(clamp_failure_message(diagnosis, sub).into())
+}
+
+/// Runs `args`, a `git rebase -i`, with the file `todo` as its list of steps.
+///
+/// Run once: a second try would meet the rebase the first one left stopped. An
+/// `Err` is any end but success, a stop on a conflict included, so the caller
+/// has to look at the repository to tell what it left. The two settings would
+/// otherwise refuse the list for the commits it replaces, or add branches to
+/// move that nobody asked for.
+pub(crate) fn git_rebase_with_todo(
+    repo: &Path,
+    args: &[&str],
+    todo: &Path,
+) -> Result<(), CommandError> {
+    let scope = admit(repo, args)?;
+    let sub = subcommand(args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
+    add_git_config(
+        &mut cmd,
+        &[
+            ("rebase.missingCommitsCheck", "ignore"),
+            ("rebase.updateRefs", "false"),
+        ],
+    );
+    // Git runs an editor through its shell with the file to edit as the last
+    // argument. The path is only ever a variable, never part of the command.
+    cmd.env("GIT_SEQUENCE_EDITOR", r#"cp -- "$WAYLODE_REBASE_TODO""#)
+        .env("WAYLODE_REBASE_TODO", plain_variable(todo));
+    let hooked = hooks::HookedRun::enter(repo, sub);
+    let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
+    let run = run_observed(
+        &mut cmd,
+        &format!("git {sub}"),
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+        &mut HookObserver {
+            run: &hooked,
+            read: None,
+            sub,
+        },
+    )?;
+    if run.cancelled {
+        return Err(hooks::cancelled_error(repo, sub));
+    }
+    if let Some(Incomplete::Deadline { message, .. }) = &run.incomplete {
+        return Err(hooks::timeout_message(repo, sub, message).into());
+    }
+    if run.success {
+        return Ok(());
+    }
+    // A step's progress is overwritten in place, so what is left of a line is
+    // what follows its last carriage return.
+    let stderr = String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
     let stdout = String::from_utf8_lossy(&run.stdout);
     let diagnosis = if stderr.trim().is_empty() {
         stdout.trim()
@@ -1873,6 +1956,32 @@ pub(crate) fn without_lazy_fetch<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+thread_local! {
+    /// Set only by [`set_for_git`]: variables every git this thread builds gets.
+    static GIT_VARIABLES: std::cell::RefCell<Vec<(&'static str, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes back the last [`set_for_git`] of its thread when it is dropped.
+#[must_use]
+pub(crate) struct GitVariable(std::marker::PhantomData<*const ()>);
+
+impl Drop for GitVariable {
+    fn drop(&mut self) {
+        GIT_VARIABLES.with_borrow_mut(|set| {
+            set.pop();
+        });
+    }
+}
+
+/// Sets `name` for every git command built on this thread until the returned
+/// guard is dropped. Applied after the environment scrub, so an inherited
+/// `GIT_*` variable stays untrusted and one named here is used.
+pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitVariable {
+    GIT_VARIABLES.with_borrow_mut(|set| set.push((name, value.into())));
+    GitVariable(std::marker::PhantomData)
+}
+
 /// Detects transient git lock contention (a background agent or terminal
 /// holding `index.lock`) from git's OWN diagnosis: the first line of the
 /// message, which is where git states a lock it could not take.
@@ -2151,10 +2260,12 @@ fn git_run_inner(
     let mut attempts = 0;
     const MAX_LOCK_RETRIES: usize = 3;
     // A command that runs hooks can be cancelled from the UI while it lives,
-    // and its timeout or cancel names the hooks instead of blaming git.
+    // and its timeout or cancel names the hooks instead of blaming git. So can
+    // a fetch, which runs none but can wait on the network just as long.
+    let runs_hooks = hooks::hooks_run_by(sub).is_some();
     let hooked = repo
-        .filter(|_| hooks::hooks_run_by(sub).is_some())
-        .map(|repo| (repo, hooks::HookedRun::enter(repo)));
+        .filter(|_| hooks::is_cancellable(sub))
+        .map(|repo| (repo, hooks::HookedRun::enter(repo, sub)));
 
     // A deadline keeps the bytes git already printed. Callers that need the
     // whole stream (`git_timeout`, `git_text_shared`) still turn that prefix
@@ -2162,8 +2273,8 @@ fn git_run_inner(
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
     // The request this thread serves, when its caller can cancel it (see
     // [`read_cancel`]). A command that runs hooks is a write and has its own
-    // cancel, so it never takes this one.
-    let cancel = read_cancel::current().filter(|_| hooked.is_none());
+    // cancel, so it never takes this one. A fetch heeds both.
+    let cancel = read_cancel::current().filter(|_| repo.is_none() || !runs_hooks);
     loop {
         // A cancelled request starts nothing more: a reader that falls back to
         // a second command when the first fails must not spawn it for a caller
@@ -2185,9 +2296,13 @@ fn git_run_inner(
         // its own request.
         let ran = if shared && stdin_bytes.is_none() && hooked.is_none() {
             run_read_shared(cmd, &label, remaining, stdout_cap)
-        } else if let Some(cancel) = &cancel {
+        } else if let Some((_, run)) = &hooked {
             let mut cmd = cmd;
-            let mut observer = read_cancel::OwnCancel(cancel);
+            let mut observer = HookObserver {
+                run,
+                read: cancel.as_ref(),
+                sub,
+            };
             run_observed(
                 &mut cmd,
                 &label,
@@ -2196,9 +2311,9 @@ fn git_run_inner(
                 stdout_cap,
                 &mut observer,
             )
-        } else if let Some((_, run)) = &hooked {
+        } else if let Some(cancel) = &cancel {
             let mut cmd = cmd;
-            let mut observer = HookObserver(run);
+            let mut observer = read_cancel::OwnCancel(cancel);
             run_observed(
                 &mut cmd,
                 &label,
@@ -2214,14 +2329,17 @@ fn git_run_inner(
         // the same cancellation as one cancelled while it ran
         // (`ProcessObserver::cancellation`), not a refusal with a label of its own.
         let mut out = ran?;
-        if let Some((repo, _)) = &hooked {
+        if let Some((repo, _)) = hooked.as_ref().filter(|(_, run)| run.cancelled()) {
             if out.cancelled {
-                return Err(hooks::cancelled_message(repo, sub).into());
+                return Err(hooks::cancelled_error(repo, sub));
             }
+        }
+        if let Some((repo, _)) = hooked.as_ref().filter(|_| runs_hooks) {
             if let Some(Incomplete::Deadline { message, .. }) = &mut out.incomplete {
                 *message = hooks::timeout_message(repo, sub, message);
             }
-        } else if out.cancelled {
+        }
+        if out.cancelled {
             // Stopped because nobody waits for it. Not a result: the output
             // is a partial stream, and an error is what keeps every caller
             // from parsing, keeping or sharing it as one.
@@ -2257,11 +2375,24 @@ fn git_run_inner(
 
 /// [`hooks::HookedRun`] borrowed as the observer of one attempt; the run
 /// itself outlives the lock-retry loop so a cancel between attempts holds.
-struct HookObserver<'a>(&'a hooks::HookedRun);
+/// `read` is the request a fetch serves, when that can be cancelled as well.
+struct HookObserver<'a> {
+    run: &'a hooks::HookedRun,
+    read: Option<&'a read_cancel::ReadCancel>,
+    sub: &'a str,
+}
 
 impl ProcessObserver for HookObserver<'_> {
     fn cancelled(&self) -> bool {
-        self.0.cancelled()
+        self.run.cancelled() || self.read.is_some_and(read_cancel::ReadCancel::is_cancelled)
+    }
+
+    fn cancellation(&self) -> Option<CommandError> {
+        if self.run.cancelled() {
+            hooks::cancelled_before_start(self.sub)
+        } else {
+            Some(read_cancel::cancelled())
+        }
     }
 }
 

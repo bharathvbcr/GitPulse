@@ -9,10 +9,12 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  acceptRunnerQuarantine,
   addRunner,
   bringBackRunnerSession,
   cleanupRunnerSession,
   createProvisionedVm,
+  discardRunnerQuarantine,
   formatCentsUsd,
   formatRunnerBytes,
   getCloudVmsConfig,
@@ -32,13 +34,18 @@ import {
   type ApprovalView,
   type ProbeCheck,
   type RunnerProbe,
+  type SnapshotManifest,
+  listRunnerQuarantine,
   listRunnerSessions,
   listRunners,
   probeRunner,
   reconnectRunnerSession,
   removeRunner,
   removeRunnerMacSigninToken,
+  reviewBranchName,
+  reviewRunnerQuarantine,
   revokeRunnerApproval,
+  routeAddRunnerHostKey,
   saveCloudVmsConfig,
   saveRunnerMacSigninToken,
   setRunnerMacSignin,
@@ -49,6 +56,7 @@ import {
   stopRunnerSession,
   teardownProvisionedVm,
 } from "./client";
+import { harnessStore } from "../stores/harnessStore";
 
 describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
   beforeEach(() => {
@@ -58,9 +66,27 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
   it("validates pinned host public key format and formatting helpers", () => {
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
     expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[devbox.example.com]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("@cert-authority *.example.com ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519 not*base64")).toBe(false);
     expect(isValidHostPublicKeyFormat("")).toBe(false);
+    expect(isValidHostPublicKeyFormat("   ")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
     expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+    expect(routeAddRunnerHostKey("   ")).toEqual({ hostPublicKey: null, hostCaLine: null });
+    expect(routeAddRunnerHostKey(" devbox ssh-ed25519 AAAAC3Nza ")).toEqual({
+      hostPublicKey: "devbox ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+    expect(routeAddRunnerHostKey("  @cert-authority devbox ssh-ed25519 AAAAC3Nza  ")).toEqual({
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
+    });
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
@@ -148,6 +174,27 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts brought-back work and files the gate's verdict once", async () => {
+    const record = vi.spyOn(harnessStore, "recordVerdict").mockImplementation(() => {});
+    const policy = { status: "allow" };
+    const output = { branch: "runner/x", after_oid: "a", created: true };
+    invokeMock.mockResolvedValueOnce({ policy, output });
+    await expect(acceptRunnerQuarantine("/repo", "1-a", "runner/x")).resolves.toEqual(output);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_accept", {
+      repoPath: "/repo",
+      id: "1-a",
+      branch: "runner/x",
+    });
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(policy, "/repo");
+    record.mockRestore();
+  });
+
+  it("offers a branch name for work from before entries had an id too", () => {
+    const manifest = { tip_oid: "0123456789abcdef" } as SnapshotManifest;
+    expect(reviewBranchName({ lane: "runners/mini/s1", manifest })).toBe("runner/s1-01234567");
+  });
+
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {
     invokeMock.mockResolvedValue({});
 
@@ -159,6 +206,15 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await bringBackRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await listRunnerQuarantine("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_list", { repoPath: "/repo" });
+
+    await reviewRunnerQuarantine("/repo", "1-a");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_review", { repoPath: "/repo", id: "1-a" });
+
+    await discardRunnerQuarantine("/repo", "1-a");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_reject", { repoPath: "/repo", id: "1-a" });
 
     await cleanupRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });

@@ -50,13 +50,14 @@ const LISTINGS = [
     source: "github/actions.rs",
     struct: "GhWorkflow",
   },
+  { subcommand: "pr", fn: "pr_list_leading_args", source: "github/mod.rs", struct: "GhPullRequest" },
   { subcommand: "pr", fn: "pr_view_leading_args", source: "github/mod.rs", struct: "GhPullRequestDetail" },
   { subcommand: "pr", fn: "pr_worktree_view_argv", source: "github/pr_worktree.rs", struct: "GhPrWorktreeView" },
 ] as const;
 
 /** The comma-separated field list passed to `--json` inside `fn`. */
 function requestedFields(source: string, fn: string): string[] {
-  const start = source.indexOf(`fn ${fn}(`);
+  const start = source.search(new RegExp(`fn ${fn}(?:<[^>]*>)?\\(`));
   expect(start, `${fn} must exist`).toBeGreaterThanOrEqual(0);
   const marker = source.indexOf('"--json"', start);
   expect(marker, `${fn} must pass --json`).toBeGreaterThanOrEqual(0);

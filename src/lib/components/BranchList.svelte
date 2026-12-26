@@ -10,6 +10,15 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { offerBranchUndo } from "../repos/branchUndo";
   import { offerForceMoveUndo } from "../branches/commitActions";
+  import { confirmForcePush, planForcePush } from "../branches/forcePush";
+  import {
+    canDeleteRemoteBranch,
+    chooseUpstream,
+    clearUpstream,
+    deleteRemoteBranch,
+    deleteRemoteTag,
+    pushTag,
+  } from "../branches/remoteRefActions";
   import { filterStore } from "../stores/filterStore";
   import { debounce } from "../async/debounce";
   import { describeError } from "../ui/copy/describeFailure";
@@ -81,6 +90,7 @@
   import GitCompare from "@lucide/svelte/icons/git-compare";
   import GitMerge from "@lucide/svelte/icons/git-merge";
   import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Link from "@lucide/svelte/icons/link-2";
   import MoreHorizontal from "@lucide/svelte/icons/more-horizontal";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Plus from "@lucide/svelte/icons/plus";
@@ -92,6 +102,7 @@
   import Star from "@lucide/svelte/icons/star";
   import Tag from "@lucide/svelte/icons/tag";
   import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Unlink from "@lucide/svelte/icons/unlink-2";
   import Upload from "@lucide/svelte/icons/upload";
   import X from "@lucide/svelte/icons/x";
 
@@ -802,6 +813,16 @@
     reportFailure(outcome, "Couldn't delete the tag");
   }
 
+  function runPushTag(tag: TagInfo) {
+    closeMenu();
+    void pushTag(tag);
+  }
+
+  function runDeleteRemoteTag(tag: TagInfo) {
+    closeMenu();
+    void deleteRemoteTag(tag);
+  }
+
   async function runRename(branch: BranchInfo) {
     closeMenu();
     const target = repoStore.captureTarget();
@@ -815,6 +836,12 @@
     if (!trimmed || trimmed === branch.name) return;
     const outcome = await repoStore.renameBranch(branch.name, trimmed, target);
     reportFailure(outcome, "Couldn't rename the branch");
+  }
+
+  async function runForcePush(branch: BranchInfo) {
+    closeMenu();
+    const outcome = await confirmForcePush(branch);
+    if (outcome) reportFailure(outcome, "Couldn't force push the branch");
   }
 
   async function runForceMove(branch: BranchInfo) {
@@ -880,6 +907,21 @@
     offerBranchUndo(`Force deleted branch "${branchName}"`, tips, target);
   }
 
+  function runSetUpstream(branch: BranchInfo) {
+    closeMenu();
+    void chooseUpstream(branch);
+  }
+
+  function runUnsetUpstream(branch: BranchInfo) {
+    closeMenu();
+    void clearUpstream(branch);
+  }
+
+  function runDeleteRemote(branch: BranchInfo) {
+    closeMenu();
+    void deleteRemoteBranch(branch);
+  }
+
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
@@ -898,7 +940,7 @@
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
     return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
+      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${!!b.upstream}`
       : menu.tag
         ? "tag"
         : "";
@@ -1413,14 +1455,13 @@
   children with roving tabindex; faking it announces broken structure to
   screen readers. Rows stay real buttons so native semantics carry instead.
 -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
-<!-- Justified: `tree` is a composite widget role, so it is *required* to be
-     focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
-     View). The rule models `tree` as non-interactive, which is wrong here;
-     removing the tabindex would make the branch list keyboard-unreachable. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+<!-- Justified: the region is one tab stop whose arrow keys move through a
+     virtualized list, where most rows are not in the page. Removing the
+     tabindex would leave those rows unreachable from the keyboard. -->
 <div
   class="flex flex-col h-full focus:outline-hidden"
-  role="tree"
+  role="region"
   aria-label="Branches"
   tabindex="0"
   onkeydown={handleKeydown}
@@ -1508,6 +1549,7 @@
         type="text"
         bind:value={query}
         oninput={(e) => applyFilter(e.currentTarget.value)}
+        aria-label="Filter branches"
         placeholder="Filter branches…"
         class="w-full bg-transparent text-xs text-textPrimary placeholder:text-faint focus:outline-hidden"
       />
@@ -1882,9 +1924,22 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
         </button>
+        {#if planForcePush(b).ok}
+          <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runForcePush(b)}>
+            <AlertTriangle size={12} /> Force push…
+          </button>
+        {/if}
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
         </button>
+        <button role="menuitem" class="gp-menu-item" onclick={() => runSetUpstream(b)}>
+          <Link size={12} /> Set upstream…
+        </button>
+        {#if b.upstream}
+          <button role="menuitem" class="gp-menu-item" onclick={() => runUnsetUpstream(b)}>
+            <Unlink size={12} /> Unset upstream
+          </button>
+        {/if}
         {#if !b.is_current}
           <button role="menuitem" class="gp-menu-item" onclick={() => void runForceMove(b)}>
             <Crosshair size={12} /> Move branch to commit…
@@ -1893,6 +1948,10 @@
             <Trash2 size={12} /> Delete…
           </button>
         {/if}
+      {:else if canDeleteRemoteBranch(b)}
+        <button role="menuitem" class="gp-menu-item text-danger" onclick={() => runDeleteRemote(b)}>
+          <Trash2 size={12} /> Delete from {b.remote_name}…
+        </button>
       {/if}
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(b.name)}>
         <Copy size={12} /> Copy name
@@ -1914,6 +1973,9 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); selectRef(name); }}>
         <Tag size={12} /> Filter history
       </button>
+      <button role="menuitem" class="gp-menu-item" onclick={() => runPushTag(t)}>
+        <Upload size={12} /> Push tag…
+      </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void runVerifyTagSignature(t)}>
         <ShieldCheck size={12} /> Verify signature
       </button>
@@ -1926,6 +1988,9 @@
         onclick={() => void runDeleteTag(t)}
       >
         <Trash2 size={12} /> Delete…
+      </button>
+      <button role="menuitem" class="gp-menu-item text-danger" onclick={() => runDeleteRemoteTag(t)}>
+        <Trash2 size={12} /> Delete from remote…
       </button>
     {/if}
   </div>

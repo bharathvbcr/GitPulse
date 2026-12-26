@@ -104,7 +104,14 @@
    * crosses a rename, which is why it travels with the revision.
    */
   type BlameTarget = { repo: string; path: string; revision: string | null };
-  let running: BlameTarget | null = null;
+  /** What the blame looks past. Kept across files and steps back in history. */
+  let ignoreWhitespace = $state(false);
+  let ignoreRevs = $state(false);
+  /** Names a request's answer: the same file blamed another way is another one. */
+  const subjectOf = (repo: string, path: string, revision: string | null) =>
+    [repo, path, revision ?? "", ignoreWhitespace, ignoreRevs].join("\u0000");
+  let running = false;
+  let runningSubject = "";
   let queued: BlameTarget | null = null;
   /**
    * The steps taken back through history from the selected file, newest
@@ -122,11 +129,11 @@
 
   async function loadBlameFor(repo: string, path: string, revision: string | null = null) {
     if (!repo || !path) return;
-    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}`;
+    const subject = subjectOf(repo, path, revision);
     if (running) {
       // One IPC pair at a time, plus the latest requested refresh. Content
       // storms cannot cancel/restart the same slow request indefinitely.
-      if (running.repo !== repo || running.path !== path || running.revision !== revision) {
+      if (runningSubject !== subject) {
         inflight?.cancel();
         if (loadedSubject !== subject) {
           blameLines = [];
@@ -145,7 +152,8 @@
       coverageFailed = false;
       return;
     }
-    running = { repo, path, revision };
+    running = true;
+    runningSubject = subject;
     detailScope.update(repo, "blame", { blame: ++requestCount });
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -163,6 +171,8 @@
           repoPath: repo,
           filePath: path,
           revision,
+          ignoreWhitespace,
+          ignoreRevs,
         }),
         // Coverage describes the working tree; a historical blame has none,
         // and that is not a failed lookup.
@@ -209,7 +219,7 @@
       loadedSubject = null;
     } finally {
       if (guard.isLive()) isLoading = false;
-      running = null;
+      running = false;
       const next = queued;
       queued = null;
       if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision);
@@ -324,7 +334,7 @@
         loadedSubject = null;
         return;
       }
-      const subject = `${repo}\u0000${selected}\u0000`;
+      const subject = subjectOf(repo, selected, null);
       if (loadedSubject !== subject) {
         blameLines = [];
         selection = null;
@@ -628,6 +638,30 @@
          down to nothing. -->
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-textMuted min-w-0 max-w-full">
       {#if filePath}
+        <div class="flex items-center gap-1" role="group" aria-label="Blame options">
+          <button
+            type="button"
+            class="gp-btn {ignoreWhitespace ? 'text-accent bg-accent/15 border-accent!' : ''}"
+            data-size="sm"
+            data-blame-ignore-whitespace
+            aria-pressed={ignoreWhitespace}
+            onclick={() => { ignoreWhitespace = !ignoreWhitespace; retryBlame(); }}
+            title="Credit a line to its last change other than whitespace"
+          >
+            Ignore whitespace
+          </button>
+          <button
+            type="button"
+            class="gp-btn {ignoreRevs ? 'text-accent bg-accent/15 border-accent!' : ''}"
+            data-size="sm"
+            data-blame-ignore-revs
+            aria-pressed={ignoreRevs}
+            onclick={() => { ignoreRevs = !ignoreRevs; retryBlame(); }}
+            title="Look past the commits listed in .git-blame-ignore-revs, such as reformats"
+          >
+            Skip listed commits
+          </button>
+        </div>
         <div class="flex min-w-0 shrink items-center gap-1">
           <FindField
             bind:this={blameFindFieldRef}

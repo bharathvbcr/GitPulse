@@ -70,9 +70,28 @@
   const refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
+  const loading = $derived($graphStore.isLoading);
+  const error = $derived($graphStore.error);
+  const filtered = $derived(
+    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
+  );
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
   let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+
+  /** Repeats the load that failed, page size included, as the Graph view's banner does. */
+  function retryLoad(): void {
+    const path = $currentRepoPath;
+    if (!path) return;
+    loadError = null;
+    const limit = $graphStore.errorRequest?.limit;
+    void graphStore.loadGraph(
+      path,
+      $filterStore.searchQuery,
+      $filterStore.selectedBranch,
+      limit === undefined ? {} : { forceLimit: limit },
+    );
+  }
 
   async function loadOlderHistory(): Promise<void> {
     const path = $repoStore.currentPath;
@@ -148,6 +167,9 @@
   {idPrefix}
   {headId}
   {mainlineName}
+  {loading}
+  {error}
+  {filtered}
   {hasMore}
   {loadingMore}
   {loadError}
@@ -160,6 +182,8 @@
   onHover={hoverCommit}
   onVisible={visible}
   onLoadMore={() => void loadOlderHistory()}
+  onRetry={retryLoad}
+  onClearFilters={() => filterStore.clear()}
   {onOpenCommit}
   {onCompare}
   {onExitCompare}

@@ -21,6 +21,7 @@
   import BringBackReview from "./BringBackReview.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
+    VM_LIFETIME_HOURS,
     VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
@@ -42,10 +43,13 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
+    listRunnerQuarantine,
     listRunnerSessions,
     listRunners,
+    reviewRunnerQuarantine,
     probeRunner,
     reconnectRunnerSession,
     removeRunner,
@@ -62,6 +66,7 @@
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
+    type RunnerQuarantineEntry,
     type RunnerSession,
     startSigninChoices,
     type RunnerStatus,
@@ -115,7 +120,10 @@
   let startAccount = $state("");
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
-  let lastBringBack = $state<SnapshotReview | null>(null);
+  /** The review on screen and the repository its work is in, which stays when the open one changes. */
+  let openReview = $state<{ repoPath: string; review: SnapshotReview } | null>(null);
+  /** Brought-back work of the open repository that waits for a review; null when it could not be read. */
+  let quarantine = $state<RunnerQuarantineEntry[] | null>([]);
 
   // Cloud VMs config & budget form
   let budgetCapDollars = $state("50");
@@ -131,6 +139,9 @@
   let vmSize = $state<(typeof VM_SIZES)[number]>("medium");
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
+  /** Blank uses the configured lifetime, else 24 hours (`DEFAULT_MAX_LIFETIME_S`). */
+  let vmMaxLifetimeHours = $state("");
+  const defaultLifetimeHours = $derived(Math.ceil((cloudConfig?.max_lifetime_s ?? 24 * 3600) / 3600));
   // Only used when the configured instance type is one Waylode has no price for.
   // `<input type="number">` binds a number, or null once cleared.
   let vmHourlyCents = $state<string | number | null>("");
@@ -174,8 +185,15 @@
     } finally {
       if (ticket === refreshTicket) loading = false;
     }
+    void refreshQuarantine();
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();
+  }
+
+  async function refreshQuarantine() {
+    const repo = $currentRepoPath;
+    const listed = repo ? await listRunnerQuarantine(repo).catch(() => null) : [];
+    if (repo === $currentRepoPath) quarantine = listed;
   }
 
   $effect(() => {
@@ -193,20 +211,23 @@
       return;
     }
     if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+      error = "A pinned SSH host public key (<type> <base64>) or host CA line (@cert-authority <host> <type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
       return;
     }
+    const { hostPublicKey, hostCaLine } = routeAddRunnerHostKey(newHostKey);
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      notice = hostCaLine
+        ? `Added SSH runner "${added.label}" with pinned host CA.`
+        : `Added SSH runner "${added.label}" with pinned host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -336,7 +357,11 @@
     error = null;
     try {
       const review = await bringBackRunnerSession(sessionId);
-      lastBringBack = review;
+      openReview = {
+        repoPath: sessions.find((s) => s.id === sessionId)?.repo_path || ($currentRepoPath ?? ""),
+        review,
+      };
+      void refreshQuarantine();
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
@@ -344,6 +369,28 @@
     } finally {
       busyId = null;
     }
+  }
+
+  async function handleReview(id: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busyId = `review:${id}`;
+    error = null;
+    try {
+      openReview = { repoPath: repo, review: await reviewRunnerQuarantine(repo, id) };
+    } catch (err) {
+      error = formatError(err);
+      void refreshQuarantine();
+    } finally {
+      busyId = null;
+    }
+  }
+
+  /** The reviewed work was accepted or discarded, so its entry is gone. */
+  function handleSettled(message: string) {
+    openReview = null;
+    notice = message;
+    void refreshQuarantine();
   }
 
   async function handleCleanup(sessionId: string) {
@@ -430,6 +477,8 @@
       monthly_budget_cap_cents: capCents,
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
+      // Not in this form: kept, since it sets what each VM reserves.
+      max_lifetime_s: cloudConfig?.max_lifetime_s ?? null,
     };
     busyId = "save-cloud-cfg";
     error = null;
@@ -467,6 +516,7 @@
         region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
         idle_destroy_after_s: idle.value,
         estimated_hourly_cents: estimate.value,
+        max_lifetime_s: vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) * 3600 : null,
       });
       vmAlias = "";
       vmLabel = "";
@@ -577,13 +627,13 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…) or @cert-authority line"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
+          aria-label="Pinned SSH host public key or host CA line"
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Out-of-band host key or host CA required (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"
@@ -744,14 +794,14 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
+            <span class="font-medium text-textPrimary">Reserved for <span data-testid="cloud-budget-period">{budget.period_ym}</span> (UTC) / cap</span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Each VM reserves its whole maximum lifetime at launch, at the hourly price from Waylode's table or the value you typed. Teardown in the same UTC month returns the unused hours, and each UTC month starts from zero. It is not AWS billing.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -801,6 +851,15 @@
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
           <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
         </div>
+        <select class="gp-select" bind:value={vmMaxLifetimeHours} aria-label="VM maximum lifetime" data-testid="vm-max-lifetime-select">
+          <option value="">Maximum lifetime: {defaultLifetimeHours}h (default)</option>
+          {#each VM_LIFETIME_HOURS as hours (hours)}
+            <option value={String(hours)}>Maximum lifetime: {hours}h</option>
+          {/each}
+        </select>
+        <p class="text-micro text-textMuted" data-testid="vm-lifetime-note">
+          Launch reserves all {vmMaxLifetimeHours || defaultLifetimeHours}h against the monthly cap; choose a shorter lifetime to reserve less.
+        </p>
         <div class="flex justify-end">
           <button
             type="submit"
@@ -828,7 +887,7 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd} · {formatCentsUsd(vm.reserved_cents)} reserved · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
@@ -913,7 +972,41 @@
     {/if}
   </div>
 
-  {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+  {#if quarantine === null}
+    <p class="text-meta text-textMuted" data-testid="runner-quarantine-unread">
+      Couldn't read the work waiting for review. Refresh to try again.
+    </p>
+  {:else if quarantine.length > 0}
+    <div class="flex flex-col gap-2" data-testid="runner-quarantine-list">
+      <h4 class="gp-label">Waiting for review ({quarantine.length})</h4>
+      <ul class="flex flex-col gap-1.5">
+        {#each quarantine as entry (entry.id)}
+          <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
+            <span class="text-micro text-textMuted font-mono truncate">{entry.lane} · {entry.tip_oid.slice(0, 8)}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busyId === `review:${entry.id}`}
+              onclick={() => void handleReview(entry.id)}
+              aria-label={`Review ${entry.lane} at ${entry.tip_oid.slice(0, 8)}`}
+            >
+              Review
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
+  {#if openReview}
+    {#key openReview.review.id}
+      <BringBackReview
+        review={openReview.review}
+        repoPath={openReview.repoPath}
+        onSettled={handleSettled}
+        onClose={() => (openReview = null)}
+      />
+    {/key}
   {/if}
 </section>

@@ -29,6 +29,7 @@
   let ftsError = $state<string | null>(null);
   let hits = $state<TranscriptFtsHit[]>([]);
   let hasSearched = $state(false);
+  let backfillPending = $state(false);
 
   // MCP inspector state
   let toolFilter = $state("");
@@ -60,7 +61,9 @@
     ftsLoading = true;
     ftsError = null;
     try {
-      hits = await searchTranscriptFts(repo, query.trim(), 30);
+      const response = await searchTranscriptFts(repo, query.trim(), 30);
+      hits = response.hits;
+      backfillPending = response.backfill_pending;
       hasSearched = true;
     } catch (err) {
       ftsError = formatError(err);
@@ -134,6 +137,9 @@
       </button>
     </form>
 
+    {#if backfillPending && !ftsError}
+      <p class="text-meta text-textMuted" role="status" data-testid="fts-backfill-pending">Still indexing this repository's history, so the newest activity may be missing. Search again to index more.</p>
+    {/if}
     {#if ftsError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{ftsError}</div>
     {:else if hasSearched && hits.length === 0}

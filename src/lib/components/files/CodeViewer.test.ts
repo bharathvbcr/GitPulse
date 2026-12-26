@@ -168,6 +168,17 @@ describe("CodeViewer", () => {
     expect(body).toContain("package");
   });
 
+  it("asks the backend for languages the regex tokenizer has no rules for, and names them", () => {
+    expect(source).toContain("detectLanguageHintFromPath(filePath)");
+    expect(source).toContain("const lang = highlightLanguage;");
+    const { body } = render(CodeViewer, {
+      props: { filePath: "src/Main.java", content: "class Main {}\n", readOnly: true },
+    });
+    expect(body).toContain("class Main {}");
+    expect(body).toContain("JAVA");
+    expect(body).not.toContain("PLAINTEXT");
+  });
+
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");

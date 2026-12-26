@@ -9,10 +9,20 @@
  * OKLCH hue separation between vibrant accents and semantic status colors so
  * imported accents never masquerade as success, warning, danger, or info.
  */
-import { deriveTokens, SHIPPED_BASE_HEX, SHIPPED_CONTRAST, STATUS_HUES, type Appearance } from "../color/derive";
+import {
+  CODE_TINT_ALPHA,
+  deriveTokens,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  STATUS_HUES,
+  SYNTAX_MIN,
+  type Appearance,
+  type TokenKey,
+} from "../color/derive";
 import { ensureContrast, TEXT_MIN } from "../color/guard";
 import {
   clampToGamut,
+  contrastRatio,
   formatHex,
   normalizeHue,
   oklchToRgb,
@@ -21,8 +31,9 @@ import {
   type Oklch,
   type Rgb,
 } from "../color/oklch";
-import { MAX_NAME_LENGTH, validateTheme } from "./themeSchema";
+import { MAX_NAME_LENGTH, THEME_SYNTAX_KEYS, validateTheme, type GitPulseTheme, type ThemeSyntaxKey } from "./themeSchema";
 import type { ThemeImport } from "./themeFile";
+import { extractVsCodeSyntax, MAX_VSCODE_SEMANTIC_TOKEN_KEYS, MAX_VSCODE_TOKEN_COLOR_RULES } from "./vscodeSyntax";
 
 export const MAX_VSCODE_JSON_BYTES = 512 * 1024;
 export const MAX_VSIX_BYTES = 2 * 1024 * 1024;
@@ -298,6 +309,66 @@ function clearAndFitStatusColor(
   return formatHex(fitted);
 }
 
+/**
+ * Every background code is read on in the derived palette: the three surfaces,
+ * and each of them under the added, removed and selected line tints.
+ */
+function codeBackgrounds(tokens: Readonly<Record<TokenKey, string>>): Rgb[] {
+  const rgb = (key: TokenKey): Rgb => {
+    const [r, g, b] = tokens[key].split(" ").map(Number);
+    return [r, g, b];
+  };
+  const surfaces = [rgb("--c-bg"), rgb("--c-surface"), rgb("--c-surface-hover")];
+  const fills = [rgb("--c-ok"), rgb("--c-danger"), rgb("--c-accent")];
+  const mix = (fill: number, under: number) => fill * CODE_TINT_ALPHA + under * (1 - CODE_TINT_ALPHA);
+  return [
+    ...surfaces,
+    ...surfaces.flatMap((under) =>
+      fills.map((fill): Rgb => [mix(fill[0], under[0]), mix(fill[1], under[1]), mix(fill[2], under[2])]),
+    ),
+  ];
+}
+
+/** `candidate`, moved in lightness only until it reads on every background, or null. */
+function fitCodeColor(candidate: Rgb, backgrounds: readonly Rgb[], appearance: Appearance): Rgb | null {
+  const lch = rgbToOklch(candidate);
+  // A colour on the wrong side of its background can't be fitted by moving
+  // further away, so it is tried again from a readable lightness.
+  const shifted = oklchToRgb(clampToGamut({ l: appearance === "dark" ? 0.78 : 0.45, c: lch.c, h: lch.h }));
+  for (const start of [candidate, shifted]) {
+    let color = start;
+    for (let pass = 0; pass <= backgrounds.length; pass += 1) {
+      const failing = backgrounds.find((background) => contrastRatio(color, background) < SYNTAX_MIN);
+      if (!failing) return color;
+      const result = ensureContrast(color, failing, SYNTAX_MIN);
+      if (!result.ok) break;
+      color = result.color;
+    }
+  }
+  return null;
+}
+
+/**
+ * Adds the code colours `parsed` names to `theme`. A colour that can't be made
+ * readable is left out, and the palette's own code colour is used for it.
+ */
+function withSyntax(
+  theme: GitPulseTheme,
+  tokens: Readonly<Record<TokenKey, string>>,
+  parsed: Readonly<Record<string, unknown>>,
+  backdrop: Rgb,
+): GitPulseTheme {
+  const extracted = extractVsCodeSyntax(parsed, (raw) => parseHexWithAlpha(raw, backdrop));
+  const backgrounds = codeBackgrounds(tokens);
+  const syntax: Partial<Record<ThemeSyntaxKey, string>> = {};
+  for (const key of THEME_SYNTAX_KEYS) {
+    const candidate = extracted[key];
+    const fitted = candidate ? fitCodeColor(candidate, backgrounds, theme.appearance) : null;
+    if (fitted) syntax[key] = formatHex(fitted);
+  }
+  return Object.keys(syntax).length > 0 ? { ...theme, syntax } : theme;
+}
+
 function extractThemeNameFromFileName(fileName?: string): string | undefined {
   if (!fileName) return undefined;
   const leaf = fileName.split(/[\\/]/).pop() ?? "";
@@ -485,10 +556,10 @@ export function importVsCodeThemeObject(
     if (!rederived.ok) {
       return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: [] };
     }
-    return { ok: true, theme: rechecked.theme, ignoredKeys: [] };
+    return { ok: true, theme: withSyntax(rechecked.theme, rederived.tokens, parsed, baseRgb), ignoredKeys: [] };
   }
 
-  return { ok: true, theme: validated.theme, ignoredKeys: [] };
+  return { ok: true, theme: withSyntax(validated.theme, derived.tokens, parsed, baseRgb), ignoredKeys: [] };
 }
 
 interface ZipEntry {
@@ -703,12 +774,25 @@ async function loadVsixThemeWithIncludes(
   if (Object.keys(mergedColors).length > MAX_VSCODE_COLOR_KEYS) {
     throw new Error(`Merged VS Code theme exceeds ${MAX_VSCODE_COLOR_KEYS} color keys.`);
   }
+  // The including file's rules come last, so they win a tie; the oldest rules
+  // are the ones dropped when a chain of includes goes over the limit.
+  const tokenColors = [baseObj, parsed]
+    .flatMap((source) => (Array.isArray(source.tokenColors) ? (source.tokenColors as unknown[]) : []))
+    .slice(-MAX_VSCODE_TOKEN_COLOR_RULES);
+  const semanticTokenColors = Object.fromEntries(
+    Object.entries({
+      ...(isPlainRecord(baseObj.semanticTokenColors) ? baseObj.semanticTokenColors : {}),
+      ...(isPlainRecord(parsed.semanticTokenColors) ? parsed.semanticTokenColors : {}),
+    }).slice(-MAX_VSCODE_SEMANTIC_TOKEN_KEYS),
+  );
   return {
     ...baseObj,
     ...parsed,
     name: parsed.name ?? baseObj.name,
     type: parsed.type ?? baseObj.type,
     colors: mergedColors,
+    tokenColors,
+    semanticTokenColors,
   };
 }
 

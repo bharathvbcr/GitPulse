@@ -21,6 +21,10 @@ import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/bootListeners";
 import { parseStage1BenchParams } from "./lib/terminal/stage1Bench";
+import { parsePopoutQuery } from "./lib/windowing/popout";
+
+// A detached diff or terminal window loads this same entry point.
+const isPopoutMode = parsePopoutQuery(window.location.search) !== null;
 
 applyPlatformClass();
 
@@ -114,8 +118,10 @@ const app = stage1Bench
     });
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
-// start so a request does not wait for a dock to be opened first.
-if (isTauri() && !stage1Bench) {
+// start so a request does not wait for a dock to be opened first. Main window
+// only: these requests are broadcast, and a popout that also heard them would
+// open the browser session or spawn the agent a second time.
+if (isTauri() && !stage1Bench && !isPopoutMode) {
   const stopBrowseRequests = installBrowseRequests().catch((error: unknown) => {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;

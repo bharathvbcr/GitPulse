@@ -11,6 +11,7 @@
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
+    detectLanguageHintFromPath,
     tokenizeLineWithCarry,
     createCarryIndex,
     tokenClass,
@@ -234,6 +235,8 @@
   let scrollTop = $state(0);
 
   let language = $derived<SupportedLanguage>(detectLanguageFromPath(filePath));
+  /** What the Rust highlighter is asked for: also names languages `language` calls plain text. */
+  let highlightLanguage = $derived(detectLanguageHintFromPath(filePath));
   /**
    * Why this file must not be edited here, or null. The textarea cannot hold
    * the bytes a lossy decode replaced, nor keep mixed line endings per line,
@@ -293,7 +296,7 @@
   let treeSitterGuard: ReturnType<typeof createAsyncGuard> | null = null;
 
   $effect(() => {
-    const lang = language;
+    const lang = highlightLanguage;
     const text = isEditing ? editDraft : content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
@@ -973,7 +976,7 @@
       <span class="text-faint">•</span>
       <span class="text-meta font-mono text-textMuted">{(byteSize / 1024).toFixed(1)} KB</span>
       <span class="text-faint">•</span>
-      <span class="text-micro font-mono uppercase px-1.5 py-0.5 rounded bg-accent/15 text-accent font-semibold">{language}</span>
+      <span class="text-micro font-mono uppercase px-1.5 py-0.5 rounded bg-accent/15 text-accent font-semibold">{highlightLanguage}</span>
       {#if eolLabel}
         <span class="text-faint">•</span>
         <span
@@ -1216,6 +1219,7 @@
       <!-- Inline Code Editor Mode -->
       <textarea
         bind:this={editorTextareaEl}
+        aria-label="Edit {filePath}"
         value={editDraft}
         oninput={onEditInput}
         disabled={isSaving}
@@ -1421,7 +1425,7 @@
     <div class="flex items-center gap-3 shrink-0">
       <span>{rawLines.length} lines</span>
       <span>•</span>
-      <span class="text-accent font-semibold">{language.toUpperCase()}</span>
+      <span class="text-accent font-semibold">{highlightLanguage.toUpperCase()}</span>
     </div>
       </div>
     </div>

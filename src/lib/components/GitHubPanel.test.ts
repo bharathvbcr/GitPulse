@@ -129,6 +129,38 @@ describe("GitHubPanel silent background refresh", () => {
   });
 });
 
+describe("GitHubPanel pull request pages beside the background read", () => {
+  // The harness clicks through Load more, the state picker and #N lookup; the
+  // minute-long background read is past its deadline, so its half is pinned here.
+  const quiet = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
+
+  it("folds a background first page into the pages already loaded instead of dropping or freezing them", () => {
+    expect(quiet).toContain('if (prOverride?.state === "open" && !next.prs_error) {');
+    expect(quiet).toContain("items: refreshFirstPage(prOverride.items, next.pull_requests)");
+  });
+
+  it("yields to a page a person asked for, before and after its own read", () => {
+    expect(quiet.match(/if \(prsPageLoading\) return;/g)).toHaveLength(2);
+  });
+
+  it("keeps the merge order on the bounded context page, not on every page loaded", () => {
+    const load = source.slice(source.indexOf("async function loadPrOrder"), source.indexOf("await invoke<PrOrderReport>"));
+    expect(load).toContain("ctx.pull_requests.length === 0");
+  });
+});
+
+describe("GitHubPanel pinned detail beside an expanded one", () => {
+  it("keeps every action locked while either is busy", () => {
+    // A detail reports idle when it mounts and unmounts, so one shared flag
+    // would unlock the panel mid-merge as soon as a row is expanded.
+    const pinned = source.slice(source.indexOf("number={pinnedPrNumber}"));
+    expect(pinned.slice(0, pinned.indexOf("/>"))).toContain("onBusyChange={(busy) => (pinnedBusy = busy)}");
+    const row = source.slice(source.indexOf("number={pr.number}\n"));
+    expect(row.slice(0, row.indexOf("/>"))).toContain("onBusyChange={(busy) => (detailBusy = busy)}");
+    expect(source).toMatch(/const prActionsLocked = \$derived\([^;]*\bdetailBusy \|\| pinnedBusy\);/);
+  });
+});
+
 describe("GitHubPanel's issue, outgoing and release additions", () => {
   it("adds no whole-store array read of its own", () => {
     // repoStoreEffects.contract budgets GitHubPanel at two; these were already there.
@@ -245,5 +277,32 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
     expect(source.indexOf("const checkedOutBranch = $derived($repoStore.currentBranch);")).toBeLessThan(
       source.indexOf("const visibleRuns = $derived("),
     );
+  });
+});
+
+describe("GitHubPanel pull request search on GitHub", () => {
+  it("asks GitHub only when a person submits the search", () => {
+    expect(source.split('"cmd_github_pr_search"')).toHaveLength(2);
+    // Enter, the button, and the reload of a search already on screen.
+    expect(source.match(/searchPrs\(\)/g)).toHaveLength(4);
+    expect(source).toContain("if (prSearch) tasks.push(searchPrs());");
+  });
+
+  it("shows a search's rows only while the box and the picker still say that search", () => {
+    expect(source).toContain("prSearchRead.query === prQuery.trim() && prSearchRead.state === prState ? prSearchRead : null");
+    expect(source).toContain("const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));");
+  });
+
+  it("never pages or counts a search as the queue, and says when it was cut", () => {
+    expect(source).toContain("{#if !prSearch && (prsHasNext || prsExtraPagesLoaded)}");
+    expect(source).toContain('{#if prState === "open" && activePrs.length > 0 && !prSearch}');
+    expect(source).toContain("{#if prSearch.truncated}");
+    expect(source).toContain("pull request on GitHub matches this search");
+  });
+
+  it("drops a search with the repository or remote it was made in", () => {
+    const clear = source.slice(source.indexOf("function clearPrFilter"), source.indexOf("function openDirectPrLookup"));
+    expect(clear).toContain("dropPrSearch();");
+    expect(source.match(/dropPrSearch\(\);/g)!.length).toBeGreaterThanOrEqual(2);
   });
 });

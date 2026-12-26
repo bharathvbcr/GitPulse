@@ -100,6 +100,7 @@ const stagingCalls=[];
 fixtures.cmd_get_file_diff=async a=>{calls.push(a);if(delayMs)await new Promise(r=>setTimeout(r,delayMs));return answer;};
 fixtures.cmd_stage_selective_patch=a=>{stagingCalls.push({kind:"stage",...a});return {policy:null,output:""};};
 fixtures.cmd_unstage_selective_patch=a=>{stagingCalls.push({kind:"unstage",...a});return {policy:null,output:""};};
+fixtures.cmd_discard_selective_patch=a=>{stagingCalls.push({kind:"discard",...a});return {policy:null,output:"token:1"};};
 // Impact answers are per target so a check can hold one back; blobs are per path.
 const impactAnswers={}, cancels=[], blobCalls=[];
 const unavailableImpact={source_freshness:{fresh:null,reason:"fixture"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false};
@@ -265,6 +266,12 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("selecting a line shows the selection bar with only Stage Selected",()=>text().includes("1 line selected")&&buttons("Stage selected").length===1&&buttons("Unstage selected").length===0);
  buttons("Stage selected")[0].click();await until(()=>stagingCalls.length===1,"selection stage");
  check("Stage Selected marks only the selected line as the one to stage",()=>stagingCalls[0].kind==="stage"&&selectedIn(stagingCalls[0]).join()==="old two");
+ stagingCalls.length=0;
+ check("a diff that does not say which content it shows offers no discard",()=>hunkButtons("Discard hunk").length===0);
+ const [diffLine,...restOfDiff]=twoHunks().split("\n");
+ await open({text:[diffLine,"index 422c2b7..19ad5dd 100644",...restOfDiff].join("\n"),truncated:false});
+ hunkButtons("Discard hunk")[1].click();await until(()=>stagingCalls.length===1,"hunk discard");
+ check("Discard Hunk sends exactly that hunk's changed lines and the content the diff shows",()=>stagingCalls[0].kind==="discard"&&stagingCalls[0].worktreeId==="19ad5dd"&&selectedIn(stagingCalls[0]).join()==="old forty,new forty");
  stagingCalls.length=0;
  await open({text:twoHunks(),truncated:false},{staged:true});
  check("a staged file offers Unstage Hunk and never Stage Hunk",()=>hunkButtons("Unstage hunk").length===2&&hunkButtons("Stage hunk").length===0);

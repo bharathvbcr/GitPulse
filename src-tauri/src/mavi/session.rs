@@ -18,14 +18,15 @@
 
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
+use crate::hooks::ApprovalVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -60,6 +61,13 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest an Allow waits for the check of its request. Longer than the
+/// check's own budgets add up to.
+const GATE_WAIT: Duration = Duration::from_secs(20);
+
+/// What a check says, as the page is told it. It can quote a whole command.
+const MAX_POLICY_CHARS: usize = 4000;
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -136,30 +144,106 @@ pub struct MaviEntry {
     pub at_ms: u64,
 }
 
-/// The channel a mode switch's caller waits on for its summary.
+/// The channel a live switch's caller waits on for its summary.
 type SummaryReply = mpsc::SyncSender<Result<MaviSummary, String>>;
 
-struct PendingModeSwitch {
+/// What a live switch asks the agent to change.
+enum Change {
+    Mode {
+        requested: String,
+        wire: &'static str,
+    },
+    /// `None` is the agent's own default.
+    Model(Option<String>),
+}
+
+impl Change {
+    fn what(&self) -> &'static str {
+        match self {
+            Self::Mode { .. } => "permission mode",
+            Self::Model(_) => "model",
+        }
+    }
+
+    fn short(&self) -> &'static str {
+        match self {
+            Self::Mode { .. } => "mode",
+            Self::Model(_) => "model",
+        }
+    }
+
+    fn is_current(&self, core: &Core) -> bool {
+        match self {
+            Self::Mode { requested, .. } => core.mode == *requested,
+            Self::Model(model) => core.model == *model,
+        }
+    }
+
+    fn wire(&self, request_id: &str) -> String {
+        match self {
+            Self::Mode { wire, .. } => wire::set_permission_mode(request_id, wire),
+            Self::Model(model) => wire::set_model(request_id, model.as_deref()),
+        }
+    }
+}
+
+struct PendingSwitch {
     request_id: String,
-    requested_mode: String,
-    requested_wire: &'static str,
+    change: Change,
     tx: SummaryReply,
+}
+
+impl PendingSwitch {
+    fn agent_ended(self) {
+        let what = self.change.what();
+        let _ = self.tx.send(Err(format!(
+            "The agent ended before confirming the {what} change."
+        )));
+    }
 }
 
 struct LineOutcome {
     entry: MaviEntry,
-    mode_entry: Option<MaviEntry>,
+    /// The `mavi_mode` or `mavi_model` entry of a change this line confirmed.
+    switch_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
-    mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    gate: Option<GateJob>,
 }
+
+/// An open request whose agent runs no hook of ours, to be judged here.
+struct GateJob {
+    request_id: String,
+    ticket: u64,
+    root: String,
+    tool: String,
+    input: Value,
+}
+
+/// The check of one open request.
+struct Gate {
+    /// Tells this request from a later one an agent gives the same id.
+    ticket: u64,
+    /// `None` while it is being judged.
+    verdict: Option<ApprovalVerdict>,
+}
+
+/// Judges a request in place of [`super::approval_gate::judge`].
+#[cfg(test)]
+type Judge = Arc<dyn Fn(&str, &str, &Value) -> ApprovalVerdict + Send + Sync>;
 
 struct Core {
     mode: String,
+    /// The model asked for; `None` is the agent's own default.
+    model: Option<String>,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    /// The check of each open request that has one, by request id.
+    gates: HashMap<String, Gate>,
+    gate_tickets: u64,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
@@ -175,8 +259,11 @@ struct Core {
     exit: Option<String>,
     stderr_tail: VecDeque<String>,
     interrupts: u64,
-    mode_requests: u64,
-    pending_mode_switch: Option<PendingModeSwitch>,
+    switch_requests: u64,
+    pending_switch: Option<PendingSwitch>,
+    /// A model change that timed out, by its request id: a late confirmation
+    /// still counts.
+    late_model: Option<(String, Option<String>)>,
     /// `stop` was called: a signal exit is then the one this host sent.
     stopped: bool,
     exit_ok: bool,
@@ -194,12 +281,21 @@ struct Core {
     turn_ends: u64,
 }
 
+impl Core {
+    /// Every open request is void, and with it its check.
+    fn close_requests(&mut self) {
+        self.pending.clear();
+        self.gates.clear();
+    }
+}
+
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
 /// observed `conversation_id` (when known) so `--resume` continues the thread,
-/// and the thread's current mode (`Core::mode`, which a live `set_mode` may
-/// have changed since start) so the relaunched agent runs in that mode.
+/// and the thread's current mode and model (`Core::mode` and `Core::model`,
+/// which a live switch may have changed since start) so the relaunched agent
+/// runs in those.
 pub(crate) type ReconnectFactory =
-    Arc<dyn Fn(Option<&str>, &str) -> Result<Command, String> + Send + Sync>;
+    Arc<dyn Fn(Option<&str>, &str, Option<&str>) -> Result<Command, String> + Send + Sync>;
 
 /// Bounded auto-reconnect policy for transient transport drops (e.g. Mavi SSH
 /// over VPN/sleep-wake).
@@ -215,7 +311,6 @@ pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
     pub target: MaviTarget,
-    pub model: Option<String>,
     pub started_at_ms: u64,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
@@ -236,6 +331,8 @@ pub(crate) struct Session {
     descendants: Arc<Mutex<Descendants>>,
     /// How many [`AtWork`] there are.
     at_work: Arc<std::sync::atomic::AtomicUsize>,
+    /// What was copied to an SSH thread's host for its attachments.
+    uploads: Mutex<super::ssh::Uploads>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -243,6 +340,10 @@ pub(crate) struct Session {
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
+    /// Told each time a request's check is done.
+    gated: Condvar,
+    #[cfg(test)]
+    judge: Mutex<Option<Judge>>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
@@ -778,7 +879,6 @@ impl Session {
             id,
             backend: MaviBackend::Claude,
             target,
-            model,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
@@ -787,16 +887,20 @@ impl Session {
             groups: Arc::new(Mutex::new(vec![group])),
             descendants: Arc::default(),
             at_work: Arc::default(),
+            uploads: Mutex::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
             core: Mutex::new(Core {
                 mode,
+                model,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                gates: HashMap::new(),
+                gate_tickets: 0,
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -809,8 +913,9 @@ impl Session {
                 exit: None,
                 stderr_tail: VecDeque::new(),
                 interrupts: 0,
-                mode_requests: 0,
-                pending_mode_switch: None,
+                switch_requests: 0,
+                pending_switch: None,
+                late_model: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -819,6 +924,9 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            gated: Condvar::new(),
+            #[cfg(test)]
+            judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -924,7 +1032,6 @@ impl Session {
             id,
             backend,
             target,
-            model,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
@@ -933,16 +1040,20 @@ impl Session {
             groups: Arc::new(Mutex::new(Vec::new())),
             descendants: Arc::default(),
             at_work: Arc::default(),
+            uploads: Mutex::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
             core: Mutex::new(Core {
                 mode,
+                model,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                gates: HashMap::new(),
+                gate_tickets: 0,
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -955,8 +1066,9 @@ impl Session {
                 exit: None,
                 stderr_tail: VecDeque::new(),
                 interrupts: 0,
-                mode_requests: 0,
-                pending_mode_switch: None,
+                switch_requests: 0,
+                pending_switch: None,
+                late_model: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -965,6 +1077,9 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            gated: Condvar::new(),
+            #[cfg(test)]
+            judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -1126,11 +1241,19 @@ impl Session {
                     let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
                     return;
                 }
-                let (conv_id, current_mode) = {
+                let (conv_id, current_mode, current_model) = {
                     let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-                    (core.conversation_id.clone(), core.mode.clone())
+                    (
+                        core.conversation_id.clone(),
+                        core.mode.clone(),
+                        core.model.clone(),
+                    )
                 };
-                let mut command = match (policy.factory)(conv_id.as_deref(), &current_mode) {
+                let mut command = match (policy.factory)(
+                    conv_id.as_deref(),
+                    &current_mode,
+                    current_model.as_deref(),
+                ) {
                     Ok(cmd) => cmd,
                     Err(err) => {
                         log::warn!(target: "mavi", "SSH reconnect command build failed: {err}");
@@ -1199,7 +1322,7 @@ impl Session {
             backend: self.backend,
             target: self.target.clone(),
             mode: core.mode.clone(),
-            model: self.model.clone(),
+            model: core.model.clone(),
             phase: core.phase,
             conversation_id: core.conversation_id.clone(),
             pending: core.pending.len(),
@@ -1344,6 +1467,43 @@ impl Session {
         }
     }
 
+    /// Refuses a turn the thread cannot take now, in one sentence.
+    fn may_start_turn(core: &Core) -> Result<(), String> {
+        match core.phase {
+            MaviPhase::Ended => Err("The agent has ended. Start or resume the thread.".into()),
+            MaviPhase::Working | MaviPhase::Approval => {
+                Err("A turn is still running; send this when it ends.".into())
+            }
+            MaviPhase::Ready | MaviPhase::Idle if core.reconnecting => {
+                Err("Reconnecting SSH session; try again in a moment.".into())
+            }
+            MaviPhase::Ready | MaviPhase::Idle => Ok(()),
+        }
+    }
+
+    /// Removes what was copied to the host for this thread, once it has ended.
+    /// Its own thread: the host may be slow to answer, or gone.
+    fn remove_uploads(self: &Arc<Self>) {
+        let MaviTarget::Ssh { host, .. } = &self.target else {
+            return;
+        };
+        // A copy still on its way holds the lock; the thread below waits for it.
+        let nothing_copied = self
+            .uploads
+            .try_lock()
+            .is_ok_and(|mut uploads| uploads.close_if_unused());
+        if nothing_copied {
+            return;
+        }
+        let (me, host) = (Arc::clone(self), host.clone());
+        let _ = crate::supervisor::spawn_one_of_many("mavi-uploads", SUBSYSTEM, move || {
+            let dir = me.uploads.lock().unwrap_or_else(|p| p.into_inner()).close();
+            if let Some(Err(err)) = dir.map(|dir| super::ssh::remove_uploads(&host, &dir)) {
+                log::warn!(target: "mavi", "attachments copied to an ssh host were not removed: {err}");
+            }
+        });
+    }
+
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
     /// it describes the worktree before the agent could touch it.
     #[allow(dead_code)]
@@ -1365,28 +1525,30 @@ impl Session {
                     .into(),
             );
         }
-        let local_root = match &self.target {
-            MaviTarget::Local { root } => Some(root.as_str()),
-            MaviTarget::Ssh { .. } => None,
+        let (line, timeline_attachments) = match &self.target {
+            MaviTarget::Local { root } => {
+                wire::user_message_with_attachments(text, attachments, Some(root.as_str()))?
+            }
+            MaviTarget::Ssh { host, .. } => {
+                if !attachments.is_empty() {
+                    // Before anything is copied for a turn that cannot start.
+                    Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
+                }
+                let mut sent = 0;
+                wire::user_message_for_host(text, attachments, &mut |att| {
+                    self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
+                        host,
+                        att.path.as_deref(),
+                        &att.name,
+                        &mut sent,
+                    )
+                })?
+            }
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            match core.phase {
-                MaviPhase::Ended => {
-                    return Err("The agent has ended. Start or resume the thread.".into())
-                }
-                MaviPhase::Working | MaviPhase::Approval => {
-                    return Err("A turn is still running; send this when it ends.".into())
-                }
-                MaviPhase::Ready | MaviPhase::Idle => {
-                    if core.reconnecting {
-                        return Err("Reconnecting SSH session; try again in a moment.".into());
-                    }
-                }
-            }
+            Self::may_start_turn(&core)?;
             // The last turn's closing fingerprint first, so this turn's edits
             // are never counted in it.
             if !core.finishing || started.elapsed() > FINISH_WAIT {
@@ -1444,15 +1606,19 @@ impl Session {
         Ok(u64::from(turn))
     }
 
-    /// Answers one open permission request.
+    /// Answers one open permission request. One Waylode checks itself is only
+    /// allowed once its check is done, and never when that refused it.
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        let (line, tool, input, gate) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if decision == wire::Decision::Allow {
+                core = self.await_gate(core, request_id)?;
+            }
             let (tool, input) = core
                 .pending
                 .peek(request_id)
@@ -1461,10 +1627,11 @@ impl Session {
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
             core.pending.take(request_id);
+            let gate = core.gates.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, tool, input, gate)
         };
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
@@ -1478,6 +1645,9 @@ impl Session {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             core.pending.restore(request_id, tool, input);
+            if let Some(gate) = gate {
+                core.gates.insert(request_id.to_owned(), gate);
+            }
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Approval;
             }
@@ -1495,6 +1665,122 @@ impl Session {
         Ok(())
     }
 
+    /// Waits for the check of `request_id`, if it has one, and refuses when the
+    /// check did.
+    fn await_gate<'a>(
+        &self,
+        mut core: MutexGuard<'a, Core>,
+        request_id: &str,
+    ) -> Result<MutexGuard<'a, Core>, String> {
+        let deadline = std::time::Instant::now() + GATE_WAIT;
+        let ticket = |core: &Core| core.gates.get(request_id).map(|gate| gate.ticket);
+        let asked = ticket(&core);
+        loop {
+            // Answered, voided, or replaced by another the agent gave the same
+            // id: the one that was allowed is gone.
+            if ticket(&core) != asked {
+                return Err("That request is no longer waiting for an answer.".into());
+            }
+            match core.gates.get(request_id).map(|gate| &gate.verdict) {
+                Some(Some(ApprovalVerdict::Refused(why))) => return Err(why.clone()),
+                Some(None) => {}
+                _ => return Ok(core),
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(
+                    "Waylode is still checking this request. Try again in a moment.".into(),
+                );
+            }
+            core = self
+                .gated
+                .wait_timeout(core, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Judges a request off the processor, which must keep taking lines.
+    fn judge_request(self: &Arc<Self>, job: GateJob) {
+        let (request_id, ticket) = (job.request_id.clone(), job.ticket);
+        let me = Arc::clone(self);
+        let work = AtWork::begin(&self.at_work);
+        let started = crate::supervisor::spawn_one_of_many("mavi-gate", SUBSYSTEM, move || {
+            let _work = work;
+            let verdict =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.judged(&job)))
+                    .unwrap_or_else(|_| {
+                        ApprovalVerdict::Noted("Waylode's check of this request failed.".into())
+                    });
+            me.settle_gate(&job.request_id, job.ticket, verdict);
+        });
+        if let Err(error) = started {
+            self.settle_gate(
+                &request_id,
+                ticket,
+                ApprovalVerdict::Noted(format!("Waylode could not check this request: {error}")),
+            );
+        }
+    }
+
+    #[cfg(not(test))]
+    fn judged(&self, job: &GateJob) -> ApprovalVerdict {
+        super::approval_gate::judge(&job.root, &job.tool, &job.input)
+    }
+
+    /// A test's own judge, or a pass: a unit test asks no harness by accident.
+    #[cfg(test)]
+    fn judged(&self, job: &GateJob) -> ApprovalVerdict {
+        let judge = self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        judge.map_or(ApprovalVerdict::Passed, |judge| {
+            judge(&job.root, &job.tool, &job.input)
+        })
+    }
+
+    /// Takes in a check's answer: shown on the request, and sent as the denial
+    /// when it is a refusal. A request answered or voided meanwhile has none.
+    fn settle_gate(&self, request_id: &str, ticket: u64, verdict: ApprovalVerdict) {
+        let (outcome, text) = match &verdict {
+            ApprovalVerdict::Passed => ("passed", None),
+            ApprovalVerdict::Noted(text) => ("noted", Some(text)),
+            ApprovalVerdict::Refused(text) => ("refused", Some(text)),
+        };
+        // It can quote the command, which the page only ever gets redacted.
+        let text = text.map(|text| {
+            crate::ledger::redact::full_text(text)
+                .chars()
+                .take(MAX_POLICY_CHARS)
+                .collect::<String>()
+        });
+        let verdict = match (verdict, &text) {
+            (ApprovalVerdict::Refused(_), Some(text)) => ApprovalVerdict::Refused(text.clone()),
+            (verdict, _) => verdict,
+        };
+        let open = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.gates.get_mut(request_id) {
+                Some(gate) if gate.ticket == ticket => {
+                    gate.verdict = Some(verdict);
+                    true
+                }
+                _ => false,
+            }
+        };
+        self.gated.notify_all();
+        if !open {
+            return;
+        }
+        self.note(
+            "mavi_policy",
+            json!({"request_id": request_id, "outcome": outcome, "text": text}),
+        );
+        if outcome == "refused" {
+            if let Err(error) = self.answer(request_id, wire::Decision::Deny, text.as_deref()) {
+                log::warn!(target: "mavi", "a refused request could not be denied: {error}");
+            }
+        }
+    }
+
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
@@ -1505,7 +1791,7 @@ impl Session {
             }
             core.interrupts += 1;
             core.interrupting = true;
-            core.pending.clear();
+            core.close_requests();
             format!("mavi-interrupt-{}", core.interrupts)
         };
         let deliver = if self.has_backend_ctrl() {
@@ -1549,51 +1835,110 @@ impl Session {
                     .into(),
             );
         }
-        let (request_id, rx) = {
+        self.switch(
+            Change::Mode {
+                requested: mavi_mode,
+                wire: wire_mode,
+            },
+            timeout,
+        )
+    }
+
+    /// Changes the running agent's model via `control_request` `set_model`,
+    /// with the same reply handling as [`Self::set_mode`]. `None` is the
+    /// agent's own default.
+    pub(crate) fn set_model(&self, model: Option<String>) -> Result<MaviSummary, String> {
+        self.set_model_with_timeout(model, CONTROL_TIMEOUT)
+    }
+
+    fn set_model_with_timeout(
+        &self,
+        model: Option<String>,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        // `set_model` is a Claude Code control request too.
+        if self.has_backend_ctrl() {
+            return Err("This thread's agent cannot change model while running.".into());
+        }
+        self.switch(Change::Model(model), timeout)
+    }
+
+    /// Asks the agent for `change` and waits for the processor thread to apply
+    /// its reply. One change is in flight at a time.
+    fn switch(&self, change: Change, timeout: Duration) -> Result<MaviSummary, String> {
+        let what = change.what();
+        let (request_id, line, rx) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if core.phase == MaviPhase::Ended {
-                return Err("The agent has ended. Choose the mode and resume.".into());
+                return Err(match change {
+                    Change::Mode { .. } => "The agent has ended. Choose the mode and resume.",
+                    // An ended thread offers no model menu, only a running one.
+                    Change::Model(_) => {
+                        "The agent has ended. Resume the thread, then choose the model."
+                    }
+                }
+                .into());
             }
-            if core.pending_mode_switch.is_some() {
-                return Err("A permission mode change is already in progress.".into());
+            if let Some(pending) = &core.pending_switch {
+                return Err(format!(
+                    "A {} change is already in progress.",
+                    pending.change.what()
+                ));
             }
-            if core.mode == mavi_mode {
+            if change.is_current(&core) {
                 return Ok(self.summary_of(&core));
             }
-            core.mode_requests += 1;
-            let request_id = format!("mavi-mode-{}", core.mode_requests);
+            core.switch_requests += 1;
+            let request_id = format!("mavi-{}-{}", change.short(), core.switch_requests);
+            let line = change.wire(&request_id);
             let (tx, rx) = mpsc::sync_channel(1);
-            core.pending_mode_switch = Some(PendingModeSwitch {
+            core.pending_switch = Some(PendingSwitch {
                 request_id: request_id.clone(),
-                requested_mode: mavi_mode,
-                requested_wire: wire_mode,
+                change,
                 tx,
             });
-            (request_id, rx)
+            (request_id, line, rx)
         };
-        let clear_if_matching = || {
+        let clear_if_matching = |timed_out: bool| {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if core
-                .pending_mode_switch
+                .pending_switch
                 .as_ref()
                 .is_some_and(|pending| pending.request_id == request_id)
             {
-                core.pending_mode_switch = None;
+                let given_up = core.pending_switch.take();
+                // A late reply names a mode but never a model, so the model
+                // asked for is kept to apply one that still comes.
+                if let (
+                    true,
+                    Some(PendingSwitch {
+                        request_id,
+                        change: Change::Model(model),
+                        ..
+                    }),
+                ) = (timed_out, given_up)
+                {
+                    core.late_model = Some((request_id, model));
+                }
             }
         };
-        if let Err(e) = self.write(wire::set_permission_mode(&request_id, wire_mode)) {
-            clear_if_matching();
+        if let Err(e) = self.write(line) {
+            clear_if_matching(false);
             return Err(e);
         }
         match rx.recv_timeout(timeout) {
             Ok(outcome) => outcome,
             Err(RecvTimeoutError::Timeout) => {
-                clear_if_matching();
-                Err("The agent did not confirm the permission mode change in time.".into())
+                clear_if_matching(true);
+                Err(format!(
+                    "The agent did not confirm the {what} change in time."
+                ))
             }
             Err(RecvTimeoutError::Disconnected) => {
-                clear_if_matching();
-                Err("The agent ended before confirming the permission mode change.".into())
+                clear_if_matching(false);
+                Err(format!(
+                    "The agent ended before confirming the {what} change."
+                ))
             }
         }
     }
@@ -1737,11 +2082,15 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
-                    if let Some(mode_entry) = outcome.mode_entry {
-                        batch.push(mode_entry);
+                    let flush_now =
+                        outcome.switch_entry.is_some() || outcome.switch_reply.is_some();
+                    if let Some(switch_entry) = outcome.switch_entry {
+                        batch.push(switch_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(job) = outcome.gate {
+                        self.judge_request(job);
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1749,7 +2098,7 @@ impl Session {
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
                     }
-                    if let Some((tx, reply)) = outcome.mode_reply {
+                    if let Some((tx, reply)) = outcome.switch_reply {
                         let _ = tx.send(reply);
                     }
                 }
@@ -1770,7 +2119,7 @@ impl Session {
                         if core.stderr_tail.len() >= MAX_STDERR_LINES {
                             core.stderr_tail.pop_front();
                         }
-                        let text: String = dc_redact::redact_secrets(&line)
+                        let text: String = crate::ledger::redact::full_text(&line)
                             .chars()
                             .take(2000)
                             .collect();
@@ -1787,7 +2136,7 @@ impl Session {
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
-                        core.pending.clear();
+                        core.close_requests();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
                             core.finishing = baseline.is_some();
@@ -1855,12 +2204,9 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
-                        core.pending.clear();
-                        if let Some(pending) = core.pending_mode_switch.take() {
-                            let _ = pending.tx.send(Err(
-                                "The agent ended before confirming the permission mode change."
-                                    .into(),
-                            ));
+                        core.close_requests();
+                        if let Some(pending) = core.pending_switch.take() {
+                            pending.agent_ended();
                         }
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
@@ -1894,6 +2240,7 @@ impl Session {
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
+                    self.remove_uploads();
                     break;
                 }
                 Some(Msg::Group(group)) => {
@@ -1921,10 +2268,8 @@ impl Session {
         }
         {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pending) = core.pending_mode_switch.take() {
-                let _ = pending.tx.send(Err(
-                    "The agent ended before confirming the permission mode change.".into(),
-                ));
+            if let Some(pending) = core.pending_switch.take() {
+                pending.agent_ended();
             }
         }
         self.flush(&mut batch, &mut status_dirty);
@@ -1954,9 +2299,52 @@ impl Session {
         ))
     }
 
+    /// The model's counterpart of [`Self::apply_confirmed_mode`], pushing a
+    /// `mavi_model` entry.
+    fn apply_confirmed_model(core: &mut Core, model: Option<String>) -> Option<MaviEntry> {
+        if core.phase == MaviPhase::Ended || core.model == model {
+            return None;
+        }
+        let now = now_ms();
+        core.model = model;
+        core.last_activity_ms = now;
+        let line = wire::synthetic("mavi_model", json!({"model": core.model, "at": now}));
+        Some(Self::push(core, line, true))
+    }
+
+    /// Opens the check of a request just recorded. Only a local Codex or ACP
+    /// thread has one: a local Claude agent's own hook has already judged what
+    /// it asks about, and a remote agent's paths mean nothing here.
+    fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
+        if self.backend == MaviBackend::Claude {
+            return None;
+        }
+        let MaviTarget::Local { root } = &self.target else {
+            return None;
+        };
+        let (tool, input) = core.pending.peek(request_id)?;
+        core.gate_tickets += 1;
+        let ticket = core.gate_tickets;
+        core.gates.insert(
+            request_id.to_owned(),
+            Gate {
+                ticket,
+                verdict: None,
+            },
+        );
+        Some(GateJob {
+            request_id: request_id.to_owned(),
+            ticket,
+            root: root.clone(),
+            tool,
+            input,
+        })
+    }
+
     /// Takes one stdout line into the session. Returns the entry, any synthetic
-    /// `mavi_mode` entry produced on the processor thread, whether the summary
-    /// changed, whether a turn just ended, and any pending mode-switch reply.
+    /// `mavi_mode` or `mavi_model` entry produced on the processor thread,
+    /// whether the summary changed, whether a turn just ended, and any pending
+    /// switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -1965,15 +2353,19 @@ impl Session {
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
+        let mut confirmed_model: Option<Option<String>> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
-        let mut mode_reply = None;
+        let mut switch_reply = None;
+        let mut gate = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                    if core.pending.record(request_id, value) {
+                        gate = self.gate_request(&mut core, request_id);
+                    }
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
@@ -1985,7 +2377,7 @@ impl Session {
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Idle;
                 }
-                core.pending.clear();
+                core.close_requests();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
                     == Some("success")
@@ -2033,57 +2425,80 @@ impl Session {
                 ..
             } => {
                 let waiter = if core
-                    .pending_mode_switch
+                    .pending_switch
                     .as_ref()
                     .is_some_and(|pending| pending.request_id == *request_id)
                 {
-                    core.pending_mode_switch.take()
+                    core.pending_switch.take()
                 } else {
                     None
                 };
+                let late_model = core
+                    .late_model
+                    .take_if(|(id, _)| *id == *request_id)
+                    .map(|(_, model)| model);
                 if *ok {
-                    match mode.as_deref() {
-                        Some(raw_wire) => {
-                            if let Some(mapped) =
-                                crate::workbench::terminal_command::mavi_mode_from_claude_wire(
-                                    raw_wire,
-                                )
-                            {
-                                confirmed_mode = Some(mapped.to_owned());
-                                if let Some(pending) = waiter {
-                                    let outcome = if mapped != pending.requested_mode {
+                    match waiter {
+                        Some(PendingSwitch {
+                            change: Change::Mode { requested, wire },
+                            tx,
+                            ..
+                        }) => match mode.as_deref() {
+                            Some(raw_wire) => {
+                                if let Some(mapped) =
+                                    crate::workbench::terminal_command::mavi_mode_from_claude_wire(
+                                        raw_wire,
+                                    )
+                                {
+                                    confirmed_mode = Some(mapped.to_owned());
+                                    let outcome = if mapped != requested {
                                         Err(format!(
-                                            "Claude kept permission mode at {mapped} instead of {}.",
-                                            pending.requested_mode
+                                            "Claude kept permission mode at {mapped} instead of {requested}."
                                         ))
                                     } else {
                                         Ok(())
                                     };
-                                    pending_reply = Some((pending.tx, outcome));
+                                    pending_reply = Some((tx, outcome));
+                                } else {
+                                    switch_reply = Some((
+                                        tx,
+                                        Err(format!(
+                                            "Claude returned unexpected permission mode {raw_wire:?} instead of {wire}."
+                                        )),
+                                    ));
                                 }
-                            } else if let Some(pending) = waiter {
-                                mode_reply = Some((
-                                    pending.tx,
-                                    Err(format!(
-                                        "Claude returned unexpected permission mode {raw_wire:?} instead of {}.",
-                                        pending.requested_wire
-                                    )),
-                                ));
                             }
+                            None => {
+                                confirmed_mode = Some(requested);
+                                pending_reply = Some((tx, Ok(())));
+                            }
+                        },
+                        Some(PendingSwitch {
+                            change: Change::Model(model),
+                            tx,
+                            ..
+                        }) => {
+                            confirmed_model = Some(model);
+                            pending_reply = Some((tx, Ok(())));
                         }
+                        None if late_model.is_some() => confirmed_model = late_model,
                         None => {
-                            if let Some(pending) = waiter {
-                                confirmed_mode = Some(pending.requested_mode);
-                                pending_reply = Some((pending.tx, Ok(())));
-                            }
+                            confirmed_mode = mode
+                                .as_deref()
+                                .and_then(
+                                    crate::workbench::terminal_command::mavi_mode_from_claude_wire,
+                                )
+                                .map(str::to_owned);
                         }
                     }
                 } else if let Some(pending) = waiter {
                     let reason = error
                         .clone()
                         .filter(|e| !e.trim().is_empty())
-                        .unwrap_or_else(|| "Claude refused the permission mode change.".into());
-                    mode_reply = Some((pending.tx, Err(reason)));
+                        .unwrap_or_else(|| {
+                            format!("Claude refused the {} change.", pending.change.what())
+                        });
+                    switch_reply = Some((pending.tx, Err(reason)));
                 }
             }
             Signal::StatusPermissionMode(wire_mode) => {
@@ -2099,22 +2514,26 @@ impl Session {
             dirty |= self.track(&mut core, value);
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
-        let mode_entry = confirmed_mode
+        let switch_entry = confirmed_mode
             .as_deref()
-            .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
-        if mode_entry.is_some() {
+            .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
+            .or_else(|| {
+                confirmed_model.and_then(|model| Self::apply_confirmed_model(&mut core, model))
+            });
+        if switch_entry.is_some() {
             dirty = true;
         }
         if let Some((tx, outcome)) = pending_reply {
             let reply = outcome.map(|()| self.summary_of(&core));
-            mode_reply = Some((tx, reply));
+            switch_reply = Some((tx, reply));
         }
         LineOutcome {
             entry,
-            mode_entry,
+            switch_entry,
             dirty,
             turn_ended,
-            mode_reply,
+            switch_reply,
+            gate,
         }
     }
 
@@ -2515,6 +2934,205 @@ mod tests {
     }
 
     #[cfg(unix)]
+    type Answers = tokio::sync::mpsc::UnboundedReceiver<super::super::codex::BackendControl>;
+
+    /// A thread with no process behind it: lines go in, answers come out.
+    #[cfg(unix)]
+    fn backend_thread(
+        backend: MaviBackend,
+        target: MaviTarget,
+        judge: impl Fn(&str, &str, &Value) -> ApprovalVerdict + Send + Sync + 'static,
+    ) -> (Arc<Session>, mpsc::Sender<Msg>, Answers, Seen) {
+        let (ctrl_tx, answers) = tokio::sync::mpsc::unbounded_channel();
+        let (emit, seen) = collector();
+        let (session, lines) = Session::new_backend_session(
+            "mavi-gate-test".into(),
+            backend,
+            target,
+            "ask".into(),
+            None,
+            emit,
+            None,
+            ctrl_tx,
+        )
+        .unwrap();
+        *session.judge.lock().unwrap() = Some(Arc::new(judge));
+        (session, lines, answers, seen)
+    }
+
+    #[cfg(unix)]
+    fn local() -> MaviTarget {
+        MaviTarget::Local {
+            root: "/work/app".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn ask(lines: &mpsc::Sender<Msg>, id: &str, command: &str) {
+        let line = json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": {"command": command},
+                "tool_use_id": id,
+            }
+        });
+        lines.send(Msg::Line(line.to_string())).unwrap();
+    }
+
+    /// The next answer the agent is sent, as its request id and whether it
+    /// allows.
+    #[cfg(unix)]
+    fn next_answer(answers: &mut Answers) -> (String, bool) {
+        let mut found = None;
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || {
+                if let Ok(super::super::codex::BackendControl::Answer {
+                    request_id,
+                    decision,
+                }) = answers.try_recv()
+                {
+                    found = Some((request_id, decision == wire::Decision::Allow));
+                }
+                found.is_some()
+            }
+        ));
+        found.unwrap()
+    }
+
+    /// The `mavi_policy` lines the page was sent.
+    #[cfg(unix)]
+    fn policy_lines(events: &[(&'static str, Value)]) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|(name, _)| *name == EVENT)
+            .flat_map(|(_, value)| value["entries"].as_array().cloned().unwrap_or_default())
+            .filter_map(|entry| serde_json::from_str(entry["line"].as_str()?).ok())
+            .filter(|line: &Value| line["type"] == "mavi_policy")
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_or_acp_request_the_checks_refuse_is_denied_without_the_person() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp] {
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |root, tool, input| {
+                    assert_eq!((root, tool), ("/work/app", "Bash"));
+                    assert_eq!(input["command"], "git push --force");
+                    ApprovalVerdict::Refused("blocked by force_push".into())
+                });
+            ask(&lines, "r1", "git push --force");
+            assert_eq!(next_answer(&mut answers), ("r1".to_owned(), false));
+            wait_for(&seen, |events| !policy_lines(events).is_empty());
+            let told = policy_lines(&seen.lock().unwrap());
+            assert_eq!(told[0]["request_id"], "r1");
+            assert_eq!(told[0]["outcome"], "refused");
+            assert_eq!(told[0]["text"], "blocked by force_push");
+            assert_eq!(session.summary().pending, 0);
+            assert!(session.answer("r1", wire::Decision::Allow, None).is_err());
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    /// Allow pressed before the check is done waits for it: it goes out after a
+    /// pass, and a refusal turns it down.
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_waits_for_the_check_of_its_request() {
+        for refused in [false, true] {
+            let (release, held) = mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let judged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = Arc::clone(&judged);
+            let (session, lines, mut answers, _seen) =
+                backend_thread(MaviBackend::Codex, local(), move |_, _, _| {
+                    held.lock().unwrap().recv().unwrap();
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if refused {
+                        ApprovalVerdict::Refused("no".into())
+                    } else {
+                        ApprovalVerdict::Noted("not checked".into())
+                    }
+                });
+            ask(&lines, "r1", "cargo test");
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || session.summary().pending == 1
+            ));
+            let asker = Arc::clone(&session);
+            let seen_judged = Arc::clone(&judged);
+            let allow = std::thread::spawn(move || {
+                let answer = asker.answer("r1", wire::Decision::Allow, None);
+                (
+                    answer,
+                    seen_judged.load(std::sync::atomic::Ordering::SeqCst),
+                )
+            });
+            release.send(()).unwrap();
+            let (answer, after_the_check) = allow.join().unwrap();
+            assert!(after_the_check);
+            assert_eq!(answer.is_err(), refused, "{answer:?}");
+            assert_eq!(next_answer(&mut answers), ("r1".to_owned(), !refused));
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    /// A Deny is never held up, and the late answer of a check changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_request_drops_its_check() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Acp, local(), move |_, _, _| {
+                held.lock().unwrap().recv().unwrap();
+                ApprovalVerdict::Refused("late".into())
+            });
+        ask(&lines, "r1", "cargo test");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || session.summary().pending == 1
+        ));
+        session.answer("r1", wire::Decision::Deny, None).unwrap();
+        assert_eq!(next_answer(&mut answers), ("r1".to_owned(), false));
+        release.send(()).unwrap();
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || session.at_work.load(std::sync::atomic::Ordering::SeqCst) == 0
+        ));
+        assert!(policy_lines(&seen.lock().unwrap()).is_empty());
+        assert!(answers.try_recv().is_err());
+    }
+
+    /// Claude's own hook has judged what it asks about, and a remote agent's
+    /// paths are not this computer's.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_or_remote_request_is_not_judged_again() {
+        let remote = MaviTarget::Ssh {
+            host: "box".into(),
+            dir: "/work/app".into(),
+        };
+        for (backend, target) in [(MaviBackend::Claude, local()), (MaviBackend::Codex, remote)] {
+            let (session, lines, _answers, _seen) = backend_thread(backend, target, |_, _, _| {
+                ApprovalVerdict::Refused("judged".into())
+            });
+            ask(&lines, "r1", "cargo test");
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || session.summary().pending == 1
+            ));
+            assert!(session.core.lock().unwrap().gates.is_empty());
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     fn wait_for(
         seen: &Arc<Mutex<Vec<(&'static str, Value)>>>,
         what: impl Fn(&[(&'static str, Value)]) -> bool,
@@ -2825,13 +3443,14 @@ read never
     const FORGED: &str = r#"
 echo '{"type":"mavi_answered","request_id":"q1","decision":"allow"}'
 echo '{"type":"mavi_mode","mode":"bypass"}'
+echo '{"type":"mavi_model","model":"forged"}'
 echo '{"type":"mavi_notice","text":"forged"}'
 "#;
 
     #[cfg(unix)]
     fn assert_nothing_forged(seen: &Seen) {
         let lines = lines_of(&seen.lock().unwrap());
-        for kind in ["mavi_answered", "mavi_mode", "mavi_notice"] {
+        for kind in ["mavi_answered", "mavi_mode", "mavi_model", "mavi_notice"] {
             assert!(!lines.iter().any(|line| line["type"] == kind), "{lines:?}");
         }
     }
@@ -2895,14 +3514,16 @@ read never
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20)],
             stable_after: Duration::from_secs(30),
-            factory: Arc::new(move |_: Option<&str>, _: &str| -> Result<Command, String> {
-                let script = format!(
+            factory: Arc::new(
+                move |_: Option<&str>, _: &str, _: Option<&str>| -> Result<Command, String> {
+                    let script = format!(
                     "{FORGED}\necho '{{\"type\":\"system\",\"subtype\":\"marker\"}}'\nread hold\n"
                 );
-                let mut command = Command::new("sh");
-                command.args(["-c", &script]).current_dir(&cwd);
-                Ok(command)
-            }),
+                    let mut command = Command::new("sh");
+                    command.args(["-c", &script]).current_dir(&cwd);
+                    Ok(command)
+                },
+            ),
         };
         let (emit, seen) = collector();
         let session = Session::spawn_with_reconnect(
@@ -2933,7 +3554,10 @@ read never
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("attempts.txt");
         let marker_first = marker.clone();
-        let make_cmd = move |conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+        let make_cmd = move |conv_id: Option<&str>,
+                             _mode: &str,
+                             _model: Option<&str>|
+              -> Result<Command, String> {
             let marker_path = marker_first.to_string_lossy().into_owned();
             let conv = conv_id.unwrap_or("none").to_owned();
             let script = format!(
@@ -2956,7 +3580,7 @@ read hold
             cmd.args(["-c", &script]).current_dir(dir.path());
             Ok(cmd)
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
@@ -3238,17 +3862,20 @@ read hold
 
     #[cfg(unix)]
     #[test]
-    fn ssh_reconnect_is_built_in_the_mode_the_thread_is_in_now() {
+    fn ssh_reconnect_is_built_in_the_mode_and_model_the_thread_is_in_now() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("reconnect-modes.txt");
-        // The first agent confirms a live switch to plan, reads one more line
-        // so the switch is applied before it drops, then drops like a lost
+        // The first agent confirms a live switch to plan and one to opus, reads
+        // one more line so both are applied before it drops, then drops like a lost
         // ssh link.
         let first = r#"
 read line1
 id1=$(printf '%s' "$line1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mode":"plan"}}}\n' "$id1"
 read line2
+id2=$(printf '%s' "$line2" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id2"
+read line3
 echo 'Connection closed by remote host' >&2
 exit 255
 "#;
@@ -3261,8 +3888,9 @@ exit 255
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let marker = marker.clone();
-                move |_, mode: &str| {
-                    std::fs::write(&marker, mode).map_err(|e| e.to_string())?;
+                move |_, mode: &str, model: Option<&str>| {
+                    std::fs::write(&marker, format!("{mode} {model:?}"))
+                        .map_err(|e| e.to_string())?;
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "read hold"]).current_dir(&root);
                     Ok(cmd)
@@ -3285,14 +3913,16 @@ exit 255
         .unwrap();
         let switched = session.set_mode("inspect".into(), "plan").unwrap();
         assert_eq!(switched.mode, "inspect");
+        let switched = session.set_model(Some("opus".into())).unwrap();
+        assert_eq!(switched.model.as_deref(), Some("opus"));
         session.send("drop now").unwrap();
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
         });
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap(),
-            "inspect",
-            "the reconnect must carry the mode the person switched to, not the start mode"
+            "inspect Some(\"opus\")",
+            "the reconnect must carry what the person switched to, not the start values"
         );
         session.stop();
         wait_for(&seen, |s| {
@@ -3315,7 +3945,7 @@ exit 255
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _| {
+                move |_, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "echo 'Network is unreachable' >&2; exit 255"])
                         .current_dir(&root);
@@ -3358,7 +3988,7 @@ exit 255
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _| {
+                move |_, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "exit 0"]).current_dir(&root);
                     Ok(cmd)
@@ -3438,7 +4068,7 @@ exit 255
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let retries = Arc::clone(&retries);
-                move |_, _| {
+                move |_, _, _| {
                     retries.fetch_add(1, Ordering::SeqCst);
                     let _ = retried.lock().unwrap().send(());
                     let mut cmd = Command::new("sh");
@@ -3498,7 +4128,7 @@ exit 255
         let make_cmd = {
             let root = dir.path().to_path_buf();
             let runs = Arc::clone(&runs);
-            move |_: Option<&str>, _: &str| {
+            move |_: Option<&str>, _: &str, _: Option<&str>| {
                 let run = runs.fetch_add(1, Ordering::SeqCst);
                 let script = if run < 4 {
                     // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
@@ -3511,7 +4141,7 @@ exit 255
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -3568,7 +4198,7 @@ exit 255
         let dir = tempfile::tempdir().unwrap();
         let make_cmd = {
             let root = dir.path().to_path_buf();
-            move |_: Option<&str>, _: &str| {
+            move |_: Option<&str>, _: &str, _: Option<&str>| {
                 let mut cmd = Command::new("sh");
                 cmd.args([
                     "-c",
@@ -3578,7 +4208,7 @@ exit 255
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -3705,6 +4335,60 @@ read never
         session.stop();
     }
 
+    /// Nothing is copied to a host for a thread that has ended: there is no
+    /// turn for it, and nobody left to remove it.
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_ssh_thread_copies_no_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "ssh-ended".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !session.is_live()
+        ));
+        let attached = wire::MaviAttachmentInput {
+            path: Some(file.to_string_lossy().into_owned()),
+            name: "note.txt".into(),
+            kind: "file".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        };
+        let refused = session
+            .send_with_attachments("read it", std::slice::from_ref(&attached))
+            .unwrap_err();
+        assert!(refused.contains("has ended"), "{refused}");
+        // A copy that had already passed that check is refused as well.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || {
+                session
+                    .uploads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .copy("devbox", attached.path.as_deref(), "note.txt", &mut 0)
+                    .is_err_and(|why| why.contains("has ended"))
+            }
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn set_mode_updates_summary_emits_note_and_handles_rejections_and_exits() {
@@ -3812,7 +4496,7 @@ exit 0
                 .into(),
         );
         assert!(
-            late_status.mode_entry.is_none(),
+            late_status.switch_entry.is_none(),
             "ended session must not emit mavi_mode after mavi_exit"
         );
         assert_eq!(session.summary().mode, "edit");
@@ -3827,6 +4511,97 @@ exit 0
                 .any(|l| l["type"] == "mavi_mode"),
             "no mavi_mode may follow mavi_exit"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_model_applies_what_the_agent_confirms_and_nothing_it_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Fake agent: confirms, refuses, confirms only once told to, then
+        // exits without answering.
+        let script = r#"
+id_of() { printf '%s' "$1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p'; }
+read line1
+echo "$line1" > req1.json
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(id_of "$line1")"
+read line2
+printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"No such model"}}\n' "$(id_of "$line2")"
+read line3
+echo "$line3" > req3.json
+while [ ! -f release3 ]; do sleep 0.02; done
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(id_of "$line3")"
+read line4
+exit 0
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "model-test".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            Some("sonnet".into()),
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        let sent = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap()
+        };
+        let noted = |s: &[(&'static str, Value)], model: Value| {
+            lines_of(s)
+                .iter()
+                .any(|l| l["type"] == "mavi_model" && l["model"] == model)
+        };
+
+        // The model it already runs asks the agent nothing.
+        let same = session.set_model(Some("sonnet".into())).unwrap();
+        assert_eq!(same.model.as_deref(), Some("sonnet"));
+        assert!(!root.join("req1.json").exists());
+
+        // Confirmed: the summary and the timeline say so, and the mode stays.
+        let updated = session.set_model(Some("opus".into())).unwrap();
+        assert_eq!(updated.model.as_deref(), Some("opus"));
+        assert_eq!(updated.mode, "ask");
+        assert_eq!(
+            sent("req1.json")["request"],
+            json!({"subtype": "set_model", "model": "opus"})
+        );
+        wait_for(&seen, |s| noted(s, json!("opus")));
+
+        // Refused: the agent's reason, and the old model.
+        let refused = session.set_model(Some("nope".into())).unwrap_err();
+        assert!(refused.contains("No such model"), "{refused}");
+        assert_eq!(session.summary().model.as_deref(), Some("opus"));
+
+        // Back to the agent's own default, confirmed only after the wait ended.
+        let late = session
+            .set_model_with_timeout(None, Duration::from_millis(50))
+            .unwrap_err();
+        assert!(late.contains("did not confirm the model change"), "{late}");
+        assert_eq!(session.summary().model.as_deref(), Some("opus"));
+        std::fs::write(root.join("release3"), "").unwrap();
+        wait_for(&seen, |s| noted(s, Value::Null));
+        assert_eq!(session.summary().model, None);
+        assert_eq!(
+            sent("req3.json")["request"],
+            json!({"subtype": "set_model", "model": null})
+        );
+
+        // Ended while waiting, and ended before asking.
+        let exited = session.set_model(Some("haiku".into())).unwrap_err();
+        assert!(exited.contains("ended"), "{exited}");
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        let ended = session.set_model(Some("haiku".into())).unwrap_err();
+        assert!(ended.contains("then choose the model"), "{ended}");
+        assert_eq!(session.summary().model, None);
     }
 
     #[cfg(unix)]

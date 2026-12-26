@@ -9,6 +9,9 @@ import {
   mapReviewCommentSide,
   mapReviewCommentsToGitHub,
   openPullRequestWorktree,
+  prActionFailure,
+  pullRequestEdit,
+  setPullRequestFileViewed,
   withVerdict,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -46,6 +49,15 @@ describe("describePrAction", () => {
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      { kind: "comment", number: 7, body: "Looks good!" } as const,
+      {
+        kind: "toggle_checklist_item",
+        number: 7,
+        item_index: 0,
+        expected_checked: false,
+        expected_body: "- [ ] Verify build",
+        item_label: "Verify build",
+      } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
@@ -66,6 +78,16 @@ describe("describePrAction", () => {
     expect(confirmation.message).toContain("cannot be undone");
   });
 
+  it("names a fork's branch with its owner, and does not promise to delete it", () => {
+    const fork = { ...pr, head_ref: "main", is_cross_repository: true, head_owner: "contributor" };
+    const merge = { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid } as const;
+    const message = describePrAction(merge, "acme/gitpulse", { pr: fork }).message;
+    expect(message).toContain("from contributor:main into main as one squashed commit?");
+    expect(message).toContain("The branch contributor:main is in a fork, so it is not deleted.");
+    expect(message).not.toContain("deleted on GitHub and locally");
+    expect(describePrAction({ kind: "close", number: 7 }, "acme/gitpulse", { pr: fork }).message).toContain("contributor:main is kept");
+  });
+
   it("states that creating never pushes, and quotes a review's text", () => {
     const create = describePrAction(
       { kind: "create", title: " Add search ", body: "", base: "main", draft: true },
@@ -74,6 +96,14 @@ describe("describePrAction", () => {
     );
     expect(create.message).toContain("Open a draft pull request from feat/search into main?");
     expect(create.message).toContain("Waylode does not push");
+    const published = describePrAction(
+      { kind: "create", title: "Add search", body: "", base: "main", draft: false },
+      "acme/gitpulse",
+      { headBranch: "feat/search", publish: async () => true },
+    );
+    expect(published.message).toContain("feat/search does not track an existing remote branch, so Waylode pushes it first.");
+    expect(published.message).not.toContain("does not push");
+    expect(published.confirmLabel).toBe("Push and Open Pull Request");
     const review = describePrAction(
       { kind: "review", number: 7, verdict: "request_changes", body: "Please add tests" },
       "acme/gitpulse",
@@ -120,6 +150,128 @@ describe("describePrAction", () => {
     );
     expect(single.message).toContain("Includes 1 inline comment pinned to ccccccc.");
     expect(single.message).toContain("Review text:\nLooks close");
+  });
+
+  it("quotes a thread reply, and names whether a thread is resolved or reopened", () => {
+    const reply = describePrAction(
+      { kind: "reply_thread", number: 7, thread_id: "PRRT_1", body: " Fixed in the last commit. " },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Reply to Review Thread");
+    expect(reply.message).toContain("in a review thread on #7 Add search?");
+    expect(reply.message).toContain("Reply text:\nFixed in the last commit.\n");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    for (const [resolved, verb] of [[true, "Resolve"], [false, "Unresolve"]] as const) {
+      const confirmation = describePrAction(
+        { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved },
+        "acme/gitpulse",
+        { pr },
+      );
+      expect(confirmation.confirmLabel).toBe(verb);
+      expect(confirmation.message).toContain(`${verb} this review thread on #7 Add search?`);
+      expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+    }
+  });
+
+  it("quotes standalone comments and names checklist toggles with conflict protection", () => {
+    const comment = describePrAction(
+      { kind: "comment", number: 7, body: "Ready once CI passes" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(comment.title).toBe("Post Pull Request Comment");
+    expect(comment.confirmLabel).toBe("Post Comment");
+    expect(comment.message).toContain("Post a comment on #7 Add search?");
+    expect(comment.message).toContain("Ready once CI passes");
+    expect(comment.destructive).toBe(false);
+
+    const toggle = describePrAction(
+      {
+        kind: "toggle_checklist_item",
+        number: 7,
+        item_index: 1,
+        expected_checked: false,
+        expected_body: "- [ ] A\n- [ ] Verify tests",
+        item_label: "Verify tests",
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(toggle.title).toBe("Update Pull Request Checklist");
+    expect(toggle.confirmLabel).toBe("Check Off Item");
+    expect(toggle.message).toContain('Check off "Verify tests" in #7 Add search?');
+    expect(toggle.message).toContain("refuses to save if it changed on GitHub");
+    expect(toggle.destructive).toBe(false);
+  });
+});
+
+describe("a pull request's lifecycle actions", () => {
+  const ask = (action: Parameters<typeof describePrAction>[0]) =>
+    describePrAction(action, "acme/gitpulse", { pr });
+
+  it("asks before each, naming the pull request and where it is published", () => {
+    for (const [action, says] of [
+      [{ kind: "ready", number: 7 }, "Mark #7 Add search ready for review?"],
+      [{ kind: "ready", number: 7, undo: true }, "Convert #7 Add search back to a draft?"],
+      [{ kind: "reopen", number: 7 }, "Reopen #7 Add search?"],
+      [{ kind: "update_branch", number: 7 }, "Merge main into feat/search on GitHub?"],
+      [{ kind: "edit", number: 7, base: "develop" }, "Base branch: main → develop"],
+    ] as const) {
+      const confirmation = ask(action);
+      expect(confirmation.message).toContain(says);
+      expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+      expect(confirmation.destructive).toBe(false);
+    }
+  });
+
+  it("marks closing and rebasing destructive, and says that closing keeps the branch", () => {
+    const close = ask({ kind: "close", number: 7 });
+    expect(close.destructive).toBe(true);
+    expect(close.message).toContain("Close #7 Add search without merging it?");
+    expect(close.message).toContain("The branch feat/search is kept");
+    const rebase = ask({ kind: "update_branch", number: 7, rebase: true });
+    expect(rebase.destructive).toBe(true);
+    expect(rebase.message).toContain("rewrites the commits of feat/search");
+  });
+
+  it("sends only what an edit changed, and the description it was edited from", () => {
+    const before = { ...pr, body: "One\r\nTwo" };
+    const form = { title: pr.title, base: pr.base_ref, body: "One\nTwo" };
+    expect(pullRequestEdit(before, form)).toBeNull();
+    expect(pullRequestEdit(before, { ...form, title: " " })).toBeNull();
+    expect(pullRequestEdit(before, { ...form, base: "" })).toBeNull();
+    expect(pullRequestEdit(before, { ...form, title: "Search " })).toEqual({ kind: "edit", number: 7, title: "Search" });
+    expect(pullRequestEdit(before, { ...form, body: "Three" })).toEqual({
+      kind: "edit",
+      number: 7,
+      body: "Three",
+      expected_body: "One\r\nTwo",
+    });
+    expect(pullRequestEdit(before, { ...form, body: "One\nThree" })?.body).toBe("One\r\nThree");
+    // A description cut for display would lose its end.
+    expect(pullRequestEdit({ ...before, body_truncated: true }, { ...form, body: "Three" })).toBeNull();
+  });
+
+  it("names what did not go through", () => {
+    expect(prActionFailure({ kind: "close", number: 7 })).toEqual({ verb: "close", object: "#7" });
+    expect(prActionFailure({ kind: "ready", number: 7 })).toEqual({ verb: "mark", object: "#7 ready for review" });
+    expect(prActionFailure({ kind: "update_branch", number: 7 })).toEqual({ verb: "update", object: "the branch of #7" });
+  });
+});
+
+describe("setPullRequestFileViewed", () => {
+  it("goes through the gated pull-request action", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({ policy: null, output: "" });
+    await setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("cmd_github_pr_action", {
+      repoPath: "/repo",
+      action: { kind: "set_file_viewed", number: 7, pull_request_id: "PR_1", path: "src/a.ts", viewed: true },
+    });
+    invoke.mockRejectedValue(new Error("refused by policy"));
+    await expect(setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", false)).rejects.toThrow("refused by policy");
   });
 });
 

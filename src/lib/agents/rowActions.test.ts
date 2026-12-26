@@ -130,6 +130,9 @@ describe("a child agent process", () => {
     expect(actions[0].label).toBe("Show parent terminal");
     expect(actions[0].target).toBe(parent);
     expect(actions[1].target).toBe(parent);
+    // The visible words are the start of the spoken name, or "click Show
+    // parent terminal" finds nothing under voice control.
+    for (const action of actions) expect(action.ariaLabel.startsWith(action.label), action.label).toBe(true);
     // Never offered a start: the child is already an agent working there.
     expect(actions.some((action) => action.kind === "start")).toBe(false);
   });

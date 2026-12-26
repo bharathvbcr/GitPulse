@@ -8,6 +8,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ACK_FLUSH_BACKSTOP_MS,
   ACK_FLUSH_THRESHOLD,
+  ACK_REFUSED_UNRUN,
+  ACK_RETRY_BASE_MS,
+  ACK_RETRY_MAX_ATTEMPTS,
+  ACK_RETRY_MAX_MS,
   createAckCoalescer,
   createOutputCredit,
   frameAckScheduler,
@@ -313,5 +317,188 @@ describe("acknowledgement coalescing", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("acknowledgements that fail", () => {
+  const FULL = "The terminal ack queue is full (256 waiting); try again in a moment";
+
+  function harness() {
+    const calls: Array<{ sessionId: string; bytes: number; resolve: () => void; reject: (error: unknown) => void }> = [];
+    const frames: Array<() => void> = [];
+    const timers: Array<{ run: () => void; delayMs: number; cancelled: boolean }> = [];
+    const errors: Array<[string, unknown]> = [];
+    const acks = createAckCoalescer(
+      (sessionId, bytes) => new Promise<void>((resolve, reject) => { calls.push({ sessionId, bytes, resolve, reject }); }),
+      (flush) => { frames.push(flush); return () => {}; },
+      {
+        onError: (sessionId, error) => errors.push([sessionId, error]),
+        scheduleRetry(run, delayMs) {
+          const timer = { run, delayMs, cancelled: false };
+          timers.push(timer);
+          return () => { timer.cancelled = true; };
+        },
+      },
+    );
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const fire = (index: number) => { if (!timers[index].cancelled) timers[index].run(); };
+    return { acks, calls, frames, timers, errors, settle, fire };
+  }
+
+  it("pins the refusal it sends again to the executor's own text", () => {
+    const executorRs = readFileSync(join(repoRoot, "src-tauri", "src", "terminal", "executor.rs"), "utf8");
+    expect(executorRs).toContain(`"The terminal {} ${ACK_REFUSED_UNRUN} ({} waiting); try again in a moment"`);
+    expect(FULL).toContain(ACK_REFUSED_UNRUN);
+  });
+
+  it("owes the bytes again and sends them after a backoff when the pool refused the call unrun", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.calls[0].reject(FULL);
+    await h.settle();
+    expect(h.errors).toEqual([]);
+    expect(h.acks.owed()).toBe(10);
+    expect(h.timers.map((timer) => timer.delayMs)).toEqual([ACK_RETRY_BASE_MS]);
+    // Credit released meanwhile waits out the same backoff and goes in the same call.
+    const asked = h.frames.length;
+    h.acks.add("a", 5);
+    expect(h.frames, "no frame is asked for: the backoff sends it").toHaveLength(asked);
+    h.fire(0);
+    expect(h.calls.slice(1).map((call) => [call.sessionId, call.bytes])).toEqual([["a", 15]]);
+    expect(h.acks.owed()).toBe(0);
+    h.calls[1].resolve();
+    await h.settle();
+    expect(h.errors).toEqual([]);
+  });
+
+  it("does not hold another session's credit behind one session's backoff", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.calls[0].reject(FULL);
+    await h.settle();
+    h.acks.add("b", 3);
+    h.frames.splice(0).forEach((flush) => flush());
+    expect(h.calls.slice(1).map((call) => [call.sessionId, call.bytes])).toEqual([["b", 3]]);
+    expect(h.acks.owed()).toBe(10);
+  });
+
+  it("backs off further each time, then reports once and stops", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    for (let attempt = 0; attempt < ACK_RETRY_MAX_ATTEMPTS; attempt++) {
+      h.calls[attempt].reject(FULL);
+      await h.settle();
+      expect(h.errors).toEqual([]);
+      h.fire(attempt);
+    }
+    expect(h.timers.map((timer) => timer.delayMs)).toEqual(
+      Array.from({ length: ACK_RETRY_MAX_ATTEMPTS }, (_, i) => Math.min(ACK_RETRY_MAX_MS, ACK_RETRY_BASE_MS * 2 ** i)),
+    );
+    h.calls[ACK_RETRY_MAX_ATTEMPTS].reject(FULL);
+    await h.settle();
+    expect(h.errors).toEqual([["a", FULL]]);
+    expect(h.timers).toHaveLength(ACK_RETRY_MAX_ATTEMPTS);
+    expect(h.acks.owed()).toBe(0);
+  });
+
+  it("counts failures in a row: an answered acknowledgement starts the count again", async () => {
+    const h = harness();
+    for (let round = 0; round < ACK_RETRY_MAX_ATTEMPTS + 2; round++) {
+      h.acks.add("a", 1);
+      h.acks.flush();
+      h.calls[h.calls.length - 1].reject(FULL);
+      await h.settle();
+      h.fire(h.timers.length - 1);
+      h.calls[h.calls.length - 1].resolve();
+      await h.settle();
+    }
+    expect(h.errors).toEqual([]);
+    expect(h.timers.every((timer) => timer.delayMs === ACK_RETRY_BASE_MS)).toBe(true);
+  });
+
+  it("does not send again a failure that may have been applied: it is reported, once", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.calls[0].reject(new Error("cmd_terminal_ack did not answer"));
+    await h.settle();
+    expect(h.timers).toHaveLength(0);
+    expect(h.acks.owed()).toBe(0);
+    expect(h.errors).toHaveLength(1);
+    h.acks.add("a", 4);
+    h.acks.flush();
+    h.calls[1].reject("Invalid terminal output acknowledgement");
+    await h.settle();
+    expect(h.timers).toHaveLength(0);
+    expect(h.errors).toHaveLength(2);
+  });
+
+  it("says nothing and owes nothing for a session that is gone", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.acks.add("a", 2);
+    h.calls[0].reject("Terminal session not found");
+    await h.settle();
+    expect(h.errors).toEqual([]);
+    expect(h.timers).toHaveLength(0);
+    expect(h.acks.owed()).toBe(0);
+  });
+
+  it("drop forgets a session's debt, its backoff, and the answer still on its way", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.calls[0].reject(FULL);
+    await h.settle();
+    h.acks.add("a", 1);
+    h.acks.flush();
+    h.acks.drop("a");
+    expect(h.acks.owed()).toBe(0);
+    h.calls[1].reject(FULL);
+    await h.settle();
+    expect(h.acks.owed()).toBe(0);
+    expect(h.timers).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+    await h.acks.answered();
+  });
+
+  it("flush sends what a backoff was holding, at once", async () => {
+    const h = harness();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    h.calls[0].reject(FULL);
+    await h.settle();
+    h.acks.flush();
+    expect(h.timers[0].cancelled).toBe(true);
+    expect(h.calls.slice(1).map((call) => [call.sessionId, call.bytes])).toEqual([["a", 10]]);
+  });
+
+  it("answered waits for the sends in flight and for the ones owed again, and for nothing else", async () => {
+    const h = harness();
+    await h.acks.answered();
+    h.acks.add("a", 10);
+    h.acks.flush();
+    let done = false;
+    void h.acks.answered().then(() => { done = true; });
+    h.calls[0].reject(FULL);
+    await h.settle();
+    expect(done, "a send waiting out its backoff is not answered").toBe(false);
+    h.fire(0);
+    await h.settle();
+    expect(done).toBe(false);
+    h.calls[1].resolve();
+    await h.settle();
+    expect(done).toBe(true);
+    // A failure for good still answers: reattach must not wait on it for ever.
+    h.acks.add("a", 1);
+    h.acks.flush();
+    const failed = h.acks.answered();
+    h.calls[2].reject("denied");
+    await failed;
+    expect(h.errors).toEqual([["a", "denied"]]);
   });
 });

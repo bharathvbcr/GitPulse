@@ -133,7 +133,7 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(diffSource).toContain("if (isStaged || stagingBlocked) return true;");
     expect(diffSource).toContain("if (!isStaged || stagingBlocked) return true;");
     expect(diffSource).toContain("if (stagingBlocked) return true;");
-    expect(diffSource).toContain("askConfirm(");
+    expect(diffSource).toContain("await runFileDiscard({ store: repoStore, ask: askConfirm,");
 
     const shortcutsSource = readFileSync(join(here, "ShortcutsModal.svelte"), "utf8");
     expect(shortcutsSource).toContain("UNIFIED_ACTION_CATALOG");

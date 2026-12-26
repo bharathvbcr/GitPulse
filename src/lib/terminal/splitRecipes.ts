@@ -6,10 +6,11 @@ import {
   clampSplitRatio,
   leaf,
   MAX_SPLIT_PANES,
+  parseCustomLauncher,
   type SplitDirection,
   type SplitNode,
 } from "./splitTree";
-import type { TabKind, TerminalTab } from "./tabs";
+import type { CustomLauncherRef, TabKind, TerminalTab } from "./tabs";
 
 export type RecipeTreeTemplate =
   | { readonly kind: "leaf"; readonly slot: number }
@@ -25,6 +26,8 @@ export interface SplitRecipePaneSpec {
   readonly slot: number;
   readonly label: string;
   readonly launcher: TabKind;
+  /** The saved launcher a `shell` pane ran (`TerminalTab.customLauncher`). */
+  readonly customLauncher?: CustomLauncherRef;
   readonly initialCommand?: string;
   /** The command is known to be one and runs. Absent in recipes saved when it could be a guess from the screen: it is inserted. */
   readonly runs?: true;
@@ -87,10 +90,12 @@ export function sanitizeSavedSplitRecipes(raw: unknown): SavedSplitRecipe[] {
       const pane = p as Record<string, unknown>;
       if (typeof pane.slot !== "number" || !Number.isInteger(pane.slot) || pane.slot < 0) continue;
       if (!isSupportedKind(pane.launcher)) continue;
+      const customLauncher = pane.launcher === "shell" ? parseCustomLauncher(pane.customLauncher) : null;
       panes.push({
         slot: pane.slot,
         label: typeof pane.label === "string" && pane.label.trim() ? pane.label.trim().slice(0, 64) : pane.launcher,
         launcher: pane.launcher,
+        ...(customLauncher ? { customLauncher } : {}),
         ...(typeof pane.initialCommand === "string" && pane.initialCommand.trim()
           ? { initialCommand: pane.initialCommand.trim(), ...(pane.runs === true ? { runs: true as const } : {}) }
           : {}),
@@ -135,6 +140,7 @@ export function captureSplitRecipe(
         slot,
         label,
         launcher,
+        ...(tab?.customLauncher ? { customLauncher: { ...tab.customLauncher } } : {}),
         ...(tab?.initialCommand ? { initialCommand: tab.initialCommand, runs: true as const } : {}),
       });
       return { kind: "leaf", slot };

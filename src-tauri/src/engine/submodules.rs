@@ -20,10 +20,11 @@
 //! spot. A submodule recorded in the index but missing from `.gitmodules` is
 //! still reported — that mismatch is itself a defect the user needs to see.
 
-use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_cli::{git_text, sandbox_join_write, validate_repo};
+use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_short_ref_name};
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
+use crate::ledger::redact::url_for_display;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -231,11 +232,25 @@ fn list_in(repo: &Path) -> Result<SubmoduleList, CommandError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SubmoduleChange {
+    /// Clone `url` into `path` and stage it with its `.gitmodules` entry. With
+    /// `branch`, that is the branch checked out now and followed by a remote
+    /// update; without one, both use the default branch of the remote.
+    Add {
+        url: String,
+        path: String,
+        #[serde(default)]
+        branch: Option<String>,
+    },
     /// Clone and check out submodules that are not yet initialized.
     /// `path: None` covers every submodule.
+    ///
+    /// With `remote`, fetch instead and check out the newest commit of the
+    /// branch each one follows, which moves the pointer this repository records.
     Update {
         path: Option<String>,
         recursive: bool,
+        #[serde(default)]
+        remote: bool,
     },
     /// Rewrite each submodule's recorded URL from `.gitmodules` — the fix
     /// after an upstream moves.
@@ -256,8 +271,20 @@ impl SubmoduleChange {
             None => command,
         };
         match self {
-            SubmoduleChange::Update { path, recursive } => at(
-                HostCommand::git(["submodule", "update", "--init"])
+            SubmoduleChange::Add { url, path, branch } => {
+                let mut add = HostCommand::git(["submodule", "add"]);
+                if let Some(branch) = branch {
+                    add = add.word("-b").reference(branch);
+                }
+                add.word("--").setting(url).path(path)
+            }
+            SubmoduleChange::Update {
+                path,
+                recursive,
+                remote,
+            } => at(
+                HostCommand::git(["submodule", "update"])
+                    .word(if *remote { "--remote" } else { "--init" })
                     .word_if(*recursive, "--recursive"),
                 path.as_deref(),
             ),
@@ -274,11 +301,15 @@ impl SubmoduleChange {
 
     /// True when the change clones from the network.
     fn is_network(&self) -> bool {
-        matches!(self, SubmoduleChange::Update { .. })
+        matches!(
+            self,
+            SubmoduleChange::Add { .. } | SubmoduleChange::Update { .. }
+        )
     }
 
     fn target_path(&self) -> Option<&str> {
         match self {
+            SubmoduleChange::Add { path, .. } => Some(path.as_str()),
             SubmoduleChange::Update { path, .. } | SubmoduleChange::Sync { path, .. } => {
                 path.as_deref()
             }
@@ -333,6 +364,30 @@ fn validate_submodule_path(path: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Refuses what an [`SubmoduleChange::Add`] must not take from the person: a
+/// transport that runs a program, a place outside the working tree, and a URL
+/// with a password, which `.gitmodules` would carry into the next commit.
+fn validate_add(
+    repo: &Path,
+    url: &str,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    validate_clone_url(url)?;
+    if url_for_display(url).has_credentials {
+        return Err(
+            "This URL holds a password or token. It would be saved in .gitmodules, which is \
+             committed. Use a URL without it, and a credential helper."
+                .into(),
+        );
+    }
+    if let Some(branch) = branch {
+        validate_short_ref_name(branch)?;
+    }
+    sandbox_join_write(repo, path)?;
+    Ok(())
+}
+
 /// Applies a submodule change, judging the rendered argv under the repo lock.
 pub fn apply_with<J, V>(
     repo_path: &str,
@@ -346,17 +401,23 @@ where
     if let Some(path) = change.target_path() {
         validate_submodule_path(path)?;
     }
+    if let SubmoduleChange::Add { url, path, branch } = change {
+        validate_add(&repo, url, path, branch.as_deref())?;
+    }
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // A named path must actually be a submodule. Without this, a typo becomes
     // git's "pathspec did not match" — which reads as a missing file rather
-    // than a missing submodule.
+    // than a missing submodule. One to add must not be there yet.
     if let Some(path) = change.target_path() {
         let known = list_in(&repo)?;
-        if !known.submodules.iter().any(|s| s.path == path) {
+        let exists = known.submodules.iter().any(|s| s.path == path);
+        if matches!(change, SubmoduleChange::Add { .. }) {
+            if exists {
+                return Err(format!("There is already a submodule at '{path}'").into());
+            }
+        } else if !exists {
             return Err(format!("No submodule at '{path}'").into());
         }
     }
@@ -502,6 +563,7 @@ mod tests {
         let change = SubmoduleChange::Update {
             path: Some("vendor/lib".into()),
             recursive: true,
+            remote: false,
         };
         assert_eq!(
             change.argv(),
@@ -519,8 +581,135 @@ mod tests {
         let all = SubmoduleChange::Update {
             path: None,
             recursive: false,
+            remote: false,
         };
         assert_eq!(all.argv(), vec!["git", "submodule", "update", "--init"]);
+
+        let remote = SubmoduleChange::Update {
+            path: Some("vendor/lib".into()),
+            recursive: false,
+            remote: true,
+        };
+        assert_eq!(
+            remote.argv(),
+            vec!["git", "submodule", "update", "--remote", "--", "vendor/lib"]
+        );
+    }
+
+    const LIB_URL: &str = "https://example.test/lib.git";
+
+    fn add(url: &str, path: &str, branch: Option<&str>) -> SubmoduleChange {
+        SubmoduleChange::Add {
+            url: url.into(),
+            path: path.into(),
+            branch: branch.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_add_ends_option_parsing_before_the_url() {
+        let plain = add(LIB_URL, "vendor/lib", None).argv();
+        assert_eq!(
+            plain,
+            vec!["git", "submodule", "add", "--", LIB_URL, "vendor/lib"]
+        );
+        let followed = add(LIB_URL, "vendor/lib", Some("main")).argv();
+        assert_eq!(
+            followed,
+            vec![
+                "git",
+                "submodule",
+                "add",
+                "-b",
+                "main",
+                "--",
+                LIB_URL,
+                "vendor/lib"
+            ]
+        );
+        assert!(plain.vouched() && followed.vouched());
+    }
+
+    #[test]
+    fn a_change_without_the_new_fields_means_what_it_did() {
+        let read = |text: &str| serde_json::from_str::<SubmoduleChange>(text).unwrap();
+        assert_eq!(
+            read(r#"{"kind":"update","path":null,"recursive":true}"#),
+            SubmoduleChange::Update {
+                path: None,
+                recursive: true,
+                remote: false,
+            }
+        );
+        assert_eq!(
+            read(r#"{"kind":"add","url":"https://example.test/lib.git","path":"vendor/lib"}"#),
+            add(LIB_URL, "vendor/lib", None)
+        );
+    }
+
+    fn refusal(repo: &Path, change: &SubmoduleChange) -> CommandError {
+        apply_with(repo.to_str().unwrap(), change, |_| -> Result<(), _> {
+            panic!("a refused change reached the gate")
+        })
+        .unwrap_err()
+    }
+
+    #[test]
+    fn an_add_refuses_a_hostile_url_path_or_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main"]);
+        let judge = |url: &str, path: &str, branch| validate_add(repo, url, path, branch).is_ok();
+        assert!(judge(LIB_URL, "vendor/my lib", Some("feat/x")));
+        assert!(judge("git@example.test:o/lib.git", "lib", None));
+        let with_password = concat!("https://someone:", "x", "@example.test/lib.git");
+        let urls = ["ext::sh -c id", "--upload-pack=sh", "", with_password];
+        for (at, url) in urls.into_iter().enumerate() {
+            assert!(!judge(url, "vendor/lib", None), "URL {at}");
+        }
+        for path in ["../escape", "/abs", ".git/hooks/x", "a/.GIT", ".", ""] {
+            assert!(!judge(LIB_URL, path, None), "{path:?}");
+        }
+        for branch in ["--exec=sh", "a..b", ""] {
+            assert!(!judge(LIB_URL, "vendor/lib", Some(branch)), "{branch:?}");
+        }
+        let error = refusal(repo, &add("ext::sh -c id", "vendor/lib", None));
+        assert!(error.message().contains("transport"), "{error:?}");
+        let error = refusal(repo, &add(LIB_URL, "--force", None));
+        assert!(error.message().contains("start with '-'"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_add_does_not_follow_a_link_out_of_the_repository() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert!(validate_add(dir.path(), LIB_URL, "link/lib", None).is_err());
+    }
+
+    /// Git takes a repository that already stands at the path instead of
+    /// cloning, so the line an add runs is tried for real without a network.
+    #[test]
+    fn an_added_submodule_is_listed_with_its_url_and_not_added_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let lib = repo.join("vendor/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for at in [repo, lib.as_path()] {
+            crate::test_support::git_in(at, &["init", "-q", "-b", "main"]);
+            crate::test_support::git_in(at, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        }
+        let change = add(LIB_URL, "vendor/lib", Some("main"));
+        crate::test_support::git_in(repo, &change.argv().args());
+
+        let listed = list(repo.to_str().unwrap()).unwrap().submodules;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "vendor/lib");
+        assert_eq!(listed[0].url.as_deref(), Some(LIB_URL));
+        assert!(!listed[0].orphaned);
+        let again = refusal(repo, &change);
+        assert!(again.message().contains("already a submodule"), "{again:?}");
     }
 
     #[test]
@@ -560,12 +749,16 @@ mod tests {
     }
 
     #[test]
-    fn only_update_is_treated_as_network_work() {
-        assert!(SubmoduleChange::Update {
-            path: None,
-            recursive: false
+    fn only_add_and_update_are_treated_as_network_work() {
+        assert!(add(LIB_URL, "vendor/lib", None).is_network());
+        for remote in [false, true] {
+            assert!(SubmoduleChange::Update {
+                path: None,
+                recursive: false,
+                remote,
+            }
+            .is_network());
         }
-        .is_network());
         assert!(!SubmoduleChange::Sync {
             path: None,
             recursive: false

@@ -24,6 +24,7 @@
     type PrTriageReport,
   } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
+  import PullRequestEditForm from "./PullRequestEditForm.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
   import {
@@ -32,11 +33,14 @@
     describePrWorktree,
     mapReviewCommentsToGitHub,
     openPullRequestWorktree,
+    prActionFailure,
+    setPullRequestFileViewed,
     withVerdict,
   } from "../../github/prActions";
   import type {
     CheckRunAnnotationsReport,
     CheckRunLogsReport,
+    PrAction,
     PrMergeMethod,
     PrOrderReport,
     PrPreflightReport,
@@ -44,9 +48,22 @@
     PullRequestCheckRun,
     PullRequestDetail,
     PullRequestDiff,
+    PullRequestFileDiff,
+    PullRequestFilesPage,
+    PullRequestThreadsReport,
+    PullRequestTimelineItem,
+    PullRequestTimelinePage,
+    PullRequestViewedFiles,
   } from "../../github/types";
+  import { createViewedSync, type ViewedFiles, type ViewedSync } from "../../github/prViewedSync";
+  import { viewedFilesStore } from "../../diff/viewedFiles";
   import { shortHash } from "../../format";
+  import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
+  import MarkdownBody from "../MarkdownBody.svelte";
+  import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import { appendPullRequestFiles, withLoadedFileDiff } from "../../diff/pullRequestFiles";
+  import type { UnifiedPatchFile, UnifiedPatchFileState } from "../../diff/unifiedPatch";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -59,13 +76,19 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { repoStore } from "../../stores/repoStore";
+  import { openReviewThreads } from "../../github/failureText";
+  import { failedCheckMessage, handToAgent, reviewThreadsMessage, type AgentTarget } from "../../github/agentHandoff";
+  import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
   import {
     composerDraftStore,
+    prReplyDraftKey,
     prReviewDraftKey,
+    type PullRequestReplyDraft,
     type PullRequestReviewDraft,
   } from "../../stores/composerDraftStore";
 
@@ -130,6 +153,7 @@
   let deleteBranch = $state(false);
   let overridePreflight = $state(false);
   let overrideReason = $state("");
+  let editing = $state(false);
   let inflight: AsyncGuard | null = null;
 
   // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
@@ -166,6 +190,30 @@
     if (hydratedReviewKey !== key) return;
     if (reviewBody !== "") {
       composerDraftStore.set(key, { kind: "pr-review", body: reviewBody });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
+
+  // The discussion comment's draft, kept across a closed row like the review's.
+  const commentDraftKey = $derived(prReplyDraftKey(repoPath, number, "conversation"));
+  let hydratedCommentKey = untrack(() => commentDraftKey);
+  let commentBody = $state(
+    composerDraftStore.get<PullRequestReplyDraft>(untrack(() => commentDraftKey))?.body ?? "",
+  );
+
+  $effect(() => {
+    const key = commentDraftKey;
+    if (key === hydratedCommentKey) return;
+    hydratedCommentKey = key;
+    commentBody = composerDraftStore.get<PullRequestReplyDraft>(key)?.body ?? "";
+  });
+
+  $effect(() => {
+    const key = commentDraftKey;
+    if (hydratedCommentKey !== key) return;
+    if (commentBody !== "") {
+      composerDraftStore.set(key, { kind: "pr-reply", body: commentBody });
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
     }
@@ -389,6 +437,7 @@
     void detailKey;
     overridePreflight = false;
     overrideReason = "";
+    editing = false;
     expandedCheckKey = null;
     annotationsByCheck = {};
     logsByCheck = {};
@@ -458,6 +507,7 @@
     actionError = null;
     const submittedInline = action.kind === "review" && (action.comments?.length ?? 0) > 0;
     const scopeAtSubmit = reviewScopeKey;
+    const commentKeyAtSubmit = commentDraftKey;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
@@ -468,15 +518,29 @@
           showFilesReviewForm = false;
         }
       }
-      reviewBody = "";
+      if (action.kind === "comment") {
+        // The row may have closed while the comment was on its way, and then no
+        // effect is left to drop the draft: reopening would offer it again.
+        composerDraftStore.delete(commentKeyAtSubmit);
+        if (commentDraftKey === commentKeyAtSubmit) commentBody = "";
+      } else if (action.kind === "review" || action.kind === "merge") reviewBody = "";
+      if (action.kind === "edit") editing = false;
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      if (action.kind === "comment") {
+        // From the last cursor on, so pages already loaded stay and the new
+        // comment is what arrives.
+        await loadTimeline({ append: timelineCursor !== null, force: true });
+      } else {
+        if (action.kind === "review" && timelineLoaded) void loadTimeline({ force: true });
+        // The inline comments just sent are review threads on GitHub now.
+        if (submittedInline && threads !== null) void loadThreads(true);
+        await load();
+      }
     } catch (error) {
-      const baseError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+      const { verb, object } = prActionFailure(action);
+      const baseError = failure(verb, object, error);
       if (submittedInline) {
         actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
       } else {
@@ -578,12 +642,61 @@
       `Merged #${target.number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+
+  function postComment() {
+    if (!commentBody.trim()) return;
+    void run({ kind: "comment", number, body: commentBody }, "Comment posted.");
+  }
+
+  function toggleChecklistItem(event: MarkdownCheckboxToggleEvent) {
+    if (!detail || busy || locked || detail.body_truncated) return;
+    void run(
+      {
+        kind: "toggle_checklist_item",
+        number,
+        item_index: event.index,
+        expected_checked: event.checked,
+        expected_body: detail.body,
+        item_label: event.label,
+      },
+      "Checklist updated.",
+    );
+  }
+
+  let activeTab = $state<"overview" | "conversation" | "files">("overview");
+  let timelineItems = $state<PullRequestTimelineItem[]>([]);
+  let timelineTotalCount = $state(0);
+  let timelineHasNext = $state(false);
+  let timelineCursor = $state<string | null>(null);
+  let timelineLoaded = $state(false);
+  let timelineLoading = $state(false);
+  let timelineError = $state<string | null>(null);
+  let timelineGuard: AsyncGuard | null = null;
+  /** What "Try again" repeats. */
+  let lastTimelineLoad = { append: false, force: true };
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
+  /** The changed files one by one, for a diff too large to load whole; null otherwise. */
+  let prFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  let prFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
+  let prFilesPage = $state(0);
+  let prFilesHasMore = $state(false);
+  let prFilesLoading = $state(false);
+  let prFilesError = $state<string | null>(null);
   let loadedDiffKey = $state("");
+  let threads = $state<PullRequestThreadsReport | null>(null);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = $state("");
+  const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
+  const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
+  /** Which files the reader has viewed; null until the Files tab first asks. */
+  let viewedFiles = $state.raw<ViewedFiles | null>(null);
+  let viewedSync: ViewedSync | null = null;
+  let viewedKey = "";
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -601,7 +714,7 @@
     triageLoading = true;
     triageError = null;
     try {
-      const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
+      const paths = prFiles?.map((file) => file.path) ?? (diff?.patch ? extractPatchPaths(diff.patch) : null);
       const next = await runPrTriage({
         repoPath,
         prNumber: number,
@@ -663,22 +776,182 @@
     }
   }
 
+  /** Writing one failure or thread list to the board; one at a time, so two clicks can't make two tasks. */
+  let addingTask = $state(false);
+
+  async function addToTasks(subject: PullRequestTaskSubject) {
+    if (!detail || addingTask) return;
+    addingTask = true;
+    actionError = null;
+    const target = { number, title: detail.title, url: detail.url, headRef: prHeadLabel(detail), headOid: detail.head_oid };
+    try {
+      const { created } = await addPullRequestTask(repoPath, target, subject);
+      toastStore.add({
+        kind: created ? "success" : "info",
+        message: created ? `Added a task for #${target.number}.` : `#${target.number} already has a task for this.`,
+        action: { label: "Open tasks", onClick: () => repoStore.setViewSection("work", "tasks") },
+      });
+    } catch (error) {
+      actionError = failure("create", "the task", error);
+    } finally {
+      addingTask = false;
+    }
+  }
+
+  let handingOver = $state(false);
+
+  /** Puts a failure or the open threads in front of an agent. Nothing is run: the person reads and sends it. */
+  async function handOver(text: string, target: AgentTarget) {
+    if (handingOver) return;
+    handingOver = true;
+    try {
+      if ((await handToAgent(text, target, repoPath)) && target === "terminal") {
+        toastStore.success("The text is in the agent's input line. Read it, then send it.");
+      }
+    } finally {
+      handingOver = false;
+    }
+  }
+
+  function checkMessage(check: PullRequestCheckRun, logs: CheckRunLogsReport | undefined): string {
+    if (!detail) return "";
+    return failedCheckMessage({ check, logs, pr: { number, title: detail.title }, branch: prHeadLabel(detail), headOid: detail.head_oid });
+  }
+
+  const threadsMessage = $derived(
+    detail && threads
+      ? reviewThreadsMessage({ number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid }, threads.threads, threads.truncated)
+      : "",
+  );
+
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key && threads !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await invoke<PullRequestThreadsReport>("cmd_github_pr_threads", { repoPath, number });
+      if (guard.isLive()) {
+        threads = next;
+        loadedThreadsKey = key;
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} review threads`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  /** Reads the viewed marks of the head on screen; a moved head starts over with its own. */
+  function loadViewed() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (viewedKey === key) return;
+    viewedSync?.dispose();
+    viewedKey = key;
+    // Bound now: a write can outlive this row, which a list reload may take away.
+    const [repo, pr, scope] = [repoPath, number, `pr:${key}`];
+    viewedSync = createViewedSync({
+      read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
+      write: (id, path, viewed) => setPullRequestFileViewed(repo, pr, id, path, viewed),
+      local: {
+        paths: () => viewedFilesStore.getSet(scope),
+        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+      },
+      onChange: (next) => (viewedFiles = next),
+    });
+    void viewedSync.load();
+  }
+
+  const viewedError = $derived.by(() => {
+    if (!viewedFiles?.error) return null;
+    const { action, cause } = viewedFiles.error;
+    return action === "read"
+      ? failure("read", "the viewed files from GitHub", cause)
+      : failure("save", "a viewed file on GitHub", cause);
+  });
+
+  /** Confirms and sends one review-thread action; `true` once GitHub took it. */
+  async function runThreadAction(
+    action: Extract<PrAction, { kind: "reply_thread" | "resolve_thread" }>,
+    done: string,
+  ): Promise<boolean> {
+    if (busy || locked) return false;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      if (!result) return false;
+      onChanged(withVerdict(result.output || done, result.policy));
+      if (action.kind === "reply_thread" && timelineLoaded) void loadTimeline({ force: true });
+      await loadThreads(true);
+      return true;
+    } catch (error) {
+      const { verb, object } = prActionFailure(action);
+      actionError = failure(verb, object, error);
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function replyToThread(threadId: string, body: string): Promise<boolean> {
+    return runThreadAction({ kind: "reply_thread", number, thread_id: threadId, body }, "Reply posted.");
+  }
+
+  function resolveThread(threadId: string, resolved: boolean): Promise<boolean> {
+    return runThreadAction(
+      { kind: "resolve_thread", number, thread_id: threadId, resolved },
+      resolved ? "Review thread resolved." : "Review thread unresolved.",
+    );
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    if (!force && loadedDiffKey === key && (diff !== null || prFiles !== null)) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
+    // The cancelled guard drops these answers, so their flags end here.
+    prFilesLoading = false;
+    prFileStates = Object.fromEntries(
+      Object.entries(prFileStates).map(([path, state]) => [path, { ...state, loading: false }]),
+    );
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      let next: PullRequestDiff | null = null;
+      let firstPage: PullRequestFilesPage | null = null;
+      let listError: string | null = null;
+      try {
+        next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      } catch (error) {
+        // GitHub refuses a very large diff as a whole and still lists its files.
+        if (!guard.isLive()) return;
+        firstPage = await readFilesPage(1).catch(() => null);
+        if (!firstPage?.files.length) throw error;
+      }
+      if (next?.truncated && guard.isLive()) {
+        try {
+          firstPage = await readFilesPage(1);
+        } catch (error) {
+          listError = failure("list", `the files of #${number}`, error);
+        }
+      }
       if (guard.isLive()) {
         diff = next;
+        const listed = firstPage?.files.length ? appendPullRequestFiles([], {}, firstPage.files) : null;
+        prFiles = listed?.files ?? null;
+        prFileStates = listed?.states ?? {};
+        prFilesPage = firstPage?.page ?? 0;
+        prFilesHasMore = firstPage?.has_more ?? false;
+        prFilesError = listError;
         // The head this was asked for. If the detail reloaded onto a newer one
         // meanwhile, the keys differ and the effect below reads the diff again.
         loadedDiffKey = key;
-        if ((!triage || triage.diff.source === "empty") && next.patch) {
+        if ((!triage || triage.diff.source === "empty") && (next?.patch || prFiles)) {
           void refreshTriage();
         }
       }
@@ -689,28 +962,162 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function readFilesPage(page: number): Promise<PullRequestFilesPage> {
+    return invoke<PullRequestFilesPage>("cmd_github_pr_files", { repoPath, number, page });
+  }
+
+  async function loadMoreFiles() {
+    const guard = diffGuard;
+    // A reload replaces the list from page 1; a later page added to it would leave a gap.
+    if (!guard || diffLoading || !prFiles || !prFilesHasMore || prFilesLoading) return;
+    prFilesLoading = true;
+    prFilesError = null;
+    try {
+      const next = await readFilesPage(prFilesPage + 1);
+      if (!guard.isLive()) return;
+      const listed = appendPullRequestFiles(prFiles, prFileStates, next.files);
+      prFiles = listed.files;
+      prFileStates = listed.states;
+      prFilesPage = next.page;
+      prFilesHasMore = next.has_more;
+    } catch (error) {
+      if (guard.isLive()) prFilesError = failure("list", `the files of #${number}`, error);
+    } finally {
+      if (guard.isLive()) prFilesLoading = false;
+    }
+  }
+
+  async function loadPrFile(path: string) {
+    const guard = diffGuard;
+    if (!guard || diffLoading || !prFiles || prFileStates[path]?.loading) return;
+    prFileStates = { ...prFileStates, [path]: { missing: true, loading: true } };
+    try {
+      const loaded = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", { repoPath, number, filePath: path });
+      if (!guard.isLive()) return;
+      if (!loaded.found) throw new Error("GitHub's diff has no section for this file.");
+      prFiles = withLoadedFileDiff(prFiles, loaded);
+      prFileStates = {
+        ...prFileStates,
+        [path]: { truncated: loaded.truncated, totalBytes: loaded.total_bytes },
+      };
+    } catch (error) {
+      if (guard.isLive()) {
+        prFileStates = {
+          ...prFileStates,
+          [path]: { missing: true, error: failure("load", path, error) },
+        };
+      }
+    }
+  }
+
+  function reviewStateTone(state: string): "ok" | "danger" | "neutral" {
+    if (state === "APPROVED") return "ok";
+    if (state === "CHANGES_REQUESTED") return "danger";
+    return "neutral";
+  }
+
+  function reviewStateLabel(state: string): string {
+    return state ? state.toLowerCase().replaceAll("_", " ") : "reviewed";
+  }
+
+  function formatTimelineTimestamp(iso: string): string {
+    if (!iso) return "";
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return iso;
+    return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function loadTimeline(options: { append?: boolean; force?: boolean } = {}) {
+    const { append = false, force = false } = options;
+    if (!append && !force && timelineLoaded) return;
+    if (append && !timelineCursor) return;
+    if (append && !force && (!timelineHasNext || timelineLoading)) return;
+    lastTimelineLoad = { append, force: true };
+    timelineGuard?.cancel();
+    const guard = createAsyncGuard();
+    timelineGuard = guard;
+    timelineLoading = true;
+    timelineError = null;
+    try {
+      const page = await invoke<PullRequestTimelinePage>("cmd_github_pr_timeline", {
+        repoPath,
+        number,
+        after: append ? timelineCursor : null,
+        pageSize: 25,
+      });
+      if (!guard.isLive()) return;
+      if (append) {
+        const seen = new Set(timelineItems.map((item) => item.id).filter(Boolean));
+        const nextItems = page.items.filter((item) => !item.id || !seen.has(item.id));
+        timelineItems = [...timelineItems, ...nextItems];
+      } else {
+        timelineItems = page.items;
+      }
+      timelineTotalCount = page.total_count;
+      timelineHasNext = page.has_next_page;
+      // An empty page carries no cursor; keep the one it was read from.
+      timelineCursor = page.end_cursor ?? (append ? timelineCursor : null);
+      timelineLoaded = true;
+    } catch (error) {
+      if (guard.isLive()) timelineError = failure("load", `#${number} conversation`, error);
+    } finally {
+      if (guard.isLive()) timelineLoading = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "conversation") void loadTimeline();
+    if (tab === "files") {
+      void loadDiff();
+      void loadThreads();
+      loadViewed();
+    }
   }
 
   $effect(() => {
     void detailKey;
     diffGuard?.cancel();
     triageGuard?.cancel();
+    timelineGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     showFilesReviewForm = false;
     includeInlineComments = true;
+    timelineItems = [];
+    timelineTotalCount = 0;
+    timelineHasNext = false;
+    timelineCursor = null;
+    timelineLoaded = false;
+    timelineLoading = false;
+    timelineError = null;
     diff = null;
     diffLoading = false;
     diffError = null;
+    prFiles = null;
+    prFileStates = {};
+    prFilesPage = 0;
+    prFilesHasMore = false;
+    prFilesLoading = false;
+    prFilesError = null;
     loadedDiffKey = "";
+    threads = null;
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
+    viewedSync?.dispose();
+    viewedSync = null;
+    viewedKey = "";
+    viewedFiles = null;
     triage = null;
     triageLoading = false;
     triageError = null;
     return () => {
       diffGuard?.cancel();
       triageGuard?.cancel();
+      timelineGuard?.cancel();
+      threadsGuard?.cancel();
+      viewedSync?.dispose();
     };
   });
 
@@ -719,6 +1126,10 @@
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
     }
+    if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
+      void loadThreads();
+    }
+    if (activeTab === "files" && detail && viewedKey !== "" && viewedKey !== key) untrack(loadViewed);
   });
 </script>
 
@@ -733,11 +1144,17 @@
   {:else}
     <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      <span>{prHeadLabel(detail)} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
+      {#if threads && threads.threads.length > 0}
+        <span data-testid="pr-unresolved-threads" class:text-warn={unresolvedThreads > 0}>
+          {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
+        </span>
+      {/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
@@ -763,6 +1180,25 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "conversation"}
+        data-active={activeTab === "conversation" ? "true" : "false"}
+        data-testid="pr-tab-conversation"
+        onclick={() => selectTab("conversation")}
+      >
+        {#if macos && activeTab === "conversation"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation{timelineLoaded ? ` (${timelineTotalCount})` : ""}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -778,15 +1214,166 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+    {#if activeTab === "conversation"}
+      <div class="space-y-3" data-testid="pr-conversation-panel">
+        <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+          <span>
+            {#if timelineLoaded}
+              Showing {timelineItems.length} of {timelineTotalCount} {timelineTotalCount === 1 ? "entry" : "entries"}
+            {:else if timelineLoading}
+              Loading conversation…
+            {:else}
+              Conversation
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={timelineLoading}
+            onclick={() => void loadTimeline({ force: true })}
+          >Refresh</button>
+        </div>
+
+        {#if timelineLoading && !timelineLoaded}
+          <Skeleton variant="text" count={3} />
+        {/if}
+        {#if timelineError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{timelineError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
+          </div>
+        {/if}
+        {#if timelineLoaded && timelineItems.length === 0}
+          <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
+        {:else if timelineItems.length > 0}
+          <div class="space-y-2.5 max-h-96 overflow-auto pr-1" data-testid="pr-timeline-list">
+            {#each timelineItems as item (item.id || `${item.kind}:${item.created_at}:${item.author}`)}
+              <article class="rounded-lg border border-edge bg-surface/50 p-2.5 space-y-1.5" data-timeline-kind={item.kind}>
+                <header class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+                  <span class="font-medium text-textPrimary">{item.author || "ghost"}</span>
+                  {#if item.kind === "review"}
+                    <span class="gp-chip" data-tone={reviewStateTone(item.state)}>{reviewStateLabel(item.state)}</span>
+                  {:else}
+                    <span>commented</span>
+                  {/if}
+                  {#if item.created_at}
+                    <span class="font-mono">{formatTimelineTimestamp(item.created_at)}</span>
+                  {/if}
+                </header>
+                {#if item.body.trim()}
+                  <MarkdownBody source={item.body} class="text-meta text-textPrimary/90 select-text" />
+                  {#if item.body_truncated}
+                    <div class="text-micro text-warn">This comment is longer than shown here; open it on GitHub for the rest.</div>
+                  {/if}
+                {/if}
+                {#if item.review_comments.length > 0}
+                  <div class="mt-2 space-y-2 pl-2.5">
+                    {#each item.review_comments as rc (rc.id || `${rc.path}:${rc.line}:${rc.created_at}`)}
+                      <div class="space-y-1 rounded-md bg-background/40 p-2">
+                        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted font-mono">
+                          <span class="text-textPrimary/90">{rc.path}{rc.line ? `:${rc.line}` : ""}</span>
+                          <span>by {rc.author || "ghost"}</span>
+                        </div>
+                        {#if rc.body.trim()}
+                          <MarkdownBody source={rc.body} class="text-meta text-textPrimary/90 select-text" />
+                          {#if rc.body_truncated}
+                            <div class="text-micro text-warn">This comment is longer than shown here; open it on GitHub for the rest.</div>
+                          {/if}
+                        {/if}
+                      </div>
+                    {/each}
+                    {#if item.review_comments_truncated}
+                      <div class="text-micro text-warn">More inline comments are on GitHub.</div>
+                    {/if}
+                  </div>
+                {/if}
+              </article>
+            {/each}
+          </div>
+
+          {#if timelineHasNext && timelineCursor}
+            <div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={timelineLoading}
+                data-testid="pr-timeline-load-more"
+                onclick={() => void loadTimeline({ append: true })}
+              >{timelineLoading ? "Loading…" : "Load more"}</button>
+            </div>
+          {/if}
+        {/if}
+
+        <div class="space-y-1.5 pt-2">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Write a comment (Markdown supported)"
+            aria-label="Discussion comment for #{number}"
+            bind:value={commentBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-post-comment-btn"
+              disabled={busy || locked || !commentBody.trim()}
+              onclick={postComment}
+            >Comment…</button>
+          </div>
+        </div>
+      </div>
+    {:else if activeTab === "files"}
+      {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if diff || prFiles}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {/if}
+        {#if threads?.truncated}
+          <div class="text-micro text-warn" data-testid="pr-threads-truncated">
+            Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
+          </div>
+        {/if}
+        {#if threads && openThreads.length > 0}
+          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="pr-open-threads-bar">
+            <span>{openThreads.length} open review {openThreads.length === 1 ? "thread" : "threads"}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-add-task"
+              disabled={addingTask}
+              onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
+            >Add to tasks</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-send-to-agent"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "terminal")}
+            >Send to agent</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "mavi")}
+            >Send to Mavi</button>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -915,20 +1502,80 @@
             {/if}
           </div>
         {/if}
+        {#if prFiles}
+          <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted" data-testid="pr-files-listed">
+            <span>
+              {diff ? "This diff is too large to load whole" : "GitHub did not send this diff whole"}, so its files load separately. Listing {prFiles.length} of {detail.changed_files} files.
+              {#if !prFilesHasMore && prFiles.length < detail.changed_files}GitHub lists no more than these; open it there for the rest.{/if}
+            </span>
+            {#if prFilesHasMore}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-testid="pr-files-load-more"
+                disabled={diffLoading || prFilesLoading}
+                onclick={() => void loadMoreFiles()}
+              >
+                {prFilesLoading ? "Loading…" : "List more files"}
+              </button>
+            {/if}
+          </div>
+        {/if}
+        {#if prFilesError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{prFilesError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={diffLoading} onclick={() => void (prFiles ? loadMoreFiles() : loadDiff(true))}>Try again</button>
+          </div>
+        {/if}
+        {#if viewedFiles && (viewedError || viewedFiles.localOnly.length > 0)}
+          <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-viewed-notice">
+            <span class="min-w-0 flex-1">
+              {#if viewedError}{viewedError}{/if}
+              {#if viewedFiles.localOnly.length > 0}
+                {viewedFiles.localOnly.length} viewed {viewedFiles.localOnly.length === 1 ? "file is" : "files are"} marked only on this computer.
+              {:else if !viewedFiles.synced}
+                Files you mark are kept on this computer.
+              {/if}
+            </span>
+            {#if viewedFiles.synced && viewedFiles.localOnly.length > 0}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => viewedSync?.sendLocal()}>Mark on GitHub</button>
+            {:else if !viewedFiles.synced}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={viewedFiles.loading} onclick={() => void viewedSync?.load()}>Try again</button>
+            {/if}
+          </div>
+        {/if}
         <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
+          patch={diff?.patch ?? ""}
+          fileList={prFiles}
+          fileStates={prFileStates}
+          onLoadFile={(path) => void loadPrFile(path)}
+          truncated={!prFiles && diff?.truncated}
+          totalBytes={diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          reviewThreads={threads?.threads ?? []}
+          threadsBusy={busy || locked}
+          threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
+          onReplyThread={replyToThread}
+          onResolveThread={resolveThread}
+          viewedPaths={viewedFiles?.viewed}
+          changedSinceViewed={viewedFiles?.changed}
+          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
         />
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-72 overflow-auto" data-testid="pr-description-body">
+        <MarkdownBody
+          source={detail.body}
+          class="text-meta text-textPrimary/90 select-text"
+          onToggleCheckbox={!detail.body_truncated ? toggleChecklistItem : undefined}
+        />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}
@@ -978,7 +1625,33 @@
                 {/if}
               </div>
               {#if isExpanded}
+                {@const failureMessage = checkMessage(check, logReport)}
                 <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-add-task"
+                      disabled={addingTask || !logReport}
+                      onclick={() => void addToTasks({ kind: "check", check, logs: logReport ?? null })}
+                    >Add to tasks</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-send-to-agent"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "terminal")}
+                    >Send to agent</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "mavi")}
+                    >Send to Mavi</button>
+                  </div>
                   {#if annotationsLoadingKey === rowKey}
                     <div class="text-textMuted">Loading annotations…</div>
                   {:else if annReport && !annReport.available}
@@ -1316,6 +1989,29 @@
           onclick={() => void merge()}
         >Merge…</button>
       </div>
+      {#if editing}
+        <PullRequestEditForm
+          {detail}
+          disabled={busy || locked}
+          onSave={(action) => void run(action, `Saved the changes to #${number}.`)}
+          onCancel={() => (editing = false)}
+        />
+      {/if}
+      <div class="flex flex-wrap gap-1.5" data-testid="pr-lifecycle">
+        {#if !editing}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => (editing = true)}>Edit</button>
+        {/if}
+        {#if detail.is_draft}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
+        {:else}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+        {/if}
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+      </div>
+    {:else if detail.state === "CLOSED"}
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
     {/if}
   {/if}

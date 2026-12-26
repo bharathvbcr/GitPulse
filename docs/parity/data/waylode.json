@@ -612,7 +612,7 @@
     },
     "git.interactive_rebase": {
       "status": "yes",
-      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit.",
+      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits, and can stop at one to amend it; a conflict leaves the rebase paused, to continue or abort. Both stops are on main, not in a published release.",
       "sources": [
         "rebase",
         "app",

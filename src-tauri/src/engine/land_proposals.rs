@@ -1565,9 +1565,7 @@ pub(crate) fn drop_proposal_with_gate(
     validate_proposal_ref(ref_name)?;
     let delete = HostCommand::git(["update-ref", "-d"]).reference(ref_name);
     let lock = repo_mutation_lock(repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     let Some((seen, _)) = read_exact_proposal_ref(repo, ref_name)? else {
         return Ok(false);
     };

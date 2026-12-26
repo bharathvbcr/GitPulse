@@ -236,6 +236,49 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
   });
 });
 
+describe("parseCodeintelResponse disclosures", () => {
+  const answer = {
+    available: true,
+    items: [],
+    total: 0,
+    shown: 0,
+    truncated: false,
+    source_freshness: { fresh: true },
+  };
+
+  it("keeps what the answer excluded and could not resolve", () => {
+    const disclosed = {
+      note: "a file and a symbol share this name",
+      dead_clusters: [
+        { cluster_id: 0, members: ["a", "b"], size: 2, confidence: 0.5, reason: "isolated" },
+      ],
+      dead_clusters_truncated: 3,
+      excluded: {
+        not_examined: 10,
+        exempt: 2,
+        languages: [
+          { language: "rust", not_examined: 10, exempt: 2, by_reason: { exported: 10 } },
+        ],
+      },
+      unresolved_namesakes: { generation_id: 1, names: ["a"], sites: [], truncated: false },
+    };
+    expect(parseCodeintelResponse({ ...answer, ...disclosed })).toMatchObject(disclosed);
+    expect(parseCodeintelResponse(answer)).not.toHaveProperty("dead_clusters");
+  });
+
+  it.each([
+    ["note", 1],
+    ["dead_clusters", {}],
+    ["dead_clusters_truncated", "3"],
+    ["excluded", {}],
+    ["unresolved_namesakes", { names: [] }],
+  ])("refuses a corrupt %s instead of dropping it", (field, bad) => {
+    expect(() => parseCodeintelResponse({ ...answer, [field]: bad })).toThrow(
+      new RegExp(`corrupt ${field}`),
+    );
+  });
+});
+
 describe("parseCodeintelStatus", () => {
   it("keeps what says the map is in another format", () => {
     const parsed = parseCodeintelStatus({
@@ -245,6 +288,38 @@ describe("parseCodeintelStatus", () => {
     });
     expect(parsed.index_state).toBe("schema_mismatch");
     expect(parsed.recovery_command).toBe("devmap build --manifest");
+  });
+
+  it("keeps how many files the index could not read, and refuses a missing kind", () => {
+    const coverage_gaps = {
+      discovery_refused: 0,
+      parse_failed: 3,
+      pattern_recovered: 0,
+      call_blind: 0,
+      import_blind: 0,
+      not_parsed: 0,
+      partial_parse: 0,
+      resolution_budget: 0,
+      over_limit: 0,
+      excluded_by_policy: 0,
+    };
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/x",
+      coverage_gaps,
+      quarantined_count: 2,
+    });
+    expect(parsed.coverage_gaps).toEqual(coverage_gaps);
+    expect(parsed.quarantined_count).toBe(2);
+
+    const { parse_failed: _omitted, ...partial } = coverage_gaps;
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", coverage_gaps: partial }),
+    ).toThrow(/omitted parse_failed/);
+
+    const silent = parseCodeintelStatus({ available: false, coverage_gaps: null });
+    expect(silent.coverage_gaps).toBeNull();
+    expect(silent.quarantined_count).toBeUndefined();
   });
 
   it("throws on null", () => {

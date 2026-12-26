@@ -23,7 +23,7 @@
 //! unconditionally deleted on drop.
 
 use super::{
-    gh_unavailable_reason, pick_named_github_remote, probe_gh_cli, view_pull_request,
+    find_named_github_remote, gh_unavailable_reason, probe_gh_cli, view_pull_request,
     PullRequestCheckRun,
 };
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
@@ -314,8 +314,7 @@ pub(crate) fn quarantined_merge_check(
 }
 
 fn discover_remote_name(repo: &Path) -> Option<String> {
-    let remote_v = git_text(repo, &["remote", "-v"]).ok()?;
-    pick_named_github_remote(&remote_v).map(|r| r.name)
+    find_named_github_remote(repo).ok()?.map(|r| r.name)
 }
 
 fn normalize_branch_ref(raw: &str) -> &str {

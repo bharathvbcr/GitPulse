@@ -35,11 +35,61 @@ describe("Mavi approval shortcuts", () => {
   });
 });
 
+describe("Mavi find chord", () => {
+  it("is taken only for the focused pane in use, before the app's window handler", () => {
+    const pane = read("mavi/MaviPane.svelte");
+    const handler = between(pane, "function onFindChord(", "onMount(");
+    for (const guard of ["event.defaultPrevented", "!focused", "!reachesReader(paneEl)", "!inPane && target !== document.body"]) {
+      expect(handler).toContain(guard);
+    }
+    expect(handler).toContain("event.preventDefault();");
+    expect(pane).toContain('document.addEventListener("keydown", onFindChord)');
+  });
+});
+
 describe("split broadcast input", () => {
   it("does not copy one pane's terminal replies or binary reports into the others", () => {
     const panel = read("TerminalPanel.svelte");
     const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
     expect(fanOut).toMatch(/binary \|\| isTerminalReplyOnly\(data\)\) return;/);
+  });
+
+  it("skips panes that wait for an answer, and shows how many", () => {
+    const panel = read("TerminalPanel.svelte");
+    const waiting = between(panel, "const broadcastWaiting = ", "// Broadcast turns off once");
+    expect(waiting).toContain('tabAgentStatuses[id]?.state === "blocked"');
+    expect(waiting).toContain('activityToAgentStatus(activity.get(backendId))?.state === "blocked"');
+    expect(between(panel, "function handlePanePtyInput(", "let recipeBranchSeq"))
+      .toContain("of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)");
+    expect(panel).toContain("{broadcastWaiting.size} waiting for an answer, skipped");
+  });
+
+  it("gives each pane a paste in the form it takes", () => {
+    const send = between(read("TerminalSession.svelte"), "export function sendRawInput(", "return true;");
+    expect(send).toContain("typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);");
+  });
+
+  it("asks who receives an answer before the answered pane stops waiting", () => {
+    const typed = between(read("TerminalSession.svelte"), "created.onData((data) => {", "created.onBinary(");
+    expect(typed.indexOf("onPtyInput?.(data, false)")).toBeGreaterThan(-1);
+    expect(typed.indexOf("onPtyInput?.(data, false)")).toBeLessThan(typed.indexOf("sessionActivity.input("));
+  });
+});
+
+describe("focus moving into another split pane", () => {
+  it("shows the pane without taking that focus to its terminal", () => {
+    const panel = read("TerminalPanel.svelte");
+    expect(panel).toContain("if (activeId !== tab.id) selectTab(tab.id, false, true);");
+    expect(panel).toContain("arrivedByFocus={() => focusArrivalId === tab.id}");
+    // Any other way of selecting a tab focuses its terminal, as does a later reveal of this one.
+    expect(between(panel, "function selectTab(", "zoomedPaneId = null")).toContain("focusArrivalId = byFocus ? id : null;");
+    expect(between(panel, "const revealedId = $derived", "settleExplorerFocus();\n    });"))
+      .toMatch(/revealTab\(id\);\s*focusArrivalId = null;/);
+    const reveal = between(read("TerminalSession.svelte"), "export function reveal(", "export async function openFind");
+    const kept = reveal.indexOf("else if (untrack(() => arrivedByFocus?.()) || isTypingBesideTerminal(document.activeElement, container?.closest(\"[data-pane-id]\"))) return;");
+    // The bypass prompt's safer answer still comes first; the find box and the terminal come after.
+    expect(kept).toBeGreaterThan(reveal.indexOf("if (awaitingAcknowledgement)"));
+    expect(kept).toBeLessThan(reveal.indexOf("findInput?.focus()"));
   });
 });
 
@@ -77,6 +127,29 @@ describe("detached windows", () => {
     for (const host of ["<PromptModal />", "<ToastContainer />", "<Tooltip />"]) {
       expect(shell).toContain(host);
     }
+  });
+
+  it("opens a detached diff on the diff it was popped out of", () => {
+    const button = between(read("DiffViewer.svelte"), 'data-testid="diff-popout-btn"', "</button>");
+    expect(button).toContain("selection: popoutSelectionFrom($repoStore)");
+    const shell = read("PopoutShell.svelte");
+    expect(shell).toContain("openPopoutSelection(repoStore, selection, {");
+    expect(shell).toContain("ready: whenMainReady,");
+    const backend = readFileSync(join(here, "../../../src-tauri/src/desktop/popout.rs"), "utf8");
+    expect(shell).toContain('.listen("popout-show-selection"');
+    expect(backend).toContain('SHOW_AGAIN_EVENT: &str = "popout-show-selection"');
+  });
+
+  it("reports a window that did not open, and offers none from inside a detached one", () => {
+    const viewer = read("DiffViewer.svelte");
+    expect(between(viewer, 'data-testid="diff-popout-btn"', "</button>")).toContain(
+      'openPopoutOrReport("diff", $currentRepoPath, toastStore.error,',
+    );
+    expect(viewer).toMatch(/\{#if !detached\}\s*<button[^>]*data-testid="diff-popout-btn"/);
+    expect(between(read("TerminalPanel.svelte"), "onPopout={", "{onClose}")).toMatch(
+      /^onPopout=\{detached\s*\? undefined\s*: \(\) => void openPopoutOrReport\("terminal", repoPath, toastStore\.error\)\}/,
+    );
+    expect(read("PopoutShell.svelte").match(/detached: true/g)).toHaveLength(2);
   });
 });
 

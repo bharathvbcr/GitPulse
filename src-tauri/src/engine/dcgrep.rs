@@ -674,6 +674,9 @@ fn search_working_tree_inner(
     if cancelled() {
         return Ok(Some(cancelled_report()));
     }
+    if options.needs_git_grep() {
+        return Ok(None);
+    }
     let bin = match resolve_bin()? {
         UsableBinary::Ready(bin) => bin,
         UsableBinary::Unavailable => return Ok(None),
@@ -1662,6 +1665,50 @@ mod tests {
         assert_eq!(crlf_res.matches[0].path, "crlf.txt");
         assert_eq!(crlf_res.matches[0].line, 1);
         assert_eq!(crlf_res.matches[0].column, 7);
+    }
+
+    /// dcgrep's request cannot carry these, so a search with one must never be
+    /// answered by it as though the option were not there.
+    #[test]
+    fn a_search_dcgrep_cannot_express_goes_to_git_without_starting_it() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join("a.txt"), "needle needles\nneedles\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "needle\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "init"]);
+        let root = dir.path().to_string_lossy().into_owned();
+
+        let stub_dir = TempDir::new().unwrap();
+        let started = stub_dir.path().join("started");
+        let stub = health_stub(stub_dir.path(), FULL_HEALTH, 0, Some(&started));
+        let _binding = TestDcgrepBinding::bind_test_binary(&stub);
+        let lines = |options: ContentSearchOptions| -> Vec<(String, u64)> {
+            content_search::search(&root, "needle", &options, &|| false)
+                .unwrap()
+                .matches
+                .into_iter()
+                .map(|m| (m.path, m.line))
+                .collect()
+        };
+        let whole_word = lines(ContentSearchOptions {
+            word_regexp: true,
+            ..Default::default()
+        });
+        assert_eq!(whole_word, [("a.txt".into(), 1), ("b.md".into(), 1)]);
+        let only_md = lines(ContentSearchOptions {
+            include_globs: vec!["*.md".into()],
+            ..Default::default()
+        });
+        assert_eq!(only_md, [("b.md".into(), 1)]);
+        let not_md = lines(ContentSearchOptions {
+            exclude_globs: vec!["*.md".into()],
+            ..Default::default()
+        });
+        assert_eq!(not_md, [("a.txt".into(), 1), ("a.txt".into(), 2)]);
+        assert!(
+            !started.exists(),
+            "dcgrep was started for a filtered search"
+        );
     }
 
     #[test]

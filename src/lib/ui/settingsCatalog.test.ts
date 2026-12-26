@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
+import { DEFAULT_INTERFACE_PREFS, interfaceStore, type InterfacePrefs } from "../stores/interfaceStore";
 import {
+  SECTION_RESET_FIELDS,
   SETTINGS_CATALOG,
+  isSectionModified,
   matchSettings,
   unsupportedSettingIds,
   type SettingRequirement,
@@ -255,5 +259,39 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+  });
+});
+
+describe("whether a section differs from its defaults", () => {
+  const sections = SETTINGS_SECTION_IDS.filter((id) => SECTION_RESET_FIELDS[id]);
+  const withField = (field: keyof InterfacePrefs, value: unknown) =>
+    ({ ...structuredClone(DEFAULT_INTERFACE_PREFS), [field]: value }) as InterfacePrefs;
+
+  it("is false for every section of a fresh store, whose lists are copies of the defaults", () => {
+    interfaceStore.reset();
+    for (const id of SETTINGS_SECTION_IDS) {
+      expect(isSectionModified(id, get(interfaceStore)), id).toBe(false);
+      expect(isSectionModified(id, structuredClone(DEFAULT_INTERFACE_PREFS)), id).toBe(false);
+    }
+  });
+
+  it("is true for a change to any field the section's Reset puts back", () => {
+    expect(sections).toEqual(expect.arrayContaining(["graph", "diff", "analysis", "updates"]));
+    for (const id of sections) {
+      for (const field of SECTION_RESET_FIELDS[id]!) {
+        expect(isSectionModified(id, withField(field, "changed")), `${id}: ${field}`).toBe(true);
+      }
+    }
+  });
+
+  it("looks inside lists and records, and Reset section clears it", () => {
+    const { statusBarWidgets, viewOrder } = DEFAULT_INTERFACE_PREFS;
+    expect(isSectionModified("layout", withField("statusBarWidgets", { ...statusBarWidgets, palette: !statusBarWidgets.palette }))).toBe(true);
+    expect(isSectionModified("views", withField("viewOrder", [...viewOrder].reverse()))).toBe(true);
+    interfaceStore.applySettingsPatch({ diffWordWrap: true });
+    expect(isSectionModified("diff", get(interfaceStore))).toBe(true);
+    expect(isSectionModified("graph", get(interfaceStore))).toBe(false);
+    interfaceStore.resetSection(SECTION_RESET_FIELDS.diff!);
+    expect(isSectionModified("diff", get(interfaceStore))).toBe(false);
   });
 });

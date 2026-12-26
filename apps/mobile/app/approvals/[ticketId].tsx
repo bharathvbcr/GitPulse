@@ -23,6 +23,7 @@ export default function ApprovalTicketScreen() {
   const router = useRouter();
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
@@ -44,9 +45,13 @@ export default function ApprovalTicketScreen() {
 
   const handleOpenNativeSheet = async () => {
     setBusy(true);
+    setError(null);
+    setOutcome(null);
     try {
       const result = await launchNativeApprovalSheet(ticket);
       setOutcome(result);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -96,6 +101,7 @@ export default function ApprovalTicketScreen() {
           </Text>
         </Pressable>
 
+        {error && <Text style={styles.errorText}>{error}</Text>}
         {outcome && (
           <View style={styles.outcomeBox}>
             <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>

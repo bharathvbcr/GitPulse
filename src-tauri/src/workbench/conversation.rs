@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 /// not check", never "no conversation".
 const MAX_PROJECTS: usize = 4096;
 
+/// How many of Codex's year, month and day directories one answer will look in,
+/// newest first. A host past this is answered "could not check" too.
+const MAX_CODEX_DIRS: usize = 4096;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -939,6 +943,69 @@ pub(crate) fn search_antigravity_homes(homes: &[PathBuf], session: &str) -> Tran
     }
 }
 
+/// Whether Codex saved the thread `session` under its sessions directory `root`
+/// ([`crate::ingest::codex_sessions_root`]): a rollout that is not empty, named
+/// `YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`. Reads names only.
+pub(crate) fn search_codex_sessions(root: Option<&Path>, session: &str) -> Transcript {
+    search_codex_sessions_within(root, session, MAX_CODEX_DIRS)
+}
+
+fn search_codex_sessions_within(root: Option<&Path>, session: &str, max_dirs: usize) -> Transcript {
+    let Some(root) = root else {
+        return Transcript::Unknown("no home directory to find Codex's in".into());
+    };
+    let suffix = format!("-{}.jsonl", session.trim().to_ascii_lowercase());
+    let mut unknown: Option<String> = None;
+    let mut seen = 0usize;
+    // Below the root: how many of year, month and day the path already names.
+    let mut pending = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = pending.pop() {
+        if seen == max_dirs {
+            unknown.get_or_insert(format!("more than {max_dirs} Codex session directories"));
+            break;
+        }
+        seen += 1;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                unknown.get_or_insert(err.to_string());
+                continue;
+            }
+        };
+        let mut below = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    unknown.get_or_insert(err.to_string());
+                    break;
+                }
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if depth < 3 {
+                if name.bytes().all(|byte| byte.is_ascii_digit()) {
+                    below.push(entry.path());
+                }
+            } else if name.starts_with("rollout-") && name.to_ascii_lowercase().ends_with(&suffix) {
+                match std::fs::metadata(entry.path()) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => return Transcript::Found,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        unknown.get_or_insert(err.to_string());
+                    }
+                }
+            }
+        }
+        // The last one pushed is read next, so the newest is.
+        below.sort();
+        pending.extend(below.into_iter().map(|dir| (dir, depth + 1)));
+    }
+    unknown.map_or(Transcript::Absent, Transcript::Unknown)
+}
+
 /// Most ids one [`transcripts`] call answers: an incident's whole list
 /// (`MAX_INCIDENT_SESSIONS` in the renderer's `incident.ts`).
 pub(crate) const MAX_TRANSCRIPT_QUERIES: usize = 512;
@@ -987,6 +1054,7 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
     }
     let configs = claude_config_dirs();
     let agy_homes = antigravity_homes();
+    let codex_root = crate::ingest::codex_sessions_root();
     Ok(session_ids
         .iter()
         .map(|session| {
@@ -1004,6 +1072,21 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
                             claude_res
                         }
                     }
+                },
+            };
+            let found = match found {
+                Transcript::Found => Transcript::Found,
+                _ if codex_root.is_none() => found,
+                _ => match search_codex_sessions(codex_root.as_deref(), session) {
+                    Transcript::Absent => found,
+                    codex_unknown @ Transcript::Unknown(_) => {
+                        if matches!(found, Transcript::Absent) {
+                            codex_unknown
+                        } else {
+                            found
+                        }
+                    }
+                    Transcript::Found => Transcript::Found,
                 },
             };
             answer(session, found)
@@ -1027,7 +1110,7 @@ fn answer(session: &str, found: Transcript) -> ConversationTranscript {
 /// Checks whether `provider` exposes an on-disk transcript locator that can
 /// prove a conversation exists before offering or running `--resume`.
 pub fn has_transcript_locator(provider: &str) -> bool {
-    matches!(provider.trim(), "claude" | "agy" | "antigravity")
+    matches!(provider.trim(), "claude" | "agy" | "antigravity" | "codex")
 }
 
 /// Result of verifying whether a recorded session can be resumed right now.
@@ -1121,7 +1204,7 @@ pub(crate) fn check_session_resumability_with(
 }
 
 /// Checks whether a recorded session is resumable using live transcript
-/// discovery for `provider` (`claude` or `agy`).
+/// discovery for `provider` (`claude`, `agy` or `codex`).
 pub fn check_session_resumability(
     provider: &str,
     session_id: Option<&str>,
@@ -1131,6 +1214,8 @@ pub fn check_session_resumability(
         if prov == "agy" || prov == "antigravity" {
             let homes = antigravity_homes();
             search_antigravity_homes(&homes, sid)
+        } else if prov == "codex" {
+            search_codex_sessions(crate::ingest::codex_sessions_root().as_deref(), sid)
         } else {
             let configs = claude_config_dirs();
             search_claude_configs(&configs, sid)
@@ -1631,9 +1716,48 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_thread_is_found_by_its_rollouts_name() {
+        let other = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f999";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let search = |session: &str| super::search_codex_sessions(Some(&root), session);
+        assert_eq!(search(ID), Transcript::Absent, "no sessions directory yet");
+
+        let day = root.join("2026").join("04").join("12");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join(format!("rollout-2026-04-12T10-20-30-{ID}.jsonl"));
+        std::fs::write(&rollout, b"").unwrap();
+        assert_eq!(search(ID), Transcript::Absent, "an empty rollout");
+        std::fs::write(&rollout, b"{}\n").unwrap();
+        assert_eq!(search(ID), Transcript::Found);
+        assert_eq!(search(&ID.to_ascii_uppercase()), Transcript::Found);
+        assert_eq!(search(other), Transcript::Absent);
+        assert!(matches!(
+            super::search_codex_sessions(None, ID),
+            Transcript::Unknown(_)
+        ));
+
+        // Older days are read last; a search that stops short of them does not
+        // say there is nothing.
+        let older = root.join("2025").join("01").join("01");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(
+            older.join(format!("rollout-2025-01-01T00-00-00-{other}.jsonl")),
+            b"{}\n",
+        )
+        .unwrap();
+        let within = |session: &str, dirs: usize| {
+            super::search_codex_sessions_within(Some(&root), session, dirs)
+        };
+        assert_eq!(within(ID, 4), Transcript::Found);
+        assert!(matches!(within(other, 4), Transcript::Unknown(_)));
+        assert_eq!(within(other, 7), Transcript::Found);
+    }
+
+    #[test]
     fn provider_without_transcript_locator_and_shells_are_not_resumable_with_reasons() {
         let cwd = tempfile::tempdir().unwrap();
-        for provider in ["codex", "grok", "manvi"] {
+        for provider in ["grok", "manvi"] {
             let status =
                 super::check_session_resumability_with(provider, Some(ID), cwd.path(), |_, _| {
                     unreachable!("locator should not be called")

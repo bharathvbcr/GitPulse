@@ -12,10 +12,11 @@ describe("sessionBook", () => {
     for (const [id, path] of [["a", "/r/a"], ["b", "/r/b"]] as const) {
       book.familyUnknown.add(id); book.snapshotRuns.set(id, 3); book.pollRuns.set(id, 4);
       book.statsInflight.add(id); book.mutationEchoUntil.set(path, 99);
+      book.owedFacets.set(id, { generation: 1, facet: "all" });
     }
-    expect(book.size()).toBe(10);
+    expect(book.size()).toBe(12);
     book.forget("a", "/R/A/");
-    expect(book.size()).toBe(5);
+    expect(book.size()).toBe(6);
     expect([...book.snapshotRuns.keys()]).toEqual(["b"]);
     expect([...book.mutationEchoUntil.keys()]).toEqual(["/r/b"]);
   });

@@ -16,6 +16,7 @@ fn parser() -> Box<dyn RecordParser> {
         .open(
             std::path::Path::new("/nonexistent/rollout.jsonl"),
             0,
+            None,
             &mut 0,
         )
         .unwrap()
@@ -419,7 +420,7 @@ fn r03_bench_resume_replay_cost() {
     for _ in 0..7 {
         let started = std::time::Instant::now();
         let mut budget = u64::MAX;
-        let _ = codex.open(&path, len, &mut budget);
+        let _ = codex.open(&path, len, None, &mut budget);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());

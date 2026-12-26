@@ -50,13 +50,15 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
+  const loadPrInbox: ViewLoader = () => import("./PrInboxView.svelte");
   let runnersOpen = $state(false);
+  let reviewsOpen = $state(false);
 
   /**
    * A runner session started or reconnected from the panel below is already
@@ -164,6 +166,9 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { LAYERS } from "../ui/layers";
   import { nextRovingIndex, type RovingKey } from "../dom/rovingFocus";
+  import { observeResize } from "../dom/observeResize";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
+  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { isImeComposition } from "../keyboard/imeGuard";
   import EmptyState from "./EmptyState.svelte";
   import Toggle from "./Toggle.svelte";
@@ -172,7 +177,6 @@
   import FleetPulsePanel from "./FleetPulse.svelte";
   import FleetSparkline from "./FleetSparkline.svelte";
   import FleetTotals, { type FleetTotal } from "./FleetTotals.svelte";
-  import VirtualList from "./VirtualList.svelte";
 
   /** "Couldn't <verb> <object>. <Reason>", the one template for an error toast. */
   function failureLine(verb: string, object: string, err: unknown): string {
@@ -393,19 +397,26 @@
     }
   });
 
-  /** Column headers, in render order, with the sort key each one carries. */
-  const COLUMNS: readonly { key: SortKey; label: string; align: "left" | "right" }[] = [
-    { key: "repository", label: "Repository", align: "left" },
-    { key: "changes", label: "Changes", align: "right" },
-    { key: "sync", label: "Sync", align: "right" },
-    { key: "work", label: "Work", align: "right" },
-    { key: "commits", label: "Commits", align: "right" },
-    { key: "activity", label: "Activity", align: "right" },
-    { key: "loc", label: "Lines", align: "right" },
-    { key: "storage", label: "Storage", align: "right" },
-    { key: "health", label: "Vulns", align: "right" },
-    { key: "coverage", label: "Coverage", align: "right" },
+  /**
+   * Column headers, in render order, with the sort key each one carries.
+   * `width` holds only for a windowed list, whose columns cannot be sized from
+   * rows that are not drawn; Repository takes what is left. Each is wide enough
+   * for a large reading with its change chip: these rows never wrap, so a
+   * narrower column would draw its reading over its neighbour's.
+   */
+  const COLUMNS: readonly { key: SortKey; label: string; align: "left" | "right"; width: number }[] = [
+    { key: "repository", label: "Repository", align: "left", width: 200 },
+    { key: "changes", label: "Changes", align: "right", width: 160 },
+    { key: "sync", label: "Sync", align: "right", width: 160 },
+    { key: "work", label: "Work", align: "right", width: 140 },
+    { key: "commits", label: "Commits", align: "right", width: 130 },
+    { key: "activity", label: "Activity", align: "right", width: 100 },
+    { key: "loc", label: "Lines", align: "right", width: 190 },
+    { key: "storage", label: "Storage", align: "right", width: 220 },
+    { key: "health", label: "Vulns", align: "right", width: 100 },
+    { key: "coverage", label: "Coverage", align: "right", width: 120 },
   ];
+  const ACTIONS_WIDTH = 48;
 
   /** Columns the reader has hidden, and the ones actually rendered. */
   const hiddenColumns = $derived(new Set($interfaceStore.fleetHiddenColumns));
@@ -427,7 +438,46 @@
   const FLEET_ROW_COMPACT = 36;
   const fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS);
 
+  /**
+   * A long flat list draws only the rows near the viewport, between two spacer
+   * rows, so every row stays in the one table under its headers.
+   */
+  let scroller: HTMLDivElement | undefined = $state();
+  let scrollTop = $state(0);
+  let viewportHeight = $state(0);
+  const windowed = $derived(!banded && visibleRows.length > 30);
+  const drawn = $derived.by(() => {
+    const total = visibleRows.length;
+    if (!windowed) return { start: 0, end: total };
+    const top = clampScrollTop(scrollTop, total, fleetRowHeight, viewportHeight);
+    return ensureNonEmptyWindow(
+      computeWindow(top, viewportHeight, total, fleetRowHeight, 10),
+      total,
+      fleetRowHeight,
+      viewportHeight,
+    );
+  });
+  /** The row in the Tab order: the focused one, or the nearest one drawn. */
+  const tabRow = $derived(Math.max(drawn.start, Math.min(focusedIndex, drawn.end - 1)));
+
+  $effect(() => {
+    const el = scroller;
+    if (!el) return;
+    return observeResize(el, ([entry]) => {
+      viewportHeight = entry.contentRect.height;
+    });
+  });
+
   let columnMenuOpen = $state(false);
+  let columnMenuTrigger: HTMLButtonElement | undefined = $state();
+  const columnMenuDismissal: PopoverOptions = {
+    dismiss: { inside: "[data-fleet-columns]", escape: "bubble" },
+    onDismiss: (reason) => {
+      columnMenuOpen = false;
+      // As in the board's view menu: only Escape hands focus back.
+      if (reason === "escape") restoreFocusTo(columnMenuTrigger);
+    },
+  };
 
   function ariaSort(key: SortKey): "ascending" | "descending" | "none" {
     if (sort.key !== key) return "none";
@@ -600,9 +650,18 @@
     const next = nextRovingIndex(index, visibleRows.length, event.key as RovingKey, "vertical");
     if (next === null) return;
     event.preventDefault();
-    focusedIndex = next;
-    const target = document.querySelector<HTMLElement>(`[data-fleet-row="${next}"]`);
-    target?.focus();
+    void focusRowAt(next);
+  }
+
+  /** Focuses a row, first scrolling a windowed list to one it has not drawn. */
+  async function focusRowAt(index: number) {
+    focusedIndex = index;
+    if (scroller && (index < drawn.start || index >= drawn.end)) {
+      scroller.scrollTop = index * fleetRowHeight - viewportHeight / 2;
+      scrollTop = scroller.scrollTop;
+      await tick();
+    }
+    scroller?.querySelector<HTMLElement>(`[data-fleet-row="${index}"]`)?.focus();
   }
 
   async function openRow(row: FleetRow | undefined) {
@@ -681,19 +740,19 @@
     if (/^[1-9]$/.test(event.key)) {
       event.preventDefault();
       const index = Number(event.key) - 1;
-      if (index < visibleRows.length) {
-        focusedIndex = index;
-        document.querySelector<HTMLElement>(`[data-fleet-row="${index}"]`)?.focus();
-      }
+      if (index < visibleRows.length) void focusRowAt(index);
     }
   }
 
-  /** Moves keyboard focus to a row named elsewhere on the page. */
-  function focusRow(path: string) {
-    const index = visibleRows.findIndex((row) => row.path === path);
-    if (index < 0) return;
-    focusedIndex = index;
-    document.querySelector<HTMLElement>(`[data-fleet-row="${index}"]`)?.focus();
+  /** Moves keyboard focus to a row named elsewhere on the page, opening its band. */
+  async function focusRow(path: string) {
+    const band = bands.find((b) => b.rows.some((row) => row.path === path));
+    if (band && collapsed.has(band.severity)) {
+      toggleBand(band.severity);
+      await tick();
+    }
+    const index = rowIndex(path);
+    if (index >= 0) await focusRowAt(index);
   }
 </script>
 
@@ -777,10 +836,16 @@
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
     <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
+    <button class="gp-btn" data-size="sm" aria-expanded={reviewsOpen} data-testid="fleet-reviews-toggle" onclick={() => reviewsOpen = !reviewsOpen}>Review requests</button>
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
         <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen, onOpenTerminalTab: openRunnerTerminalTab }} />
+      </div>
+    {/if}
+    {#if reviewsOpen}
+      <div class="w-full max-h-[60vh] overflow-auto py-2">
+        <LazyView load={loadPrInbox} name="Review requests" />
       </div>
     {/if}
   </div>
@@ -850,7 +915,7 @@
 
     {#if query.trim() !== ""}
       <span class="text-micro text-textMuted tabular-nums" role="status">
-        {visibleRows.length} of {applyFilter(rows, filter).length} match
+        {matched.length} of {applyFilter(rows, filter).length} match
       </span>
     {/if}
 
@@ -927,9 +992,10 @@
 
     <!-- Columns and density. A grid of eleven columns is not the same grid for
          someone auditing dependencies and someone reclaiming disk. -->
-    <div class="relative">
+    <div class="relative" data-fleet-columns>
       <button
         type="button"
+        bind:this={columnMenuTrigger}
         class="gp-btn" data-size="sm"
         aria-expanded={columnMenuOpen}
         aria-haspopup="true"
@@ -945,6 +1011,7 @@
       </button>
       {#if columnMenuOpen}
         <div
+          use:popover={columnMenuDismissal} out:popoverExit
           class="absolute right-0 top-full mt-1 gp-menu gp-pop p-2 w-52 flex flex-col gap-0.5"
           style="z-index: {LAYERS.MENU}"
           role="group"
@@ -1033,7 +1100,12 @@
   {/if}
 
   <!-- The grid. -->
-  <div class="flex-1 min-h-0 overflow-auto">
+  <div
+    bind:this={scroller}
+    onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+    class="flex-1 min-h-0 overflow-auto"
+    data-testid="fleet-scroller"
+  >
     {#if rows.length === 0}
       <EmptyState
         icon={FolderGit2}
@@ -1041,19 +1113,11 @@
         hint="Open a repository and it appears here, alongside every other one you are working in."
         action={{ label: "Open repository", onClick: () => void repoStore.pickAndOpenRepo() }}
       />
-    {:else if visibleRows.length === 0 && query.trim() !== ""}
-      <EmptyState
-        icon={Search}
-        compact
-        title="Nothing matches that"
-        hint="No repository name, path, branch or recorded language contains that text."
-        action={{ label: "Clear filter", onClick: () => (query = "") }}
-      />
     {:else if visibleRows.length === 0 && matched.length > 0}
       <!-- Rows exist and every band holding them is collapsed. This can only be
            reached deliberately — `effectiveCollapse` refuses to let the default
-           empty the grid — so it names the real cause instead of blaming a
-           filter that is not on. -->
+           empty the grid — so it names the real cause, ahead of blaming a
+           filter whose matches are in those bands. -->
       <EmptyState
         icon={LayoutGrid}
         compact
@@ -1069,6 +1133,14 @@
           },
         }}
       />
+    {:else if visibleRows.length === 0 && query.trim() !== ""}
+      <EmptyState
+        icon={Search}
+        compact
+        title="Nothing matches that"
+        hint="No repository name, path, branch or recorded language contains that text."
+        action={{ label: "Clear filter", onClick: () => (query = "") }}
+      />
     {:else if visibleRows.length === 0}
       <EmptyState
         icon={LayoutGrid}
@@ -1078,7 +1150,21 @@
         action={{ label: "Show all", onClick: () => (filter = "all") }}
       />
     {:else}
-      <table class="w-full text-meta border-collapse">
+      <table
+        class="w-full text-meta border-collapse"
+        class:table-fixed={windowed}
+        style:min-width={windowed
+          ? `${shownColumns.reduce((sum, column) => sum + column.width, ACTIONS_WIDTH)}px`
+          : undefined}
+      >
+        {#if windowed}
+          <colgroup>
+            {#each shownColumns as column (column.key)}
+              <col style:width={column.key === "repository" ? undefined : `${column.width}px`} />
+            {/each}
+            <col style:width="{ACTIONS_WIDTH}px" />
+          </colgroup>
+        {/if}
         <thead class="sticky top-0 bg-surface" style="z-index: {LAYERS.STICKY}">
           <tr class="gp-label text-left">
             {#each shownColumns as column (column.key)}
@@ -1112,10 +1198,9 @@
         </thead>
         {#snippet repoRow(row: FleetRow, index: number)}
             <tr
-              class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
-              'recent'
-                ? 'opacity-60'
-                : ''}"
+              class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60"
+              class:whitespace-nowrap={windowed}
+              style:height={windowed ? `${fleetRowHeight}px` : undefined}
               data-testid="fleet-row"
               data-presence={row.presence}
               data-severity={row.severity}
@@ -1125,7 +1210,7 @@
                 <div
                   class="flex items-start gap-2 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent/60 rounded"
                   role="button"
-                  tabindex={index === focusedIndex ? 0 : -1}
+                  tabindex={index === tabRow ? 0 : -1}
                   data-fleet-row={index}
                   onkeydown={(e) => onRowKeydown(e, index)}
                   onclick={() => void openRow(row)}
@@ -1137,7 +1222,7 @@
                   <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"></span>
                   <span class="min-w-0">
                     <span class="flex items-center gap-1.5">
-                      <span class="font-medium text-textPrimary truncate">{row.label}</span>
+                      <span class="font-medium {row.presence === 'recent' ? 'text-textMuted' : 'text-textPrimary'} truncate">{row.label}</span>
                       {#if row.presence === "recent"}
                         <span class="gp-chip" data-kind="count" data-tone="neutral">not open</span>
                       {/if}
@@ -1466,34 +1551,24 @@
               {/if}
             </tbody>
           {/each}
-        {:else if visibleRows.length > 30}
-          <tbody>
-            <tr style="display: contents;">
-              <td colspan={shownColumns.length + 1} class="p-0 border-0" style="display: contents;">
-                <VirtualList
-                  items={visibleRows}
-                  rowHeight={fleetRowHeight}
-                  overscan={10}
-                  class="flex-1 min-h-0"
-                >
-                  {#snippet row(row, index)}
-                    {#if row}
-                      <table class="w-full text-meta border-collapse table-fixed">
-                        <tbody>
-                          {@render repoRow(row, index)}
-                        </tbody>
-                      </table>
-                    {/if}
-                  {/snippet}
-                </VirtualList>
-              </td>
-            </tr>
-          </tbody>
         {:else}
           <tbody>
-            {#each visibleRows as row, index (row.path)}
-              {@render repoRow(row, index)}
+            {#if drawn.start > 0}
+              <tr aria-hidden="true" data-testid="fleet-spacer-top" style:height="{drawn.start * fleetRowHeight}px"
+                ><td colspan={shownColumns.length + 1} class="p-0"></td></tr
+              >
+            {/if}
+            {#each visibleRows.slice(drawn.start, drawn.end) as row, offset (row.path)}
+              {@render repoRow(row, drawn.start + offset)}
             {/each}
+            {#if drawn.end < visibleRows.length}
+              <tr
+                aria-hidden="true"
+                data-testid="fleet-spacer-bottom"
+                style:height="{(visibleRows.length - drawn.end) * fleetRowHeight}px"
+                ><td colspan={shownColumns.length + 1} class="p-0"></td></tr
+              >
+            {/if}
           </tbody>
         {/if}
       </table>

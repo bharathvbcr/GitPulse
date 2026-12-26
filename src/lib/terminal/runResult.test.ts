@@ -15,6 +15,7 @@ function result(overrides: Partial<TerminalRunResult> = {}): TerminalRunResult {
     gated: true,
     policy: null,
     timed_out: false,
+    cancelled: false,
     exit_code: 1,
     stdout_tail: "",
     stderr_tail: "",
@@ -101,6 +102,7 @@ describe("runPassed", () => {
     // A killed process can still report exit 0 on some platforms; the timeout
     // flag is authoritative.
     expect(runPassed(result({ exit_code: 0, timed_out: true }))).toBe(false);
+    expect(runPassed(result({ exit_code: 0, cancelled: true }))).toBe(false);
   });
 });
 
@@ -289,5 +291,13 @@ describe("hostile and malformed payloads", () => {
     const detail = formatRunDetail(result({ stdout_tail: "   \n\t\n", stderr_tail: "" }));
     expect(detail).toContain("exit 1");
     expect(detail).not.toMatch(/stdout:/);
+  });
+});
+
+describe("a stopped run", () => {
+  it("says it was stopped, not that it failed or timed out", () => {
+    const stopped = result({ cancelled: true, exit_code: null, duration_ms: 12_300 });
+    expect(formatRunSummary(stopped)).toBe("Stopped after 12.3s.");
+    expect(formatRunDetail(stopped)).toBe("Stopped after 12.3s.\nNo output was captured before the stop.");
   });
 });

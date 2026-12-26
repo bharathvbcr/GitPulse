@@ -266,7 +266,7 @@ pub struct DeadbranchScanResult {
     pub default_branch: String,
     /// Candidate branches matching the requested filter
     pub branches: Vec<StaleBranchInfo>,
-    /// Total branches examined in the repository
+    /// Branches examined; remote ones only when the scan included them
     pub total_scanned: usize,
     /// Total branches older than `days_threshold`
     pub stale_count: usize,
@@ -770,14 +770,14 @@ pub fn scan_stale_branches(
     let mut warnings = Vec::new();
     let checked_out = checked_out_branches(&repo).unwrap_or_else(|e| {
         warnings.push(format!(
-            "Could not list worktrees ({e}); branches checked out in another worktree are not marked", e = e.message()
+            "Couldn't list worktrees ({e}); branches checked out in another worktree are not marked", e = e.message()
         ));
         HashSet::new()
     });
     let remotes = if config.include_remote {
         crate::engine::git_reader::configured_remote_names_fresh(&repo).unwrap_or_else(|e| {
             warnings.push(format!(
-                "Could not list remotes ({e}); locked-in remote branches are not marked",
+                "Couldn't list remotes ({e}); locked-in remote branches are not marked",
                 e = e.message()
             ));
             Vec::new()
@@ -788,7 +788,7 @@ pub fn scan_stale_branches(
     // A display scan only labels rows; a clean re-reads this and refuses.
     let locked = locked_in_refs(&repo, &remotes).unwrap_or_else(|e| {
         warnings.push(format!(
-            "Could not read the locked-in branches ({e}); branches under {LOCKED_BRANCH_CONFIG_KEY} or archive/ are not marked protected",
+            "Couldn't read the locked-in branches ({e}); branches under {LOCKED_BRANCH_CONFIG_KEY} or archive/ are not marked protected",
             e = e.message()
         ));
         HashSet::new()
@@ -797,7 +797,7 @@ pub fn scan_stale_branches(
         Ok(ci) => Some(ci),
         Err(e) => {
             warnings.push(format!(
-                "Could not read .waylode/ci.toml ({e}); branches protected by .waylode/ci.toml [land_queue] are not marked protected",
+                "Couldn't read .waylode/ci.toml ({e}); branches protected by .waylode/ci.toml [land_queue] are not marked protected",
                 e = e.message()
             ));
             None
@@ -858,7 +858,6 @@ fn scan_branches(
         ci,
     } = holds;
     let all_branches = GitReader::list_branches(repo_path)?;
-    let total_scanned = all_branches.len();
 
     // A display scan takes the resolution `list_branches` just used, so it
     // cannot disagree with the branches' `is_default`; it costs no process
@@ -958,6 +957,10 @@ fn scan_branches(
         });
     }
 
+    // Only what was examined: the remote branches a local scan passes over, and
+    // the HEAD pointers, are not counted as scanned.
+    let total_scanned = candidates.len();
+
     // Second pass: deep tree-based squash/rebase merge detection for unmerged non-protected branches
     if let (Some((_, base_oid)), true) = (&base, config.check_squash) {
         let pending: Vec<usize> = candidates
@@ -995,7 +998,7 @@ fn scan_branches(
         }
     } else if config.check_squash {
         warnings.push(format!(
-            "Could not resolve tree for default branch '{}'; squash-merge detection skipped",
+            "Couldn't resolve tree for default branch '{}'; squash-merge detection skipped",
             default_branch.as_deref().unwrap_or("(none)")
         ));
     }
@@ -1191,9 +1194,7 @@ where
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     // One listing serves the scan's labels and the refusal below. Unlike the
     // read-only scan, a clean refuses when it cannot list worktrees.
@@ -1529,9 +1530,7 @@ where
 {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     let content = BackupLocation::of(&repo)?.read_contained(backup_path)?;
 
@@ -2411,6 +2410,35 @@ mod tests {
         let local = by_ref("refs/heads/x");
         assert_eq!(local.short_name, "x");
         assert_eq!(local.remote_name, None);
+    }
+
+    /// A local scan passes over remote branches, so it must not count them, and
+    /// a remote's HEAD pointer is never a branch.
+    #[test]
+    fn the_scan_counts_only_the_branches_it_examined() {
+        let (_dir, _bare, repo) = repo_with_remote_branch("origin", "feature");
+        git_in(&repo, &["branch", "extra"]);
+        git_in(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/feature",
+            ],
+        );
+        let scanned = |include_remote| {
+            scan_stale_branches(
+                repo.to_str().unwrap(),
+                &DeadbranchConfig {
+                    include_remote,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .total_scanned
+        };
+        assert_eq!(scanned(false), 2, "the seeded branch and extra");
+        assert_eq!(scanned(true), 3, "those two and origin/feature");
     }
 
     /// Two remotes may hold the same branch name; only the one selected goes.

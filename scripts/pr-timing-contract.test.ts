@@ -40,7 +40,7 @@ describe("pull-request timing contract", () => {
     // the entire panel into an error.
     // Scope to the pull-request listing: other gh calls have their own field
     // sets, and matching the first one found tested the issue listing instead.
-    const listing = block(rust, "fn list_pull_requests");
+    const listing = block(rust, "fn pr_list_leading_args");
     const requested = /"number,title,[^"]*"/.exec(listing)?.[0] ?? "";
     expect(requested).toContain("createdAt");
     expect(requested).toContain("updatedAt");
@@ -48,6 +48,16 @@ describe("pull-request timing contract", () => {
     expect(requested).toContain("reviews");
     // camelCase is gh's vocabulary; a snake_case name here would be rejected.
     expect(requested).not.toMatch(/created_at|review_decision/);
+  });
+
+  it("asks GraphQL for the same timing fields, in GitHub's own spelling", () => {
+    // The panel's rows come from this query, one page at a time. As with gh, a
+    // field the schema does not know fails the WHOLE listing.
+    const query = block(rust, "fn pr_list_graphql_query");
+    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid"]) {
+      expect(query).toContain(field);
+    }
+    expect(query).not.toMatch(/created_at|review_decision/);
   });
 
   it("keeps 'not reviewed' distinct from 'reviewed instantly' on both sides", () => {

@@ -3,6 +3,7 @@
 
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
 import type { CatalogState } from "../terminal/agentModelCatalog";
+import type { MaviProjectCommand } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
 export type TriggerAgentKind = "claude" | "agy";
@@ -19,7 +20,8 @@ export interface SlashCommandItem {
   readonly command: string;
   readonly label: string;
   readonly description: string;
-  readonly kind: "action" | "prompt";
+  /** `agent`: Claude Code's own command or skill, which it runs when a message starts with it. */
+  readonly kind: "action" | "prompt" | "agent";
   readonly insertText?: string;
   readonly requiresThread?: boolean;
   readonly requiresWorking?: boolean;
@@ -239,14 +241,91 @@ export function applyTriggerReplacement(
 }
 
 /**
+ * The commands and skills Claude Code runs itself, for the `/` menu: what the
+ * repository keeps (with descriptions), then what a running agent listed.
+ *
+ * A listed name that Mavi's own menu already has is left out. One the
+ * repository keeps is not: it is the project's own command, shown beside
+ * Mavi's. Names come from repository files and the agent, so one that could
+ * not be typed as a single word is dropped.
+ */
+export function agentSlashCommands(
+  project: readonly MaviProjectCommand[],
+  listed: { slashCommands: readonly string[]; skills: readonly string[] } | null,
+): SlashCommandItem[] {
+  const skills = new Set(listed?.skills);
+  const seen = new Set<string>();
+  const out: SlashCommandItem[] = [];
+  const add = (name: string, skill: boolean, description: string) => {
+    if (seen.has(name) || !/^[\p{L}\p{N}_.:-]+$/u.test(name)) return;
+    seen.add(name);
+    out.push({
+      id: `agent:${name}`,
+      command: `/${name}`,
+      label: skill ? "Skill" : "Command",
+      description,
+      kind: "agent",
+      insertText: `/${name} `,
+    });
+  };
+  for (const entry of project) add(entry.name, entry.skill, entry.description);
+  for (const name of [...(listed?.slashCommands ?? []), ...skills]) {
+    if (!SLASH_COMMANDS.some((item) => item.command === `/${name}`)) add(name, skills.has(name), "");
+  }
+  return out;
+}
+
+export interface ProjectCommandState {
+  readonly commands: readonly MaviProjectCommand[];
+  readonly error: string | null;
+}
+
+/**
+ * Reads a repository's commands each time the `/` menu opens, so a file added
+ * since shows up. What was read before stays on screen meanwhile, and after a
+ * failed read; another repository starts from nothing.
+ */
+export function createProjectCommandLoader(deps: {
+  readonly list: (root: string) => Promise<readonly MaviProjectCommand[]>;
+  readonly describeError: (err: unknown) => string;
+  readonly onChange: (state: ProjectCommandState) => void;
+}) {
+  let activeRoot: string | null = null;
+  let request = 0;
+  let commands: readonly MaviProjectCommand[] = [];
+
+  return function sync(root: string | null, open: boolean): Promise<void> | null {
+    if (root !== activeRoot) {
+      activeRoot = root;
+      request += 1;
+      commands = [];
+      deps.onChange({ commands, error: null });
+    }
+    if (!root || !open) return null;
+    const current = ++request;
+    return deps.list(root).then(
+      (found) => {
+        if (current !== request) return;
+        commands = found;
+        deps.onChange({ commands, error: null });
+      },
+      (err: unknown) => {
+        if (current === request) deps.onChange({ commands, error: deps.describeError(err) });
+      },
+    );
+  };
+}
+
+/**
  * Filters slash commands by thread/working context and ranks matches against
- * the command name, label, and description.
+ * the command name, label, and description. `agentCommands` follow Mavi's own.
  */
 export function filterSlashCommands(
   query: string,
   context: { inThread: boolean; working: boolean },
+  agentCommands: readonly SlashCommandItem[] = [],
 ): SlashCommandItem[] {
-  const eligible = SLASH_COMMANDS.filter((item) => {
+  const eligible = [...SLASH_COMMANDS, ...agentCommands].filter((item) => {
     if (item.requiresThread && !context.inThread) return false;
     if (item.requiresWorking && !context.working) return false;
     if (item.requiresStartPage && context.inThread) return false;
@@ -644,4 +723,9 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
     retry,
     getState: (): RepoFileTriggerState => state,
   };
+}
+
+/** The id of the trigger menu's option at `index`, which the message box names as the active one. */
+export function triggerOptionId(listboxId: string, index: number): string {
+  return `${listboxId}-${index}`;
 }

@@ -97,3 +97,24 @@ describe("splitRecipes", () => {
     expect(splitRecipesStore.getAll()).toHaveLength(0);
   });
 });
+
+describe("a saved launcher in a recipe", () => {
+  it("is captured and read back, so replay starts it and not a login shell", () => {
+    const customLauncher = { id: "goose", label: "Goose" };
+    const root: SplitNode = {
+      kind: "branch",
+      id: "b1",
+      direction: "row",
+      ratio: 0.5,
+      a: { kind: "leaf", paneId: "tab-1" },
+      b: { kind: "leaf", paneId: "tab-2" },
+    };
+    const recipe = captureSplitRecipe("Goose + Shell", root, [
+      { id: "tab-1", launcher: "shell", title: null, launchName: "Goose", customLauncher },
+      { id: "tab-2", launcher: "shell", title: null },
+    ]);
+    const [read] = sanitizeSavedSplitRecipes(JSON.parse(JSON.stringify([recipe])));
+    expect(read?.panes[0]?.customLauncher).toEqual(customLauncher);
+    expect(read?.panes[1]).not.toHaveProperty("customLauncher");
+  });
+});

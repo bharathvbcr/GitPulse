@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { prFreshness, prHeadFreshness, prRevisionCandidates, prRevisions, wasResolved } from "./pullRequests";
+import { prFreshness, prHeadFreshness, prHeadLabel, prRevisionCandidates, prRevisions, wasResolved } from "./pullRequests";
 import { freshnessBadge } from "./badge";
 import type { ProvenanceFreshness } from "./types";
 
@@ -148,5 +148,14 @@ describe("fork pull requests", () => {
     expect(prHeadFreshness(byRevision, { head_ref: "main", is_cross_repository: false })).toEqual(
       resolved(SHA_A),
     );
+  });
+});
+
+describe("prHeadLabel", () => {
+  it("names a fork's branch with its owner, so its main is not read as ours", () => {
+    expect(prHeadLabel({ head_ref: "main", is_cross_repository: true, head_owner: "contrib" })).toBe("contrib:main");
+    expect(prHeadLabel({ head_ref: "main", is_cross_repository: false, head_owner: "acme" })).toBe("main");
+    // A deleted fork has no owner to name.
+    expect(prHeadLabel({ head_ref: "main", is_cross_repository: true, head_owner: " " })).toBe("main");
   });
 });

@@ -14,14 +14,15 @@ use crate::engine::git_cli::{
     validate_repo, FileWriteError, ResolvedRepo, SavedFile,
 };
 use crate::engine::git_reader::{
-    BlameLine, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles, ConfigEntry,
-    DiffPayload, DoraReport, FileBlob, KnowledgeReport, LanguageStatsReport, PulseReport,
-    ReflogEntry, ResetPreview,
+    BlameLine, BlameOptions, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles,
+    ConfigEntry, DiffPayload, DoraReport, FileBlob, FileHistoryPage, KnowledgeReport,
+    LanguageStatsReport, PulseReport, ReflogEntry, ResetPreview,
 };
 use crate::engine::git_writer::{
     list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
-    AutoFetchOutcome, CloneOptions, CloneProgress, FetchOptions, GitIdentity, IdentityScope,
-    IndexAction, MergeMode, RebaseRangeCommit, RebaseStep, StashSaveOptions,
+    AutoFetchOutcome, CloneDestinationPreview, CloneOptions, CloneProgress, FetchOptions,
+    GitIdentity, IdentityScope, IndexAction, MergeMode, PullOptions, RebaseOutcome,
+    RebaseRangeCommit, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
@@ -41,10 +42,9 @@ use crate::graph::{
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
-use crate::stack::StackTreeEngine;
 use crate::watcher::{start_watch, unwatch, WatcherState};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tauri::{AppHandle, State};
 
 mod analysis;

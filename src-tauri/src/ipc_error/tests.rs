@@ -116,6 +116,15 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        // The real producer, so the committed case is what a stopped fetch sends.
+        IpcErrorKind::RemoteCancelled => {
+            let stopped = crate::engine::git_cli::hooks::cancelled_error(
+                std::path::Path::new("/none"),
+                "fetch",
+            );
+            assert_eq!(stopped.message(), message, "the committed message");
+            run_command(|| Err::<(), _>(stopped)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -155,7 +164,10 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::EditorNotFound
             | IpcErrorKind::PreflightBlocked
             | IpcErrorKind::GraphSessionEvicted
-            | IpcErrorKind::RestoreWouldOverwrite => {}
+            | IpcErrorKind::RestoreWouldOverwrite
+            | IpcErrorKind::RemoteCancelled
+            | IpcErrorKind::NotAGitRepository
+            | IpcErrorKind::PreRemoveHookFailed => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
@@ -416,8 +428,10 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_get_file_blob",
             "cmd_get_file_content",
             "cmd_get_file_diff",
+            "cmd_get_file_history",
             "cmd_get_head_id",
             "cmd_get_range_diff",
+            "cmd_get_range_files",
             "cmd_get_reflog",
             "cmd_get_status",
             "cmd_last_fetch_at",
@@ -428,6 +442,8 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_list_tags",
             "cmd_repo_operation",
             "cmd_reset_preview",
+            "cmd_stash_file_diff",
+            "cmd_stash_files",
             "cmd_stash_list",
             "cmd_stash_show",
         ]

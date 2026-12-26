@@ -4,10 +4,13 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
 import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
+import { panelModes } from "../ui/panelMode";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -111,7 +114,7 @@ describe("TerminalDock", () => {
   it("sizes itself through the clamp rather than trusting the stored height", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
-    expect(source).toContain("aria-valuemax={heightCeiling}");
+    expect(source).toContain(": heightCeiling}");
   });
 
   it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
@@ -139,6 +142,52 @@ describe("TerminalDock", () => {
     const expanded = renderedHeight({ expanded: true });
     expect(expanded).toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0));
     expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
+  });
+
+  describe("at the right of the view", () => {
+    const rightDock = (props: Record<string, unknown> = {}) => {
+      interfaceStore.setTerminalDockPosition("right");
+      const body = render(TerminalDock, { props: { open: true, onClose: () => {}, load: loader, ...props } } as never).body;
+      return {
+        box: body.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "",
+        separator: body.match(/<div[^>]*role="separator"[^>]*>/)?.[0] ?? "",
+      };
+    };
+    const mode = get(panelModes).dock;
+    beforeEach(() => panelModes.set("dock", "docked"));
+    afterEach(() => {
+      interfaceStore.setTerminalDockPosition("bottom");
+      interfaceStore.setTerminalDockWidth(Number.NaN);
+      panelModes.set("dock", mode);
+    });
+
+    it("keeps its share of the window until a width is chosen, then renders that one", () => {
+      expect(rightDock().box).toContain("width: clamp(300px, 38vw, 720px);");
+      interfaceStore.setTerminalDockWidth(640);
+      expect(rightDock().box).toContain("width: max(300px, min(640px, calc(100% - 240px)));");
+      expect(rightDock({ expanded: true }).box).toContain("width: 100%;");
+    });
+
+    it("is resized by a vertical separator, and by a horizontal one everywhere else", () => {
+      const side = rightDock().separator;
+      expect(side).toContain('aria-orientation="vertical"');
+      expect(side).toContain("cursor-col-resize");
+      expect(side).toContain('aria-valuemin="300"');
+
+      panelModes.set("dock", "overlay");
+      const floating = rightDock();
+      expect(floating.separator).toContain('aria-orientation="horizontal"');
+      expect(floating.separator).toContain("cursor-row-resize");
+      expect(floating.box).toContain("height: ");
+    });
+
+    it("writes its width once per drag, from what was on screen", () => {
+      const drag = source.slice(source.indexOf("function startSideDrag("), source.indexOf("function commitDragWidth("));
+      expect(drag).toContain("onHeight: (px) => (dragWidth = px)");
+      expect(drag).toContain('}, "left")');
+      expect(drag).toContain("commitDragWidth()");
+      expect(drag).not.toContain("setTerminalDockWidth");
+    });
   });
 
   it("sizes the box from the pending drag value, then the store, through the one owner", () => {

@@ -2,12 +2,20 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import Checkbox from "./Checkbox.svelte";
-  import { invoke } from "../ipc/invoke";
+  import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
+  import { toastStore } from "../stores/toastStore";
+  import {
+    defaultCloneDir,
+    rememberCloneParent,
+    trustClone,
+    type CloneDestinationPreview,
+  } from "../repos/cloneDestination";
   import {
     backdropFade,
     backdropFadeOut,
@@ -15,6 +23,7 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
   import Download from "@lucide/svelte/icons/download";
@@ -37,7 +46,17 @@
   let branch = $state("");
   let depthText = $state("");
   let recurseSubmodules = $state(false);
+  /** Off until asked for: trust lets the repository's own code run. */
+  let trustAfterClone = $state(false);
+  let destination = $state<CloneDestinationPreview | null>(null);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+  /** The clone git is running now; null before it starts and once it has ended. */
+  let runningCloneId = $state<string | null>(null);
+  let isCancelling = $state(false);
+  /** The person asked for the running clone to stop, whether or not it was found. */
+  let cancelAsked = false;
+  /** What became of a clone the person cancelled. */
+  let cancelNote = $state<string | null>(null);
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -54,6 +73,42 @@
     percent: number | null;
   }
 
+  // Fills an empty destination when the dialog opens; a typed one is kept.
+  $effect(() => {
+    if (!isOpen) return;
+    let closed = false;
+    void defaultCloneDir()
+      .then((dir) => {
+        if (!closed && !untrack(() => targetDir).trim()) targetDir = dir;
+      })
+      .catch(() => {
+        // The field stays empty, as it was before there was a default.
+      });
+    return () => {
+      closed = true;
+    };
+  });
+
+  $effect(() => {
+    if (!isOpen || !targetDir.trim()) {
+      destination = null;
+      return;
+    }
+    const args = { url, targetDir };
+    let stale = false;
+    const timer = setTimeout(() => {
+      void invoke<CloneDestinationPreview>("cmd_preview_clone_destination", args)
+        .catch(() => null)
+        .then((preview) => {
+          if (!stale) destination = preview;
+        });
+    }, 150);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  });
+
   async function pickTargetDir() {
     try {
       const folder = await invoke<string | null>("cmd_pick_folder");
@@ -67,7 +122,23 @@
     if (!url.trim() || !targetDir.trim() || depth === "invalid") return;
     isCloning = true;
     errorMsg = null;
+    cancelNote = null;
+    cancelAsked = false;
     progress = null;
+    // Asked again now: the preview on screen may be older than the disk, and git
+    // would only fail on a taken folder after downloading everything.
+    try {
+      destination = await invoke<CloneDestinationPreview>("cmd_preview_clone_destination", { url, targetDir });
+    } catch {
+      // The clone checks the destination itself and says what is wrong with it.
+      // An older preview may be for another folder, so it must not decide.
+      destination = null;
+    }
+    if (destination?.problem) {
+      errorMsg = destination.problem;
+      isCloning = false;
+      return;
+    }
     // The id ties progress events to this clone, not another window's.
     const progressId = `clone-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let unlisten: UnlistenFn | null = null;
@@ -81,6 +152,7 @@
       unlisten = null;
     }
     try {
+      runningCloneId = progressId;
       const clonedPath = await invoke<string>("cmd_clone_repo", {
         url: url.trim(),
         targetDir: targetDir.trim(),
@@ -91,14 +163,57 @@
         },
         progressId,
       });
-      await repoStore.openRepo(clonedPath);
+      runningCloneId = null;
+      if (cancelAsked) {
+        // Not opened: the person asked for it to stop. Named, not deleted.
+        cancelNote = `The clone finished before it was cancelled. It is in ${clonedPath}.`;
+        return;
+      }
+      rememberCloneParent(clonedPath);
+      let deferTrust = false;
+      if (trustAfterClone) {
+        // One clone's answer is not the next one's.
+        trustAfterClone = false;
+        progress = { phase: "Waiting for you to confirm trust…", percent: null };
+        try {
+          await trustClone(clonedPath);
+        } catch (err: unknown) {
+          // The clone stands; open it untrusted and do not ask twice.
+          deferTrust = true;
+          toastStore.warning(`Cloned, but not trusted: ${reportPanelError("clone", err)}`);
+        }
+      }
+      await repoStore.openRepo(clonedPath, { deferTrust });
       onClose?.();
     } catch (err: unknown) {
-      errorMsg = reportPanelError("clone", err);
+      if (ipcErrorKind(err) === "remote_cancelled") cancelNote = "Clone cancelled.";
+      else errorMsg = reportPanelError("clone", err);
     } finally {
       unlisten?.();
+      runningCloneId = null;
+      isCancelling = false;
       isCloning = false;
       progress = null;
+    }
+  }
+
+  /** Asks the backend to stop the running clone; `handleClone` reports how it ended. */
+  async function cancelClone() {
+    const id = runningCloneId;
+    if (!id || isCancelling) return;
+    isCancelling = true;
+    cancelAsked = true;
+    errorMsg = null;
+    try {
+      const found = await invoke<boolean>("cmd_cancel_clone", { progressId: id });
+      // Not running yet: the backend holds the request for a few seconds. The
+      // button comes back so a clone that starts later can still be cancelled.
+      if (!found && runningCloneId === id) isCancelling = false;
+    } catch (err: unknown) {
+      if (runningCloneId !== id) return;
+      isCancelling = false;
+      cancelAsked = false;
+      errorMsg = reportPanelError("clone", err);
     }
   }
 
@@ -115,7 +230,7 @@
     aria-labelledby="clone-modal-title"
     tabindex="-1"
     onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onkeydown={(e) => isDialogEscape(e) && requestClose()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
     class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
@@ -139,6 +254,10 @@
           <div role="alert" class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
           </div>
+        {/if}
+
+        {#if cancelNote}
+          <p role="status" class="text-meta text-textMuted break-words">{cancelNote}</p>
         {/if}
 
         <div>
@@ -171,7 +290,23 @@
               <FolderOpen size={14} />
             </button>
           </div>
+          {#if destination && !isCloning}
+            <p class="mt-1 text-micro text-textMuted break-all">Clones into <span class="font-mono">{destination.resolved_path}</span></p>
+            {#if destination.problem}<p role="status" class="mt-1 text-micro text-warn break-all">{destination.problem}</p>{/if}
+          {/if}
         </div>
+
+        {#if destination?.trusted_folder}
+          <p class="text-meta text-textMuted break-all">In the trusted folder <span class="font-mono">{destination.trusted_folder}</span>, so this repository is trusted once it is cloned.</p>
+        {:else}
+          <Checkbox
+            label="Trust this repository after cloning"
+            description="Lets its scripts, agents and terminals run here. You confirm it once it is cloned."
+            checked={trustAfterClone}
+            disabled={isCloning}
+            onchange={(next) => (trustAfterClone = next)}
+          />
+        {/if}
 
         <details bind:open={showOptions} class="text-meta">
           <summary class="cursor-pointer text-textMuted select-none">Settings</summary>
@@ -208,7 +343,11 @@
       </div>
 
       <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+        {#if isCloning}
+          <button onclick={cancelClone} disabled={!runningCloneId || isCancelling} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">{isCancelling ? "Cancelling…" : "Cancel clone"}</button>
+        {:else}
+          <button onclick={requestClose} class="gp-btn">Cancel</button>
+        {/if}
         <button
           onclick={handleClone}
           disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}

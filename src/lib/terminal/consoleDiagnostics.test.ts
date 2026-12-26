@@ -18,6 +18,7 @@ function makeResult(overrides: Partial<TerminalRunResult> = {}): TerminalRunResu
     gated: false,
     policy: null,
     timed_out: false,
+    cancelled: false,
     exit_code: 0,
     stdout_tail: "",
     stderr_tail: "",
@@ -177,6 +178,7 @@ describe("analyzeConsoleExecution", () => {
       result: makeResult({
         command: "cargo test",
         timed_out: true,
+        cancelled: false,
         exit_code: null,
         duration_ms: 600_000,
       }),

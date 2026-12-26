@@ -12,7 +12,7 @@ pub async fn cmd_conflict_snapshot(
     repo_path: String,
     file_path: String,
 ) -> Result<ConflictSnapshot, IpcError> {
-    off_thread(move || conflict_session::snapshot(&repo_path, &file_path)).await
+    off_thread(move || conflict_session::snapshot_with_bases(&repo_path, &file_path)).await
 }
 
 #[tauri::command(async)]

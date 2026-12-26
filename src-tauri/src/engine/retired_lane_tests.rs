@@ -850,6 +850,33 @@ fn files_at(root: &Path, reference: &str) -> Vec<String> {
         .collect()
 }
 
+/// What the hook changes in the lane is part of what the lane held, and the
+/// hook runs once however many rounds that takes.
+#[cfg(unix)]
+#[test]
+fn a_pre_remove_hook_runs_once_and_what_it_writes_is_saved() {
+    let (_dir, root) = repository();
+    crate::test_support::trust_repo(&root);
+    let hooks = r#"{"worktree":{"pre_remove":["echo down >> teardown.txt"]}}"#;
+    std::fs::create_dir_all(root.join(".gitpulse")).unwrap();
+    std::fs::write(root.join(".gitpulse/hooks.json"), hooks).unwrap();
+    crate::engine::approve_worktree_hooks(&root, hooks).unwrap();
+    let coordinator = BestOfNCoordinator::new();
+    let race = race(&coordinator, &root);
+    let lane = &race.candidates[1];
+
+    assert_gone(&root, lane, &cancel(&coordinator, &race, lane));
+
+    let saved = saved_lane(&root, &to_save(&race, lane)).unwrap();
+    let written: Vec<String> = saved
+        .refs
+        .iter()
+        .filter(|name| files_at(&root, name).contains(&"teardown.txt".to_string()))
+        .map(|name| show(&root, name, "teardown.txt"))
+        .collect();
+    assert_eq!(written, ["down\n"], "{saved:?}");
+}
+
 #[test]
 fn a_file_written_between_the_save_and_the_removal_is_saved() {
     let (_dir, root) = repository();

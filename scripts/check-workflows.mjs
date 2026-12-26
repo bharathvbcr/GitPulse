@@ -18,9 +18,10 @@
  * Three rules are read here without actionlint, because a release job holds a
  * write token: every third-party `uses:` is pinned to a commit SHA, every
  * checkout sets `persist-credentials: false`, and no step pipes a download
- * straight into a shell.
+ * straight into a shell. A further one refuses a job token that can write to
+ * Actions, which no workflow here needs.
  *
- * A fourth rule guards the release gate statically: a trusted job or step that
+ * Another rule guards the release gate statically: a trusted job or step that
  * can be skipped, or can fail without failing, would let a workflow-level run
  * conclude `success` even when a check never ran (see "Release-gate rule"
  * below). `release-state.mjs` also checks every required job at runtime, and
@@ -392,6 +393,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...actionsWriteGrants(text).map((finding) => `${name}: ${finding}`),
     ];
   });
 }
@@ -724,6 +726,53 @@ export function parseWorkflowYaml(text) {
   const rest = peek();
   if (rest) throw fail(rest, "unexpected content after the document");
   return root;
+}
+
+/**
+ * Whether a `permissions:` value lets the job token write to Actions: an
+ * `actions: write` entry, in block or flow style, or `write-all`. A whole job
+ * written in flow style is read from its text.
+ *
+ * @param {YamlNode | undefined} node
+ * @returns {boolean}
+ */
+function grantsActionsWrite(node) {
+  if (node === undefined || Array.isArray(node)) return false;
+  if (node instanceof Map) {
+    const value = node.get("actions");
+    return value !== undefined && !Array.isArray(value) && !(value instanceof Map) && value.kind === "scalar" && value.value === "write";
+  }
+  if (node.kind === "scalar") return node.value === "write-all";
+  return /[{,\s]["']?(?:actions["']?\s*:\s*["']?write|permissions["']?\s*:\s*["']?write-all)\b/.test(node.text);
+}
+
+/**
+ * Where a workflow's token can write to Actions, at the workflow's own level or
+ * a job's. That scope cancels and re-runs other workflows and deletes their
+ * artifacts and caches. The artifact and cache actions do not need it: they use
+ * the runner's runtime token. A file that cannot be read is a finding.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function actionsWriteGrants(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`its permissions could not be read (${error.message})`];
+  }
+  if (!(root instanceof Map)) return [];
+  const jobs = root.get("jobs");
+  const scopes = [
+    { where: "the workflow", node: root.get("permissions") },
+    ...(jobs instanceof Map
+      ? [...jobs].map(([id, job]) => ({ where: `job ${id}`, node: job instanceof Map ? job.get("permissions") : job }))
+      : [{ where: "a job", node: jobs }]),
+  ];
+  return scopes.filter(({ node }) => grantsActionsWrite(node)).map(({ where }) => `${where} grants actions: write, which nothing here needs`);
 }
 
 /**

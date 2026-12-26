@@ -258,6 +258,11 @@
       case "cmd_agent_defaults_save":
         if (args?.defaults && typeof args.defaults === "object") savedAgentDefaults = args.defaults;
         return agentDefaultsView();
+      case "cmd_mavi_list_commands":
+        return [
+          { name: "release-notes", description: "Draft the notes for the next release", skill: true },
+          { name: "db:migrate", description: "Run pending migrations against the dev database", skill: false },
+        ];
       case "cmd_mavi_ssh_hosts":
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":
@@ -301,6 +306,19 @@
         await emit("mavi-event", {
           id,
           entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
+      case "cmd_mavi_set_model": {
+        const prev = sessionStates.get(args?.id);
+        if (!prev || prev.phase === "ended") throw new Error("The agent has ended. Resume the thread, then choose the model.");
+        const now = Date.now();
+        sessionStates.set(args.id, { phase: prev.phase, extra: { ...prev.extra, model: args.model, last_activity_ms: now } });
+        const updated = sessionSummary(args.id);
+        await emit("mavi-event", {
+          id: args.id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_model", model: args.model, at: now }) }],
         });
         await emit("mavi-status", updated);
         return updated;

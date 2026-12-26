@@ -1837,6 +1837,7 @@ pub async fn cmd_workbench_launch_terminal(
     state: State<'_, WorkbenchState>,
     terminals: State<'_, crate::terminal::TerminalSessions>,
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     input: String,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, WorkbenchError> {
@@ -1844,10 +1845,13 @@ pub async fn cmd_workbench_launch_terminal(
     let reservation = state.admit().await?;
     let state = state.inner().clone();
     let terminals = terminals.inner().clone();
-    let output = crate::terminal::OutputSink::channel(on_output);
+    let label = window.label().to_owned();
+    let output = crate::terminal::OutputSink::channel(on_output).in_window(&label);
     tauri::async_runtime::spawn_blocking(move || {
         let _reservation = reservation;
-        terminal_run::spawn(&app, &terminals, &state, launch, output)
+        let spawned = terminal_run::spawn(&app, &terminals, &state, launch, output)?;
+        crate::desktop::detach_if_window_gone(&app, &label, &spawned.id);
+        Ok(spawned)
     })
     .await
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?

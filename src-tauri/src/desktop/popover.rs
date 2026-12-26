@@ -301,10 +301,11 @@ fn emit_state<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), S
 ///
 /// WebView2 runs one browser process per user data folder, and refuses to
 /// create a webview whose environment options differ from that process's
-/// (`HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`). The popover shares main's data
-/// folder, so it is created with main's arguments rather than wry's defaults.
+/// (`HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`). The popover and the detached
+/// windows share main's data folder, so they are created with main's arguments
+/// rather than wry's defaults.
 /// Other platforms ignore the value.
-fn main_browser_args<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+pub(super) fn main_browser_args<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     app.config()
         .app
         .windows

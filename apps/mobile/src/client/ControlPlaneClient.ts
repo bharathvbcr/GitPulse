@@ -3,20 +3,24 @@
 
 import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
+  ControlPlaneClient as CoreControlPlaneClient,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   WS_CLOSE_REVOKED,
+  type ControlPlaneState as CoreControlPlaneState,
+  type WebSocketLike,
 } from "@waylode/core/client";
+import { DEFAULT_QUEUED_STEERING_TTL_SEC } from "@waylode/core/capabilities";
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
+  type MobileSessionSnapshot,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
-  type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
@@ -35,12 +39,31 @@ export type ConnectionState =
   | "connected"
   | "revoked";
 
+/**
+ * Thrown when an approval decision, steering message or PTY input is handed over while the
+ * encrypted tunnel is not open, so the caller never reports a frame as sent when it was not.
+ * `message` is written for the UI and can be shown as is.
+ */
+export class NotConnectedError extends Error {
+  readonly connectionState: ConnectionState;
+
+  constructor(connectionState: ConnectionState, what: string) {
+    super(
+      connectionState === "revoked"
+        ? `Couldn't send ${what}: this device no longer has remote access. Nothing was sent.`
+        : `Couldn't send ${what}: not connected to the relay. Nothing was sent; try again once connected.`,
+    );
+    this.name = "NotConnectedError";
+    this.connectionState = connectionState;
+  }
+}
+
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
   readonly hostEpoch: number;
   readonly lastSeq: number;
   readonly resyncing: boolean;
-  readonly sessions: readonly SessionSnapshot[];
+  readonly sessions: readonly MobileSessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
@@ -48,11 +71,18 @@ export interface ControlPlaneState {
   readonly banners: readonly BannerAlert[];
 }
 
+export interface VerifiedOuterFrameMeta {
+  readonly hostEpoch: number;
+  readonly seq: number;
+  readonly streamId: string;
+  readonly fromDevice: string;
+}
+
 export interface EncryptedTunnelSocket {
   sendEncryptedEvent(payload: Record<string, unknown>): void;
   close(code?: number, reason?: string): void;
   onopen: (() => void) | null;
-  onmessage: ((event: { data: string }) => void) | null;
+  onmessage: ((event: { data: string; outerFrame?: VerifiedOuterFrameMeta }) => void) | null;
   onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
 }
@@ -116,18 +146,30 @@ export function isPtyInputUnlocked(params: {
   return true;
 }
 
+/** `wire.rs` omits these lists when empty; the UI reads them unconditionally. */
+function withSessionListDefaults(session: MobileSessionSnapshot): MobileSessionSnapshot {
+  return {
+    ...session,
+    active_subagents: session.active_subagents ?? [],
+    pending_approval_ids: session.pending_approval_ids ?? [],
+  };
+}
+
 /**
  * Mobile Control-Plane State Machine & WebSocket Client.
- * Aligned 100% with `src-tauri/crates/waylode-protocol/src/wire.rs` (board #18).
+ * Delegates canonical wire event reduction, `snapshot_resync_req` correlation IDs,
+ * and `OuterFrame` cursor tracking to `@waylode/core/client`, aligned 100% with
+ * `src-tauri/crates/waylode-protocol/src/wire.rs` (board #18).
  *
  * Implements:
  * - Cursor tracking (`after_epoch`, `after_seq`) + bounded jittered reconnect (`250ms..15s`)
  * - Authoritative `cursor_gap` -> `snapshot_resync_req` -> `inbox_snapshot` full resync (Opus R6)
  * - Late-decision `not_applied` banners from `approval_resolved` (Opus P0-1)
- * - Honest Antigravity `steering_expired` alerts (2h TTL)
+ * - Honest Antigravity (`"agy"`) `steering_expired` alerts (2h TTL)
  * - Immediate eviction & zero-reconnect on relay close `4003` or `revocation_list_update`
  * - Two-step `preview` -> `confirm` steering with `expect_route` & idempotent `request_id`
  * - Strict Opus P0-4 validation on outgoing `approval_decide` messages
+ * - Signed REST `DELETE /v1/devices/{id}` revocation via `fetchJson`
  */
 export class ControlPlaneClient {
   private state: ControlPlaneState = {
@@ -143,12 +185,11 @@ export class ControlPlaneClient {
     banners: [],
   };
 
+  private readonly coreClient: CoreControlPlaneClient;
   private tunnel: EncryptedTunnelSocket | null = null;
+  private socketOpen = false;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
-  private reconnectAttempt = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private closedByUser = false;
   private bannerCounter = 0;
 
   private readonly now: () => number;
@@ -171,6 +212,126 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+
+    this.coreClient = new CoreControlPlaneClient({
+      role: "client",
+      random: this.random,
+      timers: {
+        setTimeout: (fn, ms) => this.scheduleTimer(fn, ms),
+        clearTimeout: (handle) => this.clearTimer(handle as ReturnType<typeof setTimeout>),
+      },
+      transport: {
+        fetchJson: async <TResponse>(
+          method: "GET" | "POST" | "PUT" | "DELETE",
+          path: string,
+          body?: unknown,
+        ): Promise<TResponse> => {
+          if (!this.options.transport.fetchJson) {
+            throw new Error("Relay REST fetchJson is unavailable on the configured transport.");
+          }
+          return this.options.transport.fetchJson<TResponse>(method, path, body);
+        },
+        openWebSocket: (requestUri: string): WebSocketLike => {
+          const finalUri = this.buildMobileRequestUri(requestUri);
+          const socket = this.options.transport.connectEncrypted(finalUri);
+          this.tunnel = socket;
+          this.socketOpen = false;
+
+          let coreOnOpen: (() => void) | null = null;
+          let coreOnMessage: ((data: string) => void) | null = null;
+          let coreOnClose: ((code: number, reason: string) => void) | null = null;
+          let coreOnError: ((error: unknown) => void) | null = null;
+
+          socket.onopen = () => {
+            if (this.tunnel === socket) this.socketOpen = true;
+            coreOnOpen?.();
+            // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
+            this.requestInboxSnapshot();
+          };
+
+          socket.onmessage = (event) => {
+            if (event.outerFrame) {
+              this.coreClient.advanceCursor(event.outerFrame.hostEpoch, event.outerFrame.seq);
+            }
+            coreOnMessage?.(event.data);
+          };
+
+          socket.onclose = (event) => {
+            if (this.tunnel === socket) {
+              this.socketOpen = false;
+              this.tunnel = null;
+            }
+            coreOnClose?.(event.code, event.reason ?? "");
+          };
+
+          socket.onerror = (error) => {
+            coreOnError?.(error);
+          };
+
+          return {
+            send: (data: string) => {
+              const payload = JSON.parse(data) as Record<string, unknown>;
+              socket.sendEncryptedEvent(payload);
+            },
+            close: (code?: number, reason?: string) => {
+              this.socketOpen = false;
+              if (this.tunnel === socket) {
+                this.tunnel = null;
+              }
+              socket.close(code, reason);
+            },
+            onOpen: (handler) => {
+              coreOnOpen = handler;
+            },
+            onMessage: (handler) => {
+              coreOnMessage = handler;
+            },
+            onClose: (handler) => {
+              coreOnClose = handler;
+            },
+            onError: (handler) => {
+              coreOnError = handler;
+            },
+          };
+        },
+      },
+      callbacks: {
+        onStateChange: (coreState) => {
+          this.syncFromCoreState(coreState);
+        },
+        onEvent: (event) => {
+          this.handleMobileSideEffects(event);
+        },
+        onApprovalResolved: (resolved) => {
+          if (resolved.outcome === "not_applied") {
+            this.pushBanner({
+              severity: "warning",
+              kind: "not_applied",
+              title: "Decision Not Applied",
+              message:
+                resolved.reason ??
+                `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
+              ticket_id: resolved.ticket_id,
+            });
+          }
+        },
+        onSteeringExpired: (info) => {
+          this.pushBanner({
+            severity: "warning",
+            kind: "steering_expired",
+            title: "Queued Steering Expired",
+            message: `Queued steering request ${info.request_id} expired before the next turn.`,
+            session_key: info.session_key,
+          });
+        },
+        onRevoked: (reason) => {
+          this.handleRevocationOrDowngrade(
+            reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
+            true,
+          );
+        },
+      },
+    });
   }
 
   getState(): ControlPlaneState {
@@ -196,78 +357,53 @@ export class ControlPlaneClient {
       return;
     }
     assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    this.closedByUser = false;
-    this.clearReconnectTimer();
-
-    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
-    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
-    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
-    const queryPrefix = existingQuery ? `${existingQuery}&` : "";
-    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
-
-    this.setState({ connectionState: "connecting" });
-    const socket = this.options.transport.connectEncrypted(requestUri);
-    this.tunnel = socket;
-
-    socket.onopen = () => {
-      this.reconnectAttempt = 0;
-      this.setState({ connectionState: "connected" });
-      // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
-      this.requestInboxSnapshot();
-    };
-
-    socket.onmessage = (event) => {
-      this.handleRawMessage(event.data);
-    };
-
-    socket.onclose = (event) => {
-      this.tunnel = null;
-      if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
-        this.handleRevocationOrDowngrade(
-          event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
-        );
-        return;
-      }
-      this.setState({ connectionState: "disconnected", resyncing: false });
-      if (!this.closedByUser) {
-        this.scheduleReconnect();
-      }
-    };
-
-    socket.onerror = () => {
-      // onclose handles backoff & resync
-    };
+    this.coreClient.connect();
   }
 
   disconnect(): void {
-    this.closedByUser = true;
-    this.clearReconnectTimer();
-    this.tunnel?.close(1000, "client_disconnect");
-    this.tunnel = null;
-    if (this.state.connectionState !== "revoked") {
-      this.setState({ connectionState: "disconnected", resyncing: false });
+    if (this.state.connectionState === "revoked") {
+      return;
     }
+    this.coreClient.disconnect();
+  }
+
+  /**
+   * Advances the tracked relay cursor from a verified `OuterFrame` header,
+   * delegating monotonic enforcement to `@waylode/core/client`.
+   */
+  advanceCursor(epoch: number, seq: number): void {
+    this.coreClient.advanceCursor(epoch, seq);
+    this.syncFromCoreState(this.coreClient.getState());
   }
 
   requestInboxSnapshot(): void {
-    this.setState({ resyncing: true });
-    this.sendControlFrame({
-      type: "snapshot_resync_req",
-      after_epoch: this.state.hostEpoch,
-      after_seq: this.state.lastSeq,
-    });
+    if (!this.tunnel) {
+      this.setState({ resyncing: true });
+      return;
+    }
+    this.coreClient.requestSnapshotResync();
   }
 
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Throws `NotConnectedError` when the tunnel is not open. It also leaves a banner, because a
+   * decision made from a lock-screen notification has no screen to show the error on.
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
-    this.sendControlFrame({
-      type: "approval_decide",
-      decision: signedDecision,
-    });
+    if (!this.isTunnelOpen()) {
+      const error = new NotConnectedError(this.state.connectionState, "the approval decision");
+      this.pushBanner({
+        severity: "warning",
+        kind: "not_applied",
+        title: "Decision Not Sent",
+        message: error.message,
+        ticket_id: signedDecision.ticket_id,
+      });
+      throw error;
+    }
+    this.coreClient.sendApprovalDecision(signedDecision);
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
@@ -278,13 +414,14 @@ export class ControlPlaneClient {
     if (!session) {
       throw new Error(`Session not found: ${req.session_key}`);
     }
-    if (session.harness === "antigravity" && session.fully_idle) {
+    if (session.harness === "agy" && session.fully_idle) {
       return {
         request_id: req.request_id,
         session_key: req.session_key,
         expect_route: "queued_next_turn",
         delivery_mode: "queued_next_turn",
-        queued_ttl_sec: session.capabilities.queued_steering_ttl_sec ?? 7200,
+        queued_ttl_sec:
+          session.capabilities.queued_steering_ttl_sec ?? DEFAULT_QUEUED_STEERING_TTL_SEC,
         warning:
           "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
       };
@@ -340,17 +477,19 @@ export class ControlPlaneClient {
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
-    this.sendControlFrame({
-      type: "steering_confirm_req",
-      ...req,
-    });
+    if (!this.isTunnelOpen()) {
+      throw new NotConnectedError(this.state.connectionState, "the steering message");
+    }
+    this.coreClient.sendSteeringConfirm(req);
     const isQueued = req.expect_route === "queued_next_turn";
     return {
       request_id: req.request_id,
       session_key: req.session_key,
       status: isQueued ? "queued" : "delivered",
       route_used: req.expect_route,
-      expires_at: isQueued ? Math.floor(this.now() / 1000) + 7200 : undefined,
+      expires_at: isQueued
+        ? Math.floor(this.now() / 1000) + DEFAULT_QUEUED_STEERING_TTL_SEC
+        : undefined,
       reason: isQueued
         ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
         : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
@@ -359,7 +498,8 @@ export class ControlPlaneClient {
 
   /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * are both valid. Fails closed otherwise, and throws `NotConnectedError` when the tunnel is
+   * not open.
    */
   sendPtyInput(
     sessionKey: string,
@@ -387,22 +527,63 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
-    this.sendControlFrame({
+    if (!this.isTunnelOpen()) {
+      throw new NotConnectedError(this.state.connectionState, "the terminal input");
+    }
+    this.coreClient.sendEvent({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
     });
   }
 
+  /**
+   * Local mobile UI state helper for recording a Desktop-granted time-boxed PTY consent.
+   */
+  setPtyGrant(grant: PtyConsentGrant): void {
+    this.setState({
+      ptyGrants: {
+        ...this.state.ptyGrants,
+        [grant.session_key]: grant,
+      },
+    });
+  }
+
+  /**
+   * Local mobile UI state helper for clearing a revoked PTY consent.
+   */
+  revokePtyGrant(sessionKey: string, reason?: string): void {
+    const nextGrants = { ...this.state.ptyGrants };
+    delete nextGrants[sessionKey];
+    this.setState({ ptyGrants: nextGrants });
+    if (reason) {
+      this.pushBanner({
+        severity: "info",
+        kind: "pty_locked",
+        title: "PTY Returned to Read-Only",
+        message: reason,
+        session_key: sessionKey,
+      });
+    }
+  }
+
+  /**
+   * Revokes a paired device via Ed25519-signed REST `DELETE /v1/devices/{id}` through
+   * `transport.fetchJson` (never sends a nonexistent `device_revoke_req` WS frame).
+   */
   async revokeDevice(deviceId: string): Promise<void> {
     if (this.options.transport.revokeDevice) {
       await this.options.transport.revokeDevice(deviceId);
+    } else if (this.options.transport.fetchJson) {
+      await this.options.transport.fetchJson(
+        "DELETE",
+        `/v1/devices/${encodeURIComponent(deviceId)}`,
+      );
     } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+      throw new Error(
+        "Fail-closed: Device revocation requires signed REST transport.fetchJson for DELETE /v1/devices/{id}.",
+      );
     }
     this.setState({
       pairedDevices: this.state.pairedDevices.map((d) =>
@@ -419,149 +600,51 @@ export class ControlPlaneClient {
 
   /** Exposed for deterministic unit tests and inbound decrypted event dispatch. */
   applyEvent(event: ControlPlaneEvent): void {
+    this.coreClient.handleEvent(event);
+  }
+
+  private handleMobileSideEffects(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        const snapshotExt = event as ControlPlaneEvent & {
+          probe_gaps?: readonly ProbeGap[];
+          pty_grants?: readonly PtyConsentGrant[];
+          paired_devices?: readonly PairedDeviceInfo[];
+        };
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: event.seq,
-          resyncing: false,
-          sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
-          ptyGrants: event.pty_grants
-            ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
+          probeGaps: Array.isArray(snapshotExt.probe_gaps) ? [...snapshotExt.probe_gaps] : [],
+          ptyGrants: Array.isArray(snapshotExt.pty_grants)
+            ? Object.fromEntries(snapshotExt.pty_grants.map((g) => [g.session_key, g]))
             : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
+          pairedDevices: Array.isArray(snapshotExt.paired_devices)
+            ? [...snapshotExt.paired_devices]
             : this.state.pairedDevices,
-        });
-        break;
-      }
-
-      case "session_delta": {
-        const existingIdx = this.state.sessions.findIndex(
-          (s) => s.session_key === event.session.session_key,
-        );
-        const nextSessions = [...this.state.sessions];
-        if (existingIdx >= 0) {
-          nextSessions[existingIdx] = event.session;
-        } else {
-          nextSessions.push(event.session);
-        }
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          sessions: nextSessions,
-        });
-        break;
-      }
-
-      case "approval_created": {
-        const filtered = this.state.openTickets.filter(
-          (t) => t.ticket_id !== event.ticket.ticket_id,
-        );
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          openTickets: [event.ticket, ...filtered],
-        });
-        break;
-      }
-
-      case "approval_resolved": {
-        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
-        this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
-          openTickets: remaining,
-        });
-        if (event.outcome === "not_applied") {
-          this.pushBanner({
-            severity: "warning",
-            kind: "not_applied",
-            title: "Decision Not Applied",
-            message:
-              event.reason ??
-              `Ticket ${event.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-            ticket_id: event.ticket_id,
-          });
-        }
-        break;
-      }
-
-      case "steering_expired": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-        });
-        this.pushBanner({
-          severity: "warning",
-          kind: "steering_expired",
-          title: "Queued Steering Expired",
-          message: event.message,
-          session_key: event.session_key,
-        });
-        break;
-      }
-
-      case "pty_consent_granted": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: {
-            ...this.state.ptyGrants,
-            [event.grant.session_key]: event.grant,
-          },
-        });
-        break;
-      }
-
-      case "pty_consent_revoked": {
-        const nextGrants = { ...this.state.ptyGrants };
-        delete nextGrants[event.session_key];
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: nextGrants,
-        });
-        this.pushBanner({
-          severity: "info",
-          kind: "pty_locked",
-          title: "PTY Returned to Read-Only",
-          message: event.reason,
-          session_key: event.session_key,
         });
         break;
       }
 
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+          listener(event.session_key, event.data_b64);
         }
         break;
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
-        this.setState({
-          hostEpoch: event.current_epoch,
-          resyncing: true,
-        });
         this.pushBanner({
           severity: "info",
           kind: "cursor_gap",
           title: "Resyncing Control Plane",
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
-        this.requestInboxSnapshot();
         break;
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
+        const revokedSet = new Set(event.list.revoked_device_ids);
         if (revokedSet.has(this.options.deviceId)) {
           this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
+            `This device was revoked (SignedRevocationList v${event.list.version}).`,
           );
         } else {
           this.setState({
@@ -573,32 +656,75 @@ export class ControlPlaneClient {
         break;
       }
 
-      case "approval_decide":
-      case "steering_preview_resp":
-      case "steering_confirm_resp":
-      case "snapshot_resync_req":
-      case "ping":
-      case "pong":
+      default:
         break;
     }
   }
 
-  private handleRawMessage(raw: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
+  private syncFromCoreState(coreState: CoreControlPlaneState): void {
+    if (this.state.connectionState === "revoked" && coreState.connection !== "revoked") {
       return;
     }
-    if (parsed && typeof parsed === "object" && "type" in parsed) {
-      this.applyEvent(parsed as ControlPlaneEvent);
+
+    let connectionState: ConnectionState;
+    let resyncing = false;
+    switch (coreState.connection) {
+      case "revoked":
+        connectionState = "revoked";
+        resyncing = false;
+        break;
+      case "resyncing":
+        connectionState = this.socketOpen ? "connected" : this.state.connectionState;
+        resyncing = true;
+        break;
+      case "connected":
+        connectionState = "connected";
+        resyncing = false;
+        break;
+      case "connecting":
+        connectionState = "connecting";
+        resyncing = false;
+        break;
+      case "reconnecting":
+      case "disconnected":
+        connectionState = "disconnected";
+        resyncing = false;
+        break;
     }
+
+    this.setState({
+      connectionState,
+      hostEpoch: coreState.cursor.after_epoch,
+      lastSeq: coreState.cursor.after_seq,
+      resyncing,
+      sessions: Array.from(coreState.sessions.values(), withSessionListDefaults),
+      openTickets:
+        connectionState === "revoked" ? [] : Array.from(coreState.openApprovals.values()),
+    });
   }
 
-  private handleRevocationOrDowngrade(reason: string): void {
-    this.closedByUser = true;
-    this.clearReconnectTimer();
-    this.tunnel?.close(1000, "revoked");
+  /** A tunnel still in its handshake only queues frames, and drops them if it never opens. */
+  private isTunnelOpen(): boolean {
+    return this.tunnel !== null && this.socketOpen;
+  }
+
+  private buildMobileRequestUri(coreRequestUri: string): string {
+    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
+    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
+    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
+    const coreQueryIdx = coreRequestUri.indexOf("?");
+    const coreQuery = coreQueryIdx >= 0 ? coreRequestUri.slice(coreQueryIdx + 1) : "";
+    const combinedQuery = existingQuery && coreQuery
+      ? `${existingQuery}&${coreQuery}`
+      : existingQuery || coreQuery;
+    return combinedQuery ? `${basePath}?${combinedQuery}` : basePath;
+  }
+
+  private handleRevocationOrDowngrade(reason: string, fromCoreRevoked = false): void {
+    this.socketOpen = false;
+    if (!fromCoreRevoked) {
+      this.coreClient.disconnect();
+    }
     this.tunnel = null;
     this.setState({
       connectionState: "revoked",
@@ -612,29 +738,6 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
-  }
-
-  private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
-      return;
-    }
-    this.tunnel.sendEncryptedEvent(payload);
-  }
-
-  private scheduleReconnect(): void {
-    const delay = computeReconnectDelayMs(this.reconnectAttempt, this.random);
-    this.reconnectAttempt += 1;
-    this.reconnectTimer = this.scheduleTimer(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delay);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      this.clearTimer(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
   }
 
   private pushBanner(input: Omit<BannerAlert, "id" | "created_at_ms">): void {

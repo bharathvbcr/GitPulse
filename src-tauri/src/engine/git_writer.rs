@@ -3,9 +3,10 @@
 
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
-    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
+    find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
+    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
+    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
+    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -14,16 +15,20 @@ use crate::engine::git_reader::{
 use crate::engine::merge_tree::Move;
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
-    OutputStream, ProcessObserver, NETWORK_TIMEOUT,
+    OutputStream, ProcessObserver, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
-use crate::engine::stash::PushError;
+use crate::engine::remote_error::explain as explain_remote_failure;
+use crate::engine::repo_op::OperationKind;
+use crate::engine::stash::{Made, PushError};
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
-use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
-pub use crate::leak_scan::staged::Policy as SecretPolicy;
+use crate::leak_scan::staged::{
+    guard_commit_with_message as guard_staged_secrets, guard_tag_message,
+};
+pub use crate::leak_scan::staged::{Policy as SecretPolicy, ShownFindings};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -228,28 +233,27 @@ impl RepoMutationLock {
         self.cross_proc_path.as_deref()
     }
 
-    pub fn lock(
-        &self,
-    ) -> Result<RepoMutationGuard<'_>, std::sync::PoisonError<RepoMutationGuard<'_>>> {
+    /// Waits for the lock. An error means that the lock file could not be opened,
+    /// or that another process kept it past [`REPO_MUTATION_LOCK_TIMEOUT`];
+    /// nothing is held then, and the next caller may try again.
+    ///
+    /// A mutation that panicked in this process does not refuse later ones: the
+    /// mutex guards no data, and each caller reads the repository afresh.
+    pub fn lock(&self) -> Result<RepoMutationGuard<'_>, CommandError> {
         assert_canonical_lock_order(self.tier);
-        let (in_proc, poisoned) = match self.in_proc.lock() {
-            Ok(guard) => (guard, false),
-            Err(poison) => (poison.into_inner(), true),
+        let in_proc = self
+            .in_proc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cross_proc = match &self.cross_proc_path {
+            None => None,
+            Some(path) => Some(acquire_mutation_file_lock(
+                path,
+                REPO_MUTATION_LOCK_TIMEOUT,
+                None,
+            )?),
         };
-        let cross_proc = self.cross_proc_path.as_ref().map(|path| {
-            acquire_mutation_file_lock(path, REPO_MUTATION_LOCK_TIMEOUT, None).unwrap_or_else(|e| {
-                panic!(
-                    "failed to acquire repository mutation lock: {}",
-                    e.message()
-                )
-            })
-        });
-        let guard = RepoMutationGuard::new(self.tier, cross_proc, in_proc);
-        if poisoned {
-            Err(std::sync::PoisonError::new(guard))
-        } else {
-            Ok(guard)
-        }
+        Ok(RepoMutationGuard::new(self.tier, cross_proc, in_proc))
     }
 
     pub fn try_lock(
@@ -597,6 +601,25 @@ fn first_few(paths: &[&str]) -> String {
     text
 }
 
+/// How a pull joins the two histories. The default leaves it all to git's own
+/// settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullOptions {
+    /// `Some(true)` rebases local commits onto the upstream, `Some(false)`
+    /// merges, `None` leaves it to `pull.rebase`.
+    pub rebase: Option<bool>,
+    /// Moves the branch forward or refuses; never merges or rebases.
+    pub ff_only: bool,
+    /// Sets uncommitted changes aside for the pull and puts them back after it.
+    pub autostash: bool,
+}
+
+/// Ends the output of a pull that could not put the changes it set aside back.
+/// Git says so only on stderr and still exits with success. The interface shows
+/// this sentence (`AUTOSTASH_KEPT` in `src/lib/repos/pullOptions.ts`).
+const AUTOSTASH_KEPT: &str = "Pulled, but your uncommitted changes conflict with what came in. \
+     They are kept in the Stash list.";
+
 /// The command an autostash setting is read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Autostash {
@@ -871,11 +894,13 @@ impl CloneProgress {
 }
 
 /// Splits git's stderr into progress lines (git rewrites one line with `\r`)
-/// and hands each change of phase or percentage to `sink`.
+/// and hands each change of phase or percentage to `sink`. The runner polls
+/// `cancel` and stops git once it is set.
 struct CloneProgressObserver<'a> {
     pending: Vec<u8>,
     last: Option<CloneProgress>,
     sink: &'a mut dyn FnMut(&CloneProgress),
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CloneProgressObserver<'_> {
@@ -884,6 +909,10 @@ impl CloneProgressObserver<'_> {
 }
 
 impl ProcessObserver for CloneProgressObserver<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
         if !matches!(stream, OutputStream::Stderr) {
             return;
@@ -903,6 +932,82 @@ impl ProcessObserver for CloneProgressObserver<'_> {
             }
         }
     }
+}
+
+type CloneCancels = HashMap<String, Arc<std::sync::atomic::AtomicBool>>;
+
+/// Cancel flags of the clones in flight, by progress id (or an internal key
+/// for a caller that gave none, so a quit still reaches it).
+fn clone_cancels() -> &'static Mutex<CloneCancels> {
+    static CANCELS: OnceLock<Mutex<CloneCancels>> = OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// A cancel that arrived before its clone registered, by progress id. A clone
+/// that registers within [`CLONE_CANCEL_INTENT_LIFETIME`] of it starts already
+/// cancelled, so an early Cancel is not lost to the window between the click
+/// and the registration.
+fn clone_cancel_intents() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// How long an unanswered Cancel waits for its clone to register.
+const CLONE_CANCEL_INTENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Registers a clone's cancel flag (already set when a cancel was waiting for
+/// it) and unregisters it, with any unclaimed cancel, however the clone ends.
+struct CloneCancelRegistration(String);
+
+impl CloneCancelRegistration {
+    fn register(progress_id: Option<&str>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static UNNAMED: AtomicU64 = AtomicU64::new(0);
+        let key = match progress_id.filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => format!("unnamed clone {}", UNNAMED.fetch_add(1, Ordering::Relaxed)),
+        };
+        // Under the flags lock, the one a cancel takes before it records an
+        // intent: a cancel is either seen here or finds this flag.
+        let mut flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some_and(|asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        let flag = Arc::new(AtomicBool::new(waiting));
+        flags.insert(key.clone(), Arc::clone(&flag));
+        (Self(key), flag)
+    }
+}
+
+impl Drop for CloneCancelRegistration {
+    fn drop(&mut self) {
+        clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Sets every flag in `flags` and says how many there were.
+fn signal_clones(flags: &CloneCancels) -> usize {
+    for flag in flags.values() {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    flags.len()
+}
+
+/// What a cancelled clone returns. Same kind as a stopped fetch, pull or push,
+/// so the frontend says it was cancelled instead of showing a fault.
+fn clone_cancelled() -> CommandError {
+    CommandError::typed(IpcErrorKind::RemoteCancelled, "Clone cancelled")
 }
 
 /// Git's diagnosis of a failed clone, without the progress lines that fill
@@ -1319,6 +1424,13 @@ impl ResetMode {
     }
 }
 
+/// Which way [`GitWriter::apply_patch_to_worktree`] applies its patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDirection {
+    Forward,
+    Reverse,
+}
+
 /// Where [`GitWriter::set_identity`] writes `user.name` / `user.email`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1363,12 +1475,35 @@ pub enum RebaseActionKind {
     Fixup,
     Drop,
     Reword(String),
+    /// Applies the commit and stops there, so it can be amended.
+    Edit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RebaseStep {
     pub commit_id: String,
     pub action: RebaseActionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RebaseOutcomeStatus {
+    Completed,
+    /// Stopped with steps left. The branch has not moved; continue, skip and
+    /// abort are [`crate::engine::repo_op`]'s, in this run of the app or a
+    /// later one.
+    Paused,
+}
+
+/// How an interactive rebase that ran ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseOutcome {
+    pub status: RebaseOutcomeStatus,
+    /// What the rebase is stopped in, when it is.
+    pub operation: Option<crate::engine::repo_op::RepoOperation>,
+    /// What git said, when it stopped for something else than a conflict or an
+    /// `edit`: a hook that refused, a commit that came out empty.
+    pub detail: Option<String>,
 }
 
 /// One commit in `onto..HEAD` eligible for interactive rebase planning.
@@ -1574,10 +1709,18 @@ pub(crate) fn record_commit_session_note(
     };
     let repo_str = repo.to_string_lossy();
     let _repo_lock = repo_mutation_lock(repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
     write_session_note(&repo_str, commit_sha, &note)
+}
+
+/// What one commit was asked to add to git's own configuration. The default
+/// adds nothing: `commit.gpgSign` decides whether the commit is signed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Adds a `Signed-off-by` trailer with the committer's identity.
+    pub signoff: bool,
+    /// Signs (`true`) or does not sign (`false`) whatever `commit.gpgSign` says.
+    pub sign: Option<bool>,
 }
 
 pub struct GitWriter;
@@ -1812,9 +1955,7 @@ impl GitWriter {
         let repo = validate_repo(repo_path)?;
         let paths = literal_paths(&repo, files)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let prefix = action.argv();
         let plans = index_chunks(&prefix, &paths);
         let mut verdicts = Vec::with_capacity(plans.len());
@@ -1903,9 +2044,7 @@ impl GitWriter {
     ) -> Result<MovePlan, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let from = from.trim_end_matches('/');
         let to = to.trim_end_matches('/');
         if from.is_empty() || to.is_empty() {
@@ -2006,9 +2145,7 @@ impl GitWriter {
     ) -> Result<DeleteOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let path = path.trim_end_matches('/');
         // The repository root, in any spelling, is refused by the same check
         // that resolves the target (`./.` and `.//` used to slip past a
@@ -2477,9 +2614,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         Self::validate_identity(name, email)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         for argv in Self::identity_argv(scope, name.trim(), email.trim()) {
             let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
             git_text(&repo, &args)?;
@@ -2549,7 +2684,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
+        Self::commit_with_options(
+            repo_path,
+            message,
+            amend,
+            secrets,
+            no_verify,
+            session,
+            fixup_target,
+            squash_target,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::commit_with_session_and_target`] with the sign-off and signing
+    /// chosen for this commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_options(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2571,10 +2734,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let effective_message = apply_provenance_trailers(&repo, message, session);
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
-            let _guard = _wt_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard_staged_secrets(&repo, &[], secrets)?;
+            let _guard = _wt_lock.lock()?;
+            // An empty message leaves git to reuse one that is already in
+            // history; the push gate reads it there.
+            let written = Some(effective_message.as_str()).filter(|m| !m.is_empty());
+            guard_staged_secrets(&repo, &[], written, secrets)?;
             let output = Self::commit_inner(
                 &repo,
                 &effective_message,
@@ -2582,6 +2746,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 no_verify,
                 fixup_target,
                 squash_target,
+                options,
             )?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
@@ -2596,14 +2761,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(output)
     }
 
-    fn commit_inner(
-        repo: &Path,
+    /// The one line a commit runs, with the program name first. Shared by the
+    /// command gate and [`Self::commit_inner`], so the judged flags are the
+    /// flags that run.
+    ///
+    /// An amend with an empty message is `--amend --no-edit`, never a
+    /// fictional `-m ''`.
+    pub fn commit_argv(
         message: &str,
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
-    ) -> Result<String, CommandError> {
+        options: CommitOptions,
+    ) -> Result<Vec<String>, CommandError> {
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2616,38 +2787,64 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
-        Self::refuse_fixture_identity(repo, amend)?;
-        let fixup_arg = fixup_target.map(|oid| format!("--fixup={oid}"));
-        let squash_arg = squash_target.map(|oid| format!("--squash={oid}"));
-        let mut args = vec!["commit"];
-        if let Some(arg) = fixup_arg.as_deref() {
-            args.push(arg);
+        let mut args = vec!["git".to_string(), "commit".to_string()];
+        if let Some(target) = fixup_target {
+            args.push(format!("--fixup={target}"));
             if !message.is_empty() {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
-        } else if let Some(arg) = squash_arg.as_deref() {
-            args.push(arg);
+        } else if let Some(target) = squash_target {
+            args.push(format!("--squash={target}"));
             if message.is_empty() {
-                args.push("--no-edit");
+                args.push("--no-edit".into());
             } else {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
         } else if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
+            args.push("--amend".into());
+            args.push("--no-edit".into());
         } else {
-            args.push("-m");
-            args.push(message);
+            args.push("-m".into());
+            args.push(message.to_string());
             if amend {
-                args.push("--amend");
+                args.push("--amend".into());
             }
         }
-        if no_verify {
-            args.push("--no-verify");
+        if options.signoff {
+            args.push("--signoff".into());
         }
-        git_text(repo, &args)
+        match options.sign {
+            Some(true) => args.push("--gpg-sign".into()),
+            Some(false) => args.push("--no-gpg-sign".into()),
+            None => {}
+        }
+        if no_verify {
+            args.push("--no-verify".into());
+        }
+        Ok(args)
+    }
+
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        no_verify: bool,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
+        let argv = Self::commit_argv(
+            message,
+            amend,
+            no_verify,
+            fixup_target,
+            squash_target,
+            options,
+        )?;
+        Self::refuse_fixture_identity(repo, amend)?;
+        git_text(repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// The add argv [`GitWriter::quick_commit`] runs. The command layer must
@@ -2691,17 +2888,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_options(
+            repo_path,
+            message,
+            secrets,
+            no_verify,
+            session,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::quick_commit_with_session`] with the sign-off and signing chosen
+    /// for this commit.
+    pub fn quick_commit_with_options(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
         let effective_message = apply_provenance_trailers(&repo, message, session);
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
-            let _guard = _wt_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let output = Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify)?;
+            let _guard = _wt_lock.lock()?;
+            let output =
+                Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify, options)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2720,6 +2937,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
         no_verify: bool,
+        options: CommitOptions,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -2727,8 +2945,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Resolve merge conflicts before committing.".into());
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false, no_verify, None, None)
+        guard_staged_secrets(repo, &[], Some(message), secrets)?;
+        Self::commit_inner(repo, message, false, no_verify, None, None, options)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -2767,9 +2985,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::require_commit_identity(&repo)?;
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
-            let _guard = _wt_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = _wt_lock.lock()?;
             Self::refuse_if_parked(&repo, "commit selected files")?;
             let mut input = Vec::new();
             for path in &paths {
@@ -2785,8 +3001,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // reads exactly these paths: the same `:(literal)` strings the commit
             // is handed, so the two cannot match different files. Programmatic
             // callers have no person to override a refusal.
-            guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
             let effective_message = apply_provenance_trailers(&repo, message, session);
+            guard_staged_secrets(
+                &repo,
+                &paths,
+                Some(&effective_message),
+                SecretPolicy::Enforce,
+            )?;
             let output = git_with_stdin(
                 &repo,
                 &[
@@ -2932,9 +3153,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<CheckoutOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let argv = Self::checkout_branch_argv_in(&repo, branch_name)?;
         if let Some(judged) = judged {
             if judged != argv.as_slice() {
@@ -2969,9 +3188,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::checkout_detached_argv(revision)?;
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         git_text(&repo, &args)?;
         Self::checkout_outcome(&repo)
@@ -3053,6 +3270,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv that makes local `branch_name` track `upstream`, a full
+    /// `refs/remotes/…` ref, or stop tracking anything when it is `None`.
+    ///
+    /// The full ref is required because a short `origin/x` would name a local
+    /// branch literally called `origin/x` before the remote-tracking one.
+    pub fn set_upstream_argv(
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        let option = match upstream {
+            Some(full_ref) => {
+                let Some(short) = full_ref.strip_prefix("refs/remotes/") else {
+                    return Err(format!("'{full_ref}' is not a remote branch").into());
+                };
+                validate_short_ref_name(short)?;
+                format!("--set-upstream-to={full_ref}")
+            }
+            None => "--unset-upstream".into(),
+        };
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            option,
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
     ///
     /// Shared by the command gate and [`Self::create_orphan_branch`] so the
@@ -3080,6 +3325,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "--recount",
             "-",
         ]
+    }
+
+    /// The line that discarding selected lines, and undoing it, judge and
+    /// [`Self::apply_patch_to_worktree`] runs. `apply.whitespace=fix` would
+    /// rewrite the lines that come back, hence `--whitespace=nowarn`.
+    pub fn apply_patch_to_worktree_argv(direction: PatchDirection) -> Vec<&'static str> {
+        let mut argv = vec![
+            "git",
+            "apply",
+            "--unidiff-zero",
+            "--recount",
+            "--whitespace=nowarn",
+        ];
+        if direction == PatchDirection::Reverse {
+            argv.push("-R");
+        }
+        argv.push("-");
+        argv
     }
 
     /// Validates a GPG/SSH signing key identifier passed to `git tag -u <keyid>`.
@@ -3163,6 +3426,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "git".into(),
             "push".into(),
             remote.into(),
+            format!("refs/tags/{tag}"),
+        ])
+    }
+
+    /// Git's argv for deleting exactly one tag on a remote, by its
+    /// fully-qualified ref so a branch of the same name is never the one that
+    /// goes. Validated like [`Self::push_tag_argv`].
+    pub fn delete_remote_tag_argv(remote: &str, tag: &str) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(tag)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
             format!("refs/tags/{tag}"),
         ])
     }
@@ -3485,9 +3763,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::create_branch_argv(branch_name, start_point)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         let resolved_parent = match start_point {
@@ -3591,9 +3867,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(String, bool), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::delete_branch_argv(branch_name, force)?;
         Self::enforce_branch_not_protected(
             &repo,
@@ -3667,9 +3941,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::rename_branch_argv(old_name, new_name)?;
         Self::enforce_branch_not_protected(&repo, old_name, "rename")?;
         let all_meta = Self::read_stack_metadata(&repo)?;
@@ -3700,6 +3972,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Self::clear_stack_metadata(&repo, old_name)?;
         }
+        Ok(())
+    }
+
+    /// Sets or clears the remote branch `branch_name` tracks. Only the branch's
+    /// configuration changes: no ref moves and nothing is fetched.
+    pub fn set_upstream(
+        repo_path: &str,
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        let argv = Self::set_upstream_argv(branch_name, upstream)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
     }
 
@@ -3740,9 +4027,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // must run before we lock `repo_mutation_lock` to avoid deadlocking.
         Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         if is_checked_out_in_any_worktree(&repo, branch_name)? {
             return Err(format!(
                 "Cannot force-move '{branch_name}': it is checked out in a worktree. Use Reset Branch Here to move the checked-out branch."
@@ -3779,16 +4064,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         let argv = Self::create_orphan_branch_argv(branch_name)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _wt_guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wt_guard = _wt_lock.lock()?;
         // `record_op_snapshot` acquires `repo_mutation_lock` internally, so call
         // it while holding only `worktree_mutation_lock`.
         Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _repo_guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _repo_guard = _repo_lock.lock()?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Self::clear_stack_metadata(&repo, branch_name)?;
         Self::checkout_outcome(&repo)
@@ -3805,9 +4086,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let path = format!(":(literal){}", shown.path());
         shown.check(&git_text(
             &repo,
@@ -3816,6 +4095,63 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Applies a patch of one file to the working tree if the file's content is
+    /// still the one `shown` names, as the diff's `index` line or
+    /// `git hash-object` gives it. The content is read under the same lock,
+    /// right before git runs; another program writing the file in that moment
+    /// is not caught. Returns the id of the content it left, or `None` when
+    /// that could not be read.
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        path: &str,
+        patch_content: &str,
+        shown: &str,
+        direction: PatchDirection,
+    ) -> Result<Option<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let on_disk = sandbox_join(&repo, path)?;
+        if !std::fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("Nothing was changed: {path} is not an ordinary file now.").into());
+        }
+        let now = crate::engine::restore_loss::content_id(&repo, path, false)?;
+        if !crate::diff::index_entry::names_blob(shown, &now) {
+            return Err(format!(
+                "Nothing was changed: {path} is no longer as it was. Open its diff again."
+            )
+            .into());
+        }
+        // Git writes the whole file again, through its filters and line endings.
+        if crate::engine::stash::file_comes_back(&repo, path) != Some(true) {
+            return Err(format!(
+                "Nothing was changed: Git would write other parts of {path} differently too \
+                 (its line endings or its Git filter)."
+            )
+            .into());
+        }
+        let argv = Self::apply_patch_to_worktree_argv(direction);
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(crate::engine::restore_loss::content_id(&repo, path, false).ok())
+    }
+
+    /// Writes the patch of a discard to the object store, where it outlives the
+    /// lines until Git prunes it, and returns its id.
+    pub fn store_discard_patch(repo_path: &str, patch: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let raw = git_with_stdin(&repo, &["hash-object", "-w", "--stdin"], patch.as_bytes())?;
+        let oid = String::from_utf8_lossy(&raw).trim().to_string();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
+    /// Reads back a patch that [`Self::store_discard_patch`] wrote.
+    pub fn read_discard_patch(repo_path: &str, oid: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(oid)?;
+        git_text(&repo, &["cat-file", "blob", oid])
     }
 
     /// Discovers local `refs/heads/*` branches (excluding `original_branch`)
@@ -3891,25 +4227,40 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         onto_commit: &str,
         steps: &[RebaseStep],
-    ) -> Result<(), CommandError> {
+    ) -> Result<RebaseOutcome, CommandError> {
         Self::execute_rebase_sequence_with_update_refs(repo_path, onto_commit, steps, false)
     }
 
-    /// Replays `steps` onto `onto_commit`, optionally updating intermediate
-    /// local stacked branch refs in `onto_commit..HEAD` when `update_refs` is
-    /// true. Stacked branches are updated only after all steps and
-    /// `original_branch` succeed; on conflict rollback they remain untouched.
+    /// The `git rebase` [`Self::execute_rebase_sequence_with_update_refs`] runs,
+    /// shared with the gate that judges it. `--no-ff` replays every pick, so
+    /// each one is committed (and signed) by whoever runs the rebase.
+    pub(crate) fn rebase_argv(onto_commit: &str, moves_stacked: bool) -> Vec<&str> {
+        let mut argv = vec!["git", "rebase", "-i", "--no-ff"];
+        if moves_stacked {
+            argv.push("--update-refs");
+        }
+        argv.push(onto_commit);
+        argv
+    }
+
+    /// Runs `steps` onto `onto_commit` as a native `git rebase -i`, optionally
+    /// moving the local stacked branches in `onto_commit..HEAD` when
+    /// `update_refs` is true.
+    ///
+    /// Everything that can be refused is refused before git starts. After that
+    /// a conflict or an `edit` step leaves the rebase stopped, and everything
+    /// left to do is git's own state: a terminal, or the app after a restart,
+    /// continues or aborts it. Git moves the branch and the stacked branches
+    /// only when the last step is done, so an abort finds them untouched.
     pub fn execute_rebase_sequence_with_update_refs(
         repo_path: &str,
         onto_commit: &str,
         steps: &[RebaseStep],
         update_refs: bool,
-    ) -> Result<(), CommandError> {
+    ) -> Result<RebaseOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         validate_oid_or_revision(onto_commit)?;
         if steps.is_empty() {
             return Err("Rebase sequence is empty".into());
@@ -3927,19 +4278,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
             );
         }
 
+        // Git refuses these too, but in words that would read as this rebase
+        // having stopped.
+        if let Some(
+            kind @ (OperationKind::Rebase
+            | OperationKind::RebaseApply
+            | OperationKind::ApplyMailbox),
+        ) = crate::engine::repo_op::detect_kind(&repo)?
+        {
+            return Err(format!(
+                "Cannot rebase while a {} is in progress; finish or abort it first",
+                kind.label()
+            )
+            .into());
+        }
+
         let original_head = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-        // The replay builds the branch from the steps alone, so a plan that
+        // The rebase builds the branch from the steps alone, so a plan that
         // leaves a commit of onto..HEAD out would delete it from the branch,
         // and one that names a foreign or repeated commit would transplant or
         // duplicate it. Refuse before any state is touched.
         let resolved_step_oids =
             require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
-        // A refused read is an error: taking it for "detached" would skip the
-        // final `branch -f` and report success with HEAD left detached.
+        // A refused read is an error: taking it for "detached" would miss that
+        // the branch itself is one of those the rebase moves.
         let original_branch = crate::engine::git_reader::head_branch(&repo)?;
 
-        // Snapshot eligible stacked branches and verify none are checked out in
-        // another linked worktree BEFORE detaching HEAD.
+        // Name the stacked branches and verify none are checked out in another
+        // linked worktree BEFORE anything moves.
         let stacked_branches = if update_refs {
             Self::stacked_branches_in_rebase_range(
                 &repo,
@@ -3950,247 +4316,40 @@ Unset the local override with `git config --local --unset-all user.name` and \
         } else {
             Vec::new()
         };
-        let onto_oid = if !stacked_branches.is_empty() {
-            Some(
-                git_text(
-                    &repo,
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "--quiet",
-                        &format!("{onto_commit}^{{commit}}"),
-                    ],
-                )?
-                .trim()
-                .to_string(),
-            )
-        } else {
-            None
+
+        // Git picks these inside one process, where the check every command
+        // gets sees only `onto_commit`.
+        let mut picked = vec!["cherry-pick"];
+        picked.extend(resolved_step_oids.iter().map(String::as_str));
+        crate::repository_trust::contained::before_git(&repo, &picked)?;
+
+        let todo = rebase_todo(&repo, steps, &resolved_step_oids, &stacked_branches)?;
+        let todo_file = RebaseTodoFile::write(&repo, &todo)?;
+        let argv = Self::rebase_argv(onto_commit, !stacked_branches.is_empty());
+        let ran = git_rebase_with_todo(&repo, &argv[1..], &todo_file.path);
+
+        // The exit status does not tell: an `edit` stops with success, a
+        // conflict with failure, and a failure can also mean nothing started.
+        let parked = match crate::engine::repo_op::detect(&repo) {
+            Ok(parked) => parked.filter(|operation| operation.kind == OperationKind::Rebase),
+            Err(unread) => return Err(ran.err().unwrap_or(unread)),
         };
-
-        // Recovery must never swallow its own failure: the checkout outcome is
-        // captured so a locked index or full disk cannot hide that HEAD was
-        // left detached mid-rebase.
-        let restore = |repo: &std::path::Path| -> Result<(), CommandError> {
-            if let Some(ref branch) = original_branch {
-                git_text(repo, &["checkout", "-f", branch]).map(|_| ())
-            } else {
-                git_text(repo, &["checkout", "-f", &original_head]).map(|_| ())
-            }
-        };
-
-        git_text(&repo, &["checkout", "--detach", onto_commit])?;
-
-        // Track stacked branch targets only when update_refs found eligible refs.
-        let mut branches_by_old_oid: std::collections::HashMap<&str, Vec<&str>> =
-            std::collections::HashMap::new();
-        for (branch, old_oid) in &stacked_branches {
-            branches_by_old_oid
-                .entry(old_oid.as_str())
-                .or_default()
-                .push(branch.as_str());
+        match (parked, ran) {
+            (Some(operation), ran) => Ok(RebaseOutcome {
+                status: RebaseOutcomeStatus::Paused,
+                detail: ran
+                    .err()
+                    .filter(|_| operation.pause_reason.is_none())
+                    .map(|error| error.message().to_string()),
+                operation: Some(operation),
+            }),
+            (None, Ok(())) => Ok(RebaseOutcome {
+                status: RebaseOutcomeStatus::Completed,
+                operation: None,
+                detail: None,
+            }),
+            (None, Err(error)) => Err(error),
         }
-        let mut pending_branches: Vec<String> = Vec::new();
-        let mut resolved_branch_targets: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut current_head_oid: Option<String> = onto_oid.clone();
-
-        let result = (|| -> Result<(), CommandError> {
-            for (step, orig_oid) in steps.iter().zip(resolved_step_oids.iter()) {
-                match &step.action {
-                    RebaseActionKind::Pick => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (pick {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                    }
-                    RebaseActionKind::Squash => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (squash {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        Self::commit_inner(&repo, "", true, false, None, None)?;
-                    }
-                    RebaseActionKind::Fixup => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        git_text(&repo, &["commit", "--amend", "--no-edit"])?;
-                    }
-                    RebaseActionKind::Drop => {}
-                    RebaseActionKind::Reword(new_msg) => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (reword {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        // Amending with only the new subject would destroy the
-                        // commit body; rewrite the subject line in place.
-                        let original =
-                            git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                        let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true, false, None, None)?;
-                    }
-                }
-
-                if !stacked_branches.is_empty() {
-                    let attached = branches_by_old_oid
-                        .get(orig_oid.as_str())
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-                    match &step.action {
-                        RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
-                            pending_branches = attached.iter().map(|b| (*b).to_string()).collect();
-                            if !pending_branches.is_empty() {
-                                let head =
-                                    git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-                                for b in &pending_branches {
-                                    resolved_branch_targets.insert(b.clone(), head.clone());
-                                }
-                                current_head_oid = Some(head);
-                            } else {
-                                current_head_oid = None;
-                            }
-                        }
-                        RebaseActionKind::Squash | RebaseActionKind::Fixup => {
-                            for b in attached {
-                                pending_branches.push((*b).to_string());
-                            }
-                            if !pending_branches.is_empty() {
-                                let head =
-                                    git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-                                for b in &pending_branches {
-                                    resolved_branch_targets.insert(b.clone(), head.clone());
-                                }
-                                current_head_oid = Some(head);
-                            } else {
-                                current_head_oid = None;
-                            }
-                        }
-                        RebaseActionKind::Drop => {
-                            if !attached.is_empty() {
-                                let head = match current_head_oid.clone() {
-                                    Some(h) => h,
-                                    None => {
-                                        let h = git_text(&repo, &["rev-parse", "HEAD"])?
-                                            .trim()
-                                            .to_string();
-                                        current_head_oid = Some(h.clone());
-                                        h
-                                    }
-                                };
-                                let on_onto = onto_oid.as_deref() == Some(head.as_str());
-                                for b in attached {
-                                    resolved_branch_targets.insert((*b).to_string(), head.clone());
-                                    if !on_onto {
-                                        pending_branches.push((*b).to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = result {
-            // git_text yields stdout on success; normalize to () so the
-            // composer only ever sees recovery outcomes.
-            let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
-            if let Err(abort_err) = &abort_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: cherry-pick --abort failed in {}: {}",
-                    repo.display(),
-                    abort_err.message()
-                );
-            }
-            let restore_result = restore(&repo);
-            if let Err(restore_err) = &restore_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: checkout -f restore failed in {}: {}",
-                    repo.display(),
-                    restore_err.message()
-                );
-            }
-            return Err(e.wrap(|e| {
-                combine_step_failure_with_recovery(
-                    e,
-                    Some(&abort_result),
-                    &restore_result,
-                    original_branch.as_deref(),
-                    &original_head,
-                )
-            }));
-        }
-
-        if let Some(ref branch) = original_branch {
-            if let Err(e) = git_text(&repo, &["branch", "-f", branch, "HEAD"]) {
-                let restore_result = restore(&repo);
-                if let Err(restore_err) = &restore_result {
-                    log::warn!(
-                        target: "engine",
-                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
-                        repo.display(),
-                        restore_err.message()
-                    );
-                }
-                // No cherry-pick was mid-flight here, so abort_result is None.
-                return Err(e.wrap(|e| {
-                    combine_step_failure_with_recovery(
-                        e,
-                        None,
-                        &restore_result,
-                        original_branch.as_deref(),
-                        &original_head,
-                    )
-                }));
-            }
-            for (stacked_branch, _) in &stacked_branches {
-                if let Some(new_oid) = resolved_branch_targets.get(stacked_branch) {
-                    git_text(&repo, &["branch", "-f", stacked_branch, new_oid]).map_err(|e| {
-                        e.wrap(|e| {
-                            format!(
-                                "rebase was applied to '{branch}', but updating stacked branch '{stacked_branch}' failed: {e}"
-                            )
-                        })
-                    })?;
-                }
-            }
-            // The rebase is durably applied once `branch -f` succeeded; only
-            // the working-tree checkout remains. Retry once, and if it still
-            // fails never claim total failure — name the true end-state so
-            // the user knows the branch DID move.
-            if let Err(checkout_err) = git_text(&repo, &["checkout", branch]) {
-                if git_text(&repo, &["checkout", branch]).is_err() {
-                    return Err(checkout_err.wrap(|checkout_err| {
-                        format!(
-                            "rebase was applied to '{branch}', but working-tree checkout failed: \
-                         {checkout_err}"
-                        )
-                    }));
-                }
-            }
-        } else {
-            for (stacked_branch, _) in &stacked_branches {
-                if let Some(new_oid) = resolved_branch_targets.get(stacked_branch) {
-                    git_text(&repo, &["branch", "-f", stacked_branch, new_oid]).map_err(|e| {
-                        e.wrap(|e| {
-                            format!(
-                                "rebase completed on detached HEAD, but updating stacked branch '{stacked_branch}' failed: {e}"
-                            )
-                        })
-                    })?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// A fetch nobody clicked: from the opt-in timer. Runs as background
@@ -4222,7 +4381,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             {
                 skipped("the app is busy; deferred to the next interval")
             }
-            Err(error) => Err(error),
+            // Whoever stopped it was waiting for the repository, not for this.
+            Err(error) if error.kind() == IpcErrorKind::RemoteCancelled => {
+                skipped("the fetch was cancelled")
+            }
+            Err(error) => Err(explain_remote_failure(error)),
         }
     }
 
@@ -4273,9 +4436,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options.validate_for(remote)?;
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
@@ -4283,7 +4444,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let argv = Self::fetch_argv(remote, options);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-        git_text_network(&repo, &args)
+        git_text_network(&repo, &args).map_err(explain_remote_failure)
     }
 
     pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
@@ -4574,20 +4735,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Git's arguments (no program) for a pull. Shared by the gate and
-    /// [`Self::pull`]. `rebase`: `Some(true)` rebases local commits onto the
-    /// upstream, `Some(false)` merges, `None` leaves it to `pull.rebase`.
-    /// A branch is only named after a remote; git reads a lone word as the
-    /// remote, so a branch without one is dropped rather than misread.
+    /// [`Self::pull`]. A branch is only named after a remote; git reads a lone
+    /// word as the remote, so a branch without one is dropped rather than misread.
     pub fn pull_argv<'a>(
         remote: Option<&'a str>,
         branch: Option<&'a str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Vec<&'a str> {
         let mut argv = vec!["pull"];
-        match rebase {
+        if options.ff_only {
+            argv.push("--ff-only");
+        }
+        match options.rebase {
             Some(true) => argv.push("--rebase"),
             Some(false) => argv.push("--no-rebase"),
             None => {}
+        }
+        if options.autostash {
+            argv.push("--autostash");
         }
         if let Some(remote) = remote {
             argv.push(remote);
@@ -4607,8 +4772,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<Vec<String>, CommandError> {
+        if options.ff_only && options.rebase.is_some() {
+            return Err(
+                "A fast-forward only pull neither rebases nor merges, so it can't be combined \
+                 with either."
+                    .into(),
+            );
+        }
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4621,7 +4793,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 return plan_branch_fast_forward(&repo, name);
             }
         }
-        Ok(Self::pull_argv(remote, branch, rebase)
+        Ok(Self::pull_argv(remote, branch, options)
             .into_iter()
             .map(String::from)
             .collect())
@@ -4631,11 +4803,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<String, CommandError> {
         Self::pull_planned(
             repo_path,
-            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+            &Self::plan_pull(repo_path, remote, branch, options)?,
         )
     }
 
@@ -4650,6 +4822,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !autostash_is_on(repo, how)? {
             return Ok(());
         }
+        Self::refuse_stash_loss(repo, nothing)
+    }
+
+    /// [`Self::refuse_autostash_loss`] where a stash is made whatever is set.
+    fn refuse_stash_loss(repo: &Path, nothing: &str) -> Result<(), CommandError> {
         // A stash made on the way lands on what a symbolic list points at.
         crate::engine::stash::refuse_symbolic_list(repo)
             .map_err(|e| e.wrap(|why| format!("{nothing}. Autostash is on. {why}")))?;
@@ -4662,15 +4839,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         // Canonical lock order: per-worktree lock before common-directory lock.
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _wt_guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wt_guard = _wt_lock.lock()?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        if args.first() == Some(&"pull") {
+        let pulls = args.first() == Some(&"pull");
+        let autostash = pulls && args.contains(&"--autostash");
+        if pulls {
             // A pull that does not fast-forward records a merge or replays local
             // commits, and either one writes the configured identity.
             Self::refuse_fixture_identity(&repo, false)?;
@@ -4679,9 +4854,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 "--no-rebase" => Some(false),
                 _ => None,
             });
-            Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
+            if autostash {
+                Self::refuse_stash_loss(&repo, "Nothing was pulled")?;
+            } else {
+                Self::refuse_autostash_loss(
+                    &repo,
+                    Autostash::Pull { rebase },
+                    "Nothing was pulled",
+                )?;
+            }
         }
-        git_text_network(&repo, &args)
+        let stashed_before = if autostash {
+            crate::engine::stash::tip(&repo)?
+        } else {
+            None
+        };
+        let mut output = git_text_network(&repo, &args).map_err(explain_remote_failure)?;
+        // An autostash that applied cleanly leaves no entry behind.
+        if autostash && crate::engine::stash::tip(&repo).is_ok_and(|now| now != stashed_before) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(AUTOSTASH_KEPT);
+        }
+        Ok(output)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -4847,9 +5043,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let key = Self::validate_repo_config_key(key)?;
         let value = Self::validate_repo_config_value(&key, value)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::set_repo_config_argv(&key, &value);
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         git_text(&repo, &args)?;
@@ -4862,9 +5056,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         let key = Self::validate_repo_config_key(key)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::unset_repo_config_argv(&key);
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         let run = git_captured(&repo, &args)?;
@@ -4955,9 +5147,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         let common = resolve_git_common_dir(&repo)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let info_dir = common.join("info");
         match std::fs::symlink_metadata(&info_dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -5004,6 +5194,75 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// The file operation [`Self::add_to_gitignore`] will perform.
+    pub fn gitignore_file_op(repo_path: &str) -> Result<&'static str, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        Ok(
+            if std::fs::symlink_metadata(repo.join(".gitignore")).is_ok() {
+                "modify"
+            } else {
+                "create"
+            },
+        )
+    }
+
+    /// Adds `pattern` as the last line of the `.gitignore` at the root of the
+    /// checkout, making the file if there is none. Every other byte stays, and
+    /// the file's own line ending is used. `false` when the line is there
+    /// already, and nothing was written.
+    ///
+    /// The pattern is one ignore rule as Git reads it: a comment, a rule that
+    /// un-ignores and anything longer than one line are refused.
+    pub fn add_to_gitignore(repo_path: &str, pattern: &str) -> Result<bool, CommandError> {
+        if pattern.chars().any(char::is_control) {
+            return Err("An ignore rule is one line of plain text".into());
+        }
+        if pattern.trim_matches(['/', ' ']).is_empty() || pattern.starts_with(['#', '!']) {
+            return Err(format!("Not a rule that ignores a file: {pattern:?}").into());
+        }
+        if pattern.len() > 4096 {
+            return Err("The ignore rule is longer than 4096 bytes".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        let dest = crate::engine::git_cli::sandbox_join_write_entry(&repo, ".gitignore")?;
+        // Git does not follow a linked `.gitignore`.
+        if std::fs::symlink_metadata(&dest).is_ok_and(|meta| !meta.is_file()) {
+            return Err(".gitignore is not an ordinary file, so nothing was added to it".into());
+        }
+        let mut present = false;
+        let written =
+            crate::diff::write_regular_expecting(&dest, crate::diff::Expect::Any, |existing| {
+                let mut bytes = existing.unwrap_or_default().to_vec();
+                present = bytes
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes());
+                if present {
+                    return Err("already there".to_string());
+                }
+                let ending: &[u8] = if bytes.windows(2).any(|two| two == b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                    bytes.extend_from_slice(ending);
+                }
+                bytes.extend_from_slice(pattern.as_bytes());
+                bytes.extend_from_slice(ending);
+                Ok(bytes)
+            });
+        if present {
+            return Ok(false);
+        }
+        written.map(|_| true).map_err(|failure| {
+            crate::engine::git_cli::FileWriteError::from_failure(failure, ".gitignore", None)
+                .to_string()
+                .into()
+        })
+    }
+
     /// Arguments after `git` for a push. The command gate judges this exact
     /// argv; [`Self::push_planned`] executes it, so a missing upstream cannot
     /// be judged as a bare `git push` and then run as `git push -u …`.
@@ -5038,14 +5297,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// [`Self::push_planned`], with the secret scan of the commits the push
     /// would send run under the repository lock just before it.
-    /// [`SecretPolicy::HumanOverride`] skips the scan, and only the "Push
-    /// anyway" button reaches it.
+    /// [`SecretPolicy::HumanOverride`] lets through what a person was shown,
+    /// and only the "Push anyway" button reaches it.
     pub fn push_planned_with_policy(
         repo_path: &str,
         args: &[String],
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if args.first().map(String::as_str) != Some("push") {
             return Err("internal: planned push argv must start with push".into());
         }
@@ -5084,9 +5344,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             validate_push_branch(branch)?;
         }
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         // The first word that is not a flag is git's repository slot. It is
         // re-checked here, under the lock, so a planned argv that was edited
         // or went stale between plan and run cannot reach an unconfigured
@@ -5102,7 +5360,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_text_network(&repo, &refs)
+        git_text_network(&repo, &refs).map_err(explain_remote_failure)
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -5120,14 +5378,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
-        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
+    }
+
+    /// Deletes exactly one tag on a configured remote. The local tag stays.
+    pub fn delete_remote_tag(
+        repo_path: &str,
+        remote: &str,
+        tag: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        let argv = Self::delete_remote_tag_argv(remote, tag)?;
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
     }
 
     /// Git's arguments (no program) for the merge step of `mode`. Shared by
@@ -5164,9 +5435,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         validate_short_ref_name(branch_name)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         if mode == MergeMode::Squash {
             return Self::squash_merge_locked(&repo, branch_name, gate)
                 .map(|committed| {
@@ -5555,12 +5824,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
         sign: bool,
         signing_key: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::create_tag_with_policy(
+            repo_path,
+            tag_name,
+            commit_id,
+            message,
+            sign,
+            signing_key,
+            SecretPolicy::Enforce,
+        )
+    }
+
+    /// [`Self::create_tag`] with the policy of the secret scan of its message
+    /// named: a tag's message is pushed with the tag.
+    pub fn create_tag_with_policy(
+        repo_path: &str,
+        tag_name: &str,
+        commit_id: Option<&str>,
+        message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
+        secrets: SecretPolicy,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::create_tag_argv(tag_name, commit_id, message, sign, signing_key)?;
+        if let Some(message) = message {
+            guard_tag_message(tag_name, message, secrets)?;
+        }
         // An annotated or signed tag records the configured identity as its tagger.
         if message.is_some() || sign || signing_key.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;
@@ -5572,9 +5864,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn delete_tag(repo_path: &str, tag_name: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         let argv = Self::delete_tag_argv(tag_name)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
@@ -5591,9 +5881,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn discard_changes(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         let dest = sandbox_join(&repo, file_path)?;
         // A file and a folder that changed places are refused here too.
         crate::engine::stash::changed_places(&repo, &[file_path.to_string()])
@@ -5670,13 +5958,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         validate_oid(commit_id)?;
         let _dest = sandbox_join(&repo, file_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _wt_guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wt_guard = _wt_lock.lock()?;
         let _repo_lock = repo_mutation_lock(&repo);
-        let _repo_guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _repo_guard = _repo_lock.lock()?;
         if parent {
             let parent_ref = format!("{commit_id}^");
             if git_text(&repo, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_err() {
@@ -5711,9 +5995,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         options.validate_staged()?;
         options.validate_paths(&repo)?;
         options.refuse_half_way_selections(&repo)?;
@@ -5723,8 +6005,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let pushed = if options.staged_only {
             crate::engine::stash::push_staged(&repo, &args, staged_message(message))
         } else {
-            crate::engine::stash::push(&repo, &args, &options.paths, message)
-                .map(|(printed, _)| printed)
+            crate::engine::stash::push(&repo, &args, &options.paths, message).and_then(
+                |(printed, made)| {
+                    // Git calls this a success. Its words alone could be the
+                    // person's own message, on an entry that was made.
+                    let nothing = printed.trim() == "No local changes to save";
+                    if made == Made::Nothing && nothing {
+                        return Err(PushError::Refused(
+                            "Git found no local changes to save.".into(),
+                        ));
+                    }
+                    Ok(printed)
+                },
+            )
         };
         match pushed {
             Ok(printed) => Ok(printed),
@@ -5759,30 +6052,42 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// line. `--` is not applicable (these take revisions, not paths), so the
     /// leading-dash rejection in `validate_oid_or_revision` is what keeps a
     /// commit-ish from turning into a flag.
-    pub fn replay_argv<'a>(
-        subcommand: &'a str,
-        commits: &'a [String],
+    ///
+    /// `mainline` is the 1-based parent git replays a merge commit against
+    /// (`-m`). It names a parent of one commit, so it goes with one commit.
+    pub fn replay_argv(
+        subcommand: &str,
+        commits: &[String],
         no_commit: bool,
         record_origin: bool,
-    ) -> Vec<&'a str> {
-        let mut argv = vec!["git", subcommand];
+        mainline: Option<u32>,
+    ) -> Result<Vec<String>, CommandError> {
+        let mut argv = vec!["git".to_string(), subcommand.to_string()];
         if no_commit {
-            argv.push("--no-commit");
+            argv.push("--no-commit".into());
         } else {
             // Both verbs open an editor for the message by default. The editor
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
-            argv.push("--no-edit");
+            argv.push("--no-edit".into());
             // `-x` appends `(cherry picked from commit <sha>)` to the commit
             // message; only valid when cherry-picking and recording a commit.
             if subcommand == "cherry-pick" && record_origin {
-                argv.push("-x");
+                argv.push("-x".into());
             }
         }
-        for commit in commits {
-            argv.push(commit.as_str());
+        if let Some(parent) = mainline {
+            if parent == 0 {
+                return Err("Parents of a merge commit are numbered from 1".into());
+            }
+            if commits.len() != 1 {
+                return Err("Choose a parent for one merge commit at a time".into());
+            }
+            argv.push("-m".into());
+            argv.push(parent.to_string());
         }
-        argv
+        argv.extend(commits.iter().cloned());
+        Ok(argv)
     }
 
     /// Validates the commit list shared by cherry-pick and revert.
@@ -5806,7 +6111,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Refuses a `mainline` that `commit` does not have, before anything runs.
+    fn validate_mainline(repo: &Path, commit: &str, mainline: u32) -> Result<(), CommandError> {
+        let line = git_text(repo, &["rev-list", "--parents", "-n", "1", commit, "--"])?;
+        let parents = line.split_whitespace().count().saturating_sub(1);
+        if parents < 2 {
+            return Err(
+                format!("{commit} is not a merge commit, so it has no parent to choose").into(),
+            );
+        }
+        if mainline as usize > parents {
+            return Err(format!(
+                "{commit} has {parents} parents, so there is no parent {mainline}"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Replays `commits` onto the current branch.
+    ///
+    /// A merge commit is replayed against its parent number `mainline`; git
+    /// refuses one without it.
     ///
     /// When `record_origin` is true, passes `-x` so git appends
     /// `(cherry picked from commit <sha>)` to each resulting commit message.
@@ -5823,21 +6149,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
         record_origin: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         if record_origin && no_commit {
             return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
         }
-        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
+        Self::replay(
+            repo_path,
+            "cherry-pick",
+            commits,
+            no_commit,
+            record_origin,
+            mainline,
+        )
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
-    /// semantics as [`cherry_pick`].
+    /// and `mainline` semantics as [`cherry_pick`].
     pub fn revert(
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit, false)
+        Self::replay(repo_path, "revert", commits, no_commit, false, mainline)
     }
 
     fn replay(
@@ -5846,21 +6181,49 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
         record_origin: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin, mainline)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         Self::refuse_if_parked(&repo, subcommand)?;
         // A replayed commit keeps its author but records the configured
         // committer; `--no-commit` records nothing.
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
-        git_text(&repo, &argv[1..])
+        if let (Some(parent), [commit]) = (mainline, commits) {
+            Self::validate_mainline(&repo, commit, parent)?;
+        }
+        git_text(&repo, &Self::argv_refs(&argv)[1..])
+    }
+
+    /// The line that starts a bisect, with the program name first. Shared by
+    /// the gate and [`Self::bisect_start`]. The closing `--` keeps git from
+    /// taking a revision it does not know for a path.
+    pub fn bisect_start_argv(bad: &str, good: &str) -> Result<Vec<String>, CommandError> {
+        validate_oid_or_revision(bad)?;
+        validate_oid_or_revision(good)?;
+        Ok(["git", "bisect", "start", bad, good, "--"]
+            .map(str::to_string)
+            .to_vec())
+    }
+
+    /// Starts a bisect between a commit that has the problem and an older one
+    /// that does not, and checks out the first commit to test.
+    ///
+    /// It leaves the repository parked, which is the point: `repo_op` detects
+    /// it and the banner offers good, bad, skip and end. Git undoes its own
+    /// start when it refuses the pair or cannot check a commit out.
+    pub fn bisect_start(repo_path: &str, bad: &str, good: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::bisect_start_argv(bad, good)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        Self::refuse_if_parked(&repo, "start a bisect")?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// Renders the argv for a reset. Shared by the gate and the executor.
@@ -5878,9 +6241,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         validate_oid_or_revision(target)?;
         let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _wt_lock.lock()?;
         // A reset mid-merge silently abandons the merge's state instead of
         // ending it; the user wants abort, and the banner offers it.
         Self::refuse_if_parked(&repo, "reset")?;
@@ -5900,6 +6261,56 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: &CloneOptions,
         on_progress: &mut dyn FnMut(&CloneProgress),
     ) -> Result<String, CommandError> {
+        Self::clone_repo_cancellable(url, target_dir, options, None, on_progress)
+    }
+
+    /// Asks the clone registered under `progress_id` to stop. `false` when none
+    /// is; the request is then kept for a few seconds, for a clone whose
+    /// command has been sent but has not registered yet.
+    pub fn cancel_clone(progress_id: &str) -> bool {
+        if progress_id.is_empty() {
+            return false;
+        }
+        let flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = flags.get(progress_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+        let mut intents = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intents.retain(|_, asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        intents.insert(progress_id.to_string(), std::time::Instant::now());
+        false
+    }
+
+    /// Asks every clone in this process to stop, for a quit: a clone that ends
+    /// this way removes its own staging directory. Returns how many were asked.
+    pub(crate) fn cancel_all_clones() -> usize {
+        signal_clones(
+            &clone_cancels()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// [`Self::clone_repo_with`], stoppable through [`Self::cancel_clone`] with
+    /// the same `progress_id`. A cancelled clone publishes nothing and removes
+    /// its staging directory.
+    pub fn clone_repo_cancellable(
+        url: &str,
+        target_dir: &str,
+        options: &CloneOptions,
+        progress_id: Option<&str>,
+        on_progress: &mut dyn FnMut(&CloneProgress),
+    ) -> Result<String, CommandError> {
+        let (_registration, cancel) = CloneCancelRegistration::register(progress_id);
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
+        if cancelled() {
+            return Err(clone_cancelled());
+        }
         validate_clone_url(url)?;
         options.validate()?;
         super::git_cli::require_git_for_clone(options.recurse_submodules)?;
@@ -5956,6 +6367,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             pending: Vec::new(),
             last: None,
             sink: on_progress,
+            cancel: Arc::clone(&cancel),
         };
         let result = git_global_observed_with_env(
             &args,
@@ -5964,7 +6376,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             &options.child_env(),
         )
         .and_then(|run| {
-            if run.success {
+            // A cancel that came after git finished still wins here: nothing
+            // is published until the rename below.
+            if run.cancelled || cancelled() {
+                Err(clone_cancelled())
+            } else if run.success {
                 Ok(())
             } else {
                 Err(clone_failure(&run).into())
@@ -5987,10 +6403,166 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
             };
+            // The flag, not the error, decides: a clone cancelled while it
+            // waited for a process slot fails with the runner's own words.
+            if cancelled() && removal.is_ok() {
+                return Err(clone_cancelled());
+            }
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
         Ok(clone_str)
     }
+
+    /// Runs `git init` in an existing folder and returns its canonical path.
+    ///
+    /// Refuses a symlink, the filesystem root, a folder every account can write
+    /// to (its `.git` could be replaced), and a folder that is or sits inside a
+    /// repository: one nested in another hides its files from the outer one.
+    pub fn init_repo(dir_path: &str) -> Result<String, CommandError> {
+        if dir_path.is_empty() || dir_path.chars().any(char::is_control) {
+            return Err("Invalid folder path".into());
+        }
+        let path = Path::new(dir_path);
+        if !path.is_absolute() {
+            return Err("Folder path must be absolute".into());
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("Cannot access folder '{}': {error}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Folder '{}' is a symlink; choose the folder it points to",
+                path.display()
+            )
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(format!("Not a directory: {}", path.display()).into());
+        }
+        let canonical = crate::engine::process::canonicalize_plain(path)
+            .map_err(|error| format!("Cannot resolve folder '{}': {error}", path.display()))?;
+        if canonical.parent().is_none() {
+            return Err("The filesystem root cannot be made a Git repository".into());
+        }
+        if is_git_repository(&canonical) {
+            return Err(format!("Already a Git repository: {}", canonical.display()).into());
+        }
+        if let Some(enclosing) = find_git_root(&canonical) {
+            return Err(format!(
+                "'{}' is inside the Git repository at {}",
+                canonical.display(),
+                enclosing.display()
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(format!(
+                    "Every account on this computer can write to '{}'; remove that permission \
+                     before making it a Git repository",
+                    canonical.display()
+                )
+                .into());
+            }
+        }
+        let folder = canonical.to_str().ok_or("Folder path is not UTF-8")?;
+        git_global(&["-C", folder, "init"])?;
+        Ok(folder.to_string())
+    }
+
+    /// The folder the Clone dialog starts with: the parent of the last clone
+    /// while it still exists, else `Projects` in the home folder when there is
+    /// one, else the home folder.
+    pub fn default_clone_dir(last_used: Option<&str>) -> Option<String> {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(PathBuf::from);
+        default_clone_dir_in(last_used, home.as_deref())
+    }
+
+    /// Where [`Self::clone_repo_with`] would put a clone of `url`, and what
+    /// would stop it, read from the filesystem alone. An empty `url` previews
+    /// the destination folder itself.
+    pub fn preview_clone_destination(
+        url: &str,
+        target_dir: &str,
+    ) -> Result<CloneDestinationPreview, CommandError> {
+        let url = url.trim();
+        let dest = resolve_clone_destination(Path::new(target_dir.trim()))?;
+        let is_parent_directory = dest.is_dir();
+        let dest_is_repo = dest.join(".git").exists();
+        let clone_path = if is_parent_directory && !url.is_empty() {
+            resolve_clone_destination(&dest.join(crate::engine::git_cli::repo_name_from_url(url)))?
+        } else {
+            dest
+        };
+        let problem = if dest_is_repo {
+            Some("Destination is already a Git repository".to_string())
+        } else if is_parent_directory && url.is_empty() {
+            None
+        } else if clone_path.join(".git").exists() {
+            Some(format!("Already cloned at {}", clone_path.display()))
+        } else if std::fs::symlink_metadata(&clone_path).is_ok() {
+            Some(format!("Already exists: {}", clone_path.display()))
+        } else {
+            None
+        };
+        Ok(CloneDestinationPreview {
+            problem,
+            trusted_folder: covering_trusted_folder(&clone_path),
+            resolved_path: clone_path.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+/// Where a clone would land. Mirrors `CloneDestinationPreview` in
+/// `src/lib/repos/cloneDestination.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloneDestinationPreview {
+    pub resolved_path: String,
+    /// Why a clone there would fail, when it would.
+    pub problem: Option<String>,
+    /// The trusted folder the clone would sit in, which trusts it with no
+    /// further question.
+    pub trusted_folder: Option<String>,
+}
+
+fn default_clone_dir_in(last_used: Option<&str>, home: Option<&Path>) -> Option<String> {
+    /// Resolved, because a clone refuses a destination that is itself a symlink
+    /// (a linked `~/Projects`), and one that names no entry, such as `/`.
+    fn usable(dir: &Path) -> Option<PathBuf> {
+        if !dir.is_absolute() {
+            return None;
+        }
+        crate::engine::process::canonicalize_plain(dir)
+            .ok()
+            .filter(|dir| dir.is_dir() && dir.file_name().is_some())
+    }
+    last_used
+        .and_then(|dir| usable(Path::new(dir)))
+        .or_else(|| {
+            let home = home?;
+            usable(&home.join("Projects")).or_else(|| usable(home))
+        })
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// The deepest live trusted folder `path` is in. A store that cannot be read
+/// names none: the preview then promises nothing, and trust is judged again
+/// when the clone is opened.
+fn covering_trusted_folder(path: &Path) -> Option<String> {
+    crate::repository_trust::folder::list_all()
+        .ok()?
+        .folders
+        .into_iter()
+        .filter(|entry| entry.live)
+        // The store spells a folder `\\?\C:\...` on Windows and `path` is plain.
+        .filter_map(|entry| crate::engine::process::canonicalize_plain(&entry.folder).ok())
+        .filter(|folder| path.starts_with(folder))
+        .max_by_key(|folder| folder.components().count())
+        .map(|folder| folder.to_string_lossy().into_owned())
 }
 
 fn allocate_clone_staging(parent: &Path) -> Result<PathBuf, CommandError> {
@@ -6193,15 +6765,15 @@ fn require_plan_covers_range(
 /// Refuses a plan in which a squash or fixup has no kept commit before it, as
 /// git does ("cannot 'squash' without a previous commit"). A dropped step is
 /// not a commit to fold into: with only drops ahead of it the fold would amend
-/// the onto commit itself and `branch -f` would then move the branch onto that
-/// rewritten copy of the base. Pick and reword keep a commit; drop does not.
+/// the onto commit itself, a rewritten copy of the base. Pick, reword and edit
+/// keep a commit; drop does not.
 fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     let mut has_kept_commit = false;
     for step in steps {
         let folds_into_previous = match step.action {
             RebaseActionKind::Squash => Some("squash"),
             RebaseActionKind::Fixup => Some("fixup"),
-            RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
+            RebaseActionKind::Pick | RebaseActionKind::Reword(_) | RebaseActionKind::Edit => {
                 has_kept_commit = true;
                 None
             }
@@ -6220,42 +6792,185 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Composes the user-facing error for a failed rebase step together with any
-/// recovery failures that occurred while rolling back.
+/// The list of steps for `git rebase -i`, one line per step, with git's
+/// `update-ref` for each stacked branch.
 ///
-/// The step error always leads verbatim. When `abort_result` is
-/// `Some(Err(..))` (a cherry-pick was mid-flight and could not be aborted) or
-/// `restore_result` is `Err(..)` (the checkout back to the original branch /
-/// HEAD failed), an explicit clause names the failure and the true end-state,
-/// so a locked index or full disk can never hide behind the primary error.
-/// Pure: no git, fully unit-testable.
-fn combine_step_failure_with_recovery(
-    step_error: &str,
-    abort_result: Option<&Result<(), CommandError>>, // None when no cherry-pick was in progress
-    restore_result: &Result<(), CommandError>,
-    original_branch: Option<&str>,
-    original_head: &str,
-) -> String {
-    let mut message = step_error.to_string();
-    if let Some(Err(abort_err)) = abort_result {
-        message.push_str(&format!(
-            "; additionally, `cherry-pick --abort` failed ({}) — \
-             the repository may still be mid-cherry-pick",
-            abort_err.message()
-        ));
+/// A stacked branch moves to what its commit became. Commits folded into that
+/// one still change it, so a branch is moved just before the next commit that
+/// is kept. A branch on a dropped commit goes to the commit before it.
+fn rebase_todo(
+    repo: &Path,
+    steps: &[RebaseStep],
+    oids: &[String],
+    stacked_branches: &[(String, String)],
+) -> Result<String, CommandError> {
+    fn move_branches(todo: &mut String, waiting: &mut Vec<&str>) {
+        for branch in waiting.drain(..) {
+            todo.push_str(&format!("update-ref refs/heads/{branch}\n"));
+        }
     }
-    if let Err(restore_err) = restore_result {
-        let target = match original_branch {
-            Some(branch) => branch.to_string(),
-            None => format!("HEAD {original_head}"),
+    let mut todo = String::new();
+    let mut waiting: Vec<&str> = Vec::new();
+    for (step, oid) in steps.iter().zip(oids) {
+        let line = match &step.action {
+            RebaseActionKind::Pick => format!("pick {oid}\n"),
+            RebaseActionKind::Edit => format!("edit {oid}\n"),
+            RebaseActionKind::Reword(subject) => reword_line(repo, oid, subject)?,
+            // Both keep only the message they fold into, as the dialog has
+            // always done; git's `squash` would join the messages.
+            RebaseActionKind::Squash | RebaseActionKind::Fixup => format!("fixup {oid}\n"),
+            RebaseActionKind::Drop => format!("drop {oid}\n"),
         };
-        message.push_str(&format!(
-            "; additionally, restoring {target} failed ({}) — \
-             HEAD may remain detached at the rebase base",
-            restore_err.message()
-        ));
+        if matches!(
+            step.action,
+            RebaseActionKind::Pick | RebaseActionKind::Edit | RebaseActionKind::Reword(_)
+        ) {
+            move_branches(&mut todo, &mut waiting);
+        }
+        todo.push_str(&line);
+        waiting.extend(
+            stacked_branches
+                .iter()
+                .filter(|(_, at)| at == oid)
+                .map(|(branch, _)| branch.as_str()),
+        );
     }
-    message
+    move_branches(&mut todo, &mut waiting);
+    Ok(todo)
+}
+
+/// The step that gives `oid` the subject `new_subject`, keeping its body.
+///
+/// The new message has to outlive this call, because the rebase can stop before
+/// it gets there. So it is written now, as a copy of the commit that differs in
+/// its message only, and that copy is what the step names. `reword` rather than
+/// `pick`, so that the commit hooks see the message.
+fn reword_line(repo: &Path, oid: &str, new_subject: &str) -> Result<String, CommandError> {
+    // Through `log`, not `cat-file`: it gives UTF-8 whatever the commit is
+    // written in, and leaves out a signature that no longer fits.
+    let read = git_text(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--date=raw",
+            "--format=%T%n%P%n%an <%ae> %ad%n%cn <%ce> %cd%n%B",
+            oid,
+        ],
+    )?;
+    let mut fields = read.splitn(5, '\n');
+    let (Some(tree), Some(parents), Some(author), Some(committer), Some(original)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(format!("Cannot read the commit {oid} to reword it").into());
+    };
+    let message = tidy_message(&reworded_message(original.trim_end(), new_subject));
+    if message.contains('\0') {
+        return Err("A commit message cannot hold a NUL character".into());
+    }
+    if message.is_empty() {
+        // Nothing to say instead: the commit keeps its message.
+        return Ok(format!("pick {oid}\n"));
+    }
+    let parents: String = parents
+        .split_whitespace()
+        .map(|parent| format!("parent {parent}\n"))
+        .collect();
+    let commit =
+        format!("tree {tree}\n{parents}author {author}\ncommitter {committer}\n\n{message}");
+    let written = git_with_stdin(
+        repo,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        commit.as_bytes(),
+    )?;
+    let written = String::from_utf8_lossy(&written).trim().to_string();
+    // `reword` goes through git's editor, which takes lines that look like its
+    // own comments out of the message. Such a message is picked as it stands.
+    let verb = if holds_comment_line(repo, &message)? {
+        "pick"
+    } else {
+        "reword"
+    };
+    Ok(format!("{verb} {written}\n"))
+}
+
+/// `message` as `git commit -m` records it: no space at the end of a line, no
+/// blank lines around it, and one at most between paragraphs.
+fn tidy_message(message: &str) -> String {
+    let mut tidy = String::with_capacity(message.len() + 1);
+    let mut blank = false;
+    for line in message.lines().map(str::trim_end) {
+        if line.is_empty() {
+            blank = !tidy.is_empty();
+            continue;
+        }
+        if std::mem::take(&mut blank) {
+            tidy.push('\n');
+        }
+        tidy.push_str(line);
+        tidy.push('\n');
+    }
+    tidy
+}
+
+/// Whether git's editor would read a line of `message` as a comment.
+fn holds_comment_line(repo: &Path, message: &str) -> Result<bool, CommandError> {
+    let set = git_captured(
+        repo,
+        &["config", "--get-regexp", r"^core\.comment(char|string)$"],
+    )?;
+    let set = String::from_utf8_lossy(&set.stdout).into_owned();
+    let mut marks: Vec<&str> = set
+        .lines()
+        .filter_map(|line| Some(line.split_once(' ')?.1))
+        .filter(|mark| !mark.is_empty())
+        .collect();
+    marks.push("#");
+    Ok(message
+        .lines()
+        .any(|line| marks.iter().any(|mark| line.starts_with(mark))))
+}
+
+/// The steps of a rebase that is about to start, for git to copy. In the
+/// worktree's own Git directory, and gone when this is dropped.
+struct RebaseTodoFile {
+    path: PathBuf,
+}
+
+impl RebaseTodoFile {
+    fn write(repo: &Path, todo: &str) -> Result<Self, CommandError> {
+        use std::io::Write as _;
+        let (git_dir, _) = crate::repository_trust::git_directories(repo)?;
+        let path = git_dir.join("gitpulse").join("rebase-todo");
+        let written = (|| {
+            // One left by a crash. Not opened over: it could be a link by now.
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            std::fs::create_dir_all(git_dir.join("gitpulse"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(todo.as_bytes())
+        })();
+        let file = Self { path };
+        written.map_err(|error| format!("Cannot write the steps of the rebase: {error}"))?;
+        Ok(file)
+    }
+}
+
+impl Drop for RebaseTodoFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Resolves a clone destination the way [`crate::engine::git_cli::sandbox_join_canonical`]
@@ -6745,11 +7460,7 @@ impl GitWriter {
         let repo = validate_repo(repo_path)?;
         let literal = literal_paths(&repo, paths)?;
         let wt_lock = worktree_mutation_lock(&repo);
-        let _wt_guard = wt_lock.lock().map_err(|_| {
-            CommandError::from(
-                "A previous repository mutation panicked; restart Waylode before resolving",
-            )
-        })?;
+        let _wt_guard = wt_lock.lock()?;
 
         let (side_flag, target_stage, side_label) = match side {
             BulkResolveSide::Ours => ("--ours", 2u8, "ours"),
@@ -7304,8 +8015,8 @@ pub fn is_full_oid(text: &str) -> bool {
 /// Caller audit (all four call sites pass exactly one commit-ish each,
 /// sourced from the frontend as OIDs or branch names):
 ///
-/// - `execute_rebase_sequence`: `onto_commit` → `checkout --detach`, step
-///   `commit_id` → `cherry-pick`;
+/// - `execute_rebase_sequence`: `onto_commit` → `rebase -i`, step
+///   `commit_id` → `rev-parse`;
 /// - `worktree::add_worktree`: `start_point` → `worktree add … <start>`;
 /// - `git_reader::get_file_blob`: still independently rejects `:` (a leftover
 ///   belt from when it concatenated `<rev>:<path>`). Blob bytes now come from
@@ -7616,6 +8327,15 @@ fn read_op_payload(
     snapshot_oid: &str,
 ) -> Result<OpSnapshotPayload, CommandError> {
     let raw = git_text(repo, &["cat-file", "commit", snapshot_oid])?;
+    parse_op_payload(&raw, seq, op_ref, snapshot_oid)
+}
+
+fn parse_op_payload(
+    raw: &str,
+    seq: u64,
+    op_ref: &str,
+    snapshot_oid: &str,
+) -> Result<OpSnapshotPayload, CommandError> {
     let (_, body) = raw
         .split_once("\n\n")
         .ok_or_else(|| format!("Snapshot {op_ref} ({snapshot_oid}) has no commit message body"))?;
@@ -7630,6 +8350,37 @@ fn read_op_payload(
         .into());
     }
     Ok(payload)
+}
+
+/// The payloads of `tips` by ref name, read in one process. A snapshot whose
+/// payload cannot be read is left out, which is never a reason to delete it.
+fn read_op_payloads(
+    repo: &Path,
+    tips: &[(u64, String, String)],
+) -> HashMap<String, OpSnapshotPayload> {
+    const SNAPSHOT_COMMIT: BatchObject = BatchObject {
+        kind: "commit",
+        noun: "op snapshot",
+    };
+    let oids: Vec<String> = tips.iter().map(|(_, _, oid)| oid.clone()).collect();
+    let commits = read_objects_batch(
+        repo,
+        &oids,
+        SNAPSHOT_COMMIT,
+        MAX_OUTPUT_BYTES,
+        &|bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned(),
+    );
+    tips.iter()
+        .filter_map(|(seq, op_ref, oid)| {
+            let payload = match commits.get(oid) {
+                Some(Ok(raw)) => parse_op_payload(raw, *seq, op_ref, oid),
+                // Every payload lists all refs, so many together can pass the
+                // output limit that each one alone stays under.
+                _ => read_op_payload(repo, *seq, op_ref, oid),
+            };
+            Some((op_ref.clone(), payload.ok()?))
+        })
+        .collect()
 }
 
 fn resolve_snapshot_tree_oid(repo: &Path, head_oid: Option<&str>) -> Result<String, CommandError> {
@@ -7657,6 +8408,7 @@ fn prune_op_snapshots_locked(
     let needed = crate::engine::post_land_restack::needed_snapshots(repo)?;
     let mut tips = list_op_ref_tips(repo)?;
     tips.retain(|(_, op_ref, _)| !needed.contains(op_ref));
+    let payloads = read_op_payloads(repo, &tips);
     let mut survivors: Vec<(u64, String, String)> = Vec::new();
     let mut removed = 0usize;
 
@@ -7665,14 +8417,11 @@ fn prune_op_snapshots_locked(
         let expired = if is_kept {
             false
         } else {
-            match read_op_payload(repo, seq, &op_ref, &snapshot_oid) {
-                Ok(payload) => {
-                    now_secs > payload.created_at
-                        && (now_secs - payload.created_at) as u64 > expiry_secs
-                }
-                // Corrupt/unparseable op ref is cleaned up on prune only when expired isn't known? Keep readable-only expiry, avoid silent data loss unless unreadable? Wait: don't delete valid newer refs on transient read errors; only delete verified expired ones.
-                Err(_) => false,
-            }
+            // Only a payload that was read can say that it is old.
+            payloads.get(&op_ref).is_some_and(|payload| {
+                now_secs > payload.created_at
+                    && (now_secs - payload.created_at) as u64 > expiry_secs
+            })
         };
         if expired {
             let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
@@ -8850,9 +9599,7 @@ impl GitWriter {
     ) -> Result<usize, CommandError> {
         let repo = validate_repo(repo_path)?;
         let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock()?;
         prune_op_snapshots_locked(&repo, now_secs, max_ops, expiry_secs, None)
     }
 
@@ -8868,11 +9615,12 @@ impl GitWriter {
             live_refs.into_iter().map(|r| (r.refname, r.oid)).collect();
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
+        let mut payloads = read_op_payloads(&repo, &tips);
 
         let cap = limit.clamp(1, OP_MAX_LIST_LIMIT);
         let mut parsed = Vec::new();
         for (seq, op_ref, snapshot_oid) in tips {
-            let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
+            let Some(payload) = payloads.remove(&op_ref) else {
                 continue;
             };
             let refs = payload
@@ -9540,7 +10288,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false, None),
         );
         assert_refused(
             dir.path(),
@@ -9549,6 +10297,7 @@ mod tests {
                 repo,
                 &[git_stdout(dir.path(), &["rev-parse", "HEAD"])],
                 false,
+                None,
             ),
         );
         assert_refused(
@@ -9591,7 +10340,7 @@ mod tests {
                     action: RebaseActionKind::Pick,
                 }],
             )
-            .map(|()| String::new()),
+            .map(|_| String::new()),
         );
         assert_eq!(
             refs_snapshot(dir.path()),
@@ -9609,7 +10358,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false, None)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -9635,7 +10384,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("origin"),
             Some("main"),
-            None,
+            PullOptions::default(),
         )
         .expect_err("pull must refuse the fixture identity");
         assert!(
@@ -10517,6 +11266,60 @@ mod tests {
     }
 
     #[test]
+    fn a_gitignore_rule_is_added_once_and_every_other_byte_stays() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let file = dir.path().join(".gitignore");
+        let add = |pattern: &str| GitWriter::add_to_gitignore(root, pattern);
+
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "create");
+        assert!(add("/a [1].txt").unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"/a [1].txt\n");
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "modify");
+        assert!(!add("/a [1].txt").unwrap());
+
+        // No newline at the end, CRLF, and a byte that is not UTF-8.
+        std::fs::write(&file, b"# \xff\r\n*.log\r\n/dist/").unwrap();
+        assert!(!add("*.log").unwrap());
+        assert!(!add("/dist/").unwrap());
+        assert!(add("*.tmp").unwrap());
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"# \xff\r\n*.log\r\n/dist/\r\n*.tmp\r\n"
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_ignore_rule_is_refused() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let long = "a".repeat(4097);
+        for pattern in [
+            "", "  ", "/", "# note", "!keep", "a\nb", "a\rb", "a\0b", &long,
+        ] {
+            assert!(
+                GitWriter::add_to_gitignore(root, pattern).is_err(),
+                "{pattern:?}"
+            );
+        }
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_gitignore_is_left_as_it_is() {
+        let dir = init_repo_with_commit();
+        std::fs::write(dir.path().join("rules"), "*.log\n").unwrap();
+        std::os::unix::fs::symlink("rules", dir.path().join(".gitignore")).unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert!(GitWriter::add_to_gitignore(root, "*.tmp").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rules")).unwrap(),
+            "*.log\n"
+        );
+    }
+
+    #[test]
     fn restore_file_from_commit_restores_modified_file_without_touching_index() {
         let dir = init_repo_with_commit();
         let root = dir.path().to_str().unwrap();
@@ -11233,6 +12036,53 @@ mod tests {
         );
     }
 
+    /// A lock file that cannot be opened used to panic with the in-process mutex
+    /// held, which then refused every conflict resolution until a restart.
+    #[test]
+    fn a_mutation_lock_that_cannot_be_taken_fails_one_operation_and_not_the_next() {
+        let dir = init_repo_with_commit();
+        let repo = repo_path(&dir);
+        let locks = dir.path().join(".git").join("gitpulse");
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        let branch = || GitWriter::create_branch(&repo, "later", None);
+        let stage = || GitWriter::stage_file(&repo, "new.txt");
+
+        // A directory where the lock file belongs cannot be opened for writing.
+        for name in ["mutation.lock", "worktree.lock"] {
+            std::fs::create_dir_all(locks.join(name)).unwrap();
+        }
+        for (what, failed) in [("branch", branch()), ("stage", stage())] {
+            let error = failed.expect_err(what);
+            assert!(
+                error
+                    .message()
+                    .contains("cannot open repository mutation lock"),
+                "{what}: {}",
+                error.message()
+            );
+        }
+
+        for name in ["mutation.lock", "worktree.lock"] {
+            std::fs::remove_dir(locks.join(name)).unwrap();
+        }
+        branch().expect("a branch once the lock can be opened");
+        stage().expect("staging once the lock can be opened");
+    }
+
+    #[test]
+    fn a_mutation_that_panicked_does_not_refuse_the_next_one() {
+        let dir = init_repo_with_commit();
+        let lock = super::worktree_mutation_lock(&validate_repo(&repo_path(&dir)).unwrap());
+        let held = lock.clone();
+        std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("a mutation failed");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(lock.lock().is_ok());
+    }
+
     const MUTATION_LOCK_HOLD_CHILD: &str =
         "engine::git_writer::tests::repo_mutation_lock_hold_child";
     const MUTATION_LOCK_RACE_CHILD: &str =
@@ -11469,7 +12319,7 @@ mod tests {
         let commits = vec!["1111111".to_string(), "2222222".to_string()];
 
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            GitWriter::replay_argv("cherry-pick", &commits, false, true, None).unwrap(),
             vec![
                 "git",
                 "cherry-pick",
@@ -11480,24 +12330,81 @@ mod tests {
             ]
         );
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            GitWriter::replay_argv("cherry-pick", &commits, false, false, None).unwrap(),
             vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
         );
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            GitWriter::replay_argv("cherry-pick", &commits, true, true, None).unwrap(),
             vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
         );
         assert_eq!(
-            GitWriter::replay_argv("revert", &commits, false, true),
+            GitWriter::replay_argv("revert", &commits, false, true, None).unwrap(),
             vec!["git", "revert", "--no-edit", "1111111", "2222222"]
         );
+    }
+
+    #[test]
+    fn replay_argv_names_the_parent_of_one_merge_commit() {
+        let one = vec!["1111111".to_string()];
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &one, false, true, Some(1)).unwrap(),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "-m",
+                "1",
+                "1111111"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &one, true, false, Some(2)).unwrap(),
+            vec!["git", "revert", "--no-commit", "-m", "2", "1111111"]
+        );
+        assert!(GitWriter::replay_argv("revert", &one, false, false, Some(0)).is_err());
+        let two = vec!["1111111".to_string(), "2222222".to_string()];
+        assert!(GitWriter::replay_argv("revert", &two, false, false, Some(1)).is_err());
+    }
+
+    /// `feature` merged into `main`, which had moved on: `f00.txt` came with
+    /// the merge and `main.txt` was on `main`.
+    #[test]
+    fn a_merge_commit_is_reverted_and_cherry_picked_against_the_parent_named() {
+        let (dir, base, commits) = feature_ahead_of_main(1);
+        let path = dir.path().to_str().unwrap();
+        git_in(dir.path(), &["checkout", "-q", "main"]);
+        write_commit(&dir, "main.txt", "main\n", "main work");
+        git_in(dir.path(), &["merge", "-q", "--no-edit", "feature"]);
+        let merge = head_oid(&dir);
+        let merged = std::slice::from_ref(&merge);
+        let has = |file: &str| dir.path().join(file).exists();
+
+        // What there is no parent for is refused with nothing changed.
+        assert!(GitWriter::revert(path, merged, false, None).is_err());
+        assert!(GitWriter::revert(path, merged, false, Some(3)).is_err());
+        assert!(GitWriter::revert(path, &commits, false, Some(1)).is_err());
+        assert_eq!(head_oid(&dir), merge);
+        assert!(crate::engine::repo_op::detect_kind(dir.path())
+            .unwrap()
+            .is_none());
+
+        GitWriter::revert(path, merged, false, Some(1)).expect("revert the merge");
+        assert!(!has("f00.txt"), "what the merge brought in is gone");
+        assert!(has("main.txt"), "the first parent's work stays");
+
+        git_in(dir.path(), &["checkout", "-q", "-b", "elsewhere", &base]);
+        GitWriter::cherry_pick(path, merged, false, true, Some(1)).expect("pick the merge");
+        assert!(has("f00.txt") && !has("main.txt"));
+        let body = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains(&merge), "-x still records the origin: {body}");
     }
 
     #[test]
     fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
         let (dir, _base, commits) = feature_ahead_of_main(1);
         let repo = dir.path().to_str().unwrap();
-        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+        let err = GitWriter::cherry_pick(repo, &commits, true, true, None)
             .expect_err("record_origin with no_commit must be rejected");
         assert!(
             err.message().contains("-x") && err.message().contains("--no-commit"),
@@ -11514,7 +12421,7 @@ mod tests {
         crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
         assert_eq!(head_oid(&dir), base);
 
-        GitWriter::cherry_pick(repo, &commits, false, true)
+        GitWriter::cherry_pick(repo, &commits, false, true, None)
             .expect("oldest-first batch cherry-pick with -x should land cleanly");
 
         let replayed: Vec<String> = git_text(
@@ -11539,6 +12446,44 @@ mod tests {
                 "expected file f{index:02}.txt from commit {index}"
             );
         }
+    }
+
+    #[test]
+    fn bisect_start_parks_a_session_that_the_banner_can_end() {
+        use crate::engine::repo_op::{detect_kind, OperationKind};
+        let (dir, base, commits) = feature_ahead_of_main(5);
+        let path = dir.path().to_str().unwrap();
+
+        // A revision git does not know is refused as one, not read as a path.
+        assert!(GitWriter::bisect_start(path, "HEAD", "no-such-revision").is_err());
+        // Good and bad the wrong way round: git refuses and leaves nothing behind.
+        assert!(GitWriter::bisect_start(path, &base, "HEAD").is_err());
+        assert_eq!(detect_kind(dir.path()).unwrap(), None);
+        assert_eq!(head_oid(&dir), commits[4]);
+
+        let said = GitWriter::bisect_start(path, "HEAD", &base).expect("bisect starts");
+        assert!(said.starts_with("Bisecting: "), "{said}");
+        assert_eq!(
+            detect_kind(dir.path()).unwrap(),
+            Some(OperationKind::Bisect)
+        );
+        assert!(commits[..4].contains(&head_oid(&dir)), "a commit to test");
+
+        let again = GitWriter::bisect_start(path, "HEAD", &base).expect_err("already bisecting");
+        assert!(again.message().contains("bisect"), "{}", again.message());
+
+        git_in(dir.path(), &["bisect", "reset"]);
+        assert_eq!(head_oid(&dir), commits[4], "ending it goes back");
+    }
+
+    #[test]
+    fn bisect_start_argv_separates_revisions_from_paths_and_refuses_flags() {
+        assert_eq!(
+            GitWriter::bisect_start_argv("HEAD", "v1.0").unwrap(),
+            ["git", "bisect", "start", "HEAD", "v1.0", "--"]
+        );
+        assert!(GitWriter::bisect_start_argv("--no-checkout", "v1.0").is_err());
+        assert!(GitWriter::bisect_start_argv("HEAD", "").is_err());
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits
@@ -11665,6 +12610,137 @@ mod tests {
     }
 
     #[test]
+    fn commit_argv_carries_signoff_and_the_signing_choice() {
+        let argv = |amend, message: &str, fixup, options| {
+            GitWriter::commit_argv(message, amend, true, fixup, None, options)
+                .unwrap()
+                .join(" ")
+        };
+        let options = |signoff, sign| CommitOptions { signoff, sign };
+        assert_eq!(
+            argv(false, "m", None, CommitOptions::default()),
+            "git commit -m m --no-verify"
+        );
+        assert_eq!(
+            argv(false, "m", None, options(true, None)),
+            "git commit -m m --signoff --no-verify"
+        );
+        assert_eq!(
+            argv(true, "", None, options(true, Some(true))),
+            "git commit --amend --no-edit --signoff --gpg-sign --no-verify"
+        );
+        assert_eq!(
+            argv(false, "", Some("deadbeef"), options(false, Some(false))),
+            "git commit --fixup=deadbeef --no-gpg-sign --no-verify"
+        );
+    }
+
+    #[test]
+    fn signoff_is_added_once_by_commit_amend_and_quick_commit() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let signoff = CommitOptions {
+            signoff: true,
+            sign: None,
+        };
+        let trailers = || {
+            git_text(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Signed-off-by,valueonly)",
+                ],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let ident = git_text(dir.path(), &["var", "GIT_COMMITTER_IDENT"]).unwrap();
+        let expected = ident[..=ident.find('>').unwrap()].to_string();
+
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        GitWriter::quick_commit_with_options(
+            path,
+            "feat: quick",
+            SecretPolicy::Enforce,
+            false,
+            None,
+            signoff,
+        )
+        .expect("quick commit with sign-off");
+        assert_eq!(trailers(), expected);
+
+        let commit = |message: &str, amend| {
+            GitWriter::commit_with_options(
+                path,
+                message,
+                amend,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                signoff,
+            )
+        };
+        commit("", true).expect("amend keeping the message");
+        assert_eq!(trailers(), expected, "an amend does not repeat the trailer");
+
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        git_in(dir.path(), &["add", "tracked.txt"]);
+        commit("feat: staged", false).expect("commit with sign-off");
+        assert_eq!(trailers(), expected);
+    }
+
+    /// The choice outranks `commit.gpgSign` both ways. The signing program does
+    /// not exist, so a commit git tries to sign fails and the others land.
+    #[test]
+    fn the_signing_choice_outranks_the_configured_default() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let missing = dir.path().join("no-such-signer");
+        git_in(dir.path(), &["config", "gpg.format", "openpgp"]);
+        git_in(
+            dir.path(),
+            &["config", "gpg.program", missing.to_str().unwrap()],
+        );
+        let commit = |configured: &str, sign: Option<bool>| {
+            git_in(dir.path(), &["config", "commit.gpgsign", configured]);
+            let before = head_oid(&dir);
+            std::fs::write(
+                dir.path().join("tracked.txt"),
+                format!("{configured} {sign:?}\n"),
+            )
+            .unwrap();
+            git_in(dir.path(), &["add", "tracked.txt"]);
+            let result = GitWriter::commit_with_options(
+                path,
+                "chore: signing choice",
+                false,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                CommitOptions {
+                    signoff: false,
+                    sign,
+                },
+            );
+            assert_eq!(result.is_ok(), head_oid(&dir) != before);
+            result.is_ok()
+        };
+        assert!(!commit("true", None), "the configured default signs");
+        assert!(commit("true", Some(false)), "asked not to sign");
+        assert!(
+            commit("false", None),
+            "the configured default does not sign"
+        );
+        assert!(!commit("false", Some(true)), "asked to sign");
+    }
+
+    #[test]
     fn rebase_update_refs_moves_stacked_branches_and_handles_fixup_and_drop() {
         let (dir, base, commits) = feature_ahead_of_main(4);
         let path = dir.path().to_str().unwrap();
@@ -11725,7 +12801,7 @@ mod tests {
     }
 
     #[test]
-    fn rebase_update_refs_leaves_stacked_branches_unchanged_on_conflict_rollback() {
+    fn rebase_update_refs_leaves_stacked_branches_unchanged_when_a_conflict_is_aborted() {
         let (dir, base, commits) = feature_ahead_of_main(2);
         let path = dir.path().to_str().unwrap();
         // Add a third commit that modifies f00.txt so reordering c2 before c0 conflicts
@@ -11750,8 +12826,15 @@ mod tests {
             },
         ];
 
-        let err = GitWriter::execute_rebase_sequence_with_update_refs(path, &base, &steps, true);
-        assert!(err.is_err(), "conflicting rebase must fail and roll back");
+        let outcome =
+            GitWriter::execute_rebase_sequence_with_update_refs(path, &base, &steps, true).unwrap();
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Paused);
+        assert_eq!(
+            rev(dir.path(), "stack/mid"),
+            orig_mid,
+            "stacked branch must not move while the rebase is stopped"
+        );
+        act(&dir, crate::engine::repo_op::OperationAction::Abort).unwrap();
 
         let mid_after = git_text(dir.path(), &["rev-parse", "stack/mid"])
             .unwrap()
@@ -11759,7 +12842,7 @@ mod tests {
             .to_string();
         assert_eq!(
             mid_after, orig_mid,
-            "stacked branch must remain untouched after rollback"
+            "stacked branch must remain untouched after an abort"
         );
         assert_eq!(head_oid(&dir), orig_feature, "feature branch restored");
     }
@@ -11936,8 +13019,8 @@ mod tests {
         assert_eq!(head_oid(&dir), tip);
     }
 
-    /// The replay is cherry-pick based, which cannot carry a merge commit, so
-    /// a range holding one is refused before any state is touched.
+    /// A list of single commits cannot carry a merge commit, so a range
+    /// holding one is refused before any state is touched.
     #[test]
     fn rebase_refuses_a_range_that_holds_a_merge_commit() {
         let (dir, base, commits) = feature_ahead_of_main(2);
@@ -12177,106 +13260,265 @@ mod tests {
         assert!(!dir.path().join("d.txt").exists());
     }
 
-    /// Pure-message tests for rebase recovery reporting: the step error always
-    /// leads verbatim, and every recovery failure (abort and/or restore) must
-    /// be named with its true end-state instead of being swallowed behind the
-    /// primary failure.
+    fn rev(dir: &Path, name: &str) -> String {
+        git_text(dir, &["rev-parse", name])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn step(commit_id: &str, action: RebaseActionKind) -> RebaseStep {
+        RebaseStep {
+            commit_id: commit_id.to_string(),
+            action,
+        }
+    }
+
+    /// `feature` with "one" and "two" both editing `shared.txt`, then a commit
+    /// that touches nothing they do. Picking "two" first conflicts.
+    fn feature_that_conflicts_when_reordered() -> (tempfile::TempDir, String, [String; 3]) {
+        let dir = init_repo_with_commit();
+        let base = write_commit(&dir, "shared.txt", "zero\n", "base commit");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        let one = write_commit(&dir, "shared.txt", "one\n", "one");
+        let two = write_commit(&dir, "shared.txt", "two\n", "two");
+        let three = write_commit(&dir, "other.txt", "three\n", "three\n\nits body");
+        (dir, base, [one, two, three])
+    }
+
+    fn act(
+        dir: &tempfile::TempDir,
+        action: crate::engine::repo_op::OperationAction,
+    ) -> Result<String, CommandError> {
+        crate::engine::repo_op::run_action_with(dir.path().to_str().unwrap(), action, |_| Ok(()))
+            .map(|(_, output)| output)
+    }
+
+    fn subjects(dir: &tempfile::TempDir, range: &str) -> Vec<String> {
+        git_text(dir.path(), &["log", "--reverse", "--format=%s", range])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn parked(dir: &tempfile::TempDir) -> Option<crate::engine::repo_op::RepoOperation> {
+        crate::engine::repo_op::detect(&dir.path().canonicalize().unwrap()).unwrap()
+    }
+
     #[test]
-    fn combine_step_failure_clean_recovery_returns_step_error_verbatim() {
-        let msg = combine_step_failure_with_recovery(
-            "Rebase step failed (pick abc123): conflict",
+    fn a_rebase_parks_on_a_conflict_and_continues_with_the_rest_of_the_plan() {
+        use crate::engine::repo_op::{OperationAction, PauseReason};
+        let (dir, base, [one, two, three]) = feature_that_conflicts_when_reordered();
+        let tip = head_oid(&dir);
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[
+                step(&two, RebaseActionKind::Pick),
+                step(&one, RebaseActionKind::Drop),
+                step(&three, RebaseActionKind::Reword("third".into())),
+            ],
+        )
+        .expect("a conflict is a stop, not a failure");
+
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Paused);
+        assert_eq!(outcome.detail, None, "the conflict says it all");
+        let stopped = outcome.operation.expect("what it is stopped in");
+        assert_eq!(stopped.pause_reason, Some(PauseReason::Conflict));
+        assert_eq!(stopped.conflicted_paths, ["shared.txt"]);
+        assert_eq!(stopped.head_ref.as_deref(), Some("feature"));
+        assert_eq!(rev(dir.path(), "feature"), tip, "the branch has not moved");
+        assert!(
+            !dir.path().join(".git/gitpulse/rebase-todo").exists(),
+            "the steps are git's own by now"
+        );
+
+        std::fs::write(dir.path().join("shared.txt"), "resolved\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "shared.txt"]);
+        assert_eq!(
+            parked(&dir).unwrap().pause_reason,
             None,
-            &Ok(()),
-            Some("main"),
-            "0000000000000000000000000000000000000000",
+            "a resolved conflict is not an edit stop"
+        );
+        act(&dir, OperationAction::Continue).expect("the rest of the plan runs");
+
+        assert_eq!(parked(&dir), None);
+        assert_eq!(
+            subjects(&dir, &format!("{base}..feature")),
+            ["two", "third"]
         );
         assert_eq!(
-            msg, "Rebase step failed (pick abc123): conflict",
-            "clean recovery must not add any clauses"
+            head_message(&dir),
+            "third\n\nits body",
+            "a message planned before the stop is still written after it"
+        );
+        let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "feature");
+    }
+
+    #[test]
+    fn a_parked_rebase_can_be_aborted_or_skipped() {
+        use crate::engine::repo_op::OperationAction;
+        for action in [OperationAction::Abort, OperationAction::Skip] {
+            let (dir, base, [one, two, three]) = feature_that_conflicts_when_reordered();
+            let tip = head_oid(&dir);
+            let outcome = GitWriter::execute_rebase_sequence(
+                dir.path().to_str().unwrap(),
+                &base,
+                &[
+                    step(&two, RebaseActionKind::Pick),
+                    step(&one, RebaseActionKind::Drop),
+                    step(&three, RebaseActionKind::Pick),
+                ],
+            )
+            .unwrap();
+            assert_eq!(outcome.status, RebaseOutcomeStatus::Paused);
+
+            act(&dir, action).unwrap();
+
+            assert_eq!(parked(&dir), None, "{action:?}");
+            if action == OperationAction::Abort {
+                assert_eq!(rev(dir.path(), "feature"), tip);
+                assert_eq!(head_oid(&dir), tip);
+            } else {
+                assert_eq!(subjects(&dir, &format!("{base}..feature")), ["three"]);
+            }
+        }
+    }
+
+    /// The branch on the commit that is amended goes to the amended commit.
+    #[test]
+    fn an_edit_step_stops_at_its_commit_so_it_can_be_amended() {
+        use crate::engine::repo_op::{OperationAction, PauseReason};
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        crate::test_support::git_in(dir.path(), &["branch", "stack/mid", &commits[1]]);
+        let mut steps = picks(&commits);
+        steps[1].action = RebaseActionKind::Edit;
+
+        let outcome = GitWriter::execute_rebase_sequence_with_update_refs(
+            dir.path().to_str().unwrap(),
+            &base,
+            &steps,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Paused);
+        let stopped = outcome.operation.unwrap();
+        assert_eq!(stopped.pause_reason, Some(PauseReason::Edit));
+        assert_eq!(stopped.conflicted_total, 0);
+        assert!(stopped.allows(OperationAction::Continue));
+        assert_eq!(head_message(&dir), "feature 01");
+        assert!(!dir.path().join("f02.txt").exists(), "stopped before it");
+        assert_eq!(rev(dir.path(), "stack/mid"), commits[1], "moved at the end");
+
+        // A second rebase is told why it cannot start, and leaves this one be.
+        let refused =
+            GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
+                .expect_err("a rebase is under way");
+        assert!(
+            refused.message().contains("rebase is in progress"),
+            "{}",
+            refused.message()
+        );
+
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "--amend", "-m", "amended"]);
+        act(&dir, OperationAction::Continue).unwrap();
+
+        assert_eq!(parked(&dir), None);
+        assert_eq!(
+            subjects(&dir, &format!("{base}..feature")),
+            ["feature 00", "amended", "feature 02"]
+        );
+        assert_eq!(rev(dir.path(), "stack/mid"), rev(dir.path(), "feature~1"));
+    }
+
+    /// Waylode plans no `exec`, but tells one that failed from a conflict.
+    #[test]
+    fn a_rebase_stopped_by_a_failed_command_says_so() {
+        use crate::engine::repo_op::PauseReason;
+        let (dir, base, _commits) = feature_ahead_of_main(1);
+        let run = git_captured(dir.path(), &["rebase", "--exec", "false", &base]).unwrap();
+        assert!(!run.success);
+        assert_eq!(
+            parked(&dir).unwrap().pause_reason,
+            Some(PauseReason::ExecFailed)
+        );
+    }
+
+    /// A reworded commit keeps its author and date, and a line git's editor
+    /// would drop as a comment.
+    #[test]
+    fn a_reword_keeps_the_author_and_lines_that_look_like_comments() {
+        let (dir, base, commits) = feature_ahead_of_main(1);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "--cleanup=verbatim",
+                "--author=Ada L <ada@example.test>",
+                "--date=1000000000 +0100",
+                "-m",
+                "old\n\n#12 is fixed\n",
+            ],
+        );
+        let target = head_oid(&dir);
+        assert_ne!(target, commits[0]);
+
+        GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[step(&target, RebaseActionKind::Reword("new".into()))],
+        )
+        .unwrap();
+
+        assert_eq!(head_message(&dir), "new\n\n#12 is fixed");
+        let author = git_text(
+            dir.path(),
+            &["log", "-1", "--date=raw", "--format=%an <%ae> %ad"],
+        )
+        .unwrap();
+        assert_eq!(author.trim(), "Ada L <ada@example.test> 1000000000 +0100");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reword_its_hook_refuses_is_parked_with_what_the_hook_said() {
+        let (dir, base, commits) = feature_ahead_of_main(1);
+        install_hook(
+            dir.path(),
+            "commit-msg",
+            "echo 'no ticket number' >&2\nexit 1",
+        );
+
+        let outcome = GitWriter::execute_rebase_sequence(
+            dir.path().to_str().unwrap(),
+            &base,
+            &[step(&commits[0], RebaseActionKind::Reword("new".into()))],
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, RebaseOutcomeStatus::Paused);
+        let said = outcome.detail.expect("why it stopped");
+        assert!(said.contains("no ticket number"), "{said}");
+        assert!(
+            !said.contains("Rebasing ("),
+            "progress is no reason: {said}"
         );
     }
 
     #[test]
-    fn combine_step_failure_names_failed_cherry_pick_abort() {
-        let msg = combine_step_failure_with_recovery(
-            "step boom",
-            Some(&Err(CommandError::from("index.lock exists"))),
-            &Ok(()),
-            Some("main"),
-            "abc",
+    fn tidy_message_is_what_git_commit_m_would_record() {
+        assert_eq!(
+            tidy_message("\n\nsubject  \n\n\n\nbody\t\n\n"),
+            "subject\n\nbody\n"
         );
-        assert!(msg.starts_with("step boom"), "step error leads: {msg}");
-        assert!(
-            msg.contains("`cherry-pick --abort` failed (index.lock exists)"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("may still be mid-cherry-pick"),
-            "end-state must warn about mid-cherry-pick: {msg}"
-        );
-        assert!(!msg.contains("restoring"), "restore succeeded: {msg}");
-    }
-
-    #[test]
-    fn combine_step_failure_names_failed_branch_restore() {
-        let msg = combine_step_failure_with_recovery(
-            "step boom",
-            None,
-            &Err(CommandError::from("disk full")),
-            Some("feature/x"),
-            "abc",
-        );
-        assert!(msg.starts_with("step boom"), "step error leads: {msg}");
-        assert!(
-            msg.contains("restoring feature/x failed (disk full)"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("HEAD may remain detached"),
-            "end-state must warn about detached HEAD: {msg}"
-        );
-        assert!(
-            !msg.contains("abort"),
-            "no cherry-pick was in flight: {msg}"
-        );
-    }
-
-    #[test]
-    fn combine_step_failure_reports_both_recovery_failures_in_order() {
-        let msg = combine_step_failure_with_recovery(
-            "step boom",
-            Some(&Err(CommandError::from("abort err"))),
-            &Err(CommandError::from("restore err")),
-            Some("main"),
-            "def456",
-        );
-        assert!(msg.starts_with("step boom"), "{msg}");
-        let abort_at = msg
-            .find("`cherry-pick --abort` failed")
-            .expect("abort clause present");
-        let restore_at = msg.find("restoring main failed").expect("restore clause");
-        assert!(
-            abort_at < restore_at,
-            "abort clause precedes restore clause: {msg}"
-        );
-    }
-
-    #[test]
-    fn combine_step_failure_detached_head_restore_names_head_oid() {
-        let msg = combine_step_failure_with_recovery(
-            "step boom",
-            None,
-            &Err(CommandError::from("locked index")),
-            None,
-            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-        );
-        assert!(
-            msg.contains(
-                "restoring HEAD deadbeefdeadbeefdeadbeefdeadbeefdeadbeef failed \
-                          (locked index)"
-            ),
-            "detached HEAD wording must name the oid: {msg}"
-        );
+        assert_eq!(tidy_message(" \n\n"), "");
+        assert_eq!(tidy_message("  indented\n"), "  indented\n");
     }
 
     /// Failed cleanup must identify retained data without claiming removal.
@@ -12536,7 +13778,7 @@ mod tests {
                 (
                     "pull",
                     forced("pull", &|| {
-                        GitWriter::pull(&path, Some(target), Some("main"), None)
+                        GitWriter::pull(&path, Some(target), Some("main"), PullOptions::default())
                     }),
                 ),
                 (
@@ -12555,6 +13797,12 @@ mod tests {
                     "push_tag",
                     forced("push", &|| GitWriter::push_tag(&path, target, "v1")),
                 ),
+                (
+                    "delete_remote_tag",
+                    forced("push", &|| {
+                        GitWriter::delete_remote_tag(&path, target, "v1")
+                    }),
+                ),
             ];
             for (what, result) in results {
                 let err = result.expect_err(what);
@@ -12569,6 +13817,54 @@ mod tests {
         }
         assert_eq!(refs_snapshot(repo.path()), before);
         assert_eq!(refs_snapshot(other.path()), other_before);
+    }
+
+    #[test]
+    fn delete_remote_tag_argv_validates_remote_and_tag() {
+        assert_eq!(
+            GitWriter::delete_remote_tag_argv("origin", "v1.2.3").unwrap(),
+            vec!["git", "push", "origin", "--delete", "refs/tags/v1.2.3"]
+        );
+        for (remote, tag) in [
+            ("origin", "refs/heads/v1"),
+            ("origin", "-f"),
+            ("origin", ""),
+            ("-origin", "v1"),
+        ] {
+            assert!(
+                GitWriter::delete_remote_tag_argv(remote, tag).is_err(),
+                "{remote:?} {tag:?}"
+            );
+        }
+    }
+
+    /// The remote also holds a branch named like the tag, and the local tag
+    /// exists: only the remote's tag goes.
+    #[test]
+    fn delete_remote_tag_removes_only_the_remote_tag() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "v1"]);
+        git_in(
+            repo.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/v1", "refs/tags/v1"],
+        );
+        let refs = |dir: &std::path::Path| {
+            git_stdout(dir, &["for-each-ref", "--format=%(refname)"])
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(refs(origin.path()).contains(&"refs/tags/v1".to_string()));
+
+        GitWriter::delete_remote_tag(&repo_path(&repo), "origin", "v1").expect("delete remote tag");
+
+        assert_eq!(refs(origin.path()), vec!["refs/heads/v1".to_string()]);
+        assert!(refs(repo.path()).contains(&"refs/tags/v1".to_string()));
     }
 
     #[test]
@@ -14002,22 +15298,117 @@ mod tests {
         assert_eq!(refused, "policy: no");
     }
 
+    fn rebase(yes: bool) -> PullOptions {
+        PullOptions {
+            rebase: Some(yes),
+            ..PullOptions::default()
+        }
+    }
+
     #[test]
     fn pull_argv_names_the_rebase_choice_and_never_a_branch_without_a_remote() {
-        assert_eq!(GitWriter::pull_argv(None, None, None), ["pull"]);
         assert_eq!(
-            GitWriter::pull_argv(None, None, Some(true)),
+            GitWriter::pull_argv(None, None, PullOptions::default()),
+            ["pull"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(None, None, rebase(true)),
             ["pull", "--rebase"]
         );
         assert_eq!(
-            GitWriter::pull_argv(Some("origin"), Some("main"), Some(false)),
+            GitWriter::pull_argv(Some("origin"), Some("main"), rebase(false)),
             ["pull", "--no-rebase", "origin", "main"]
         );
         assert_eq!(
-            GitWriter::pull_argv(None, Some("main"), None),
+            GitWriter::pull_argv(None, Some("main"), PullOptions::default()),
             ["pull"],
             "git would read a lone branch as a remote"
         );
+    }
+
+    #[test]
+    fn a_pull_plan_carries_ff_only_and_autostash_and_refuses_ff_only_with_a_strategy() {
+        let dir = init_repo_with_commit();
+        git_ok(dir.path(), &["remote", "add", "origin", "/nonexistent/o"]);
+        let path = repo_path(&dir);
+        let ff_only = PullOptions {
+            ff_only: true,
+            autostash: true,
+            ..PullOptions::default()
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, Some("origin"), Some("main"), ff_only).unwrap(),
+            ["pull", "--ff-only", "--autostash", "origin", "main"]
+        );
+        let autostash = PullOptions {
+            autostash: true,
+            ..rebase(true)
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, None, autostash).unwrap(),
+            ["pull", "--rebase", "--autostash"]
+        );
+        for yes in [true, false] {
+            let both = PullOptions {
+                ff_only: true,
+                ..rebase(yes)
+            };
+            let err = GitWriter::plan_pull(&path, None, None, both).unwrap_err();
+            assert!(
+                err.message().contains("fast-forward only"),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn a_fast_forward_only_pull_refuses_a_diverged_branch_and_moves_a_plain_one() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        // It holds whatever the person's own settings say.
+        git_ok(local.path(), &["config", "pull.rebase", "true"]);
+        let ff_only = PullOptions {
+            ff_only: true,
+            ..PullOptions::default()
+        };
+        let head = || git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        let mine = head();
+        assert!(GitWriter::pull(&path, None, None, ff_only).is_err());
+        assert_eq!(head(), mine, "a diverged branch must not move");
+
+        git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        GitWriter::pull(&path, None, None, ff_only).unwrap();
+        assert!(local.path().join("theirs.txt").exists());
+        assert_eq!(parents_of_head(&local), 1);
+    }
+
+    /// Git exits with success when the changes it set aside do not go back.
+    #[test]
+    fn an_autostash_pull_puts_changes_back_or_says_that_they_are_in_the_stash() {
+        for conflicting in [false, true] {
+            let (local, _origin) = diverged_clone();
+            let path = repo_path(&local);
+            git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+            let name = if conflicting { "theirs.txt" } else { "own.txt" };
+            std::fs::write(local.path().join(name), "not committed\n").unwrap();
+            git_ok(local.path(), &["add", name]);
+
+            let options = PullOptions {
+                ff_only: true,
+                autostash: true,
+                ..PullOptions::default()
+            };
+            let output = GitWriter::pull(&path, None, None, options).unwrap();
+            assert_eq!(output.ends_with(AUTOSTASH_KEPT), conflicting, "{output}");
+            let stashes = git_text(local.path(), &["stash", "list"]).unwrap();
+            assert_eq!(stashes.lines().count(), usize::from(conflicting));
+            assert_eq!(parents_of_head(&local), 1);
+            if !conflicting {
+                let text = std::fs::read_to_string(local.path().join(name)).unwrap();
+                assert_eq!(text.trim_end(), "not committed");
+            }
+        }
     }
 
     /// `local` is a clone of a bare `origin`; `other` pushed one commit there.
@@ -14065,14 +15456,14 @@ mod tests {
         let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
 
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some(trunk), PullOptions::default()).unwrap(),
             [
                 "fetch".to_string(),
                 "origin".to_string(),
                 format!("refs/heads/{trunk}:refs/heads/{trunk}"),
             ]
         );
-        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap();
         let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
         assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
         assert_eq!(rev("HEAD"), head, "HEAD must not move");
@@ -14080,14 +15471,15 @@ mod tests {
 
         // Diverged: refused, not forced. No upstream: refused, not guessed.
         git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
-        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert!(GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).is_err());
         assert_eq!(rev(trunk), rev("mine-kept"));
-        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), PullOptions::default())
+            .unwrap_err();
         assert!(err.message().contains("no upstream"), "{}", err.message());
 
         // The checked-out branch still takes git's own pull.
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some("work"), PullOptions::default()).unwrap(),
             ["pull"]
         );
     }
@@ -14110,13 +15502,19 @@ mod tests {
         );
         let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
 
-        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        let err = GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap_err();
         assert!(err.message().contains("checked out"), "{}", err.message());
         assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
         assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
 
         // There it is an ordinary pull.
-        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        GitWriter::pull(
+            other.to_str().unwrap(),
+            None,
+            Some(trunk),
+            PullOptions::default(),
+        )
+        .unwrap();
         assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
     }
 
@@ -14130,7 +15528,7 @@ mod tests {
             GitWriter::pull_rebase_config(&repo_path(&local)).unwrap(),
             None
         );
-        GitWriter::pull(&repo_path(&local), None, None, Some(true)).unwrap();
+        GitWriter::pull(&repo_path(&local), None, None, rebase(true)).unwrap();
         assert_eq!(parents_of_head(&local), 1, "rebased, not merged");
         let log = git_text(local.path(), &["log", "--format=%s", "-3"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["mine", "theirs", "init"]);
@@ -14322,6 +15720,206 @@ mod tests {
     }
 
     #[test]
+    fn init_repo_makes_a_plain_folder_a_repository_and_refuses_it_twice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let before = validate_repo(folder).unwrap_err();
+        assert_eq!(before.kind(), IpcErrorKind::NotAGitRepository, "{before:?}");
+
+        let made = GitWriter::init_repo(folder).unwrap();
+        assert!(Path::new(&made).join(".git").is_dir());
+
+        let again = GitWriter::init_repo(folder).unwrap_err();
+        assert!(again.contains("Already a Git repository"), "{again:?}");
+    }
+
+    #[test]
+    fn init_repo_refuses_a_folder_inside_a_repository_and_paths_it_cannot_use() {
+        let outer = init_repo_with_commit();
+        let nested = outer.path().join("docs").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = GitWriter::init_repo(nested.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("is inside the Git repository at"), "{err:?}");
+        assert!(!nested.join(".git").exists());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(GitWriter::init_repo(file.to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo(dir.path().join("missing").to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo("relative/folder").is_err());
+        assert!(GitWriter::init_repo("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_repo_refuses_a_symlink_and_a_folder_everyone_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = GitWriter::init_repo(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("symlink"), "{err:?}");
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = GitWriter::init_repo(real.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("Every account"), "{err:?}");
+        assert!(!real.join(".git").exists());
+    }
+
+    #[test]
+    fn clone_preview_names_the_folder_and_what_would_stop_the_clone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parent = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let parent_text = parent.to_str().unwrap();
+        let url = "https://example.com/team/starter.git";
+        let landing = parent.join("starter");
+        let preview = || GitWriter::preview_clone_destination(url, parent_text).unwrap();
+
+        let free = preview();
+        assert_eq!(Path::new(&free.resolved_path), landing);
+        assert_eq!(free.problem, None);
+        let no_url = GitWriter::preview_clone_destination(" ", parent_text).unwrap();
+        assert_eq!(Path::new(&no_url.resolved_path), parent);
+        assert_eq!(no_url.problem, None);
+
+        std::fs::create_dir(&landing).unwrap();
+        let taken = preview().problem.unwrap();
+        assert!(taken.starts_with("Already exists"), "{taken}");
+        std::fs::create_dir(landing.join(".git")).unwrap();
+        let cloned = preview().problem.unwrap();
+        assert!(cloned.starts_with("Already cloned at"), "{cloned}");
+        let inside = GitWriter::preview_clone_destination(url, landing.to_str().unwrap()).unwrap();
+        assert_eq!(
+            inside.problem.as_deref(),
+            Some("Destination is already a Git repository")
+        );
+
+        let missing = parent.join("no").join("such");
+        assert!(GitWriter::preview_clone_destination(url, missing.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn default_clone_dir_prefers_the_last_one_that_still_exists() {
+        let home = tempfile::TempDir::new().unwrap();
+        let last = tempfile::TempDir::new().unwrap();
+        let text = |path: &Path| {
+            let resolved = crate::engine::process::canonicalize_plain(path).unwrap();
+            Some(resolved.to_str().unwrap().to_string())
+        };
+        let pick = |used: Option<&str>| default_clone_dir_in(used, Some(home.path()));
+
+        assert_eq!(pick(last.path().to_str()), text(last.path()));
+        let gone = last.path().join("gone");
+        assert_eq!(pick(gone.to_str()), text(home.path()));
+        assert_eq!(pick(Some("relative")), text(home.path()));
+        let projects = home.path().join("Projects");
+        std::fs::create_dir(&projects).unwrap();
+        assert_eq!(pick(None), text(&projects));
+        assert_eq!(default_clone_dir_in(None, None), None);
+        assert_eq!(default_clone_dir_in(None, Some(Path::new("/"))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_clone_dir_is_one_a_clone_accepts_when_projects_is_a_symlink() {
+        let home = tempfile::TempDir::new().unwrap();
+        let real = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(real.path(), home.path().join("Projects")).unwrap();
+
+        let picked = default_clone_dir_in(None, Some(home.path())).unwrap();
+        assert_eq!(Path::new(&picked), real.path().canonicalize().unwrap());
+        let preview =
+            GitWriter::preview_clone_destination("https://example.com/team/starter.git", &picked)
+                .unwrap();
+        assert_eq!(preview.problem, None);
+    }
+
+    /// What a clone into `parent` may leave there: nothing, once cancelled.
+    fn entries_of(parent: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    #[test]
+    fn clone_cancelled_before_it_registered_never_starts() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        let id = "clone-test-cancelled-early";
+        assert!(!GitWriter::cancel_clone(id), "nothing is running yet");
+
+        let clone = || {
+            GitWriter::clone_repo_cancellable(
+                src.path().to_str().unwrap(),
+                parent.path().join("early").to_str().unwrap(),
+                &CloneOptions::default(),
+                Some(id),
+                &mut |_| {},
+            )
+        };
+        let err = clone().unwrap_err();
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert!(entries_of(parent.path()).is_empty());
+
+        // The request was spent on that clone; the next one runs.
+        clone().unwrap();
+        assert_eq!(entries_of(parent.path()), ["early"]);
+    }
+
+    #[test]
+    fn clone_cancelled_while_git_runs_publishes_nothing_and_removes_staging() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        let id = "clone-test-cancelled-midway";
+        let url = format!("file://{}", src.path().display());
+        let mut found = None;
+        // Cancelled from git's first progress line, so git is running and the
+        // clone is registered, with no sleep to guess at.
+        let err = GitWriter::clone_repo_cancellable(
+            &url,
+            parent.path().join("midway").to_str().unwrap(),
+            &CloneOptions::default(),
+            Some(id),
+            &mut |_| {
+                found.get_or_insert_with(|| GitWriter::cancel_clone(id));
+            },
+        )
+        .unwrap_err();
+        assert_eq!(found, Some(true), "the running clone was found by its id");
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert_eq!(err.message(), "Clone cancelled");
+        assert!(entries_of(parent.path()).is_empty());
+        assert!(
+            !clone_cancels().lock().unwrap().contains_key(id),
+            "unregistered"
+        );
+    }
+
+    /// The quit path signals every registered clone, and the observer passes
+    /// the flag to the runner. Works on its own map: signalling the shared one
+    /// would cancel the clones of tests running beside this one.
+    #[test]
+    fn signalled_clones_are_cancelled_through_their_observer() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer = CloneProgressObserver {
+            pending: Vec::new(),
+            last: None,
+            sink: &mut |_| {},
+            cancel: Arc::clone(&flag),
+        };
+        assert!(!observer.cancelled());
+        let flags = CloneCancels::from([("a".to_string(), flag)]);
+        assert_eq!(signal_clones(&flags), 1);
+        assert!(observer.cancelled());
+    }
+
+    #[test]
     fn auto_fetch_fetches_skips_a_busy_repository_and_never_prunes() {
         assert!(!AUTO_FETCH_ARGV.contains(&"--prune"));
         let (local, _origin) = diverged_clone();
@@ -14345,6 +15943,88 @@ mod tests {
         assert_ne!(
             git_text(local.path(), &["rev-parse", "origin/main"]).unwrap(),
             before
+        );
+    }
+
+    /// Points `origin` at an upload-pack that marks its start and then says
+    /// nothing, as a dropped VPN link does. Returns the marker.
+    #[cfg(unix)]
+    fn stall_origin(local: &tempfile::TempDir) -> std::path::PathBuf {
+        let marker = local.path().join(".git/upload-pack-started");
+        let script = local.path().join(".git/stalled-upload-pack");
+        crate::test_support::write_git_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntouch {}\nsleep 30\n",
+                crate::test_support::sh_quote(&marker)
+            ),
+            true,
+        );
+        git_ok(
+            local.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                script.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(local.path());
+        marker
+    }
+
+    /// Waits for `marker`, checks the hook cancel does not reach a fetch, then
+    /// cancels it.
+    #[cfg(unix)]
+    fn cancel_fetch_once_started(
+        local: &tempfile::TempDir,
+        marker: std::path::PathBuf,
+    ) -> std::thread::JoinHandle<(usize, usize)> {
+        let canonical = local.path().canonicalize().unwrap();
+        std::thread::spawn(move || {
+            assert!(
+                crate::test_support::wait_until(std::time::Duration::from_secs(20), || {
+                    marker.exists()
+                }),
+                "fetch never started"
+            );
+            (
+                crate::engine::git_cli::cancel_hooked_git(&canonical),
+                crate::engine::git_cli::cancel_remote_git(&canonical),
+            )
+        })
+    }
+
+    /// A fetch stuck on the network holds the repository. The person can stop
+    /// it, and the repository is free straight away.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_fetch_is_cancelled_and_frees_the_repository() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let started = std::time::Instant::now();
+        let err = GitWriter::fetch(&repo_path(&local), Some("origin")).unwrap_err();
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert!(
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(20)),
+            "{err:?}"
+        );
+        let lock = repo_mutation_lock(&local.path().canonicalize().unwrap());
+        assert!(lock.try_lock().is_ok(), "the repository is still held");
+    }
+
+    /// Stopping the unattended fetch is not a failure to report.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_auto_fetch_is_skipped_not_failed() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let outcome = GitWriter::auto_fetch(&repo_path(&local));
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert!(
+            matches!(outcome, Ok(AutoFetchOutcome::Skipped { .. })),
+            "{outcome:?}"
         );
     }
 
@@ -15416,7 +17096,7 @@ mod bound_to_checked_state {
     }
 
     /// A refused `symbolic-ref HEAD` read is not "HEAD is detached": the
-    /// rebase would skip `branch -f` and report success with HEAD detached.
+    /// rebase would miss that it moves the branch too.
     #[test]
     fn a_rebase_does_not_treat_a_failed_head_read_as_detached() {
         let dir = repo_on("main");
@@ -15899,6 +17579,70 @@ mod bound_to_checked_state {
             config_after, config_before,
             "pruning must write no .git/config"
         );
+    }
+
+    /// Listing and pruning used to start one git process per snapshot. What
+    /// cannot be read as a snapshot is not listed, and is not taken for expired.
+    #[test]
+    fn op_snapshots_are_read_in_one_process_and_unreadable_ones_never_expire() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+        std::fs::write(p.join("file.txt"), "one\n").unwrap();
+        git_in(p, &["add", "--", "file.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+
+        for idx in 1..=6_u64 {
+            GitWriter::record_op_snapshot_with_limits(
+                repo_str,
+                &format!("git commit --allow-empty -m op-{idx}"),
+                None,
+                None,
+                (1_700_000_000 + idx * 10) * 1000,
+                MAX_OPS,
+                OP_EXPIRY_SECS,
+            )
+            .expect("record snapshot");
+        }
+        // 98 carries snapshot 1's payload, whose number is not its own; the
+        // message of 99 is no payload at all.
+        git_in(
+            p,
+            &["update-ref", "refs/gitpulse/ops/98", "refs/gitpulse/ops/1"],
+        );
+        git_in(p, &["update-ref", "refs/gitpulse/ops/99", "HEAD"]);
+        let reads = |labels: &[String]| {
+            labels
+                .iter()
+                .filter(|label| label.contains("cat-file"))
+                .count()
+        };
+
+        let (listed, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::list_op_snapshots(repo_str, 50).expect("list snapshots")
+        });
+        let seqs: Vec<u64> = listed.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![6, 5, 4, 3, 2, 1]);
+        assert_eq!(reads(&labels), 1, "{labels:?}");
+
+        // An hour after snapshot 4, so 1 to 3 have expired.
+        let now_secs = 1_700_000_040 + 3600;
+        let (removed, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::prune_op_snapshots(repo_str, now_secs, MAX_OPS, 3600).expect("prune")
+        });
+        assert_eq!(removed, 3);
+        assert_eq!(reads(&labels), 1, "{labels:?}");
+        let left: Vec<u64> = list_op_ref_tips(&repo_canon)
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _, _)| seq)
+            .collect();
+        assert_eq!(left, vec![4, 5, 6, 98, 99]);
     }
 
     #[test]
@@ -16930,6 +18674,68 @@ mod move_path_leftovers {
                 "force_move_branch_argv must reject target '{bad_target}'"
             );
         }
+    }
+
+    #[test]
+    fn set_upstream_argv_takes_only_a_full_remote_ref() {
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", Some("refs/remotes/origin/feat/x")).unwrap(),
+            vec![
+                "git",
+                "branch",
+                "--set-upstream-to=refs/remotes/origin/feat/x",
+                "feat/x"
+            ]
+        );
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", None).unwrap(),
+            vec!["git", "branch", "--unset-upstream", "feat/x"]
+        );
+        for bad in [
+            "",
+            "origin/feat/x",
+            "refs/heads/main",
+            "refs/remotes/",
+            "refs/remotes/bad..name",
+        ] {
+            assert!(
+                GitWriter::set_upstream_argv("feat/x", Some(bad)).is_err(),
+                "upstream '{bad}' must be refused"
+            );
+        }
+        for bad in ["", "-D", "refs/heads/main"] {
+            assert!(GitWriter::set_upstream_argv(bad, None).is_err());
+        }
+    }
+
+    /// A local branch literally named `origin/feat` must not be picked over the
+    /// remote-tracking branch of that name.
+    #[test]
+    fn set_upstream_tracks_the_remote_branch_and_unsets_it_again() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        git_text(repo, &["remote", "add", "origin", "/nonexistent"]).unwrap();
+        git_text(repo, &["update-ref", "refs/remotes/origin/feat", "HEAD"]).unwrap();
+        git_text(repo, &["branch", "origin/feat"]).unwrap();
+        git_text(repo, &["branch", "topic"]).unwrap();
+        let tracked = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(upstream)", "refs/heads/topic"],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/feat")).unwrap();
+        assert_eq!(tracked(), "refs/remotes/origin/feat");
+        GitWriter::set_upstream(repo_str, "topic", None).unwrap();
+        assert_eq!(tracked(), "");
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/absent"))
+            .expect_err("a remote branch nobody fetched cannot be tracked");
+        assert_eq!(tracked(), "");
     }
 
     fn init_branch_test_repo() -> tempfile::TempDir {

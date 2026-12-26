@@ -30,6 +30,12 @@ export interface ContentSearchReport {
 export interface ContentSearchOptions {
   fixed_strings?: boolean;
   ignore_case?: boolean;
+  /** Match whole words only. */
+  word_regexp?: boolean;
+  /** Search only paths one of these names, read as `.gitignore` lines. */
+  include_globs?: string[];
+  /** Leave out paths one of these names. */
+  exclude_globs?: string[];
   revision?: string | null;
   max_matches?: number | null;
 }

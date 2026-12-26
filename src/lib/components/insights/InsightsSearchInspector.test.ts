@@ -33,6 +33,13 @@ describe("InsightsSearchInspector", () => {
     expect(source).toContain('data-testid="badge-truncated"');
   });
 
+  it("says when the search did not cover the whole history", () => {
+    expect(source).toContain("backfillPending = response.backfill_pending;");
+    const notice = source.slice(source.indexOf("{#if backfillPending"), source.indexOf("{#if ftsError}"));
+    expect(notice).toContain('role="status"');
+    expect(notice).toContain("Search again to index more.");
+  });
+
   it("makes MCP inspector rows keyboard-focusable and selectable with Enter or Space", () => {
     const rowStart = source.indexOf("<tr\n");
     const rowEnd = source.indexOf('data-testid="mcp-inspector-row"', rowStart);
