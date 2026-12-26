@@ -199,6 +199,49 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
     .unwrap();
     assert!(rendered.contains("--trust-folder '/workspace'"));
 
+    // The nesting, not only the words: with the indentation lost this is still valid
+    // YAML, in which the user has no key and bootstrap.sh is an empty file.
+    let top_level: Vec<&str> = rendered
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(' '))
+        .collect();
+    assert_eq!(
+        top_level,
+        [
+            "#cloud-config",
+            "package_update: true",
+            "packages:",
+            "users:",
+            "write_files:",
+            "runcmd:"
+        ]
+    );
+    assert!(
+        rendered.contains(
+            "\nusers:\n  - name: waylode\n    shell: /bin/sh\n    sudo: false\n    \
+             ssh_authorized_keys:\n      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop dev@workstation\n"
+        ),
+        "{rendered}"
+    );
+    let embedded: Vec<&str> = rendered
+        .split_once("\n    content: |\n")
+        .and_then(|(_, rest)| rest.split_once("\nruncmd:\n"))
+        .expect("bootstrap.sh is the content of the written file")
+        .0
+        .lines()
+        .map(|line| line.strip_prefix("      ").unwrap_or(line))
+        .collect();
+    let source = include_str!("../../scripts/cloud/bootstrap.sh");
+    let expected: Vec<&str> = source
+        .lines()
+        .filter(|line| line.starts_with("#!") || !line.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(embedded, expected);
+    // EC2 refuses user-data over 16 KiB, and an RSA-4096 key takes 716 bytes of it.
+    let rsa = format!("ssh-rsa {} dev@workstation", "A".repeat(716));
+    let largest = render_cloud_init_user_data("waylode", &rsa, Some("/workspace")).unwrap();
+    assert!(largest.len() <= 16 * 1024, "{} bytes", largest.len());
+
     assert_eq!(prov.teardown(&out.resource_id), Teardown::Destroyed);
     assert!(!yaml_path.exists());
 }

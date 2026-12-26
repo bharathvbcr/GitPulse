@@ -7,7 +7,8 @@
 //! sign-off on Stages 1 & 2. It hosts the first migrated desktop view
 //! ([`lappi_settings::LappiSettingsView`]) with direct Rust state binding (no
 //! Tauri JSON IPC round-trip), keyboard navigation, baseline AccessKit
-//! metadata, and a repeatable headless view benchmark (`--bench-view`).
+//! metadata, a repeatable headless view benchmark (`--bench-view`), and a
+//! read-only diff viewer ([`diff`]).
 
 /// The test home, set up before `main`: this target links the library without
 /// its test-only stores, so without it a test writes to the real profile.
@@ -16,6 +17,7 @@
 mod hermetic_env;
 
 pub mod bench;
+pub mod diff;
 pub mod lappi_settings;
 #[cfg(feature = "waylode-backend")]
 pub mod waylode_backend;
