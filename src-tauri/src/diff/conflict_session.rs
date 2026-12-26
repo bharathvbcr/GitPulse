@@ -7,8 +7,8 @@
 
 use super::conflict::{ConflictDocument, ConflictResolutionChoice, ConflictResolver, FileSegment};
 use crate::engine::git_cli::{
-    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, read_objects_batch,
-    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
+    git, git_captured_with_stdin, git_captured_with_stdin_timeout, git_text, git_with_index,
+    git_with_stdin, read_objects_batch, resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_writer::{absent_oid_for_len, worktree_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
@@ -475,6 +476,122 @@ pub(crate) fn conflict_marker_size(repo: &Path, file: &str) -> Result<usize, Com
 
 pub fn snapshot(repo_path: &str, file: &str) -> Result<ConflictSnapshot, CommandError> {
     snapshot_inner(&validate_repo(repo_path)?, file).map(|(snapshot, _)| snapshot)
+}
+
+/// [`snapshot`] for the editor: conflicts whose markers leave out the common
+/// ancestor get it from the index, where Git can still tell what it was.
+///
+/// It costs a merge of the file, so a caller that goes through many files uses
+/// [`snapshot`]. The ancestor is extra: when it cannot be had, there is none.
+pub fn snapshot_with_bases(repo_path: &str, file: &str) -> Result<ConflictSnapshot, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let (mut snapshot, _) = snapshot_inner(&repo, file)?;
+    let wanted = snapshot.document.as_ref().is_some_and(|doc| {
+        doc.diagnostics.is_empty()
+            && doc.segments.iter().any(|segment| {
+                matches!(segment, FileSegment::Conflict(chunk) if chunk.base_content.is_none())
+            })
+    });
+    if wanted {
+        match merge_with_ancestor(&repo, file, &snapshot.stages) {
+            Ok(Some(merged)) => {
+                if let Some(doc) = snapshot.document.as_mut() {
+                    ConflictResolver::fill_stage_bases(doc, &merged);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => log::debug!("no common ancestor for a conflict: {}", error.message()),
+        }
+    }
+    Ok(snapshot)
+}
+
+/// The marker width [`merge_with_ancestor`] asks for: the widest the parser
+/// reads, so that the file's own text is not taken for a marker.
+const ANCESTOR_MARKER_SIZE: usize = 256;
+
+/// The three versions in the index merged again by Git, with the ancestor
+/// written into each conflict. `None` when the versions are not three text files
+/// the editor could show, or Git finds no conflict or cannot merge them.
+fn merge_with_ancestor(
+    repo: &Path,
+    file: &str,
+    stages: &[ConflictStage],
+) -> Result<Option<ConflictDocument>, CommandError> {
+    let mut sides = Vec::with_capacity(3);
+    // The order `git merge-file` takes them in: ours, base, theirs.
+    for number in [2, 1, 3] {
+        let Some(stage) = stages.iter().find(|stage| stage.stage == number) else {
+            return Ok(None);
+        };
+        if !matches!(stage.mode.as_str(), "100644" | "100755")
+            || stage.size > super::conflict::MAX_CONFLICT_TEXT_BYTES as u64
+        {
+            return Ok(None);
+        }
+        sides.push(stage);
+    }
+    let mut unread: Vec<String> = sides
+        .iter()
+        .filter(|stage| stage.text.is_none())
+        .map(|stage| stage.oid.to_ascii_lowercase())
+        .collect();
+    unread.dedup();
+    let blobs = if unread.is_empty() {
+        Default::default()
+    } else {
+        read_objects_batch(repo, &unread, STAGE_BLOB, MAX_OUTPUT_BYTES, &<[u8]>::to_vec)
+    };
+    let mut files = Vec::with_capacity(3);
+    for stage in sides {
+        let bytes = match &stage.text {
+            Some(text) => text.clone().into_bytes(),
+            None => match blobs.get(&stage.oid.to_ascii_lowercase()) {
+                Some(answer) => answer.clone()?,
+                None => return Ok(None),
+            },
+        };
+        let readable = !bytes.contains(&0)
+            && std::str::from_utf8(&bytes)
+                .is_ok_and(|text| !ConflictResolver::has_marker_line(text, ANCESTOR_MARKER_SIZE));
+        if !readable {
+            return Ok(None);
+        }
+        // Not in the Git directory: opening a file must not look like a change
+        // to the repository.
+        let (temp, mut handle) = create_temp(&std::env::temp_dir(), "side")?;
+        handle.write_all(&bytes).map_err(|e| e.to_string())?;
+        files.push(temp);
+    }
+    let paths: Option<Vec<&str>> = files.iter().map(|temp| temp.path.to_str()).collect();
+    let Some(paths) = paths else {
+        return Ok(None);
+    };
+    let marker_size = format!("--marker-size={ANCESTOR_MARKER_SIZE}");
+    // `git merge` compares with histogram. `git merge-file` can do that from Git
+    // 2.44 on, and an older one refuses the option.
+    for algorithm in [Some("--diff-algorithm=histogram"), None] {
+        let mut args = vec!["merge-file", "-p", "-q", "--diff3", &marker_size];
+        args.extend(algorithm);
+        args.extend(&paths);
+        let run = git_captured_with_stdin_timeout(repo, &args, b"", Duration::from_secs(10))?;
+        if run.incomplete.is_some() || run.status_code == 0 {
+            return Ok(None);
+        }
+        // The exit code is the number of conflicts, 127 at most.
+        if (1..=127).contains(&run.status_code) {
+            let Ok(text) = String::from_utf8(run.stdout) else {
+                return Ok(None);
+            };
+            let merged = ConflictResolver::parse_checked_with_marker_size(
+                file,
+                &text,
+                ANCESTOR_MARKER_SIZE,
+            )?;
+            return Ok(Some(merged));
+        }
+    }
+    Ok(None)
 }
 
 struct TempFile {
@@ -2393,6 +2510,121 @@ mod tests {
             "the fixture merge did not conflict"
         );
         temp
+    }
+
+    /// `f.txt` in conflict between two branches, with Git's default markers.
+    fn text_conflict(base: &str, ours: &str, theirs: &str) -> tempfile::TempDir {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        let commit = |content: &str| {
+            fs::write(repo.join("f.txt"), content).unwrap();
+            crate::test_support::git_in(&repo, &["add", "f.txt"]);
+            crate::test_support::git_in(&repo, &["commit", "-m", "change"]);
+        };
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        commit(base);
+        crate::test_support::git_in(&repo, &["checkout", "-b", "incoming"]);
+        commit(theirs);
+        crate::test_support::git_in(&repo, &["checkout", "main"]);
+        commit(ours);
+        assert!(
+            crate::test_support::git_merge_in(&repo, &["merge", "incoming"]),
+            "the fixture merge did not conflict"
+        );
+        temp
+    }
+
+    fn conflict_chunks(snapshot: &ConflictSnapshot) -> Vec<&crate::diff::conflict::ConflictChunk> {
+        let doc = snapshot.document.as_ref().unwrap();
+        doc.segments
+            .iter()
+            .filter_map(|segment| match segment {
+                FileSegment::Conflict(chunk) => Some(&**chunk),
+                FileSegment::Normal(_) => None,
+            })
+            .collect()
+    }
+
+    /// The ancestor shown for default markers is the one Git writes when asked
+    /// for it, block by block, in files small enough to travel with the snapshot
+    /// and in larger ones.
+    #[test]
+    fn default_markers_get_the_ancestor_git_itself_would_write() {
+        let long: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+        assert!(long.len() as u64 > STAGE_TEXT_MAX);
+        for tail in ["", long.as_str()] {
+            let gap = "a\nb\nc\nd\ne\nf\n";
+            let version = |first: &str, second: &str, third: &str| {
+                format!("{first}{gap}{second}{gap}{third}{gap}{tail}")
+            };
+            let temp = text_conflict(
+                &version("one\n", "two\n\n", ""),
+                &version("x\n", "x\n", "added here\n"),
+                &version("y\n", "y\n", "added there\n"),
+            );
+            let repo = temp.path().canonicalize().unwrap();
+            let path = repo.to_str().unwrap();
+
+            let plain = snapshot(path, "f.txt").unwrap();
+            let shown = snapshot_with_bases(path, "f.txt").unwrap();
+            assert_eq!(shown.revision, plain.revision);
+            let bases: Vec<_> = conflict_chunks(&shown)
+                .iter()
+                .map(|chunk| {
+                    assert_eq!(chunk.base_content, None);
+                    chunk.stage_base.as_deref()
+                })
+                .collect();
+            assert_eq!(bases, [Some("one"), Some("two\n"), Some("")]);
+
+            crate::test_support::git_in(&repo, &["checkout", "--conflict=diff3", "--", "f.txt"]);
+            let written = snapshot_with_bases(path, "f.txt").unwrap();
+            let written: Vec<_> = conflict_chunks(&written)
+                .iter()
+                .map(|chunk| {
+                    assert_eq!(chunk.stage_base, None);
+                    chunk.base_content.as_deref()
+                })
+                .collect();
+            assert_eq!(bases, written);
+        }
+    }
+
+    /// Git's default style leaves lines both sides added out of the block, so
+    /// the ancestor's block is another one, and none is shown.
+    #[test]
+    fn a_conflict_cut_differently_shows_no_ancestor() {
+        let temp = text_conflict(
+            "top\nold\nend\n",
+            "top\nshared\nmine\nend\n",
+            "top\nshared\nyours\nend\n",
+        );
+        let repo = temp.path().canonicalize().unwrap();
+        let shown = snapshot_with_bases(repo.to_str().unwrap(), "f.txt").unwrap();
+        let chunks = conflict_chunks(&shown);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].ours_content, "mine");
+        assert_eq!(chunks[0].stage_base, None);
+    }
+
+    /// A file each side added on its own has no common ancestor to show.
+    #[test]
+    fn a_file_added_on_both_sides_shows_no_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["commit", "--allow-empty", "-m", "root"]);
+        for (from, branch, content) in [("main", "a", "mine\n"), ("main", "b", "yours\n")] {
+            crate::test_support::git_in(&repo, &["checkout", "-b", branch, from]);
+            fs::write(repo.join("f.txt"), content).unwrap();
+            crate::test_support::git_in(&repo, &["add", "f.txt"]);
+            crate::test_support::git_in(&repo, &["commit", "-m", branch]);
+        }
+        assert!(crate::test_support::git_merge_in(&repo, &["merge", "a"]));
+        let shown = snapshot_with_bases(repo.to_str().unwrap(), "f.txt").unwrap();
+        let chunks = conflict_chunks(&shown);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].stage_base, None);
     }
 
     fn make_worktree_plain(repo: &Path) {

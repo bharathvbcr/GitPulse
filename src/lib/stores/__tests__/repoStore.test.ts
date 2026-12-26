@@ -2973,6 +2973,27 @@ describe("repoStore diff selection", () => {
     });
   });
 
+  it("sends sign-off and a signing choice only when they were asked for", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const record = async (_cmd: string, args?: Record<string, unknown>) => {
+      calls.push(args);
+      return undefined as never;
+    };
+    const { store } = makeStore(makeInvoke({ cmd_commit: record, cmd_quick_commit: record }));
+    await store.openRepo("/r/signoff");
+
+    await store.commit("feat: a", false, null, false, null, null, { signoff: true, sign: false });
+    await store.quickCommit("feat: b", null, false, null, { signoff: true, sign: true });
+    await store.commit("feat: c", false, null, false, null, null, { signoff: false, sign: null });
+
+    const base = { repoPath: "/r/signoff", noVerify: false };
+    expect(calls).toEqual([
+      { ...base, message: "feat: a", amend: false, signoff: true, sign: false },
+      { ...base, message: "feat: b", signoff: true, sign: true },
+      { ...base, message: "feat: c", amend: false },
+    ]);
+  });
+
   it("forwards noVerify to cmd_commit and cmd_quick_commit and labels empty amend as amend (--no-edit)", async () => {
     const calls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
     const invoke = makeInvoke({
@@ -6645,6 +6666,27 @@ describe("repository config and local exclude store actions", () => {
 });
 
 describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => {
+  it("names a merge commit's parent only when one was chosen", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const record = async (_cmd: string, args?: Record<string, unknown>) => {
+      calls.push(args);
+      return { policy: null, output: "" } as never;
+    };
+    const { store } = makeStore(makeInvoke({ cmd_cherry_pick: record, cmd_revert: record }));
+    await store.openRepo("/r/a");
+
+    await store.cherryPick(["aaa1111"], false, true, 1);
+    await store.revertCommits(["aaa1111"], false, 2);
+    await store.revertCommits(["aaa1111"]);
+
+    const base = { repoPath: "/r/a", commits: ["aaa1111"], noCommit: false };
+    expect(calls).toEqual([
+      { ...base, recordOrigin: true, mainline: 1 },
+      { ...base, mainline: 2 },
+      base,
+    ]);
+  });
+
   it("forwards recordOrigin=false by default and recordOrigin=true with multi-commit arrays to cmd_cherry_pick", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const { store } = makeStore(

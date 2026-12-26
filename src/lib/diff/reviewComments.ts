@@ -595,6 +595,7 @@ export async function dispatchReviewCommentsToAgent(
 export function describeReviewCommentDispatch(
   result: Omit<ReviewCommentDispatchResult, "sentComments" | "text">,
   target: "terminal" | "mavi",
+  thread?: string,
 ): { kind: "success" | "warning"; message: string } {
   const plural = (n: number, word: string, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
   const count = plural(result.includedCount, "review comment");
@@ -605,8 +606,16 @@ export function describeReviewCommentDispatch(
   if (target === "mavi") {
     const what = result.batchCount <= 1 ? count : batch;
     const later = result.remainingCount === 0 ? "" : " The next batch is offered once this one is sent.";
+    const kind = result.truncated || result.remainingCount > 0 ? "warning" : "success";
+    if (thread !== undefined) {
+      const them = result.batchCount <= 1 && result.includedCount > 1 ? "them" : "it";
+      return {
+        kind,
+        message: `Placed ${what} in the message box of “${thread}”. The agent gets ${them} when you send that message.${later}${shortened}`,
+      };
+    }
     return {
-      kind: result.truncated || result.remainingCount > 0 ? "warning" : "success",
+      kind,
       message: `Placed ${what} in Mavi's message box. Start the thread to send ${result.batchCount <= 1 && result.includedCount > 1 ? "them" : "it"}.${later}${shortened}`,
     };
   }
@@ -643,11 +652,12 @@ export interface ReviewQueueDeps {
  * of what has gone. A terminal batch counts once the terminal took it. A Mavi
  * batch counts only when Mavi sends a message that still holds it, so until
  * then the same batch is offered again and no later one replaces it.
+ * `thread` names the thread the text goes to, when it is not a new one.
  * Resolves to the toast to show, or null when nothing was handed over.
  */
 export async function sendReviewQueue(
   comments: readonly ReviewComment[],
-  options: { scopeKey: string; target: "terminal" | "mavi"; checkout?: string; label?: string; prNumber?: number; maxBytes?: number },
+  options: { scopeKey: string; target: "terminal" | "mavi"; checkout?: string; label?: string; prNumber?: number; maxBytes?: number; thread?: string },
   deps: ReviewQueueDeps,
 ): Promise<{ kind: "success" | "warning"; message: string } | null> {
   const { scopeKey, target } = options;
@@ -679,5 +689,5 @@ export async function sendReviewQueue(
   if (!result.sent) return null;
   handed = result;
   if (target === "terminal") record();
-  return describeReviewCommentDispatch(result, target);
+  return describeReviewCommentDispatch(result, target, options.thread);
 }

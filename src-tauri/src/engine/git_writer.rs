@@ -1713,6 +1713,16 @@ pub(crate) fn record_commit_session_note(
     write_session_note(&repo_str, commit_sha, &note)
 }
 
+/// What one commit was asked to add to git's own configuration. The default
+/// adds nothing: `commit.gpgSign` decides whether the commit is signed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Adds a `Signed-off-by` trailer with the committer's identity.
+    pub signoff: bool,
+    /// Signs (`true`) or does not sign (`false`) whatever `commit.gpgSign` says.
+    pub sign: Option<bool>,
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
@@ -2674,6 +2684,33 @@ Unset the local override with `git config --local --unset-all user.name` and \
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
+        Self::commit_with_options(
+            repo_path,
+            message,
+            amend,
+            secrets,
+            no_verify,
+            session,
+            fixup_target,
+            squash_target,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::commit_with_session_and_target`] with the sign-off and signing
+    /// chosen for this commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_options(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if fixup_target.is_some() && squash_target.is_some() {
@@ -2709,6 +2746,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 no_verify,
                 fixup_target,
                 squash_target,
+                options,
             )?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
@@ -2723,14 +2761,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(output)
     }
 
-    fn commit_inner(
-        repo: &Path,
+    /// The one line a commit runs, with the program name first. Shared by the
+    /// command gate and [`Self::commit_inner`], so the judged flags are the
+    /// flags that run.
+    ///
+    /// An amend with an empty message is `--amend --no-edit`, never a
+    /// fictional `-m ''`.
+    pub fn commit_argv(
         message: &str,
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
-    ) -> Result<String, CommandError> {
+        options: CommitOptions,
+    ) -> Result<Vec<String>, CommandError> {
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2743,38 +2787,64 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
-        Self::refuse_fixture_identity(repo, amend)?;
-        let fixup_arg = fixup_target.map(|oid| format!("--fixup={oid}"));
-        let squash_arg = squash_target.map(|oid| format!("--squash={oid}"));
-        let mut args = vec!["commit"];
-        if let Some(arg) = fixup_arg.as_deref() {
-            args.push(arg);
+        let mut args = vec!["git".to_string(), "commit".to_string()];
+        if let Some(target) = fixup_target {
+            args.push(format!("--fixup={target}"));
             if !message.is_empty() {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
-        } else if let Some(arg) = squash_arg.as_deref() {
-            args.push(arg);
+        } else if let Some(target) = squash_target {
+            args.push(format!("--squash={target}"));
             if message.is_empty() {
-                args.push("--no-edit");
+                args.push("--no-edit".into());
             } else {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
         } else if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
+            args.push("--amend".into());
+            args.push("--no-edit".into());
         } else {
-            args.push("-m");
-            args.push(message);
+            args.push("-m".into());
+            args.push(message.to_string());
             if amend {
-                args.push("--amend");
+                args.push("--amend".into());
             }
         }
-        if no_verify {
-            args.push("--no-verify");
+        if options.signoff {
+            args.push("--signoff".into());
         }
-        git_text(repo, &args)
+        match options.sign {
+            Some(true) => args.push("--gpg-sign".into()),
+            Some(false) => args.push("--no-gpg-sign".into()),
+            None => {}
+        }
+        if no_verify {
+            args.push("--no-verify".into());
+        }
+        Ok(args)
+    }
+
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        no_verify: bool,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
+        let argv = Self::commit_argv(
+            message,
+            amend,
+            no_verify,
+            fixup_target,
+            squash_target,
+            options,
+        )?;
+        Self::refuse_fixture_identity(repo, amend)?;
+        git_text(repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// The add argv [`GitWriter::quick_commit`] runs. The command layer must
@@ -2818,6 +2888,26 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_options(
+            repo_path,
+            message,
+            secrets,
+            no_verify,
+            session,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::quick_commit_with_session`] with the sign-off and signing chosen
+    /// for this commit.
+    pub fn quick_commit_with_options(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if message.trim().is_empty() {
@@ -2827,7 +2917,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
             let _guard = _wt_lock.lock()?;
-            let output = Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify)?;
+            let output =
+                Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify, options)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2846,6 +2937,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
         no_verify: bool,
+        options: CommitOptions,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -2854,7 +2946,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], Some(message), secrets)?;
-        Self::commit_inner(repo, message, false, no_verify, None, None)
+        Self::commit_inner(repo, message, false, no_verify, None, None, options)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -5888,30 +5980,42 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// line. `--` is not applicable (these take revisions, not paths), so the
     /// leading-dash rejection in `validate_oid_or_revision` is what keeps a
     /// commit-ish from turning into a flag.
-    pub fn replay_argv<'a>(
-        subcommand: &'a str,
-        commits: &'a [String],
+    ///
+    /// `mainline` is the 1-based parent git replays a merge commit against
+    /// (`-m`). It names a parent of one commit, so it goes with one commit.
+    pub fn replay_argv(
+        subcommand: &str,
+        commits: &[String],
         no_commit: bool,
         record_origin: bool,
-    ) -> Vec<&'a str> {
-        let mut argv = vec!["git", subcommand];
+        mainline: Option<u32>,
+    ) -> Result<Vec<String>, CommandError> {
+        let mut argv = vec!["git".to_string(), subcommand.to_string()];
         if no_commit {
-            argv.push("--no-commit");
+            argv.push("--no-commit".into());
         } else {
             // Both verbs open an editor for the message by default. The editor
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
-            argv.push("--no-edit");
+            argv.push("--no-edit".into());
             // `-x` appends `(cherry picked from commit <sha>)` to the commit
             // message; only valid when cherry-picking and recording a commit.
             if subcommand == "cherry-pick" && record_origin {
-                argv.push("-x");
+                argv.push("-x".into());
             }
         }
-        for commit in commits {
-            argv.push(commit.as_str());
+        if let Some(parent) = mainline {
+            if parent == 0 {
+                return Err("Parents of a merge commit are numbered from 1".into());
+            }
+            if commits.len() != 1 {
+                return Err("Choose a parent for one merge commit at a time".into());
+            }
+            argv.push("-m".into());
+            argv.push(parent.to_string());
         }
-        argv
+        argv.extend(commits.iter().cloned());
+        Ok(argv)
     }
 
     /// Validates the commit list shared by cherry-pick and revert.
@@ -5935,7 +6039,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Refuses a `mainline` that `commit` does not have, before anything runs.
+    fn validate_mainline(repo: &Path, commit: &str, mainline: u32) -> Result<(), CommandError> {
+        let line = git_text(repo, &["rev-list", "--parents", "-n", "1", commit, "--"])?;
+        let parents = line.split_whitespace().count().saturating_sub(1);
+        if parents < 2 {
+            return Err(
+                format!("{commit} is not a merge commit, so it has no parent to choose").into(),
+            );
+        }
+        if mainline as usize > parents {
+            return Err(format!(
+                "{commit} has {parents} parents, so there is no parent {mainline}"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Replays `commits` onto the current branch.
+    ///
+    /// A merge commit is replayed against its parent number `mainline`; git
+    /// refuses one without it.
     ///
     /// When `record_origin` is true, passes `-x` so git appends
     /// `(cherry picked from commit <sha>)` to each resulting commit message.
@@ -5952,21 +6077,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
         record_origin: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         if record_origin && no_commit {
             return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
         }
-        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
+        Self::replay(
+            repo_path,
+            "cherry-pick",
+            commits,
+            no_commit,
+            record_origin,
+            mainline,
+        )
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
-    /// semantics as [`cherry_pick`].
+    /// and `mainline` semantics as [`cherry_pick`].
     pub fn revert(
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit, false)
+        Self::replay(repo_path, "revert", commits, no_commit, false, mainline)
     }
 
     fn replay(
@@ -5975,9 +6109,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
         record_origin: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin, mainline)?;
         let _wt_lock = worktree_mutation_lock(&repo);
         let _guard = _wt_lock.lock()?;
         Self::refuse_if_parked(&repo, subcommand)?;
@@ -5986,8 +6122,36 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
-        git_text(&repo, &argv[1..])
+        if let (Some(parent), [commit]) = (mainline, commits) {
+            Self::validate_mainline(&repo, commit, parent)?;
+        }
+        git_text(&repo, &Self::argv_refs(&argv)[1..])
+    }
+
+    /// The line that starts a bisect, with the program name first. Shared by
+    /// the gate and [`Self::bisect_start`]. The closing `--` keeps git from
+    /// taking a revision it does not know for a path.
+    pub fn bisect_start_argv(bad: &str, good: &str) -> Result<Vec<String>, CommandError> {
+        validate_oid_or_revision(bad)?;
+        validate_oid_or_revision(good)?;
+        Ok(["git", "bisect", "start", bad, good, "--"]
+            .map(str::to_string)
+            .to_vec())
+    }
+
+    /// Starts a bisect between a commit that has the problem and an older one
+    /// that does not, and checks out the first commit to test.
+    ///
+    /// It leaves the repository parked, which is the point: `repo_op` detects
+    /// it and the banner offers good, bad, skip and end. Git undoes its own
+    /// start when it refuses the pair or cannot check a commit out.
+    pub fn bisect_start(repo_path: &str, bad: &str, good: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::bisect_start_argv(bad, good)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        Self::refuse_if_parked(&repo, "start a bisect")?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// Renders the argv for a reset. Shared by the gate and the executor.
@@ -10052,7 +10216,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false, None),
         );
         assert_refused(
             dir.path(),
@@ -10061,6 +10225,7 @@ mod tests {
                 repo,
                 &[git_stdout(dir.path(), &["rev-parse", "HEAD"])],
                 false,
+                None,
             ),
         );
         assert_refused(
@@ -10121,7 +10286,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false, None)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -12082,7 +12247,7 @@ mod tests {
         let commits = vec!["1111111".to_string(), "2222222".to_string()];
 
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            GitWriter::replay_argv("cherry-pick", &commits, false, true, None).unwrap(),
             vec![
                 "git",
                 "cherry-pick",
@@ -12093,24 +12258,81 @@ mod tests {
             ]
         );
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            GitWriter::replay_argv("cherry-pick", &commits, false, false, None).unwrap(),
             vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
         );
         assert_eq!(
-            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            GitWriter::replay_argv("cherry-pick", &commits, true, true, None).unwrap(),
             vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
         );
         assert_eq!(
-            GitWriter::replay_argv("revert", &commits, false, true),
+            GitWriter::replay_argv("revert", &commits, false, true, None).unwrap(),
             vec!["git", "revert", "--no-edit", "1111111", "2222222"]
         );
+    }
+
+    #[test]
+    fn replay_argv_names_the_parent_of_one_merge_commit() {
+        let one = vec!["1111111".to_string()];
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &one, false, true, Some(1)).unwrap(),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "-m",
+                "1",
+                "1111111"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &one, true, false, Some(2)).unwrap(),
+            vec!["git", "revert", "--no-commit", "-m", "2", "1111111"]
+        );
+        assert!(GitWriter::replay_argv("revert", &one, false, false, Some(0)).is_err());
+        let two = vec!["1111111".to_string(), "2222222".to_string()];
+        assert!(GitWriter::replay_argv("revert", &two, false, false, Some(1)).is_err());
+    }
+
+    /// `feature` merged into `main`, which had moved on: `f00.txt` came with
+    /// the merge and `main.txt` was on `main`.
+    #[test]
+    fn a_merge_commit_is_reverted_and_cherry_picked_against_the_parent_named() {
+        let (dir, base, commits) = feature_ahead_of_main(1);
+        let path = dir.path().to_str().unwrap();
+        git_in(dir.path(), &["checkout", "-q", "main"]);
+        write_commit(&dir, "main.txt", "main\n", "main work");
+        git_in(dir.path(), &["merge", "-q", "--no-edit", "feature"]);
+        let merge = head_oid(&dir);
+        let merged = std::slice::from_ref(&merge);
+        let has = |file: &str| dir.path().join(file).exists();
+
+        // What there is no parent for is refused with nothing changed.
+        assert!(GitWriter::revert(path, merged, false, None).is_err());
+        assert!(GitWriter::revert(path, merged, false, Some(3)).is_err());
+        assert!(GitWriter::revert(path, &commits, false, Some(1)).is_err());
+        assert_eq!(head_oid(&dir), merge);
+        assert!(crate::engine::repo_op::detect_kind(dir.path())
+            .unwrap()
+            .is_none());
+
+        GitWriter::revert(path, merged, false, Some(1)).expect("revert the merge");
+        assert!(!has("f00.txt"), "what the merge brought in is gone");
+        assert!(has("main.txt"), "the first parent's work stays");
+
+        git_in(dir.path(), &["checkout", "-q", "-b", "elsewhere", &base]);
+        GitWriter::cherry_pick(path, merged, false, true, Some(1)).expect("pick the merge");
+        assert!(has("f00.txt") && !has("main.txt"));
+        let body = git_text(dir.path(), &["log", "-1", "--format=%B"]).unwrap();
+        assert!(body.contains(&merge), "-x still records the origin: {body}");
     }
 
     #[test]
     fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
         let (dir, _base, commits) = feature_ahead_of_main(1);
         let repo = dir.path().to_str().unwrap();
-        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+        let err = GitWriter::cherry_pick(repo, &commits, true, true, None)
             .expect_err("record_origin with no_commit must be rejected");
         assert!(
             err.message().contains("-x") && err.message().contains("--no-commit"),
@@ -12127,7 +12349,7 @@ mod tests {
         crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
         assert_eq!(head_oid(&dir), base);
 
-        GitWriter::cherry_pick(repo, &commits, false, true)
+        GitWriter::cherry_pick(repo, &commits, false, true, None)
             .expect("oldest-first batch cherry-pick with -x should land cleanly");
 
         let replayed: Vec<String> = git_text(
@@ -12152,6 +12374,44 @@ mod tests {
                 "expected file f{index:02}.txt from commit {index}"
             );
         }
+    }
+
+    #[test]
+    fn bisect_start_parks_a_session_that_the_banner_can_end() {
+        use crate::engine::repo_op::{detect_kind, OperationKind};
+        let (dir, base, commits) = feature_ahead_of_main(5);
+        let path = dir.path().to_str().unwrap();
+
+        // A revision git does not know is refused as one, not read as a path.
+        assert!(GitWriter::bisect_start(path, "HEAD", "no-such-revision").is_err());
+        // Good and bad the wrong way round: git refuses and leaves nothing behind.
+        assert!(GitWriter::bisect_start(path, &base, "HEAD").is_err());
+        assert_eq!(detect_kind(dir.path()).unwrap(), None);
+        assert_eq!(head_oid(&dir), commits[4]);
+
+        let said = GitWriter::bisect_start(path, "HEAD", &base).expect("bisect starts");
+        assert!(said.starts_with("Bisecting: "), "{said}");
+        assert_eq!(
+            detect_kind(dir.path()).unwrap(),
+            Some(OperationKind::Bisect)
+        );
+        assert!(commits[..4].contains(&head_oid(&dir)), "a commit to test");
+
+        let again = GitWriter::bisect_start(path, "HEAD", &base).expect_err("already bisecting");
+        assert!(again.message().contains("bisect"), "{}", again.message());
+
+        git_in(dir.path(), &["bisect", "reset"]);
+        assert_eq!(head_oid(&dir), commits[4], "ending it goes back");
+    }
+
+    #[test]
+    fn bisect_start_argv_separates_revisions_from_paths_and_refuses_flags() {
+        assert_eq!(
+            GitWriter::bisect_start_argv("HEAD", "v1.0").unwrap(),
+            ["git", "bisect", "start", "HEAD", "v1.0", "--"]
+        );
+        assert!(GitWriter::bisect_start_argv("--no-checkout", "v1.0").is_err());
+        assert!(GitWriter::bisect_start_argv("HEAD", "").is_err());
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits
@@ -12275,6 +12535,137 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn commit_argv_carries_signoff_and_the_signing_choice() {
+        let argv = |amend, message: &str, fixup, options| {
+            GitWriter::commit_argv(message, amend, true, fixup, None, options)
+                .unwrap()
+                .join(" ")
+        };
+        let options = |signoff, sign| CommitOptions { signoff, sign };
+        assert_eq!(
+            argv(false, "m", None, CommitOptions::default()),
+            "git commit -m m --no-verify"
+        );
+        assert_eq!(
+            argv(false, "m", None, options(true, None)),
+            "git commit -m m --signoff --no-verify"
+        );
+        assert_eq!(
+            argv(true, "", None, options(true, Some(true))),
+            "git commit --amend --no-edit --signoff --gpg-sign --no-verify"
+        );
+        assert_eq!(
+            argv(false, "", Some("deadbeef"), options(false, Some(false))),
+            "git commit --fixup=deadbeef --no-gpg-sign --no-verify"
+        );
+    }
+
+    #[test]
+    fn signoff_is_added_once_by_commit_amend_and_quick_commit() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let signoff = CommitOptions {
+            signoff: true,
+            sign: None,
+        };
+        let trailers = || {
+            git_text(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Signed-off-by,valueonly)",
+                ],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let ident = git_text(dir.path(), &["var", "GIT_COMMITTER_IDENT"]).unwrap();
+        let expected = ident[..=ident.find('>').unwrap()].to_string();
+
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        GitWriter::quick_commit_with_options(
+            path,
+            "feat: quick",
+            SecretPolicy::Enforce,
+            false,
+            None,
+            signoff,
+        )
+        .expect("quick commit with sign-off");
+        assert_eq!(trailers(), expected);
+
+        let commit = |message: &str, amend| {
+            GitWriter::commit_with_options(
+                path,
+                message,
+                amend,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                signoff,
+            )
+        };
+        commit("", true).expect("amend keeping the message");
+        assert_eq!(trailers(), expected, "an amend does not repeat the trailer");
+
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        git_in(dir.path(), &["add", "tracked.txt"]);
+        commit("feat: staged", false).expect("commit with sign-off");
+        assert_eq!(trailers(), expected);
+    }
+
+    /// The choice outranks `commit.gpgSign` both ways. The signing program does
+    /// not exist, so a commit git tries to sign fails and the others land.
+    #[test]
+    fn the_signing_choice_outranks_the_configured_default() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let missing = dir.path().join("no-such-signer");
+        git_in(dir.path(), &["config", "gpg.format", "openpgp"]);
+        git_in(
+            dir.path(),
+            &["config", "gpg.program", missing.to_str().unwrap()],
+        );
+        let commit = |configured: &str, sign: Option<bool>| {
+            git_in(dir.path(), &["config", "commit.gpgsign", configured]);
+            let before = head_oid(&dir);
+            std::fs::write(
+                dir.path().join("tracked.txt"),
+                format!("{configured} {sign:?}\n"),
+            )
+            .unwrap();
+            git_in(dir.path(), &["add", "tracked.txt"]);
+            let result = GitWriter::commit_with_options(
+                path,
+                "chore: signing choice",
+                false,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                CommitOptions {
+                    signoff: false,
+                    sign,
+                },
+            );
+            assert_eq!(result.is_ok(), head_oid(&dir) != before);
+            result.is_ok()
+        };
+        assert!(!commit("true", None), "the configured default signs");
+        assert!(commit("true", Some(false)), "asked not to sign");
+        assert!(
+            commit("false", None),
+            "the configured default does not sign"
+        );
+        assert!(!commit("false", Some(true)), "asked to sign");
     }
 
     #[test]

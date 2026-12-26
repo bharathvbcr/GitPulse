@@ -121,6 +121,22 @@ export interface CommitSessionContext {
   transcriptPath?: string | null;
   summary?: string | null;
 }
+
+/** What one commit adds to Git's own configuration (Rust `CommitOptions`). */
+export interface CommitOptions {
+  /** Adds a `Signed-off-by` trailer with the committer's identity. */
+  signoff?: boolean;
+  /** Signs or does not sign, whatever `commit.gpgSign` says; absent leaves it to Git. */
+  sign?: boolean | null;
+}
+
+/** Only what was asked for: an absent argument leaves the commit to Git's configuration. */
+function commitOptionArgs(options: CommitOptions | null | undefined): CommitOptions {
+  return {
+    ...(options?.signoff ? { signoff: true } : {}),
+    ...(typeof options?.sign === "boolean" ? { sign: options.sign } : {}),
+  };
+}
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
@@ -1111,6 +1127,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expected: (err) => err instanceof RestoreNeedsConfirmation,
         },
       ),
+    /** The text of the file `commit.template` names; null when there is none. */
+    commitTemplate: (repoPath: string) =>
+      invokeFn<string | null>("cmd_commit_template", { repoPath }),
     // `shown` is what the secret scan's refusal of this commit
     // (`secret_scan_blocked`) showed the person who then chose "Commit anyway";
     // nothing else passes it.
@@ -1121,6 +1140,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
       target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
+      options?: CommitOptions | null,
     ) => {
       const fixupTarget = target?.fixupTarget ?? undefined;
       const squashTarget = target?.squashTarget ?? undefined;
@@ -1143,6 +1163,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
           ...(squashTarget ? { squashTarget } : {}),
+          ...commitOptionArgs(options),
         }),
       );
     },
@@ -1151,6 +1172,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
+      options?: CommitOptions | null,
     ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
         invokeFn("cmd_quick_commit", {
@@ -1159,6 +1181,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
+          ...commitOptionArgs(options),
         }),
       ),
     checkoutBranch: async (branchName: string) =>
@@ -1257,13 +1280,51 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
-      runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
+    // `mainline` is the 1-based parent a merge commit is replayed against.
+    cherryPick: async (
+      commits: string[],
+      noCommit = false,
+      recordOrigin = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "cherry-pick",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_cherry_pick", {
+            repoPath: path,
+            commits,
+            noCommit,
+            recordOrigin,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
       ),
-    revertCommits: async (commits: string[], noCommit = false) =>
-      runMutating("revert", commits.join(", "), (path) =>
-        invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
+    revertCommits: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "revert",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_revert", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
+      ),
+    bisectStart: async (bad: string, good: string, repository?: MutationTarget | null) =>
+      runMutating<string>(
+        "bisect-start",
+        `${good}..${bad}`,
+        (path) => invokeFn("cmd_bisect_start", { repoPath: path, bad, good }),
+        { target: repository },
       ),
     resetTo: async (
       mode: ResetMode,

@@ -3,9 +3,13 @@
 
 import { deflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
-import { parseHex, rgbToOklch } from "../color/oklch";
+import { CODE_TINT_ALPHA, deriveTokens, SHIPPED_CONTRAST, type TokenKey } from "../color/derive";
+import { TEXT_MIN } from "../color/guard";
+import { contrastRatio, parseHex, rgbToOklch, type Rgb } from "../color/oklch";
+import { APPEARANCE_DEFAULTS, planAppearance } from "./apply";
 import { importThemeText } from "./themeFile";
+import { THEME_SYNTAX_KEYS, validateTheme } from "./themeSchema";
+import { MAX_VSCODE_SCOPE_DEPTH, MAX_VSCODE_SCOPES_PER_RULE, MAX_VSCODE_TOKEN_COLOR_RULES } from "./vscodeSyntax";
 import {
   MAX_VSCODE_COLOR_KEYS,
   MAX_VSIX_ENTRY_BYTES,
@@ -228,6 +232,147 @@ describe("importVsCodeThemeText", () => {
   });
 });
 
+describe("VS Code code colours", () => {
+  const importSyntax = (extra: Record<string, unknown>, type: "dark" | "light" = "dark") => {
+    const result = importVsCodeThemeText(
+      JSON.stringify({
+        name: "Syntax",
+        type,
+        colors:
+          type === "dark"
+            ? { "editor.background": "#121622", focusBorder: "#7aa2f7" }
+            : { "editor.background": "#fafafa", focusBorder: "#2563eb" },
+        ...extra,
+      }),
+    );
+    if (!result.ok) throw new Error(result.reason);
+    return result.theme;
+  };
+  const rule = (scope: unknown, foreground: unknown) => ({ scope, settings: { foreground } });
+
+  it("gives each role the colour of the most specific rule for it", () => {
+    const { syntax } = importSyntax({
+      tokenColors: [
+        { settings: { foreground: "#c0caf5" } },
+        rule("keyword", "#d0b4ff"),
+        rule(["keyword.operator", "punctuation"], "#89ddff"),
+        rule("storage.type", "#ff9e64"),
+        rule("string, string.quoted", "#9ece6a"),
+        rule("string.regexp", "#f7a0b0"),
+        rule("entity.name.function", "#7dcfff"),
+        rule("source.rust entity.name.function", "#ff8080"),
+        rule("constant.numeric", "#ff9e64"),
+        rule("entity.name.type", "#5fd3e8"),
+        rule("entity.other.attribute-name", "#e0af68"),
+        rule("variable.other.property", "#73daca"),
+        rule("variable", "#c0caf5"),
+      ],
+    });
+    expect(syntax).toEqual({
+      keyword: "#d0b4ff",
+      type: "#5fd3e8",
+      string: "#9ece6a",
+      number: "#ff9e64",
+      function: "#7dcfff",
+      operator: "#89ddff",
+      attribute: "#e0af68",
+      property: "#73daca",
+      regex: "#f7a0b0",
+      variable: "#c0caf5",
+      punctuation: "#89ddff",
+    });
+  });
+
+  it("lets the later of two equal rules win and does not read an exclusion as a match", () => {
+    const { syntax } = importSyntax({
+      tokenColors: [rule("string", "#ff9e64"), rule("string", "#9ece6a"), rule("comment - string.regexp", "#ff8080")],
+    });
+    expect(syntax).toEqual({ string: "#9ece6a", regex: "#9ece6a" });
+  });
+
+  it("prefers a plain semantic colour in a theme that opts in, and ignores one for a subset or an unknown type", () => {
+    const semantic = {
+      function: { foreground: "#7dcfff" },
+      "function.declaration": "#ff8080",
+      "variable.readonly": "#ff8080",
+      "keyword:rust": "#ff8080",
+      constructor: "#ff8080",
+    };
+    const tokenColors = [rule("entity.name.function", "#d0b4ff"), rule("variable", "#c0caf5")];
+    expect(importSyntax({ tokenColors, semanticTokenColors: semantic, semanticHighlighting: true }).syntax).toEqual({
+      function: "#7dcfff",
+      variable: "#c0caf5",
+      property: "#c0caf5",
+    });
+    // Without the opt-in VS Code paints the TextMate colour; a semantic one only fills a gap.
+    expect(importSyntax({ tokenColors, semanticTokenColors: { ...semantic, type: "#5fd3e8" } }).syntax).toEqual({
+      function: "#d0b4ff",
+      type: "#5fd3e8",
+      variable: "#c0caf5",
+      property: "#c0caf5",
+    });
+    expect(
+      importSyntax({ tokenColors, semanticTokenColors: semantic, semanticHighlighting: false }).syntax?.function,
+    ).toBe("#d0b4ff");
+  });
+
+  it.each(["dark", "light"] as const)("keeps an unreadable %s colour's hue but fits it to every code background", (type) => {
+    for (const foreground of type === "dark" ? ["#222638", "#3b1d5e", "#6b7280"] : ["#ffe08a", "#c4b5fd", "#9ca3af"]) {
+      const theme = importSyntax(
+        { tokenColors: [rule(["keyword", "string", "entity", "constant", "variable", "punctuation"], foreground)] },
+        type,
+      );
+      const derived = deriveTokens({ ...theme.colors, contrast: theme.colors.contrast ?? SHIPPED_CONTRAST }, type);
+      if (!derived.ok) throw new Error("fixture palette refused");
+      const token = (key: TokenKey) => derived.tokens[key].split(" ").map(Number) as unknown as Rgb;
+      const surfaces = [token("--c-bg"), token("--c-surface"), token("--c-surface-hover")];
+      const tints = [token("--c-ok"), token("--c-danger"), token("--c-accent")].flatMap((fill) =>
+        surfaces.map((s) => fill.map((c, i) => c * CODE_TINT_ALPHA + s[i] * (1 - CODE_TINT_ALPHA)) as unknown as Rgb),
+      );
+      for (const key of THEME_SYNTAX_KEYS) {
+        const color = parseHex(theme.syntax?.[key]);
+        if (!color) throw new Error(`no ${key} colour`);
+        expect(theme.syntax?.[key], key).not.toBe(foreground);
+        for (const background of [...surfaces, ...tints]) {
+          expect(contrastRatio(color, background), `${foreground} as ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    }
+  });
+
+  it("skips malformed rules, bounds the lists, and leaves a theme without code colours alone", () => {
+    const deep = Array.from({ length: MAX_VSCODE_SCOPE_DEPTH + 4 }, () => "string").join(" ");
+    const { syntax } = importSyntax({
+      tokenColors: [
+        null,
+        7,
+        "keyword",
+        { scope: "keyword" },
+        rule("keyword", "url(#x)"),
+        rule({ keyword: true }, "#ff8080"),
+        rule(deep, "#ff8080"),
+        rule([...Array.from({ length: MAX_VSCODE_SCOPES_PER_RULE }, () => "comment"), "keyword"], "#ff8080"),
+        ...Array.from({ length: MAX_VSCODE_TOKEN_COLOR_RULES }, () => rule("constant.numeric", "#ff9e64")),
+        rule("keyword", "#ff8080"),
+      ],
+      semanticTokenColors: ["#ff8080"],
+    });
+    expect(syntax).toEqual({ number: "#ff9e64" });
+    expect(importSyntax({ tokenColors: "./theme.tmTheme" })).not.toHaveProperty("syntax");
+  });
+
+  it("produces a theme the schema accepts and the plan paints", () => {
+    const theme = importSyntax({ tokenColors: [rule("keyword", "#d0b4ff")] });
+    const checked = validateTheme(JSON.parse(JSON.stringify(theme)));
+    expect(checked.ok && checked.theme.syntax).toEqual(theme.syntax);
+    const plan = planAppearance(
+      { ...APPEARANCE_DEFAULTS, customThemeByAppearance: { dark: theme, light: null } },
+      { theme: "dark", nativeMaterial: true },
+    );
+    expect(plan.vars["--c-syntax-keyword"]).toBe("#d0b4ff");
+  });
+});
+
 describe("importVsixBytes", () => {
   it("extracts deflated VS Code themes from a valid .vsix archive", async () => {
     const vsix = buildZipArchive([
@@ -306,7 +451,12 @@ describe("importVsixBytes", () => {
           "colors": {
             "editor.background": "#f8fafc",
             "editor.foreground": "#0f172a"
-          }
+          },
+          "tokenColors": [
+            { "scope": "keyword", "settings": { "foreground": "#6d28d9" } },
+            { "scope": "string", "settings": { "foreground": "#7f1d1d" } }
+          ],
+          "semanticTokenColors": { "function": "#1e40af", "type": "#134e4a" }
         }`,
       },
       {
@@ -322,7 +472,9 @@ describe("importVsixBytes", () => {
           "include": "./base-light.json",
           "colors": {
             "focusBorder": "#2563eb"
-          }
+          },
+          "tokenColors": [{ "scope": "string", "settings": { "foreground": "#064e3b" } }],
+          "semanticTokenColors": { "function": "#9f1239" }
         }`,
       },
     ]);
@@ -332,6 +484,15 @@ describe("importVsixBytes", () => {
     expect(pickedLight.theme.name).toBe("Suite Light");
     expect(pickedLight.theme.appearance).toBe("light");
     expect(pickedLight.theme.colors.base).toBe("#f8fafc");
+    // Code colours follow the include: the included file's, then this file's over them.
+    expect(pickedLight.theme.syntax).toEqual({
+      keyword: "#6d28d9",
+      string: "#064e3b",
+      function: "#9f1239",
+      type: "#134e4a",
+      regex: "#064e3b",
+      operator: "#6d28d9",
+    });
   });
 
   it("rejects circular includes, encrypted entries, and EOCD markers spoofed in ZIP comments", async () => {

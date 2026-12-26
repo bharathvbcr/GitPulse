@@ -38,6 +38,8 @@ function fnBody(source: string, name: string): string {
 }
 
 const TABLE: Array<[string, string[], string, string[]]> = [
+  ["cmd_bisect_start", ["bisect_start_argv"], "bisect_start", ["bisect_start_argv"]],
+  ["cmd_commit", ["commit_argv"], "commit_inner", ["commit_argv"]],
   ["cmd_create_branch", ["create_branch_argv"], "create_branch", ["create_branch_argv"]],
   ["cmd_create_orphan_branch", ["create_orphan_branch_argv"], "create_orphan_branch", ["create_orphan_branch_argv"]],
   ["cmd_delete_branch", ["delete_branch_argv"], "delete_branch_confirmed", ["delete_branch_argv"]],

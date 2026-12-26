@@ -6,7 +6,7 @@
 use super::*;
 use crate::diff::IndexEntry;
 use crate::engine::git_writer::{
-    CommitSessionContext, PatchDirection, SecretPolicy, ShownFindings,
+    CommitOptions, CommitSessionContext, PatchDirection, SecretPolicy, ShownFindings,
 };
 use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
@@ -157,6 +157,13 @@ pub(super) fn secret_policy(shown_findings: Option<ShownFindings>) -> SecretPoli
     shown_findings.map_or(SecretPolicy::Enforce, SecretPolicy::HumanOverride)
 }
 
+/// The configured `commit.template`, for the commit view to start a message
+/// from; null when there is none. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_commit_template(repo_path: String) -> Result<Option<String>, IpcError> {
+    off_thread(move || GitReader::commit_template(&repo_path)).await
+}
+
 /// Commits the index, after the harness's command gate has judged the exact
 /// command line this would run and the secret scan has read what it adds.
 // One IPC parameter per option the commit view sends; grouping them would change
@@ -172,18 +179,21 @@ pub async fn cmd_commit(
     session_context: Option<CommitSessionContext>,
     fixup_target: Option<String>,
     squash_target: Option<String>,
+    signoff: Option<bool>,
+    sign: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
         let fixup = fixup_target.as_deref();
         let squash = squash_target.as_deref();
-        // Mirror GitWriter::commit_inner's branching exactly so the judged
-        // line is the line that would run: an amend with an empty message is
-        // `commit --amend --no-edit`, never a fictional `-m ''`.
-        let owned = commit_amend_argv(&message, amend, skip_hooks, fixup, squash)?;
+        let options = CommitOptions {
+            signoff: signoff.unwrap_or(false),
+            sign,
+        };
+        let owned = GitWriter::commit_argv(&message, amend, skip_hooks, fixup, squash, options)?;
         let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_session_and_target(
+        let output = GitWriter::commit_with_options(
             &repo_path,
             &message,
             amend,
@@ -192,6 +202,7 @@ pub async fn cmd_commit(
             session_context.as_ref(),
             fixup,
             squash,
+            options,
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -215,23 +226,31 @@ pub async fn cmd_quick_commit(
     shown_findings: Option<ShownFindings>,
     no_verify: Option<bool>,
     session_context: Option<CommitSessionContext>,
+    signoff: Option<bool>,
+    sign: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
+        let options = CommitOptions {
+            signoff: signoff.unwrap_or(false),
+            sign,
+        };
         let add_argv: Vec<&str> = std::iter::once("git")
             .chain(GitWriter::QUICK_COMMIT_ADD_ARGV.iter().copied())
             .collect();
         let add_policy = guard(&repo_path, &add_argv)?;
-        let commit_owned = commit_amend_argv(&message, false, skip_hooks, None, None)?;
+        let commit_owned =
+            GitWriter::commit_argv(&message, false, skip_hooks, None, None, options)?;
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
-        let output = GitWriter::quick_commit_with_session(
+        let output = GitWriter::quick_commit_with_options(
             &repo_path,
             &message,
             secret_policy(shown_findings),
             skip_hooks,
             session_context.as_ref(),
+            options,
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })
@@ -389,10 +408,8 @@ pub(super) fn discard_file_op(repo_path: &str, file_path: &str) -> &'static str 
     }
 }
 
-/// The commit argv [`crate::engine::git_writer::GitWriter::commit_inner`] runs
-/// for `(message, amend, no_verify, fixup_target, squash_target)`. Kept in
-/// lockstep with that private fn by test (`commit_amend_argv_mirrors_commit_inner`);
-/// if the writer ever changes flag shape or order, both must move together.
+/// [`GitWriter::commit_argv`], the line `GitWriter::commit_inner` runs, for a
+/// commit with no sign-off or signing choice of its own.
 pub(super) fn commit_amend_argv(
     message: &str,
     amend: bool,
@@ -400,46 +417,12 @@ pub(super) fn commit_amend_argv(
     fixup_target: Option<&str>,
     squash_target: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
-    if fixup_target.is_some() && squash_target.is_some() {
-        return Err("Cannot combine --fixup and --squash".into());
-    }
-    if amend && (fixup_target.is_some() || squash_target.is_some()) {
-        return Err("Cannot combine --amend with --fixup or --squash".into());
-    }
-    if let Some(target) = fixup_target {
-        validate_oid_or_revision(target)?;
-    }
-    if let Some(target) = squash_target {
-        validate_oid_or_revision(target)?;
-    }
-
-    let mut args = vec!["git".to_string(), "commit".to_string()];
-    if let Some(target) = fixup_target {
-        args.push(format!("--fixup={target}"));
-        if !message.is_empty() {
-            args.push("-m".into());
-            args.push(message.to_string());
-        }
-    } else if let Some(target) = squash_target {
-        args.push(format!("--squash={target}"));
-        if message.is_empty() {
-            args.push("--no-edit".into());
-        } else {
-            args.push("-m".into());
-            args.push(message.to_string());
-        }
-    } else if amend && message.is_empty() {
-        args.push("--amend".into());
-        args.push("--no-edit".into());
-    } else {
-        args.push("-m".into());
-        args.push(message.to_string());
-        if amend {
-            args.push("--amend".into());
-        }
-    }
-    if no_verify {
-        args.push("--no-verify".into());
-    }
-    Ok(args)
+    GitWriter::commit_argv(
+        message,
+        amend,
+        no_verify,
+        fixup_target,
+        squash_target,
+        CommitOptions::default(),
+    )
 }

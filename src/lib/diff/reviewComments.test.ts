@@ -363,6 +363,15 @@ describe("a queue sent in batches", () => {
     expect(last?.message).not.toContain("all");
   });
 
+  it("names the thread a batch went back to, still without calling it sent", async () => {
+    const box = messageBox();
+    const outcome = await sendReviewQueue(queue, { ...options("mavi:thread"), thread: "Fix the parser" }, box.deps);
+    expect(outcome?.message).toContain("Placed batch 1 of 3");
+    expect(outcome?.message).toContain("“Fix the parser”");
+    expect(outcome?.message).toContain("when you send that message");
+    expect(outcome?.message).not.toContain("Start the thread");
+  });
+
   it("does not count a message the batch was taken out of", async () => {
     const box = messageBox();
     await sendReviewQueue(queue, options("mavi:replaced"), box.deps);

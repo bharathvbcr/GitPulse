@@ -78,6 +78,7 @@ const LIST: Record<string, Row[]> = {
     ["cmd_rebase_interactive", "guard", 1, "own", "git rebase -i, then cherry-pick, commit --amend and branch -f, one line per step."],
     ["cmd_cherry_pick", "guard", 1, "own", "git cherry-pick."],
     ["cmd_revert", "guard", 1, "own", "git revert."],
+    ["cmd_bisect_start", "guard", 1, "own", "git bisect start."],
     ["cmd_reset", "guard", 1, "own", "git reset in the mode the person chose."],
   ],
   "commands/intel.rs": [

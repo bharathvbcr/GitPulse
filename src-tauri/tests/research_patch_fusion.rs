@@ -63,6 +63,7 @@ fn metrics_with_ci(all_passed: bool, failed: usize, churn: usize) -> CandidateMe
         ci: Some(CiVerdictSummary {
             own_checks: None,
             all_passed,
+            narrowed: false,
             passed: usize::from(all_passed),
             failed,
             skipped: 0,

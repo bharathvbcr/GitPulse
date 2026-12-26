@@ -1755,6 +1755,24 @@ pub(crate) fn how_to_trust(headless: bool, checkout: &Path) -> String {
 /// True in the build that has no desktop app to grant trust in.
 pub(crate) const HEADLESS: bool = cfg!(not(feature = "gui"));
 
+/// Set by [`name_the_app_in_refusals`].
+static APP_GRANTS_TRUST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps this process's refusals pointing at the app even though it is built
+/// without the `gui` feature. For `waylode-worktree`, which leaves the desktop
+/// code out only to build faster and is mostly run beside the app: the
+/// headless words would say there is no app to open, and name a
+/// `waylode-mcp trust` that a desktop build of `waylode-mcp` does not have.
+pub fn name_the_app_in_refusals() {
+    APP_GRANTS_TRUST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a refusal uses the headless words, given what
+/// [`name_the_app_in_refusals`] recorded.
+fn refuses_headless(headless: bool, app_grants_trust: bool) -> bool {
+    headless && !app_grants_trust
+}
+
 /// The words of a [`REQUIRED`] refusal. A pure function of `headless` so both
 /// builds' text is tested in one: the desktop build points at the app, and the
 /// headless build (no desktop will ever open) at `waylode-mcp trust`. The
@@ -1884,10 +1902,14 @@ fn require_identified_with(
         return Ok((current, resolution.scope));
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
-    let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
+    let headless = refuses_headless(
+        HEADLESS,
+        APP_GRANTS_TRUST.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let parent = folder_offer(headless, resolution.always_ask, &|| {
         folder::parent_offer(&current.common_dir.path)
     });
-    let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
+    let mut refusal = refusal_text(headless, &current, predates, parent.as_deref());
     if let Some(review) = &resolution.review {
         refusal.push(' ');
         refusal.push_str(&review.notice);
@@ -3285,6 +3307,14 @@ mod tests {
         assert!(live.contains("in Waylode and trust it"), "{live}");
         #[cfg(not(feature = "gui"))]
         assert!(live.contains("waylode-mcp trust"), "{live}");
+    }
+
+    #[test]
+    fn a_headless_build_beside_the_app_refuses_in_the_apps_words() {
+        assert!(refuses_headless(true, false));
+        assert!(!refuses_headless(true, true));
+        assert!(!refuses_headless(false, false));
+        assert!(!refuses_headless(false, true));
     }
 
     #[test]

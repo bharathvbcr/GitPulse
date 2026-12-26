@@ -45,6 +45,9 @@
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { currentHeadTip } from "../stores/headTip";
+  import { symbolNavigationStore } from "../stores/symbolNavigationStore";
+  import { showPopoutSelection } from "../windowing/popoutSelection";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
   import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
   import FileText from "@lucide/svelte/icons/file-text";
@@ -520,6 +523,20 @@
     if (!activeTabPath) return;
     repoStore.selectFilePath(activeTabPath);
     repoStore.setActiveTab("history", "diff");
+  }
+
+  /** The diff a jump-to-definition left, while this is still its repository. */
+  const jumpOrigin = symbolNavigationStore.origin;
+  const returnTo = $derived($jumpOrigin && $jumpOrigin.repoPath === $currentRepoPath ? $jumpOrigin : null);
+
+  /** Back to the diff the jump was made from, at the place it was read. */
+  function returnToDiff() {
+    const from = symbolNavigationStore.goBack();
+    if (!from) return;
+    // The page first: the read can take a while, and a whole-commit read does
+    // not bring the diff forward itself.
+    repoStore.setActiveTab("history", "diff");
+    void showPopoutSelection(repoStore, from.selection);
   }
 
   // A request to search made from elsewhere (the command palette) must be
@@ -1070,6 +1087,36 @@
       </button>
     </div>
   </div>
+
+  {#if returnTo}
+    <div class="flex items-center gap-2 px-2.5 py-1 shrink-0 text-xs text-textMuted">
+      <button
+        type="button"
+        onclick={returnToDiff}
+        class="gp-btn flex items-center gap-1 shrink-0"
+        data-size="sm"
+        data-testid="file-return-to-diff"
+        title="Back to where you were reading the diff of {returnTo.filePath}"
+      >
+        <ArrowLeft size={12} />
+        <span>Back to diff</span>
+      </button>
+      <span class="min-w-0 flex-1 truncate">
+        Jumped to <span class="font-mono">{returnTo.symbolName}</span> from
+        <span class="font-mono" title={returnTo.filePath}>{returnTo.filePath}</span>
+      </span>
+      <button
+        type="button"
+        onclick={() => symbolNavigationStore.forget()}
+        class="gp-icon-btn shrink-0 text-textMuted hover:text-textPrimary"
+        data-size="sm"
+        aria-label="Dismiss the way back to the diff"
+        title="Dismiss"
+      >
+        <X size={11} />
+      </button>
+    </div>
+  {/if}
 
   {#if activeTabPath}
     <!--

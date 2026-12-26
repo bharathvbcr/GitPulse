@@ -313,14 +313,23 @@ pub async fn cmd_verify_tag_signature(
     off_thread(move || verify_tag_signature(&repo_path, &tag_name)).await
 }
 
+/// File text at `commit_id`, or without one from the working tree, or from the
+/// index when `from_index` is set.
 #[tauri::command(async)]
 pub async fn cmd_get_file_content(
     repo_path: String,
     file_path: String,
     commit_id: Option<String>,
+    from_index: Option<bool>,
 ) -> Result<String, IpcError> {
-    off_thread(move || GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref()))
-        .await
+    off_thread(move || {
+        if commit_id.is_none() && from_index == Some(true) {
+            GitReader::get_staged_file_content(&repo_path, &file_path)
+        } else {
+            GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref())
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]

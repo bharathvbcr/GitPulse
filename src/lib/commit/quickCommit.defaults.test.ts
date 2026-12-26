@@ -53,6 +53,7 @@ vi.mock("../stores/repoStore", () => ({ repoStore: fakeRepoStore }));
 vi.mock("../stores/modalStore", () => ({ askText: (options: unknown) => askText(options) }));
 vi.mock("../terminal/sessionRegistry", () => ({ terminalSessions: terminalSessionsStore }));
 
+const { noteTemplate } = await import("./commitTemplate");
 const { defaultQuickCommitDeps, promptQuickCommit } = await import("./quickCommit");
 
 beforeEach(() => {
@@ -80,6 +81,12 @@ describe("the real dependencies behind Quick Commit", () => {
       currentBranch: "main",
       commitDraft: "feat: draft",
     });
+  });
+
+  it("doesn't offer an unedited commit template as the message", () => {
+    noteTemplate("Why:\nRefs:");
+    commitDraft.set("Why:\nRefs:");
+    expect(defaultQuickCommitDeps().getState().commitDraft).toBe("");
   });
 
   it("routes each side effect to the store that owns it", async () => {

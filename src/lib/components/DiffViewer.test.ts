@@ -129,6 +129,14 @@ describe("DiffViewer source contracts", () => {
     }
   });
 
+  it("holds a Viewed mark to the content it was made on", () => {
+    expect(source).toContain("setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path))");
+    expect(source).toContain("viewedFilesStore.reconcile(scope, ids)");
+    // Half-read, or left from a commit when Code selected a file, the rows are
+    // another selection's and would unview working-tree files.
+    expect(source).toMatch(/currentCommitId === null && !pending && outline\.files\.every\(\(f\) => f\.path === currentFilePath\)\s*\? shownContentIds\(lines, outline\)/);
+  });
+
   it("supports Viewed file toggle checkboxes and non-overlapping hunk context expansion", () => {
     expect(source).toContain('data-testid="diff-viewed-toggle"');
     expect(source).toContain('data-testid="diff-file-viewed-toggle"');

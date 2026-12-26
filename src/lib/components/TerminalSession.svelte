@@ -145,6 +145,22 @@
   }
 
   /**
+   * The find bar's highlight colours, from the same reader. They are theme
+   * roles held to 4.5:1 on the terminal's surface, so a match shows in both
+   * appearances and under a custom palette.
+   */
+  export function buildSearchDecorations(v: (name: string, fallback: string) => string) {
+    const match = hexColor(v("--color-warn", "#b79538"));
+    const active = hexColor(v("--accent-color", "#809eff"));
+    return {
+      matchBorder: match,
+      matchOverviewRuler: match,
+      activeMatchBorder: active,
+      activeMatchColorOverviewRuler: active,
+    };
+  }
+
+  /**
    * Whether two palettes are the same colours. Setting a theme on xterm
    * rebuilds its colour set and refreshes the glyph atlas whether or not
    * anything changed, so an unchanged palette is not set again.
@@ -953,9 +969,14 @@
     if (nativeSessionId) sessionActivity.title(nativeSessionId, stabilized);
   }, 150);
 
-  function termTheme(): Record<string, string> {
+  /** Reads the root's CSS tokens, with a fallback for one that is missing. */
+  function tokenReader(): (name: string, fallback: string) => string {
     const css = getComputedStyle(document.documentElement);
-    return buildTermTheme((name, fallback) => css.getPropertyValue(name).trim() || fallback);
+    return (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+  }
+
+  function termTheme(): Record<string, string> {
+    return buildTermTheme(tokenReader());
   }
 
   /** The palette on the terminal now, so an unchanged one is not set again. */
@@ -3257,10 +3278,7 @@
     const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
-      decorations: {
-        matchBorder: "#b79538", matchOverviewRuler: "#b79538",
-        activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
-      },
+      decorations: buildSearchDecorations(tokenReader()),
     };
     let found = false;
     suppressSelectToCopy = true;

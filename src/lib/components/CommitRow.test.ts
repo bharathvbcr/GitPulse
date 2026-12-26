@@ -77,13 +77,19 @@ describe("CommitRow accessible graph context", () => {
   });
 
   it("offers cherry-pick and revert through the same menu as checkout", () => {
-    // Both commands already exist on the store; leaving them off the menu
+    // One commit goes through the shared action, which asks for a merge's
+    // parent; a selection replays as a batch. Leaving them off the menu
     // meant a native Git client that could replay commits only from the
     // terminal. The menu is the discoverable path.
-    expect(source).toContain("repoStore.cherryPick([row.id])");
-    expect(source).toContain("repoStore.revertCommits([row.id])");
+    expect(source).toContain('replayCommit("cherry-pick", row.id, recordOrigin)');
+    expect(source).toContain('replayCommit("revert", row.id)');
     expect(source).toContain("Cherry-pick onto current branch");
     expect(source).toContain("Revert this commit");
+  });
+
+  it("starts a bisect through the shared commit action", () => {
+    expect(source).toContain("await startBisectFrom(row.id)");
+    expect(source).toContain("Start bisect from here…");
   });
 
   it("does not show copied feedback when the clipboard rejects the write", () => {

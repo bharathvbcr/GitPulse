@@ -17,11 +17,13 @@ fn main() {
 /// Gives both programs and the test programs the application manifest that
 /// `src-tauri/build.rs` gives its own.
 ///
-/// `waylode_lib` brings window code along that needs version 6 of comctl32, and
-/// Windows loads that version only for a program whose manifest asks for it.
-/// Without one, `waylode-worktree.exe` ended with 0xC0000139 before `main` ran.
-/// The missing import is `TaskDialogIndirect`, called in `muda` and
-/// `tauri-runtime-wry`; that is from reading the code, not from the loader.
+/// With the `gui` feature, `waylode_lib` brought window code along that needs
+/// version 6 of comctl32, and Windows loads that version only for a program
+/// whose manifest asks for it. Without one, `waylode-worktree.exe` ended with
+/// 0xC0000139 before `main` ran. The missing import was `TaskDialogIndirect`,
+/// called in `muda` and `tauri-runtime-wry`; that is from reading the code, not
+/// from the loader. This crate no longer turns `gui` on; the manifest stays,
+/// as nobody has yet run the program on Windows without it.
 fn embed_windows_manifest() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")

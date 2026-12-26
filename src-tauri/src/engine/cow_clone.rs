@@ -1616,6 +1616,13 @@ enum CargoLockError {
 /// anchor has — the locks cargo holds for a whole build of that profile — so no
 /// anchor build writes the tree while it is cloned. Released when the files
 /// drop. A profile with no lock file has no build to wait for.
+///
+/// The locks are shared, because a clone only reads: two lanes cloning one
+/// anchor at once do not take each other for a build. A build is still seen. A
+/// cargo that keeps only `.cargo-lock` holds it exclusively; one that keeps
+/// `.cargo-build-lock` too (seen in 1.97 and 1.100) holds `.cargo-lock` shared,
+/// and `.cargo-build-lock` exclusively for every build and check. Code that
+/// writes or deletes the target must not use this.
 fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CargoLockError> {
     let profiles = fs::read_dir(target).map_err(|e| {
         CargoLockError::Other(format!("Cannot read '{}': {e}", target.display()).into())
@@ -1647,7 +1654,7 @@ fn hold_cargo_build_locks(target: &Path) -> Result<Vec<fs::File>, CargoLockError
                     ))
                 }
             };
-            match file.try_lock() {
+            match file.try_lock_shared() {
                 Ok(()) => held.push(file),
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(CargoLockError::WouldBlock(format!(
@@ -3280,6 +3287,31 @@ mod tests {
                     .expect("released, the next sync clones it");
                 assert!(worktree.join("target/debug/build/ring").is_dir());
             }
+        });
+    }
+
+    /// Another lane that is cloning the same anchor holds the same locks. It is
+    /// not a build: `target/` is cloned from the anchor itself, not skipped and
+    /// not taken from the older snapshot.
+    #[test]
+    fn a_sibling_clone_of_the_same_anchor_does_not_block_a_target_clone() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _unit) = anchor_with_cargo_1_100_target();
+            for lock_name in CARGO_LOCK_FILES {
+                fs::write(anchor.join("target/debug").join(lock_name), "").unwrap();
+            }
+            let Ok(sibling) = hold_cargo_build_locks(&anchor.join("target")) else {
+                panic!("nothing else holds the anchor's locks");
+            };
+            assert_eq!(sibling.len(), CARGO_LOCK_FILES.len());
+
+            let report =
+                clone_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                    .expect("synced");
+            drop(sibling);
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert!(!report.snapshot_fallback_used, "{report:?}");
+            assert!(worktree.join("target/debug/build/ring").is_dir());
         });
     }
 

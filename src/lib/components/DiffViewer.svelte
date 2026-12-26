@@ -390,6 +390,7 @@
     resolveSymbolDefinition,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
+  import { isOriginSelection, symbolNavigationStore, type SymbolJumpOrigin } from "../stores/symbolNavigationStore";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -409,8 +410,10 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
-  import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import { composeMaviThread, continueMaviThread } from "../mavi/navigate";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
+  import { contextLines, contextSourceFor } from "../diff/contextSource";
+  import { shownContentIds, stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -722,7 +725,9 @@
   let expandingHunkKey = $state<string | null>(null);
 
   $effect(() => {
+    // Two versions of a file can have the same diff text and other context.
     void allLines;
+    void viewSelectionKey;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
@@ -1151,8 +1156,22 @@
   let collapseViewed = $state(false);
 
   function setFileViewed(path: string, viewed: boolean): void {
-    viewedFilesStore.setViewed(viewedScopeKey, path, viewed);
+    viewedFilesStore.setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path));
   }
+
+  // Only uncommitted changes move under their marks; a commit's never do. A
+  // diff still being read is the previous selection's, so it is not compared,
+  // nor is one that Code left behind when it selected another file.
+  const viewedContentIds = $derived.by(() =>
+    selectionKind === "file" && currentCommitId === null && !pending && outline.files.every((f) => f.path === currentFilePath)
+      ? shownContentIds(lines, outline)
+      : new Map<string, string>(),
+  );
+  $effect(() => {
+    const ids = viewedContentIds;
+    const scope = viewedScopeKey;
+    untrack(() => viewedFilesStore.reconcile(scope, ids));
+  });
 
   const reviewScopeKey = $derived(
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
@@ -1324,16 +1343,23 @@
     ).length;
   }
 
-  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+  /** The thread this checkout's uncommitted changes were last opened from, if any. */
+  const originThread = $derived(
+    selectionKind === "file" && currentCommitId === null ? maviSummary.diffThread($currentRepoPath) : null,
+  );
+
+  async function sendReviewComments(target: "terminal" | "mavi", thread: { key: string; title: string } | null = null): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
       const outcome = await sendReviewQueue(
         reviewComments,
-        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel },
+        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel, thread: thread?.title },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
+          sendToMavi: (text, onSent) => {
+            if (!thread || !continueMaviThread(thread.key, text, { onSent })) composeMaviThread(text, { onSent });
+          },
         },
       );
       if (outcome) toastStore[outcome.kind](outcome.message);
@@ -1380,23 +1406,28 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean($currentRepoPath && !truncatedSource),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
     const repoPath = $currentRepoPath;
-    if (!repoPath) return;
+    const source = contextSourceFor(shownDiff());
+    if (!repoPath || !source) return;
+    const diffAtRequest = allLines;
+    const selectionAtRequest = viewSelectionKey;
     expandingHunkKey = meta.key;
     try {
       if (!fileContextCache.has(meta.filePath)) {
         const raw = await invoke<string>("cmd_get_file_content", {
           repoPath,
           filePath: meta.filePath,
-          commitId: currentCommitId || null,
+          commitId: source.commitId,
+          fromIndex: source.fromIndex,
         });
-        const split = raw.split(/\r?\n/);
-        if (split.length > 0 && split[split.length - 1] === "") split.pop();
+        // Another diff is on screen now: this text is not its context.
+        if (allLines !== diffAtRequest || viewSelectionKey !== selectionAtRequest) return;
+        const split = contextLines(raw, source, diffAtRequest);
         const nextCache = new Map(fileContextCache);
         nextCache.set(meta.filePath, split);
         fileContextCache = nextCache;
@@ -1704,15 +1735,31 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function shownDiff() {
+    return popoutSelectionFrom($repoStore);
+  }
+
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    // Read before the lookup: the reader may scroll on while it runs.
+    const selection = shownDiff();
+    const origin: SymbolJumpOrigin | null = selection && {
+      repoPath: repo,
+      selection,
+      filePath: currentSection?.path ?? currentPath,
+      symbolName,
+      viewMode,
+      unifiedScroll,
+      splitScroll,
+    };
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
     if (!resolved) {
       toastStore.info(`No DevMap definition found for "${symbolName}".`);
       return;
     }
+    if (origin) symbolNavigationStore.leave(origin);
     requestReveal(resolved.filePath, resolved.line, 1);
     repoStore.selectFilePath(resolved.filePath);
     repoStore.setActiveTab("code");
@@ -2467,6 +2514,26 @@
       selectedLines = new Set();
       isDragging = false;
       dragAnchor = null;
+    });
+  });
+
+  // A diff opened any other way than its Return control ends that way back.
+  onMount(() => symbolNavigationStore.forget());
+
+  // The return from a jump-to-definition: once the diff it left has landed, put
+  // the reader where they were. Declared after the reset above, which starts
+  // that diff at its top in the same flush. A return the reader has replaced
+  // with another diff is dropped rather than kept for a later visit.
+  const symbolRestore = symbolNavigationStore.restore;
+  $effect(() => {
+    if (!$symbolRestore || pending) return;
+    void viewSelectionKey;
+    untrack(() => {
+      const place = symbolNavigationStore.consumeRestore();
+      if (!place || !isOriginSelection(place, $currentRepoPath, shownDiff())) return;
+      viewMode = place.viewMode;
+      unifiedScroll = place.unifiedScroll;
+      splitScroll = place.splitScroll;
     });
   });
 
@@ -3810,6 +3877,19 @@
               {/if}
             </span>
           </button>
+          {#if originThread}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              data-testid="diff-send-review-comments-thread"
+              title="Put these comments in the message box of “{originThread.title}”, the thread you last opened a change in this checkout from"
+              onclick={() => void sendReviewComments("mavi", originThread)}
+            >
+              Send to its thread
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn"
@@ -3923,13 +4003,16 @@
   <!-- `gp-diff-text` is what makes the code selectable and what
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
-       cannot be present on some rows and missing on others. -->
+       cannot be present on some rows and missing on others.
+       A changed word is marked by its underline and weight. Its fill is kept
+       to 8% because it lies over the row's own tint: more would drop the
+       syntax colours below 4.5:1 (themeContrast.test.ts measures it). -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
+            ? 'rounded-sm bg-danger/8 font-semibold underline decoration-danger decoration-2 underline-offset-2'
+            : 'rounded-sm bg-ok/8 font-semibold underline decoration-ok decoration-2 underline-offset-2'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'

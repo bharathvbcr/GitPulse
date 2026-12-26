@@ -293,6 +293,8 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<MaviComposeRequest | null>(null);
+  /** The thread whose change was last opened in Diff, and the checkout it was opened in. */
+  diffOrigin = $state<{ key: string; root: string } | null>(null);
   errors = $state<Record<string, string>>({});
   /**
    * Why a thread's session could not be replayed. Its timeline then holds only
@@ -311,6 +313,8 @@ class MaviStore {
   #cancelFrame: (() => void) | null = null;
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  /** Text placed in a thread's composer from elsewhere, until a message carries it. */
+  #placed = new Map<string, { text: string; onSent?: (message: string) => void }[]>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
 
@@ -524,6 +528,52 @@ class MaviStore {
     if (text) this.drafts[key] = text;
     else delete this.drafts[key];
     this.#saveUnsent();
+  }
+
+  /**
+   * Adds `text` to a thread's unsent draft, for the person to send. Text placed
+   * before and still there word for word is replaced, so placing the same
+   * review again never doubles it. `onSent` is called with the message once the
+   * host takes one that still holds the text. False when the thread is gone.
+   */
+  placeInDraft(key: string, text: string, onSent?: (message: string) => void): boolean {
+    const added = text.trim();
+    if (!this.record(key) || !added) return false;
+    const draft = this.drafts[key]?.trim() ?? "";
+    const placed = this.#placed.get(key) ?? [];
+    // After a restart a kept draft can hold the text without it being known as placed.
+    const before = [...placed.map((p) => p.text).reverse(), added].find((text) => draft.includes(text));
+    if (before) {
+      const at = draft.indexOf(before);
+      this.setDraft(key, draft.slice(0, at) + added + draft.slice(at + before.length));
+    } else this.setDraft(key, draft ? `${draft}\n\n${added}` : added);
+    // Text no longer in the draft may be queued, and still counts when it goes out.
+    this.#placed.set(key, [...placed.filter((p) => p.text !== before && p.text !== added), { text: added, onSent }]);
+    return true;
+  }
+
+  /** The host took `sent`: whoever placed text that is in it learns so, once. */
+  #tellPlaced(key: string, sent: string): void {
+    const placed = this.#placed.get(key);
+    if (!placed) return;
+    this.#placed.set(key, placed.filter((p) => !sent.includes(p.text)));
+    for (const p of placed) if (sent.includes(p.text)) p.onSent?.(sent);
+  }
+
+  /**
+   * The thread a diff of `root`'s uncommitted changes was opened from, while it
+   * can still be sent a message here: not one whose conversation moved to a
+   * terminal tab, nor one that ended with nothing to resume.
+   */
+  diffThread(root: string | null): ThreadRecord | null {
+    const origin = this.diffOrigin;
+    const norm = (p: string) => p.replace(/[\\/]+$/, "");
+    if (!origin || !root || norm(origin.root) !== norm(root)) return null;
+    const record = this.record(origin.key);
+    if (!record || record.movedToTerminalAt !== null) return null;
+    const summary = this.summaryOf(record);
+    const live = summary !== null && summary.phase !== "ended";
+    return live || record.conversationId ? record : null;
   }
 
   /** The composer's attachments for a thread changed. */
@@ -1001,6 +1051,7 @@ class MaviStore {
     const inputs = toAttachmentInputs(items);
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
+    this.#tellPlaced(key, text);
     delete this.errors[key];
     this.#dropDelivered(key, shared);
   }
@@ -1103,6 +1154,7 @@ class MaviStore {
       const inputs = toAttachmentInputs(mergedAtts);
       if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
       else await maviClient.send(record.sessionId, outgoing);
+      this.#tellPlaced(key, text);
       this.#dropDelivered(key, shared);
       delete this.errors[key];
       this.#saveUnsent();
@@ -1246,6 +1298,8 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
+    this.#placed.delete(key);
+    if (this.diffOrigin?.key === key) this.diffOrigin = null;
     if (record?.sessionId) delete this.summaries[record.sessionId];
     let emptied = false;
     for (const pane of this.panes) {
@@ -1356,6 +1410,7 @@ class MaviStore {
 export const maviStore = new MaviStore();
 
 maviSummary.register({
+  diffThread: (root) => maviStore.diffThread(root),
   attention: () => maviStore.attention(),
   summaries: () =>
     maviStore.records
