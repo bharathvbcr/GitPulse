@@ -6386,9 +6386,8 @@ pub(crate) fn execute_with_shell_reads(
             refuse_definition(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, looks_first, effective_cwd) = if let Some(cid) =
-                child_session_id
-            {
+            let mut looks_first = false;
+            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
                 let resolved_cid = {
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
@@ -6413,7 +6412,7 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, false, dir)
+                (resolved_cid, false, dir)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -6440,7 +6439,8 @@ pub(crate) fn execute_with_shell_reads(
                         pool_id: None,
                     },
                 )?;
-                (res.child_session_id, true, res.waits_for_prompt, res.cwd)
+                looks_first = res.waits_for_prompt;
+                (res.child_session_id, true, res.cwd)
             };
 
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
