@@ -26,6 +26,7 @@
   import FileCode from "@lucide/svelte/icons/file-code";
   import Eye from "@lucide/svelte/icons/eye";
   import Columns from "@lucide/svelte/icons/columns";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import MoreVertical from "@lucide/svelte/icons/more-vertical";
   import Check from "@lucide/svelte/icons/check";
   import Undo2 from "@lucide/svelte/icons/undo-2";
@@ -110,6 +111,10 @@
   import EmptyState from "../EmptyState.svelte";
   import LanguageLogo from "../LanguageLogo.svelte";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
+  import { startFileDrag } from "../../files/fileDrag";
+  import { openFileInCode } from "../../files/openInCode";
+  import { openFileInDock } from "../../files/openInDock";
+  import { publishPathMove } from "../../files/pathMoves";
 
   let {
     repoPath = null,
@@ -1242,6 +1247,19 @@
     await loadFiles(repo, true);
   }
 
+  /** The row's file on the Code page, whichever surface this tree is on and whatever its clicks open. */
+  function openInCodeView(path: string) {
+    closeContextMenu();
+    // A plain folder has no repository to bring forward; its host shows it.
+    if (isBrowseFolder || !effectiveRepoPath) chooseFile(path);
+    else void openFileInCode({ root: effectiveRepoPath, path });
+  }
+
+  function openInDock(path: string, mode: "tab" | "split") {
+    closeContextMenu();
+    if (effectiveRepoPath) void openFileInDock(path, effectiveRepoPath, mode);
+  }
+
   /**
    * Rename or move a file or folder. The backend decides between a staged
    * `git mv` (tracked) and a plain rename (untracked) and gates whichever it
@@ -1262,6 +1280,7 @@
     if (!to || to === row.path) return;
     const moved = await repoStore.movePath(row.path, to, scope.target, scope.repoPath);
     if (!reportFailure(moved, "Couldn't move it")) return;
+    publishPathMove(repo, row.path, to);
     // The mutation ran in the repository asked about; what follows reads the
     // one this panel shows now.
     if (!stillShowing(scope)) return;
@@ -1538,6 +1557,8 @@
     const target = locatePath;
     if (!target) return;
     const idx = rows.findIndex((row) => row.path === target);
+    // Before the first listing the rows are the changed files alone, so the row is missing or its place is wrong.
+    if (!hasLoaded && !errorMsg) return;
     untrack(() => {
       if (idx < 0) {
         locatePath = null;
@@ -2049,13 +2070,7 @@
                 aria-posinset={index + 1}
                 aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
                 ondragstart={(e) => {
-                  const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
-                  const sep = base.includes("\\") ? "\\" : "/";
-                  const fullPath = base ? `${base}${sep}${r.path}` : r.path;
-                  e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
-                  e.dataTransfer?.setData("text/plain", r.path);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-                  terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
+                  startFileDrag(e.dataTransfer, terminalDropZones, effectiveRepoPath ?? "", [{ path: r.path, kind: r.kind }]);
                 }}
                 ondragend={() => {
                   terminalDropZones.endInAppDrag();
@@ -2287,15 +2302,23 @@
           <span>Open SVG Code</span>
         </button>
       {:else}
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-code" onclick={() => openInCodeView(row.path)}>
           <FileCode size={13} class="text-accent" />
-          <span>Open in viewer</span>
+          <span>Open in Code</span>
         </button>
       {/if}
       {#if !isBrowseFolder}
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
           <SquareArrowOutUpRight size={13} class="text-textMuted" />
           <span>Open in editor</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-dock" onclick={() => openInDock(row.path, "tab")}>
+          <SquareTerminal size={13} class="text-textMuted" />
+          <span>Open in the dock</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-dock-split" onclick={() => openInDock(row.path, "split")}>
+          <Columns size={13} class="text-textMuted" />
+          <span>Open beside the terminal</span>
         </button>
 
         {#if status}

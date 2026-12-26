@@ -517,6 +517,7 @@
   } from "../terminal/commandBlocks";
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
+  import { absoluteIn } from "../files/fileDrag";
   import {
     agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
     terminalViewChord, terminalSearchSummary,
@@ -3137,6 +3138,19 @@
     });
   }
 
+  /** Paths as this session's program reads them from the folder it is in. "" when none can be written safely. */
+  export function formatPaths(paths: readonly string[]): string {
+    const startedAt = startDir ? absoluteIn(workPath, startDir) : workPath;
+    return formatDroppedPathsForSession(paths, {
+      launcher,
+      repoPath: workPath,
+      // An agent stays where it started. A shell that does not report its folder may have left it.
+      cwd: activeOsc7Path ?? (launcher === "shell" ? null : startedAt),
+      windows: get(hostPlatform).os === "windows",
+      shell: shellPath || null,
+    });
+  }
+
   export function isLive(): boolean {
     return !disposed && !exited;
   }
@@ -3575,10 +3589,7 @@
         )
         .then((savedPath) => {
           if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
-          const formatted = formatDroppedPathsForSession([savedPath], {
-            launcher,
-            repoPath: workPath,
-          });
+          const formatted = formatPaths([savedPath]);
           insertText(formatted, { focus: true });
         })
         .catch((err) => {
@@ -3605,10 +3616,7 @@
           .then((paths) => {
             if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
             if (paths.length > 0) {
-              const formatted = formatDroppedPathsForSession(paths, {
-                launcher,
-                repoPath: workPath,
-              });
+              const formatted = formatPaths(paths);
               insertText(formatted, { focus: true });
               return;
             }

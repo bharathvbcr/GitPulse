@@ -98,6 +98,8 @@ export interface NativeMenuHandlers {
   focusFilter: () => void;
   openRecent: (path: string) => void;
   openRepo: (path: string) => void;
+  /** Files and folders dropped from another app, on no pane that takes them itself. */
+  openDropped: (paths: string[]) => void;
   closeRepoTab: () => void;
   nextRepoTab: () => void;
   prevRepoTab: () => void;

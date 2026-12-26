@@ -61,6 +61,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - A pull request's description is rendered as Markdown, and its header shows
   state, checks, review and merge state as labelled chips.
 
+- **Files move freely between the tree, the dock and Code.** Drag a file to a
+  terminal to type its path, to a pane's edge to open it beside the terminal, or to
+  the tab strip to open it as a tab. With the dock closed, a strip along its edge
+  takes the drop; hold there, or over a tab, and it opens so you can pick a pane. Drag a
+  file, or a Files tab from the dock, to the page to open it in Code. Each target
+  says what a drop will do. The tree's menu has the same moves for the keyboard: **Open
+  in Code**, **Open in the dock** and **Open beside the terminal**.
+- Several files or a folder dropped on the window from Finder or Explorer open
+  together, up to 20. A folder outside any repository is browsed read-only.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -405,6 +414,26 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   conversations.
 - A review comment on a line holding a code fence can no longer run on into the
   agent's instructions.
+- **Dragging a file onto the terminal dock works on macOS and Windows.** The
+  window's own handler for files from Finder and Explorer also took every drag
+  that began inside Waylode, so a file lifted from the tree, a terminal tab or a
+  pane header could be put down nowhere. Linux was not affected.
+- Clicking a file in the sidebar's Explorer while the dock is expanded shows it.
+  It opened in Code, behind the dock. With **Auto** it now opens beside the
+  terminal, and with **Code** the dock makes room for the page.
+- A click on a file whose pointer moves a few pixels opens the file instead of
+  starting a drag that goes nowhere (macOS and Windows).
+- On a Retina display, a file from Finder lands on the pane under the pointer. It
+  landed at half the distance from the window's corner.
+- Dropping a file of the open repository on the window opens it. It did nothing.
+- A path dropped on a terminal is written relative to the folder the shell is in,
+  or in full when the shell does not report its folder, and quoted for the shell
+  that reads it (`cmd.exe` and PowerShell differ). A file name with a backslash on macOS or Linux is no
+  longer changed.
+- A file from a worktree's tree opens from that worktree in the dock and in Code,
+  not the same path in the repository in front.
+- Files open in the dock follow a file moved or renamed in the tree, unless they
+  have unsaved edits.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not

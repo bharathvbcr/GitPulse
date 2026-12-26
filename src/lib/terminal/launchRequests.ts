@@ -89,6 +89,8 @@ interface LaunchRequest {
   referenceCheckout?: string;
   /** `reference` holds text strangers wrote, so only an agent's tab may take it. */
   referenceUntrusted?: true;
+  /** Absolute paths to type instead of `reference`, quoted by the session that takes them (`requestPaths`). */
+  referencePaths?: string[];
   /** Absent for a plain session; a literal CLI argument when present. */
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
@@ -97,6 +99,8 @@ interface LaunchRequest {
   filePath?: string;
   fileOpenMode?: "tab" | "split";
   fileFocus?: boolean;
+  /** The worktree `filePath` is in, when that is not the panel's own checkout. */
+  fileCheckout?: string;
   /** Keep the pane on this file (a double-click) rather than open a preview. */
   fileKeep?: boolean;
   line?: number | null;
@@ -306,7 +310,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       line?: number | null,
       column?: number | null,
       signal?: AbortSignal,
-      options?: { mode?: "tab" | "split"; focus?: boolean; keep?: boolean },
+      options?: { mode?: "tab" | "split"; focus?: boolean; keep?: boolean; checkout?: string },
     ): Promise<void> {
       const cleanPath = normalizePaneFilePath(filePath);
       if (!cleanPath) {
@@ -322,8 +326,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.mode ? { fileOpenMode: options.mode } : {}),
           ...(options?.focus !== undefined ? { fileFocus: options.focus } : {}),
           ...(options?.keep ? { fileKeep: true } : {}),
+          ...(options?.checkout ? { fileCheckout: options.checkout } : {}),
         },
         signal,
+        "The dock did not open the file in time. Try again.",
       );
     },
     /**
@@ -356,6 +362,23 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
+      );
+    },
+    /**
+     * Types `paths` into the session `requestReference` would choose. The paths
+     * go as they are: only the session knows its program and its folder, and so
+     * how they are to be quoted.
+     */
+    async requestPaths(repoPath: string, paths: readonly string[], checkout: string): Promise<void> {
+      const named = paths.filter((path) => path.trim());
+      if (named.length === 0) throw new Error("There is nothing to send.");
+      if (new TextEncoder().encode(named.join(" ")).length > AGENT_MESSAGE_MAX_BYTES) {
+        throw new Error("Too many files to send at once.");
+      }
+      return enqueue(
+        { repoPath, launcher: "reference", referencePaths: named, referenceCheckout: checkout },
+        undefined,
+        "The terminal did not take the files in time. Open a terminal session and drop them again.",
       );
     },
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */
@@ -399,14 +422,15 @@ export interface ClaimedFileOpen {
   focus: boolean;
   keep: boolean;
   /**
-   * The checkout the file is opened in and kept in: always the panel's own,
+   * The checkout the file is opened in and kept in: the worktree the request
+   * names, else the panel's own,
    * spelled "" because `setTabFile` reads an absent checkout as "keep the
    * pane's current one", which would leave a repointed pane in an agent's
    * worktree. A request names a repository, and `take` hands it to the panel
    * whose checkout is that repository, so the file belongs there even when
    * the active tab is an agent hosted in another checkout of it.
    */
-  checkout: "";
+  checkout: string;
 }
 
 /**
@@ -415,7 +439,7 @@ export interface ClaimedFileOpen {
  * vitest does not run) is testable.
  */
 export function claimedFileOpen(
-  request: Pick<LaunchRequest, "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep">,
+  request: Pick<LaunchRequest, "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep" | "fileCheckout">,
 ): ClaimedFileOpen | null {
   if (request.launcher !== "file" || !request.filePath) return null;
   const mode = request.fileOpenMode === "tab" ? "tab" : "split";
@@ -426,7 +450,7 @@ export function claimedFileOpen(
     column: request.column ?? null,
     focus: request.fileFocus ?? mode === "tab",
     keep: request.fileKeep === true,
-    checkout: "",
+    checkout: request.fileCheckout ?? "",
   };
 }
 

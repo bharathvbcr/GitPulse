@@ -94,8 +94,8 @@ describe("TerminalPanel docked Explorer: double-click opens the Explorer page", 
   });
 
   it("is given the page owner by the dock, the same call every other Explorer entry point makes", () => {
-    expect(dockSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);\s*\}/);
-    expect(dockSource).toContain("onOpenExplorerPage: openExplorerPage,");
+    expect(dockSource).toContain("showExplorerPage } from \"../files/openInCode\"");
+    expect(dockSource).toContain("onOpenExplorerPage: showExplorerPage,");
   });
 });
 
@@ -538,7 +538,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("adjacentPane(splitRoot, activeId, dir, paneAreaHeight)");
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
     expect(source).not.toContain('.terminal-pane { min-height: 0; }');
-    expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
+    expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[], checkout: string | null = null)");
     expect(source).toContain("repoPath={tab.checkout ?? repoPath}");
     expect(source).toContain("fallbackPath={tab.fallbackPath}");
     expect(source).toContain("!hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES");
@@ -759,7 +759,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(initialTabsBody).toContain('launch.fileOpenMode !== "tab"');
     const fileDropBody = source.slice(
       source.indexOf("function handleFileDropOnPane("),
-      source.indexOf("function canEdgeSplitDrop("),
+      source.indexOf("function insertPathsInto("),
     );
     expect(fileDropBody).toContain("filesOnly");
     const ledgerRowBlock = source.slice(
