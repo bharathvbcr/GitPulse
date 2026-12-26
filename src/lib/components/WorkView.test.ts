@@ -94,7 +94,7 @@ const source = readFileSync(
 describe("WorkView", () => {
   it("renders its header without a repository open", () => {
     const { body } = render(WorkView);
-    expect(body).toContain("Overview");
+    expect(body).toContain("Dashboard");
     expect(body).toContain("No repository open");
   });
 

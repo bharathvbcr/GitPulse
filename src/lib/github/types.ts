@@ -213,6 +213,8 @@ export interface PullRequestInfo {
   additions?: number;
   deletions?: number;
   changed_files?: number;
+  /** Logins of the accounts it is assigned to; absent from a build older than the field. */
+  assignees?: string[];
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -952,6 +954,8 @@ export interface GitHubContext extends GitHubContextBase {
   html_url: string;
   /** The Git remote the repository was found on (`origin`); empty when there is none. */
   remote_name?: string;
+  /** Login `gh` is signed in as; null when it could not be read, which is "unknown", not "nobody". */
+  viewer_login?: string | null;
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the first page returned. */
   prs_truncated?: boolean;

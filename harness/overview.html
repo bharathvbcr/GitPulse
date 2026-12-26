@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>GitPulse Overview preview</title>
+    <title>Waylode Dashboard preview</title>
     <style>
       body { margin: 0; }
       #app { display: flex; height: calc(100vh - 38px); }
@@ -12,7 +12,7 @@
   </head>
   <body>
     <div id="tools">
-      <span>Overview · fixture preview</span>
+      <span>Dashboard · fixture preview</span>
       <button id="theme">Switch theme</button>
       <button id="checks" disabled>Run interaction checks</button>
       <output id="result" aria-live="polite">Loading preview…</output>
@@ -58,9 +58,39 @@
           onto: "main", original_head: "a".repeat(40), can_continue: true, can_skip: true, can_abort: true };
         const pr = (number, title, head_ref) => ({ number, title, head_ref, base_ref: "main", state: "OPEN",
           url: `https://github.com/example/repo/pull/${number}`, is_draft: false, ci_status: "success",
-          created_at: new Date().toISOString(), updated_at: new Date().toISOString(), review_decision: "", first_review_at: "" });
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(), review_decision: "", first_review_at: "",
+          assignees: number === 148 ? ["ghopper"] : [] });
+        // The Dashboard's cards. `populated` and `long` fill every one of them;
+        // the other scenarios leave tasks, issues and remotes empty.
+        const full = scenario === "populated" || scenario === "long";
+        const iso = (days) => new Date(Date.now() - days * 86400000).toISOString();
+        if (full) {
+          const other = (name, days, remote, over = {}) => ({ ...branches[0], name, is_current: false, is_default: false, is_remote: remote,
+            remote_name: remote ? "origin" : null, upstream: remote ? null : `origin/${name}`, ahead_count: 0, behind_count: 0,
+            last_commit_timestamp: now - days * 86400, last_author: "Ada Lovelace", ...over });
+          branches.push(other("fix/terminal-scrollback", 12, false, { behind_count: 4 }), other("spike/old-renderer", 140, false, { is_gone: true }), other("docs/keyboard", 45, false),
+            ...["main", "codex/review-flow", "feature/repository-search", "release/0.0.8", "dependabot/npm", "fix/windows-paths", "archive/v0"].map((name, i) => other(`origin/${name}`, [0.1, 1, 3, 9, 22, 60, 200][i], true)));
+        }
+        const issues = full ? [["Terminal drops the last line on resize", 1, ["bug", "terminal"]], ["Remember the Diff layout per repository", 4, ["enhancement"]],
+          ["Fleet takes a second to open with 40 repositories", 15, ["performance"]], ["Document the headless build", 50, ["docs"]], ["Blame loses its scroll position", 2, ["bug"]],
+          ["Support a second GitHub host", 130, []]].map(([title, days, labels], i) => ({ number: 300 + i, title, state: "OPEN", url: `https://github.com/example/repo/issues/${300 + i}`, labels, author: "ada", updated_at: iso(days), assignees: i === 3 ? ["ada", "GHopper"] : i === 0 ? ["ada"] : [] })) : [];
+        const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+        const card = (n, title, status, due, owner, priority = 2) => ({ id: ID(n), revision: 1, updated_at: now, title, kind: "feature", status, priority, severity: null,
+          owner, due_at: due === null ? null : Math.floor(now + due * 86400), labels: [], repository_ids: [ID(1)], primary_repository_id: ID(1), home_workspace_id: null, position: n, archived: false, completed_at: null });
+        const tasks = full ? [card(11, "Ship the Dashboard", "in_progress", 1, "Grace Hopper", 1), card(12, "Rotate the signing key", "ready", -2, "ada", 0),
+          card(13, "Write the 0.3 notes", "backlog", 6, null), card(14, "Profile the graph on large repositories", "review", null, "Grace Hopper"),
+          card(15, "Tidy the settings copy", "backlog", null, null, 3), card(16, "Plan the 0.4 milestone", "backlog", 30, "ada")] : [];
+        const page = (items) => JSON.stringify({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
         const fixtures = {
-          cmd_resolve_repo: a => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: isBareScenario }),
+          cmd_git_identity: () => ({ name: "Grace Hopper", email: "grace@example.com" }),
+          cmd_workbench_request: (a) => {
+            const input = JSON.parse(a.input);
+            if (a.method === "repositories.list") return page(full ? [{ id: ID(1), revision: 1, updated_at: now, name: "GitPulse", identity_key: `local:${root}/.git`, remote_url: null }] : []);
+            if (a.method === "items.list") return page(tasks.filter((task) => task.status === input.status));
+            unexpected.push(`cmd_workbench_request:${a.method}`);
+            throw new Error(`Unconfigured workbench method: ${a.method}`);
+          },
+          cmd_resolve_repo: a => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: isBareScenario, common_dir: `${a.repoPath}/.git` }),
           cmd_list_branches: () => branches,
           cmd_get_status: () => statuses,
           cmd_get_file_diff: () => ({ text: "diff --git a/src/change-0.ts b/src/change-0.ts\n", truncated: false, truncation_reason: null }),
@@ -72,6 +102,12 @@
           cmd_stash_list: () => ({ entries: [], truncated: false }), cmd_watch_repo: () => null, cmd_unwatch_repo: () => null,
           cmd_get_commit_graph: () => ({ nodes: [], edges: [], total_commits: 0, truncated: false }),
           cmd_set_recent_menu: () => null,
+          // Refresh sweeps the agents too. One kind can't be observed here, so none seen is not none running.
+          cmd_insights_snapshot: (a) => ({ repository: { root: a.repoPath }, generated_at: now,
+            agents: { ok: true, sessions: 0, kinds: [], truncated: false, live: { ok: false, sessions: 0, worktrees: [],
+              kinds: [{ kind: "codex", ok: false, error: "not observable", sessions: 0, unverified: 0, truncated: false }] } },
+            worktrees: { ok: true, error: "", total: 1, active: 0, prunable: 0, blocked: 0, blocked_unknown: 0, truncated: false, items: [] },
+            working_tree: { ok: true }, collisions: { ok: true, items: [] } }),
           // What the real repository store asks when a repository opens or a tab is shown.
           cmd_last_fetch_at: () => null, cmd_note_tab_activated: () => null,
           cmd_devcouncil_init: a => ({ repo: a.repoPath, state_dir: `${a.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" },
@@ -85,12 +121,12 @@
           cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
           cmd_list_capability_grants: () => [],
           cmd_github_context: () => ({ available: scenario !== "unavailable", cli_present: true,
-            owner: "example", repo: "repo", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
+            owner: "example", repo: "repo", viewer_login: "ghopper", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
               pr(148, "Make code review easier to navigate", "codex/review-flow"),
               pr(151, "Search across repository files", "feature/repository-search")],
             workflow_runs: scenario === "partial" ? [{ id: 10, name: "Build", title: "Build", status: "completed", conclusion: "failure", outcome: "failed", head_branch: "main", url: "https://github.com/example/repo/actions/runs/10", created_at: new Date().toISOString() }] : [],
             warnings: scenario === "partial" ? ["Fixture PR listing incomplete"] : [], prs_truncated: scenario === "partial", runs_truncated: scenario === "partial",
-            issues: [], releases: [], error: null }),
+            issues, issues_truncated: false, releases: [], error: null }),
           cmd_ledger_tail: () => [],
           cmd_grants_view: () => ({ available: false, path: "", grants: [], error: "" }),
           cmd_worktree_task: a => scenario === "task" ? (a.worktreePath === root || a.worktreePath === "/workspace/release" ? "T1" : a.worktreePath.includes("review-flow") ? "T2" : "T3") : null,
@@ -116,6 +152,8 @@
             throw new Error(`Unconfigured Overview command: ${cmd}`);
           }, transformCallback: cb => cb,
         };
+        // An unsubscribed event listener is torn down through this, not through `invoke`.
+        window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
         window.addEventListener("error", e => crashes.push(e.message));
         window.addEventListener("unhandledrejection", e => crashes.push(String(e.reason)));
         const { mount, unmount, tick } = await import("svelte");
@@ -132,15 +170,54 @@
           document.documentElement.classList.toggle("dark", !dark);
           document.documentElement.classList.toggle("light", dark);
         };
+        // The page's own controls: a card's row may share a name with one (a branch, "Pull requests").
         const click = async text => {
-          const button = [...target.querySelectorAll("button")].find(b => b.textContent.trim().startsWith(text));
+          const button = [...target.querySelectorAll("button")].filter(b => !b.closest("[data-dashboard]")).find(b => b.textContent.trim().startsWith(text));
           if (!button) throw new Error(`Missing button: ${text}`);
           button.click(); await settle(); return button;
         };
+        const dashCard = id => target.querySelector(`[data-dashboard-card="${id}"]`);
+        const count = id => dashCard(id)?.querySelector("[data-dashboard-count]")?.textContent.trim();
+        const until = async ready => { const by = performance.now() + 5000; while (!ready() && performance.now() < by) await settle(); return ready(); };
         document.querySelector("#checks").onclick = async () => {
           results.length = 0;
           try {
             await settle();
+            const rowsToggle = () => target.querySelector('[data-testid="work-rows-toggle"]');
+            if (scenario !== "closed") {
+              await until(() => target.querySelectorAll("[data-dashboard-card]").length === 6);
+              check("six cards are drawn", () => target.querySelectorAll("[data-dashboard-card]").length === 6);
+              check("nothing overlaps the cards", () => Math.max(...[...target.querySelectorAll("[data-dashboard-card]")].map(el => el.getBoundingClientRect().bottom)) <= target.querySelector('section[aria-label="Work in flight"]').getBoundingClientRect().top);
+              check("the work rows start collapsed", () => rowsToggle()?.getAttribute("aria-expanded") === "false" && target.querySelectorAll("[data-work-row]").length === 0);
+              if (scenario === "failed") {
+                await until(() => dashCard("pull-requests").textContent.includes("Couldn't read"));
+                check("a failed GitHub read is a dash with its reason, never zero", () => ["pull-requests", "issues"].every(id => count(id) === "—" && dashCard(id).textContent.includes("Fixture source unavailable")));
+              }
+              if (scenario === "partial") {
+                await until(() => count("pull-requests") === "2+");
+                check("a cut pull request list is a lower bound", () => count("pull-requests") === "2+");
+              }
+              if (scenario === "stress") check("a long branch list shows five rows and its real count", () => count("local-branches") === "250" && dashCard("local-branches").querySelectorAll("li button").length === 5);
+              if (full) {
+                await until(() => count("tasks") === "6" && count("issues") === "6");
+                check("every card counts its own source", () => count("pull-requests") === "2" && count("issues") === "6" && count("tasks") === "6" && count("local-branches") === "7" && count("remote-branches") === "7");
+                check("tasks lead with the overdue one and mark the reader's", () => dashCard("tasks").querySelector("ul button")?.textContent.includes("Rotate the signing key") && dashCard("tasks").textContent.includes("1 overdue") && dashCard("tasks").textContent.includes("2 assigned to you"));
+                check("pull requests and issues assigned to the reader come first and say so", () => ["pull-requests", "issues"].every(id => {
+                  const first = dashCard(id).querySelector("ul button").textContent;
+                  return dashCard(id).textContent.includes("1 assigned to you") && first.includes(id === "issues" ? "#303" : "#148") && first.includes("assigned to you");
+                }));
+                check("deadlines are drawn per day", () => dashCard("tasks").querySelector('[data-testid="dashboard-deadlines"]')?.getAttribute("aria-label").includes("1 task due"));
+                const remote = dashCard("remote-branches"), more = remote.querySelector("[data-list-preview-toggle]");
+                check("a card shows five rows until asked", () => remote.querySelectorAll("li button").length === 5 && more.textContent.includes("Show all 7 branches"));
+                more.click(); await settle();
+                check("expanding shows the rest", () => remote.querySelectorAll("li button").length === 7);
+                more.click(); await settle();
+                check("collapsing returns to five", () => remote.querySelectorAll("li button").length === 5);
+                check("cards stay inside the pane", () => target.scrollWidth <= target.clientWidth && [...target.querySelectorAll("[data-dashboard-card]")].every(el => el.scrollWidth <= el.clientWidth));
+              }
+              rowsToggle().click(); await settle();
+              check("Work in flight opens the rows", () => rowsToggle().getAttribute("aria-expanded") === "true");
+            }
             if (scenario !== "populated" && scenario !== "long") {
               if (scenario === "detached") {
                 check("detached status stays visible", () => target.textContent.includes("Detached HEAD") && target.textContent.includes("2 staged"));
@@ -218,7 +295,7 @@
             });
             target.querySelector('[data-testid="overview-repo-conflicts-btn"]').click();
             await settle();
-            check("Resolve conflicts button requests Conflicts reveal on Work Overview", () => get(conflictsFocusRequest) === true && takeConflictsReveal() === true && takeConflictsFocus() === true && get(repoStore).activeTab === "work" && get(repoStore).viewSections.work === "overview");
+            check("Resolve conflicts button requests Conflicts reveal on the Dashboard", () => get(conflictsFocusRequest) === true && takeConflictsReveal() === true && takeConflictsFocus() === true && get(repoStore).activeTab === "work" && get(repoStore).viewSections.work === "overview");
             const dirty = await click("Uncommitted changes");
             check("dirty filter selects two measured worktrees", () => dirty.getAttribute("aria-pressed") === "true" && target.querySelectorAll("[data-work-row]").length === 2);
             const input = target.querySelector('input[type="search"]');
@@ -277,6 +354,11 @@
             fixtures.cmd_collision_risk = () => new Promise(resolve => { finishCollision = resolve; });
             const refresh = await click("Refresh");
             check("refresh stays busy until collision scan settles", () => refresh.disabled);
+            await until(() => target.querySelector('[data-dashboard-card="agents"]')?.textContent.includes("Couldn't check for Codex"));
+            check("refresh reads the agents again, and an incomplete read is a dash with its reason", () => {
+              const agents = target.querySelector('[data-dashboard-card="agents"]');
+              return agents.querySelector("[data-dashboard-count]").textContent.trim() === "—" && agents.textContent.includes("Couldn't check for Codex");
+            });
             finishCollision(collision());
             fixtures.cmd_collision_risk = collision;
             await settle();

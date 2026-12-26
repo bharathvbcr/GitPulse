@@ -947,7 +947,15 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
 
     // Switching to that background tab triggers full hydration (branches + metadata).
     ipcLog.length = 0;
+    // Until that lands, a status-only read must not pass its empty branch list off as an answer.
+    const branchesKnown: boolean[] = [];
+    const stop = store.subscribe((state) => {
+      if (state.currentPath === paths[1]) branchesKnown.push(state.branchesRead === true || state.branches.length > 0);
+    });
     await store.activateTab(bgTab.id);
+    stop();
+    expect(branchesKnown[0]).toBe(false);
+    expect(get(store).branchesRead).toBe(true);
     const activeCmds = new Set(
       ipcLog.filter((entry) => entry.repoPath === paths[1]).map((entry) => entry.cmd),
     );

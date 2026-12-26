@@ -673,6 +673,7 @@ export function createHydrationController(deps: HydrationDeps) {
         trustRequired: false,
         missing: false,
         hasHydrated: true,
+        ...(patch.branches ? { branchesRead: true } : {}),
         ...(facet === "status" || facet === "boot" || facet === "all"
           ? { statusPollFailures: 0, statusUnavailableSince: null }
           : {}),

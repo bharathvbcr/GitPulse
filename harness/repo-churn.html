@@ -116,6 +116,7 @@
         // Remote's issue actions register the repository with the workbench and
         // read its task list once per repository, to mark issues already on the board.
         cmd_workbench_register_repository: (a) => JSON.stringify({ ok: true, repository: { id: "repo-1", revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null } }),
+        cmd_git_identity: () => ({ name: null, email: null }),
         cmd_workbench_request: () => JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null }),
         cmd_github_workflows: () => ({ available: false, cli_present: true, workflows: [], truncated: false, error: null }),
         cmd_get_reflog: () => [],
@@ -460,6 +461,8 @@
 
         // ---- WorkView: "Show more" is the reader's, not the store's.
         await show(WorkView);
+        // The rows sit behind the Dashboard's cards and open on request.
+        app.querySelector('[data-testid="work-rows-toggle"]').click();
         const rows = () => app.querySelectorAll("[data-work-row]").length;
         const findMore = () => buttons().find((b) => /show more/i.test(b.textContent ?? ""));
         await until(() => rows() >= 100 && findMore());

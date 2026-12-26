@@ -130,6 +130,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             additions: None,
             deletions: None,
             changed_files: None,
+            assignees: Vec::new(),
         }
     }
 }
@@ -191,6 +192,7 @@ impl From<ForgeIssue> for IssueInfo {
             labels: issue.labels,
             updated_at: issue.updated_at,
             author: issue.author,
+            assignees: Vec::new(),
         }
     }
 }
@@ -482,6 +484,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 repo: repo.name.clone(),
                 html_url: repo.html_url(),
                 remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -560,6 +563,7 @@ fn forge_context(provider: &dyn ForgeProvider, repo: &ForgeRepoRef) -> GitHubCon
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         remote_name: String::new(),
+        viewer_login: None,
         pull_requests,
         prs_truncated,
         prs_end_cursor,

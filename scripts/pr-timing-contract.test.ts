@@ -57,7 +57,7 @@ describe("pull-request timing contract", () => {
     // The panel's rows come from this query, one page at a time. As with gh, a
     // field the schema does not know fails the WHOLE listing.
     const query = block(rust, "fn pr_list_graphql_query");
-    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid", "additions", "deletions", "changedFiles"]) {
+    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid", "additions", "deletions", "changedFiles", "assignees"]) {
       expect(query).toContain(field);
     }
     expect(query).not.toMatch(/created_at|review_decision/);

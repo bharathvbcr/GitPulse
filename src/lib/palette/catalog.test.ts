@@ -232,7 +232,7 @@ describe("command catalog and context", () => {
     expect(repoUnavailable(snapshot({ currentPath: "/repo", isLoading: true }))).toContain("loading");
     expect(worktreeUnavailable({ ...ready(), isBare: true })).toContain("bare repository");
     expect(worktreeUnavailable({ ...ready(), operation: { operation: null, probeFailed: true } })).toContain("unavailable");
-    expect(worktreeUnavailable({ ...ready(), operation: { probeFailed: false, operation: { kind: "Merge", current_step: null, total_steps: null, head_ref: null, incoming_ref: null, conflicted_paths: [], conflicted_total: 0, available: [] } } })).toContain("Work → Overview");
+    expect(worktreeUnavailable({ ...ready(), operation: { probeFailed: false, operation: { kind: "Merge", current_step: null, total_steps: null, head_ref: null, incoming_ref: null, conflicted_paths: [], conflicted_total: 0, available: [] } } })).toContain("Work → Dashboard");
     expect(worktreeUnavailable({ ...ready(), statuses: [{ path: "a", status_code: "UU", is_staged: false, is_conflicted: true, additions: 0, deletions: 0 }] })).toContain("conflicted");
   });
   it("does not silently offer stash or commit operations on an empty tree", () => {

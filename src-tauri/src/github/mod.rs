@@ -95,6 +95,9 @@ pub struct PullRequestInfo {
     pub deletions: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u64>,
+    /// Logins of the accounts it is assigned to.
+    #[serde(default)]
+    pub assignees: Vec<String>,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -188,6 +191,9 @@ pub struct IssueInfo {
     pub labels: Vec<String>,
     pub updated_at: String,
     pub author: String,
+    /// Logins of the accounts it is assigned to.
+    #[serde(default)]
+    pub assignees: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +243,11 @@ pub struct GitHubContext {
     /// was. A branch of another remote belongs to another repository.
     #[serde(default)]
     pub remote_name: String,
+    /// Login `gh` is signed in as on this host, to tell which `assignees` are
+    /// the reader. None when it could not be read (an app token has no user),
+    /// which means "unknown", never "nothing is assigned to you".
+    #[serde(default)]
+    pub viewer_login: Option<String>,
     pub pull_requests: Vec<PullRequestInfo>,
     /// True when more open pull requests exist than the first page returned.
     #[serde(default)]
@@ -288,7 +299,8 @@ pub struct GitHubContext {
 /// Just the workflow-run listing, for the live poll.
 ///
 /// [`GitHubContext`] answers the same question, but it costs four `gh` round
-/// trips (issues, releases, pull requests, runs) at up to 45s each. A poll
+/// trips (issues, releases, pull requests, runs) at up to 45s each, and a short
+/// one for the signed-in login. A poll
 /// that runs every few seconds while a run is in flight must not pay for the
 /// three sections it is not watching, so this is the narrow read — one `gh`
 /// call, reusing [`list_workflow_runs`] rather than reimplementing it.
@@ -1044,12 +1056,24 @@ struct GhPullRequest {
     deletions: Option<u64>,
     #[serde(rename = "changedFiles", default)]
     changed_files: Option<u64>,
+    #[serde(default)]
+    assignees: Option<Vec<GhOwner>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GhOwner {
     #[serde(default)]
     login: String,
+}
+
+/// The logins gh named, without blank ones (a deleted account has none).
+fn assignee_logins(assignees: Option<Vec<GhOwner>>) -> Vec<String> {
+    assignees
+        .unwrap_or_default()
+        .into_iter()
+        .map(|account| account.login)
+        .filter(|login| !login.trim().is_empty())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1252,6 +1276,8 @@ struct GhIssue {
     #[serde(rename = "updatedAt", default)]
     updated_at: String,
     author: Option<GhAuthor>,
+    #[serde(default)]
+    assignees: Option<Vec<GhOwner>>,
 }
 
 fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
@@ -1267,7 +1293,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,url,labels,updatedAt,author",
+            "number,title,state,url,labels,updatedAt,author,assignees",
         ],
         Duration::from_secs(45),
         None,
@@ -1290,9 +1316,28 @@ fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInf
             labels: issue.labels.into_iter().map(|label| label.name).collect(),
             updated_at: issue.updated_at,
             author: issue.author.map(|author| author.login).unwrap_or_default(),
+            assignees: assignee_logins(issue.assignees),
         })
         .collect();
     Ok((issues, truncated))
+}
+
+/// Login `gh` is signed in as on this remote's host.
+///
+/// A short deadline: it runs beside listings that take far longer, and a
+/// context without it is still whole.
+fn viewer_login(remote: &GitHubRepoRef) -> Option<String> {
+    let output = capture_gh_api(remote, "user", Duration::from_secs(10)).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_viewer_login(&output.stdout)
+}
+
+fn parse_viewer_login(stdout: &[u8]) -> Option<String> {
+    let user: GhOwner = serde_json::from_slice(stdout).ok()?;
+    let login = user.login.trim();
+    (!login.is_empty()).then(|| login.to_string())
 }
 
 const OUTBOX_MARKER_PREFIX: &str = "<!-- gitpulse-outbox-idempotency: ";
@@ -1567,7 +1612,7 @@ const PR_DISPLAY_LIMIT: usize = PR_PAGE_MAX_SIZE;
 /// Every name is verified against `gh pr list --json` with no arguments, which
 /// prints the valid set. A field gh does not know fails the WHOLE listing, not
 /// just that column. `scripts/gh-json-fields-contract.test.ts` pins both.
-const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,additions,deletions,changedFiles";
+const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles";
 
 /// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
 /// `closed`, `merged`, `all`) and display cap.
@@ -1747,6 +1792,7 @@ pub(crate) fn pr_list_graphql_query(state: PrState, page_size: usize, has_cursor
                createdAt updatedAt reviewDecision isCrossRepository \
                headRepositoryOwner {{ login }} \
                author {{ login }} additions deletions changedFiles \
+               assignees(first: 20) {{ nodes {{ login }} }} \
                reviews(first: 100) {{ nodes {{ submittedAt state author {{ login }} }} }} \
                commits(last: 1) {{\
                  nodes {{\
@@ -1847,9 +1893,17 @@ struct GqlPrNode {
     #[serde(rename = "changedFiles", default)]
     changed_files: Option<u64>,
     #[serde(default)]
+    assignees: Option<GqlAssigneeConnection>,
+    #[serde(default)]
     reviews: Option<GqlReviewConnection>,
     #[serde(default)]
     commits: Option<GqlCommitConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAssigneeConnection {
+    #[serde(default)]
+    nodes: Vec<Option<GhOwner>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1969,6 +2023,10 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 additions: pr.additions,
                 deletions: pr.deletions,
                 changed_files: pr.changed_files,
+                assignees: assignee_logins(
+                    pr.assignees
+                        .map(|a| a.nodes.into_iter().flatten().collect()),
+                ),
             }
         })
         .collect();
@@ -2113,6 +2171,7 @@ fn parse_pr_list(
                 additions: pr.additions,
                 deletions: pr.deletions,
                 changed_files: pr.changed_files,
+                assignees: assignee_logins(pr.assignees),
             }
         })
         .collect();
@@ -6838,6 +6897,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 repo: String::new(),
                 html_url: String::new(),
                 remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -6866,6 +6926,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 repo: String::new(),
                 html_url: String::new(),
                 remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -6896,6 +6957,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             repo: remote.name.clone(),
             html_url: remote.html_url(),
             remote_name,
+            viewer_login: None,
             pull_requests: Vec::new(),
             prs_truncated: false,
             prs_end_cursor: None,
@@ -6921,6 +6983,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        viewer,
     ) = std::thread::scope(|s| {
         let issues_handle = s.spawn(|| match list_issues(&remote) {
             Ok((issues, truncated)) => (issues, truncated, None),
@@ -6933,6 +6996,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         let pr_handle =
             s.spawn(|| list_pull_requests_page(&remote, PrState::Open, None, PR_PAGE_DEFAULT_SIZE));
         let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let viewer_handle = s.spawn(|| viewer_login(&remote));
 
         (
             issues_handle
@@ -6947,6 +7011,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             runs_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
+            viewer_handle.join().unwrap_or(None),
         )
     });
 
@@ -6958,6 +7023,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             (releases, releases_truncated, releases_error),
             pr_outcome,
             run_outcome,
+            viewer,
         )
     }
 }
@@ -6972,6 +7038,7 @@ fn assemble_github_context(
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
     pr_outcome: Result<PullRequestPage, CommandError>,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
+    viewer: Option<String>,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
@@ -7051,6 +7118,7 @@ fn assemble_github_context(
         repo: remote.name,
         html_url,
         remote_name: String::new(),
+        viewer_login: viewer,
         pull_requests,
         prs_truncated,
         prs_end_cursor,
@@ -7335,7 +7403,56 @@ mod tests {
             (Vec::new(), false, None),
             pr_page,
             Ok((Vec::new(), false)),
+            Some("ada".into()),
         )
+    }
+
+    #[test]
+    fn assignees_are_read_from_both_listings_and_may_be_absent() {
+        let row = |assignees: serde_json::Value| {
+            serde_json::json!([{"number": 1, "title": "t", "state": "OPEN", "url": "u",
+                "headRefName": "f", "baseRefName": "main", "assignees": assignees}])
+            .to_string()
+        };
+        let named =
+            row(serde_json::json!([{"id": "U_1", "login": "ada", "name": "Ada"}, {"login": ""}]));
+        let (prs, _) = parse_pr_list(named.as_bytes(), 50).unwrap();
+        let (issues, _) = parse_issue_list(named.as_bytes(), 50).unwrap();
+        assert_eq!(prs[0].assignees, ["ada"]);
+        assert_eq!(issues[0].assignees, ["ada"]);
+        let none = row(serde_json::Value::Null);
+        assert!(parse_pr_list(none.as_bytes(), 50).unwrap().0[0]
+            .assignees
+            .is_empty());
+        assert!(parse_issue_list(none.as_bytes(), 50).unwrap().0[0]
+            .assignees
+            .is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_signed_in_account_is_none_and_not_a_warning() {
+        assert_eq!(
+            parse_viewer_login(br#"{"login":"ada","id":1}"#).as_deref(),
+            Some("ada")
+        );
+        for bad in [
+            &b""[..],
+            b"{}",
+            br#"{"login":" "}"#,
+            br#"{"message":"Resource not accessible"}"#,
+        ] {
+            assert_eq!(parse_viewer_login(bad), None);
+        }
+        let ctx = assemble_github_context(
+            assembly_remote(),
+            (Vec::new(), false, None),
+            (Vec::new(), false, None),
+            Ok((Vec::new(), false)),
+            Ok((Vec::new(), false)),
+            None,
+        );
+        assert!(ctx.available && ctx.warnings.is_empty());
+        assert_eq!(ctx.viewer_login, None);
     }
 
     /// Regression: a failed `gh pr list` became an empty, untruncated list
@@ -10471,7 +10588,7 @@ mod tests {
     ///
     /// Writing one file per subcommand pair (`pr_list.log`, `issue_list.log`,
     /// ...) on Windows avoids `ERROR_SHARING_VIOLATION` when
-    /// `load_github_context` spawns four concurrent `gh` calls against `cmd.exe`.
+    /// `load_github_context` spawns five concurrent `gh` calls against `cmd.exe`.
     fn install_fake_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log_dir = dir.join("argv-logs");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -10551,7 +10668,8 @@ mod tests {
 
     /// Every repo-context call against a GHES remote must pin the host through
     /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// `--hostname` flag, so one in the argv fails the whole panel. The
+    /// signed-in login comes from `gh api`, which takes only `--hostname`.
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -10598,6 +10716,19 @@ mod tests {
                 .any(|l| l.starts_with("api graphql") && l.contains("--hostname acme.ghe.com")),
             "`gh api graphql` was not pinned with --hostname acme.ghe.com:\n{calls}"
         );
+        // `gh api` is the other way round: it has no `--repo`, and without
+        // `--hostname` it would name the reader's github.com account.
+        let (api, repo_calls): (Vec<&str>, Vec<&str>) =
+            calls.lines().partition(|l| l.starts_with("api "));
+        assert!(
+            repo_calls.iter().all(|l| !l.contains("--hostname")),
+            "{calls}"
+        );
+        assert!(
+            api.iter()
+                .any(|l| l.starts_with("api user") && l.contains("--hostname acme.ghe.com")),
+            "{calls}"
+        );
     }
 
     #[test]
@@ -10625,6 +10756,7 @@ mod tests {
                                 "headRepositoryOwner": { "login": "bharathvbcr" },
                                 "author": { "login": "bharathvbcr" },
                                 "additions": 12, "deletions": 3, "changedFiles": 2,
+                                "assignees": { "nodes": [{ "login": "ada" }, null, { "login": "" }] },
                                 "reviews": {
                                     "nodes": [
                                         { "submittedAt": "2026-12-09T11:00:00Z", "state": "COMMENTED", "author": { "login": "bharathvbcr" } },
@@ -10664,6 +10796,7 @@ mod tests {
         // The author's own entry came first and is not a review.
         assert_eq!(pr.first_review_at, "2026-12-09T12:00:00Z");
         assert_eq!(pr.author, "bharathvbcr");
+        assert_eq!(pr.assignees, ["ada"]);
         assert_eq!(
             (pr.additions, pr.deletions, pr.changed_files),
             (Some(12), Some(3), Some(2))

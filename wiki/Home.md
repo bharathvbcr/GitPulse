@@ -55,7 +55,7 @@ Five **views** on `main` (four in beta.1, which has no Mavi), each a header tab.
 ```mermaid
 flowchart LR
     subgraph Views["The five views"]
-        Work["Work — Overview · Remote · Tasks"]
+        Work["Work — Dashboard · Remote · Tasks"]
         Mavi["Mavi — Claude Code conversations (main)"]
         Code["Code — Explorer (Search and Blame toggles) · Map"]
         History["History — Graph (commits / HEAD moves / suspects) · Diff"]

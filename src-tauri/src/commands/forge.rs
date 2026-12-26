@@ -29,6 +29,7 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
         repo: String::new(),
         html_url: String::new(),
         remote_name: String::new(),
+        viewer_login: None,
         pull_requests: Vec::new(),
         prs_truncated: false,
         prs_end_cursor: None,

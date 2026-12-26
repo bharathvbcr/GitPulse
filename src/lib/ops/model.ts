@@ -86,6 +86,8 @@ export interface IssueInfo {
   labels: string[];
   updated_at: string;
   author: string;
+  /** Logins of the accounts it is assigned to; absent from a build older than the field. */
+  assignees?: string[];
 }
 
 export interface ReleaseInfo {

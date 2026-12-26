@@ -373,6 +373,8 @@ export interface RepoSession {
   generation: number;
   /** True once this session's first snapshot has landed and rendered. */
   hasHydrated: boolean;
+  /** True once a branch list was read. `hasHydrated` alone can come from a status-only read, with `branches` still empty. */
+  branchesRead?: boolean;
   /** True while this session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /**
@@ -514,6 +516,8 @@ export interface RepoState {
   generation: number;
   /** True once the active session's first snapshot has landed and rendered. */
   hasHydrated: boolean;
+  /** True once a branch list was read. `hasHydrated` alone can come from a status-only read, with `branches` still empty. */
+  branchesRead?: boolean;
   /** True while the active session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /** True when the active session's last branch-stats attempt failed. */
