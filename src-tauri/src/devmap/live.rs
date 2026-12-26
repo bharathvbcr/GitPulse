@@ -526,6 +526,10 @@ fn park_bounded<V>(parked: &mut ParkedBuilds<V>, repo_path: &str, value: V, cap:
 /// enough that a hung one costs the command this and not its 30 s deadline.
 pub(crate) const PROBE_GRACE: Duration = Duration::from_secs(1);
 
+/// How long [`follow_up_refresh`] keeps asking a busy repository. An ask that
+/// is not building holds it for [`PROBE_GRACE`] at most.
+const FOLLOW_UP_BUSY: Duration = Duration::from_secs(3);
+
 /// How long an available probe answer stands in for a new probe: long enough
 /// that the ask which collected it and a watcher tick right behind it share one
 /// child, short enough that a `devmap build` run from a terminal is not masked.
@@ -694,14 +698,25 @@ fn run_probe(repo_path: &str, id: u64, answer: &mpsc::Sender<CliStatus>) {
 /// [`start_refresh`] for a caller nobody hears the answer of. A build that
 /// finished meanwhile stays parked for the ask that started it, which is how
 /// the app learns to read the index again.
+///
+/// A busy repository is asked again for [`FOLLOW_UP_BUSY`]: whoever holds it
+/// may be an ask that found the probe pending and is about to answer that,
+/// without a build. One that holds it longer is building.
 fn follow_up_refresh(repo_path: &str) -> LiveRefreshOutcome {
-    live_refresh_uncollected(
-        repo_path,
-        false,
-        Instant::now(),
-        LiveBuildRun::Detached,
-        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
-    )
+    let give_up = Instant::now() + FOLLOW_UP_BUSY;
+    loop {
+        let outcome = live_refresh_uncollected(
+            repo_path,
+            false,
+            Instant::now(),
+            LiveBuildRun::Detached,
+            crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        );
+        if outcome.decision != LiveRefreshDecision::SkipBuilding || Instant::now() >= give_up {
+            return outcome;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Has the running probe of `repo_path` ask the gate again once it has
@@ -1373,6 +1388,13 @@ fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefr
         // keep serving the main checkout's generation.
         SeededRefresh::Background => loop {
             let asked = start_refresh(path, false);
+            // Turned away by an ask that may itself only be waiting for the
+            // probe: that probe's thread is told, if there is one. Otherwise
+            // the other caller is building.
+            if asked.decision == LiveRefreshDecision::SkipBuilding {
+                follow_pending_probe(path);
+                break asked;
+            }
             if !asked.probe_pending || follow_pending_probe(path) {
                 break asked;
             }
@@ -2911,6 +2933,7 @@ exit 2
     /// an echo must not hide the build it replaces.
     #[test]
     fn an_echo_parked_over_an_uncollected_build_still_says_to_read_again() {
+        let _lock = crate::harness::sidecar::test_serial();
         let ended = |ok: bool, unchanged: bool| LiveRefreshOutcome {
             build: Some(BuildOutcome {
                 ok,
@@ -3681,6 +3704,71 @@ exit 2
             crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
             "the seeded worktree was never built"
         );
+    }
+
+    /// An ask that finds the probe pending holds the repository until it has
+    /// said so, and builds nothing. A seeded worktree's one refresh must not be
+    /// lost to it, whether it meets the seeding caller or the probe's thread.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_outlasts_an_ask_that_holds_the_repository_and_builds_nothing() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for turned_away_first in [false, true] {
+            clear_all_live_echo_cooldowns();
+            let _reset = std::mem::DropGuard::new((), |()| {
+                clear_all_live_echo_cooldowns();
+            });
+            let (repo, bound) = stub_repository(
+                r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  : > build-ran
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+            );
+            let release_probe = bound.set_status_delayed(
+                cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#),
+                Duration::from_secs(60),
+            );
+            let path = repo.path().to_string_lossy().into_owned();
+            let _release = ReleaseStub(repo.path().to_path_buf());
+
+            // The other ask, which started the probe or found it running.
+            let hold = || match cli::claim_build(&path) {
+                Ok(permit) => permit,
+                Err(_) => panic!("nothing else holds the stub repository"),
+            };
+            let held = if turned_away_first {
+                assert!(start_refresh(&path, false).probe_pending);
+                let held = hold();
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert_eq!(asked.decision, LiveRefreshDecision::SkipBuilding);
+                held
+            } else {
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert!(asked.probe_pending, "{asked:?}");
+                hold()
+            };
+            release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || matches!(
+                    lock_live_probes().get(&path),
+                    Some(ProbeSlot::Done { .. })
+                )),
+                "the probe never answered"
+            );
+            // Long enough for its thread to have been turned away.
+            std::thread::sleep(Duration::from_millis(300));
+            let ran = repo.path().join("build-ran");
+            assert!(!ran.exists(), "built while another ask held the repository");
+            drop(held);
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
+                "never built (turned away first: {turned_away_first})"
+            );
+        }
     }
 
     #[test]
