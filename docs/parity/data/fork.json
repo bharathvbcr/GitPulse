@@ -105,7 +105,7 @@
       ]
     },
     "git.stacked_branches": {
-      "status": "partial",
+      "status": "yes",
       "note": "A rebase can move dependent branches along with it; showing them as a stack is not described.",
       "quote": "Add option to update dependent branches during rebase",
       "sources": [
@@ -127,6 +127,15 @@
       "quote": "Add ability to lock/unlock LFS files",
       "sources": [
         "home",
+        "mac"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Repositories open as tabs in one window on Mac and Windows.",
+      "quote": "Ability to assign color tags to repository tabs",
+      "sources": [
+        "win",
         "mac"
       ]
     },
@@ -216,6 +225,10 @@
     "agents.board": {
       "status": "unverified"
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The Mac and Windows release notes describe AI agents only for commit messages and code review, with no task list."
+    },
     "agents.cloud": {
       "status": "unverified"
     },
@@ -224,6 +237,14 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "The Mac and Windows release notes describe no list of running agents."
+    },
+    "agents.guard": {
+      "status": "unverified",
+      "note": "The Mac and Windows release notes describe no rules that check the commands an agent runs."
     },
     "chat.timeline": {
       "status": "unverified"

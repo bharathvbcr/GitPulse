@@ -1,0 +1,327 @@
+{
+  "schema": 1,
+  "date": "2026-12-25",
+  "rounds": 5,
+  "host": {
+    "os": "Linux 6.18.44-fc-v5705",
+    "arch": "x64",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpus": 4,
+    "memory_bytes": 16868499456,
+    "load1": 1.52
+  },
+  "display": "Xvfb 1440x900, software drawing",
+  "apps": [
+    {
+      "id": "sublime-merge",
+      "name": "Sublime Merge",
+      "version": "Build 2136",
+      "sha256": "f8420aad1e8394ffa6f3fdb76c5a26b7dd3efe44fbfbf03d5d4253718c991dca"
+    },
+    {
+      "id": "lazygit",
+      "name": "lazygit (in xterm)",
+      "version": "0.68.0",
+      "sha256": "7110d75dc9c26bec64fecde8ed14700f4af3caf373eec1b3a7af15694f790dd9"
+    },
+    {
+      "id": "waylode",
+      "name": "Waylode",
+      "version": "build of 0dd8b861 app code",
+      "sha256": "e5a7b031897fc053ca4c7b0820d38a308d838f66cf1f5e52f4acda11386ceffe"
+    }
+  ],
+  "repos": [
+    {
+      "id": "small",
+      "url": "https://github.com/BurntSushi/ripgrep",
+      "head": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "commits": 2382,
+      "files": 231
+    }
+  ],
+  "results": [
+    {
+      "app": "sublime-merge",
+      "repo": "small",
+      "first_window_ms": {
+        "n": 5,
+        "min": 397.50196299888194,
+        "median": 429.7692839987576,
+        "max": 440.6062920000404,
+        "spread": 43.104329001158476
+      },
+      "ready_ms": {
+        "n": 5,
+        "min": 397.50196299888194,
+        "median": 429.7692839987576,
+        "max": 440.6062920000404,
+        "spread": 43.104329001158476
+      },
+      "ready_held": true,
+      "graph_ms": {
+        "n": 5,
+        "min": 397.50196299888194,
+        "median": 429.7692839987576,
+        "max": 440.6062920000404,
+        "spread": 43.104329001158476
+      },
+      "memory_bytes": {
+        "n": 5,
+        "min": 125207552,
+        "median": 125326336,
+        "max": 126386176,
+        "spread": 1178624
+      },
+      "scroll_fps": {
+        "n": 5,
+        "min": 61.333333333333336,
+        "median": 62.333333333333336,
+        "max": 63,
+        "spread": 1.6666666666666643
+      },
+      "status_ms": {
+        "n": 5,
+        "min": 332.80069500021636,
+        "median": 335.9807110000402,
+        "max": 367.96977299824357,
+        "spread": 35.169077998027205
+      },
+      "runs": [
+        {
+          "firstWindowMs": 433.9795009996742,
+          "readyMs": 433.9795009996742,
+          "held": true,
+          "graphMs": 433.9795009996742,
+          "memoryBytes": 125326336,
+          "scrollFps": 61.333333333333336,
+          "statusMs": 367.96977299824357
+        },
+        {
+          "firstWindowMs": 397.50196299888194,
+          "readyMs": 397.50196299888194,
+          "held": true,
+          "graphMs": 397.50196299888194,
+          "memoryBytes": 126386176,
+          "scrollFps": 62.333333333333336,
+          "statusMs": 332.80069500021636
+        },
+        {
+          "firstWindowMs": 440.6062920000404,
+          "readyMs": 440.6062920000404,
+          "held": true,
+          "graphMs": 440.6062920000404,
+          "memoryBytes": 125207552,
+          "scrollFps": 63,
+          "statusMs": 334.4557530004531
+        },
+        {
+          "firstWindowMs": 429.7692839987576,
+          "readyMs": 429.7692839987576,
+          "held": true,
+          "graphMs": 429.7692839987576,
+          "memoryBytes": 125859840,
+          "scrollFps": 62,
+          "statusMs": 351.5215910002589
+        },
+        {
+          "firstWindowMs": 411.4075850006193,
+          "readyMs": 411.4075850006193,
+          "held": true,
+          "graphMs": 423.62666299939156,
+          "memoryBytes": 125293568,
+          "scrollFps": 62.666666666666664,
+          "statusMs": 335.9807110000402
+        }
+      ]
+    },
+    {
+      "app": "lazygit",
+      "repo": "small",
+      "first_window_ms": {
+        "n": 5,
+        "min": 43.65156099945307,
+        "median": 43.80969600006938,
+        "max": 53.03898900002241,
+        "spread": 9.387428000569344
+      },
+      "ready_ms": {
+        "n": 5,
+        "min": 131.34820800088346,
+        "median": 147.14638900011778,
+        "max": 156.97847600094974,
+        "spread": 25.63026800006628
+      },
+      "ready_held": true,
+      "graph_ms": {
+        "n": 5,
+        "min": 131.34820800088346,
+        "median": 151.85310100018978,
+        "max": 156.97847600094974,
+        "spread": 25.63026800006628
+      },
+      "memory_bytes": {
+        "n": 5,
+        "min": 42038272,
+        "median": 44183552,
+        "max": 45507584,
+        "spread": 3469312
+      },
+      "scroll_fps": {
+        "n": 5,
+        "min": 62,
+        "median": 63,
+        "max": 65.33333333333333,
+        "spread": 3.3333333333333286
+      },
+      "status_ms": {
+        "n": 5,
+        "min": 1642.8212330006063,
+        "median": 6239.590555999428,
+        "max": 9354.087221000344,
+        "spread": 7711.265987999737
+      },
+      "runs": [
+        {
+          "firstWindowMs": 53.03898900002241,
+          "readyMs": 156.97847600094974,
+          "held": true,
+          "graphMs": 156.97847600094974,
+          "memoryBytes": 44183552,
+          "scrollFps": 63,
+          "statusMs": 8546.360660001636
+        },
+        {
+          "firstWindowMs": 43.80969600006938,
+          "readyMs": 141.76680000126362,
+          "held": true,
+          "graphMs": 154.95450900122523,
+          "memoryBytes": 44190720,
+          "scrollFps": 62,
+          "statusMs": 6239.590555999428
+        },
+        {
+          "firstWindowMs": 43.75494900159538,
+          "readyMs": 131.34820800088346,
+          "held": true,
+          "graphMs": 131.34820800088346,
+          "memoryBytes": 42038272,
+          "scrollFps": 62.333333333333336,
+          "statusMs": 3940.8900429997593
+        },
+        {
+          "firstWindowMs": 48.7735089994967,
+          "readyMs": 147.14638900011778,
+          "held": true,
+          "graphMs": 147.14638900011778,
+          "memoryBytes": 45507584,
+          "scrollFps": 63,
+          "statusMs": 1642.8212330006063
+        },
+        {
+          "firstWindowMs": 43.65156099945307,
+          "readyMs": 151.85310100018978,
+          "held": true,
+          "graphMs": 151.85310100018978,
+          "memoryBytes": 42161152,
+          "scrollFps": 65.33333333333333,
+          "statusMs": 9354.087221000344
+        }
+      ]
+    },
+    {
+      "app": "waylode",
+      "repo": "small",
+      "first_window_ms": {
+        "n": 5,
+        "min": 278.7110339999199,
+        "median": 299.7928229998797,
+        "max": 303.90740399993956,
+        "spread": 25.19637000001967
+      },
+      "ready_ms": {
+        "n": 5,
+        "min": 6341.818622998893,
+        "median": 6357.896098000929,
+        "max": 6368.966312000528,
+        "spread": 27.147689001634717
+      },
+      "ready_held": true,
+      "graph_ms": {
+        "n": 5,
+        "min": 2278.353519000113,
+        "median": 2415.7891480010003,
+        "max": 2460.255524000153,
+        "spread": 181.90200500003994
+      },
+      "memory_bytes": {
+        "n": 5,
+        "min": 703387648,
+        "median": 708107264,
+        "max": 709753856,
+        "spread": 6366208
+      },
+      "scroll_fps": {
+        "n": 5,
+        "min": 15.666666666666666,
+        "median": 16.666666666666668,
+        "max": 18.333333333333332,
+        "spread": 2.666666666666666
+      },
+      "status_ms": {
+        "n": 5,
+        "min": 620.1968910004944,
+        "median": 924.1160279996693,
+        "max": 1031.8124809991568,
+        "spread": 411.6155899986625
+      },
+      "runs": [
+        {
+          "firstWindowMs": 278.7110339999199,
+          "readyMs": 6341.818622998893,
+          "held": true,
+          "graphMs": 2278.353519000113,
+          "memoryBytes": 703387648,
+          "scrollFps": 18.333333333333332,
+          "statusMs": 960.8384540006518
+        },
+        {
+          "firstWindowMs": 300.0905629992485,
+          "readyMs": 6359.248033000156,
+          "held": true,
+          "graphMs": 2460.255524000153,
+          "memoryBytes": 709402624,
+          "scrollFps": 16.666666666666668,
+          "statusMs": 920.2847300004214
+        },
+        {
+          "firstWindowMs": 298.1613680012524,
+          "readyMs": 6368.966312000528,
+          "held": true,
+          "graphMs": 2415.7891480010003,
+          "memoryBytes": 708107264,
+          "scrollFps": 16.666666666666668,
+          "statusMs": 924.1160279996693
+        },
+        {
+          "firstWindowMs": 303.90740399993956,
+          "readyMs": 6357.896098000929,
+          "held": true,
+          "graphMs": 2424.1920449994504,
+          "memoryBytes": 709753856,
+          "scrollFps": 16,
+          "statusMs": 1031.8124809991568
+        },
+        {
+          "firstWindowMs": 299.7928229998797,
+          "readyMs": 6352.501616999507,
+          "held": true,
+          "graphMs": 2366.2511759996414,
+          "memoryBytes": 703735808,
+          "scrollFps": 15.666666666666666,
+          "statusMs": 620.1968910004944
+        }
+      ]
+    }
+  ]
+}

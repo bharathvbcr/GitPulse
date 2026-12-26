@@ -112,6 +112,12 @@
       "title": "GitHub Desktop source: Advanced settings (advanced.tsx)",
       "url": "https://raw.githubusercontent.com/desktop/desktop/development/app/src/ui/preferences/advanced.tsx",
       "checked": "2026-12-25"
+    },
+    "firstrepo": {
+      "kind": "web",
+      "title": "Creating your first repository using GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/overview/creating-your-first-repository-using-github-desktop",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -172,6 +178,14 @@
       "sources": [
         "lfs",
         "changelog"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "partial",
+      "note": "A repository list switches the window from one repository to another; one repository is shown at a time.",
+      "quote": "You can click Current repository to switch to a different repository in GitHub Desktop",
+      "sources": [
+        "firstrepo"
       ]
     },
     "graph.lanes": {
@@ -261,6 +275,10 @@
       "status": "unverified",
       "note": "No coding-agent session feature was found in the docs or changelog."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "No coding-agent session feature was found in the docs or changelog."
@@ -270,6 +288,14 @@
       "note": "No coding-agent session feature was found in the docs or changelog."
     },
     "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.guard": {
       "status": "unverified",
       "note": "No coding-agent session feature was found in the docs or changelog."
     },

@@ -124,6 +124,18 @@
       "title": "Telemetry (Orca docs)",
       "url": "https://orca.dev/docs/telemetry.md",
       "checked": "2026-12-25"
+    },
+    "history": {
+      "kind": "web",
+      "title": "Agent session history (Orca docs)",
+      "url": "https://orca.dev/docs/agents/session-history.md",
+      "checked": "2026-12-25"
+    },
+    "botsec": {
+      "kind": "web",
+      "title": "Bot security (Orca docs)",
+      "url": "https://orca.dev/docs/bots/security.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -173,6 +185,14 @@
     "git.submodules_lfs": {
       "status": "unverified",
       "note": "A changelog line mentions previewing Git LFS images in Changes; no page read describes handling LFS or submodules."
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "The sidebar lists several projects at once, each with its own worktrees.",
+      "quote": "top-level rows are projects (one project = one git repo or a related cluster)",
+      "sources": [
+        "wt"
+      ]
     },
     "graph.lanes": {
       "status": "unverified",
@@ -280,6 +300,14 @@
         "gh"
       ]
     },
+    "agents.file_tasks": {
+      "status": "yes",
+      "note": "An agent can create tasks in Orca's own orchestration list, from which another agent is assigned; it is experimental and works through the command line, as its panel is temporarily unavailable.",
+      "quote": "a work item with a spec, dependencies, and status",
+      "sources": [
+        "orch"
+      ]
+    },
     "agents.cloud": {
       "status": "partial",
       "note": "Agents can run on servers or cloud machines that the user controls; the vendor does not host them.",
@@ -294,6 +322,22 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "Lists saved sessions that agent command-line tools left on disk, to resume; a list of agents running outside the app was not found.",
+      "quote": "Orca scans the on-disk session transcripts that supported agent CLIs leave behind",
+      "sources": [
+        "history"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Orca itself refuses writes and commands during a bot's scheduled look-around run; for ordinary sessions the pages read describe approval prompts and no refusal rules, and the default chat permission is full access.",
+      "quote": "anything that would write, run or send is refused",
+      "sources": [
+        "botsec"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

@@ -175,6 +175,14 @@
         "multirepo"
       ]
     },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Projects from several repositories are open together, and their threads share one sidebar.",
+      "quote": "opens the project picker when you have multiple open projects",
+      "sources": [
+        "sidebar"
+      ]
+    },
     "graph.lanes": {
       "status": "unverified",
       "note": "The docs describe a list of commits in the diff view, not a drawn graph."
@@ -267,6 +275,14 @@
       "status": "unverified",
       "note": "The docs describe browsing issues and linking them to threads; starting an agent from an issue list was not found."
     },
+    "agents.file_tasks": {
+      "status": "partial",
+      "note": "Agents can file issues in a connected tracker such as Linear; a task list of the app's own that agents add to was not found.",
+      "quote": "Agents file new issues in the first bound team unless another is named",
+      "sources": [
+        "sc"
+      ]
+    },
     "agents.cloud": {
       "status": "partial",
       "note": "Agents run on whichever machine hosts the server, including a VPS the user supplies; no hosting by the vendor was found.",
@@ -281,6 +297,22 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "Imports recent saved conversations from Claude Code, Codex and Pi; a list of agents running outside the app was not found.",
+      "quote": "T3 Code scans directories used by Claude Code, Codex, and Pi",
+      "sources": [
+        "welcome"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Permission modes decide when an agent has to ask, and an administrator can cap the mode; rules that refuse a particular command were not found.",
+      "quote": "Requests approval for commands and file changes",
+      "sources": [
+        "perms"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

@@ -136,6 +136,12 @@
       "title": "Vibe Kanban source: npx launcher",
       "url": "https://raw.githubusercontent.com/BloopAI/vibe-kanban/main/npx-cli/src/cli.ts",
       "checked": "2026-12-25"
+    },
+    "multirepo": {
+      "kind": "web",
+      "title": "Multi-repo and sessions (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/multi-repo-sessions.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -174,6 +180,14 @@
     },
     "git.submodules_lfs": {
       "status": "unverified"
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "One workspace can hold several repositories, with the changes from all of them in one view.",
+      "quote": "Add multiple repositories to a single workspace to work on cross-repo tasks",
+      "sources": [
+        "multirepo"
+      ]
     },
     "graph.lanes": {
       "status": "unverified"
@@ -264,6 +278,15 @@
         "selfhost"
       ]
     },
+    "agents.file_tasks": {
+      "status": "yes",
+      "note": "An agent connected to the app's MCP server can create issues on the project board, which needs a self-hosted server since 0.1.47.",
+      "quote": "The agent uses the MCP server to populate individual issues directly in the Vibe Kanban interface",
+      "sources": [
+        "mcp",
+        "selfhost"
+      ]
+    },
     "agents.cloud": {
       "status": "partial",
       "note": "The app can run on a server that the user supplies; the vendor hosts nothing.",
@@ -277,6 +300,18 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "The workspace, session, agent and MCP server pages describe sessions started in the app; finding outside agents or their saved sessions was not found."
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Shows approval requests from some agents, mainly for plans; rules that refuse a particular command were not found.",
+      "quote": "ask for your approval before making changes",
+      "sources": [
+        "chat"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

@@ -58,6 +58,18 @@
       "title": "lazygit LICENSE (v0.68.0)",
       "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/LICENSE",
       "checked": "2026-12-25"
+    },
+    "run-linux": {
+      "kind": "run",
+      "title": "Head-to-head run, Linux",
+      "path": "docs/parity/runs/2026-12-25-linux.json",
+      "checked": "2026-12-25"
+    },
+    "run-linux-status": {
+      "kind": "run",
+      "title": "Status repeat, Linux",
+      "path": "docs/parity/runs/2026-12-25-linux-status.json",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -124,6 +136,14 @@
       "status": "partial",
       "note": "Submodules can be added, entered, updated and removed; no Git LFS feature was found.",
       "quote": "Remove the selected submodule and its corresponding directory",
+      "sources": [
+        "keys"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "partial",
+      "note": "A menu of recent repositories switches the view to another one; one repository is shown at a time.",
+      "quote": "Switch to a recent repo",
       "sources": [
         "keys"
       ]
@@ -219,6 +239,10 @@
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
@@ -228,6 +252,14 @@
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },
     "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.guard": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },
@@ -318,19 +350,40 @@
       "note": "Not found in the docs."
     },
     "perf.cold_start": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Whole window ready in 0.14 s on ripgrep, 0.28 s on Babel, 17.9 s on Linux.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.graph_paint": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Commit list ready in 0.14 s on ripgrep, 0.34 s on Babel, 24.5 s on Linux.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.scroll": {
-      "status": "unverified"
+      "status": "yes",
+      "note": "Median 63 fps on ripgrep, 64 fps on Babel, 63 fps on Linux, drawn in software, without a graphics card.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.status": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Looks for changes every 10 seconds by default, so the wait depends on the moment: 1.6 to 9.4 s on ripgrep, and 3.7 s on both Babel and Linux at one fixed moment.",
+      "sources": [
+        "run-linux",
+        "run-linux-status"
+      ]
     },
     "perf.memory": {
-      "status": "unverified"
+      "status": "yes",
+      "note": "43 MB on ripgrep, 55 MB on Babel, 686 MB on Linux, all processes, terminal included.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.merged_result": {
       "status": "unverified"

@@ -178,6 +178,12 @@
       "title": "Overview (harnesses) | Conductor Docs",
       "url": "https://www.conductor.build/docs/reference/harnesses",
       "checked": "2026-12-25"
+    },
+    "c35": {
+      "kind": "web",
+      "title": "Conductor 0.35.2 changelog",
+      "url": "https://www.conductor.build/changelog/0.35.2-group-workspaces-by-repo-gpt-5-3-codex-spark",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -220,6 +226,15 @@
     "git.submodules_lfs": {
       "status": "unverified",
       "note": "Changelog fixes mention both, but no page read describes handling them in the app."
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "The sidebar holds workspaces from several repositories and can group them by repository.",
+      "quote": "You can now group workspaces by repository!",
+      "sources": [
+        "c35",
+        "c95"
+      ]
     },
     "graph.lanes": {
       "status": "unverified"
@@ -314,6 +329,10 @@
         "issue"
       ]
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The todos page says agents can use a workspace's todos to organize longer tasks, but not that they can file one for someone else; agents starting other workspaces is not filing a task."
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Cloud workspaces keep running with the app closed; they need a paid plan.",
@@ -328,6 +347,22 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "Onboarding can import recent Claude Code and Codex sessions as chats; a list of agents running outside the app was not found.",
+      "quote": "Onboarding can now import your recent Claude Code and Codex sessions as chats",
+      "sources": [
+        "c107"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Some tool calls can ask for approval first; rules that refuse a particular command were not found.",
+      "quote": "Some tool calls may ask for approval before the agent continues",
+      "sources": [
+        "sec"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

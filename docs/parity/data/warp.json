@@ -214,6 +214,18 @@
       "title": "Agent session sharing",
       "url": "https://docs.warp.dev/agents/local-agents/session-sharing.md",
       "checked": "2026-12-25"
+    },
+    "vtabs": {
+      "kind": "web",
+      "title": "Vertical Tabs",
+      "url": "https://docs.warp.dev/terminal/windows/vertical-tabs.md",
+      "checked": "2026-12-25"
+    },
+    "fhooks": {
+      "kind": "web",
+      "title": "Agent hooks, Warp Factories",
+      "url": "https://docs.warp.dev/factories/agent-hooks.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -249,6 +261,15 @@
     },
     "git.submodules_lfs": {
       "status": "unverified"
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Tabs and panes in one window can each sit in a different repository, and a sidebar shows the folder and branch of each.",
+      "quote": "when multiple repositories are open in the same tab",
+      "sources": [
+        "cl",
+        "vtabs"
+      ]
     },
     "graph.lanes": {
       "status": "unverified",
@@ -335,6 +356,10 @@
       "status": "unverified",
       "note": "Run lists and status views were found, not a task board that agents are started from."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The task list, orchestration and Factory MCP pages were read; an agent can start a factory run, but adding a task for later to a list in the app was not found."
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Cloud agents run on the vendor's machines or the user's own servers.",
@@ -353,6 +378,19 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "The pages on command-line agents and vertical tabs were read; agents running in Warp's own panes are detected, but finding ones in other terminals was not found."
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "A command denylist makes Warp's own agent ask first, and one run mode skips it by default; hooks that refuse a command apply only to factory runs that use Warp's own agent.",
+      "quote": "the Agent asks for permission even when that action type is set to",
+      "sources": [
+        "perm",
+        "fhooks"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

@@ -124,6 +124,12 @@
       "title": "After Your Trial | Tower Git Client",
       "url": "https://www.git-tower.com/free",
       "checked": "2026-12-25"
+    },
+    "relnotes": {
+      "kind": "web",
+      "title": "Tower for Mac Release Notes",
+      "url": "https://www.git-tower.com/release-notes?os=mac",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -189,6 +195,14 @@
       "quote": "Fetch, update, open, and manage submodules directly in Tower",
       "sources": [
         "all"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "On Mac, repositories can be open as tabs in one window; repository tabs were not found in the Windows guide or release notes read.",
+      "quote": "now uses that window instead of opening a separate one, and --new-tab adds it as a tab there",
+      "sources": [
+        "relnotes"
       ]
     },
     "graph.lanes": {
@@ -306,6 +320,15 @@
         "ai"
       ]
     },
+    "agents.file_tasks": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run agents and calls one only to write a commit message, so an agent has no way to file a task in it.",
+      "quote": "There is one thing Tower asks an agent for: a commit message, when you click Generate",
+      "sources": [
+        "ai"
+      ]
+    },
     "agents.cloud": {
       "status": "no",
       "basis": "structural",
@@ -326,6 +349,19 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "The AI agents page and Mac release notes say Tower shows the commits and changed files that agents make; a list of running agents is not described."
+    },
+    "agents.guard": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Agents run outside Tower, so their commands do not pass through it to be checked.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
     },
     "chat.timeline": {
       "status": "no",

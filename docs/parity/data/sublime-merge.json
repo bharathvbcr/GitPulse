@@ -70,6 +70,12 @@
       "title": "Sublime Merge Tips - Creating and Updating Commits",
       "url": "https://www.sublimemerge.com/blog/sublime-merge-git-tips-creating-updating-commits",
       "checked": "2026-12-25"
+    },
+    "run-linux": {
+      "kind": "run",
+      "title": "Head-to-head run, Linux",
+      "path": "docs/parity/runs/2026-12-25-linux.json",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -131,6 +137,14 @@
       "status": "yes",
       "note": "Submodules can be added, initialised, updated and synced, and LFS files can be tracked, locked and unlocked.",
       "quote": "LFS: Added ability to track files via the Files list context menu",
+      "sources": [
+        "download"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Repository tabs keep several repositories open in one window.",
+      "quote": "Added repository tabs, to have multiple repositories open in a single window",
       "sources": [
         "download"
       ]
@@ -211,6 +225,10 @@
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
@@ -220,6 +238,14 @@
       "note": "No coding-agent feature was found in the docs or changelog."
     },
     "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.guard": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
     },
@@ -300,19 +326,39 @@
       "note": "Not found in the docs or changelog."
     },
     "perf.cold_start": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Whole window ready in 0.42 s on ripgrep, 0.48 s on Babel, 0.53 s on Linux.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.graph_paint": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Commit list ready in 0.42 s on ripgrep, 0.57 s on Babel, 0.61 s on Linux.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.scroll": {
-      "status": "unverified"
+      "status": "yes",
+      "note": "Median 63 fps on ripgrep, 62 fps on Babel, 64 fps on Linux, drawn in software, without a graphics card.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.status": {
-      "status": "unverified"
+      "status": "yes",
+      "note": "File change shown in 0.33 s on ripgrep, 0.59 s on Babel, 0.29 s on Linux.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.memory": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "125 MB on ripgrep, 184 MB on Babel, 1,793 MB on Linux, all processes.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.merged_result": {
       "status": "unverified"

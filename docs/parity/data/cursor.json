@@ -124,6 +124,18 @@
       "title": "Origin: Pull requests",
       "url": "https://docs.grok.com/build/agents-window/origin/pull-requests.md",
       "checked": "2026-12-25"
+    },
+    "hooks": {
+      "kind": "web",
+      "title": "Agents Window hooks",
+      "url": "https://docs.grok.com/build/agents-window/hooks.md",
+      "checked": "2026-12-25"
+    },
+    "projq": {
+      "kind": "web",
+      "title": "What is a Grok Build project?",
+      "url": "https://docs.grok.com/build/agents-window/help/ai-features/projects.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -174,6 +186,14 @@
     "git.submodules_lfs": {
       "status": "unverified",
       "note": "Only file search inside submodules is mentioned."
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "The Agents Window lists several repositories and their agents in one sidebar.",
+      "quote": "work with agents across all your projects from one place",
+      "sources": [
+        "aw"
+      ]
     },
     "graph.lanes": {
       "status": "unverified",
@@ -269,6 +289,16 @@
         "proj"
       ]
     },
+    "agents.file_tasks": {
+      "status": "yes",
+      "note": "In a Project, the coordinator agent keeps a tracked task list with a board view that everyone in the Project works from; Projects need a plan that includes Cloud Agents.",
+      "quote": "the coordinator sorts tasks by a description of when each status applies",
+      "sources": [
+        "projq",
+        "cl",
+        "proj"
+      ]
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Project and cloud agents run on hosted machines.",
@@ -282,6 +312,18 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "The Agents Window, Projects and Remote Control pages and the changelog were read; a list of agents started outside the app was not found."
+    },
+    "agents.guard": {
+      "status": "yes",
+      "note": "Hooks in a settings file check each shell command or tool call and can deny it; a hook that crashes or times out lets the action through unless set otherwise.",
+      "quote": "Every permission hook can block",
+      "sources": [
+        "hooks"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

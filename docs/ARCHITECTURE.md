@@ -377,8 +377,8 @@ A worktree's task binding is a ledger event (`worktree.bind` / `worktree.unbind`
 
 ### Agent Git operation log security boundary
 
-On macOS, each git command Claude Code's gate allows asks the app for a
-pre-operation snapshot, best effort, stored under
+On macOS, each git command that writes and that Claude Code's gate allows asks
+the app for a pre-operation snapshot, best effort, stored under
 `refs/gitpulse/ops/<n>` (`src-tauri/src/engine/git_writer.rs`), exposing a
 new ref-write surface whose authority and hygiene rules are bounded as follows:
 

@@ -82,6 +82,18 @@
       "title": "Settings reference",
       "url": "https://code.claude.com/docs/en/settings-reference.md",
       "checked": "2026-12-25"
+    },
+    "cross": {
+      "kind": "web",
+      "title": "Message your other Claude Code sessions",
+      "url": "https://code.claude.com/docs/en/cross-session-messaging.md",
+      "checked": "2026-12-25"
+    },
+    "perm": {
+      "kind": "web",
+      "title": "Configure permissions",
+      "url": "https://code.claude.com/docs/en/permissions.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -115,6 +127,14 @@
     "git.submodules_lfs": {
       "status": "unverified",
       "note": "Only an error message about a missing Git LFS install was found."
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Each session has its own project folder, and sessions run side by side in one window with a shared sidebar.",
+      "quote": "manage parallel sessions in one window, arrange panes side by side",
+      "sources": [
+        "d"
+      ]
     },
     "graph.lanes": {
       "status": "unverified",
@@ -203,6 +223,15 @@
         "proj"
       ]
     },
+    "agents.file_tasks": {
+      "status": "partial",
+      "note": "In Projects, in public beta, Claude can leave proposed threads in a list in the conversation, and other sessions show a suggested task as a card; a person starts them, and a lasting task board that agents add to was not found.",
+      "quote": "Sometimes Claude proposes threads instead of starting them",
+      "sources": [
+        "proj",
+        "d"
+      ]
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Cloud sessions keep going on hosted machines.",
@@ -222,6 +251,24 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "yes",
+      "note": "Claude can list the Claude Code sessions running on the computer, terminal ones included, when asked in a session; the app's sidebar is not described as showing them, and other vendors' agents are not covered.",
+      "quote": "Let Claude list and message your other Claude Code sessions on this machine",
+      "sources": [
+        "cross",
+        "d"
+      ]
+    },
+    "agents.guard": {
+      "status": "yes",
+      "note": "Deny rules and hooks from the settings files apply to the app's local sessions and block a matching call before it runs.",
+      "quote": "blocks every matching call, including calls that also match a narrower allow rule",
+      "sources": [
+        "perm",
+        "d"
+      ]
     },
     "chat.timeline": {
       "status": "yes",
