@@ -1270,7 +1270,9 @@
     if (activeTab !== "files" || head === undefined) return;
     untrack(loadViewed);
     if (threadsLoading || threadsError) return;
-    if (threads !== null && loadedThreadsKey === `${repoPath}:${number}:${head}`) return;
+    // By key alone: an answer that held nothing was still an answer, and asking
+    // again for it would never end.
+    if (loadedThreadsKey === `${repoPath}:${number}:${head}`) return;
     untrack(() => void loadThreads());
   });
 </script>

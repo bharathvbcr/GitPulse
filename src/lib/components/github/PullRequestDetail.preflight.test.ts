@@ -107,6 +107,16 @@ describe("PullRequestDetail reload keys", () => {
   });
 });
 
+describe("PullRequestDetail review threads", () => {
+  it("asks once for a head even when the answer holds nothing, so the effect cannot loop", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const at = source.indexOf("untrack(() => void loadThreads());");
+    const effect = source.slice(source.lastIndexOf("$effect(", at), at);
+    expect(effect).toContain("if (loadedThreadsKey === `${repoPath}:${number}:${head}`) return;");
+    expect(effect).not.toContain("threads !== null");
+  });
+});
+
 describe("PullRequestDetail background freshness", () => {
   const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
   const panel = readFileSync(new URL("../GitHubPanel.svelte", import.meta.url), "utf8");
