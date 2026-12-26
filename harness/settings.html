@@ -748,21 +748,41 @@
           check("selecting Privacy & Permissions shows its panel and all its cards", !panel("permissions").hidden
             && ["organization-policy", "permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
           {
-            // In a narrow row the action wraps below the description; it never
-            // squeezes the text column.
+            // The rows exist on macOS alone, and CI's Chrome runs on Linux: the
+            // page asks for each platform itself, so both layouts are checked
+            // wherever it runs.
+            const { resetHostPlatformForTests, hostPlatformNow } = await import("../src/lib/stores/platformStore.ts");
+            const { nonMacPermissionsSummary } = await import("../src/lib/ui/platformCopy.ts");
+            const platformBefore = hostPlatformNow();
             const fdaSelector = '[data-permission-id="full_disk_access"]';
-            await until(() => document.querySelector(`${fdaSelector} button`));
-            const fda = document.querySelector(fdaSelector);
-            fda.style.width = "360px";
-            const group = fda.querySelector("button").parentElement;
-            const text = fda.querySelector("p").parentElement;
-            const rowBox = text.parentElement.getBoundingClientRect();
-            const textWidth = text.getBoundingClientRect().width;
-            const groupBox = group.getBoundingClientRect();
-            check(`the permission description keeps a readable width beside its action (text ${Math.round(textWidth)}px of ${Math.round(rowBox.width)}px)`,
-              textWidth >= Math.min(288, rowBox.width) - 1);
-            check("the permission action stays inside its row", groupBox.right <= rowBox.right + 1);
-            fda.style.width = "";
+            const osList = () => panel("permissions").querySelector('[data-testid="permissions-os-list"]');
+            try {
+              resetHostPlatformForTests({ ...platformBefore, os: "macos" });
+              await until(() => document.querySelector(`${fdaSelector} button`));
+              const fda = document.querySelector(fdaSelector);
+              const group = fda?.querySelector("button")?.parentElement;
+              const text = fda?.querySelector("p")?.parentElement;
+              check("on macOS the permission rows are listed, each with its action", Boolean(group && text));
+              if (group && text) {
+                // In a narrow row the action wraps below the description; it
+                // never squeezes the text column.
+                fda.style.width = "360px";
+                const rowBox = text.parentElement.getBoundingClientRect();
+                const textWidth = text.getBoundingClientRect().width;
+                const groupBox = group.getBoundingClientRect();
+                check(`the permission description keeps a readable width beside its action (text ${Math.round(textWidth)}px of ${Math.round(rowBox.width)}px)`,
+                  textWidth >= Math.min(288, rowBox.width) - 1);
+                check("the permission action stays inside its row", groupBox.right <= rowBox.right + 1);
+                fda.style.width = "";
+              }
+              for (const os of ["linux", "windows"]) {
+                resetHostPlatformForTests({ ...platformBefore, os });
+                check(`on ${os} a summary stands where the permission rows would be`,
+                  await until(() => !osList() && row("permissions-macos").textContent.includes(nonMacPermissionsSummary(os))));
+              }
+            } finally {
+              resetHostPlatformForTests(platformBefore);
+            }
           }
 
           // Organization policy: the row, the Updates page and the isolation level under each answer.
@@ -1307,7 +1327,7 @@
           check("closing clears the flash", document.querySelectorAll(".gp-focus-flash").length === 0);
           check("no script errors while driving the page", crashes.length === 0);
         } catch (error) {
-          check(`harness crashed: ${error?.message ?? error}`, false);
+          check(`harness crashed after "${results.at(-1)?.name ?? "the start"}": ${error?.message ?? error}`, false);
         } finally {
           clearTimeout(deadline);
           finish();
