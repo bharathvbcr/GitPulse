@@ -9904,6 +9904,121 @@ mod tests {
             .contains("Could not resolve"));
     }
 
+    /// A `timelineItems` answer holding `nodes`.
+    fn timeline_answer(nodes: serde_json::Value) -> String {
+        let total = nodes.as_array().map_or(0, Vec::len);
+        serde_json::json!({ "data": { "repository": { "pullRequest": { "timelineItems": {
+            "totalCount": total,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": nodes
+        } } } } })
+        .to_string()
+    }
+
+    #[test]
+    fn the_timeline_and_thread_queries_only_read() {
+        let queries = [
+            pr_timeline_graphql_query(4242, None, None).unwrap(),
+            pr_threads_graphql_query(4242, true),
+        ];
+        for query in queries {
+            assert!(query.starts_with("query("), "{query}");
+            assert!(!query.contains("mutation"), "{query}");
+            assert!(query.contains("pullRequest(number: 4242)"), "{query}");
+            assert_eq!(query.matches('{').count(), query.matches('}').count());
+            assert_eq!(query.matches('(').count(), query.matches(')').count());
+        }
+    }
+
+    #[test]
+    fn a_pull_request_nobody_wrote_on_reads_as_empty() {
+        let page = parse_pr_timeline_response(7, &timeline_answer(serde_json::json!([]))).unwrap();
+        assert!(page.items.is_empty() && !page.has_next_page);
+        assert_eq!(page.total_count, 0);
+        let none = serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": []
+        } } } } });
+        let threads = parse_pr_threads_page(7, &none.to_string()).unwrap();
+        assert!(threads.threads.is_empty() && !threads.has_next_page);
+    }
+
+    #[test]
+    fn an_answer_without_a_pull_request_is_an_error_not_an_empty_one() {
+        for answer in [
+            "",
+            "[]",
+            r#"{"message":"Bad credentials"}"#,
+            r#"{"data":{"repository":null}}"#,
+        ] {
+            assert!(parse_pr_timeline_response(7, answer).is_err(), "{answer}");
+            assert!(parse_pr_threads_page(7, answer).is_err(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_long_comment_keeps_its_beginning_on_a_character_boundary() {
+        let body = format!("First line\n{}", "é".repeat(PR_BODY_DISPLAY_BYTES));
+        let answer = timeline_answer(serde_json::json!([
+            { "__typename": "IssueComment", "id": "1", "body": body }
+        ]));
+        let page = parse_pr_timeline_response(7, &answer).unwrap();
+        let item = &page.items[0];
+        assert!(item.body_truncated && item.body.len() <= PR_BODY_DISPLAY_BYTES);
+        assert!(item.body.starts_with("First line\né"));
+    }
+
+    #[test]
+    fn comment_text_is_cleaned_and_keeps_what_shapes_it() {
+        let answer = timeline_answer(serde_json::json!([{
+            "__typename": "IssueComment", "id": "1",
+            "body": "a\u{202E}b\u{1b}[31m\u{200B} \u{1F468}\u{200D}\u{1F469}\n\tkept"
+        }]));
+        let page = parse_pr_timeline_response(7, &answer).unwrap();
+        assert_eq!(
+            page.items[0].body,
+            "ab[31m \u{1F468}\u{200D}\u{1F469}\n\tkept"
+        );
+    }
+
+    #[test]
+    fn a_review_not_yet_submitted_is_dated_when_it_was_written() {
+        let answer = timeline_answer(serde_json::json!([{
+            "__typename": "PullRequestReview", "id": "1", "state": "PENDING",
+            "submittedAt": null, "createdAt": "2026-01-01T00:00:00Z"
+        }]));
+        let page = parse_pr_timeline_response(7, &answer).unwrap();
+        assert_eq!(page.items[0].created_at, "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_thread_whose_comments_did_not_come_is_still_listed() {
+        let answer = serde_json::json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [{ "id": "T1", "path": "a.rs", "comments": null }]
+        } } } } });
+        let page = parse_pr_threads_page(7, &answer.to_string()).unwrap();
+        assert_eq!(page.threads.len(), 1);
+        assert!(page.threads[0].comments.is_empty());
+    }
+
+    #[test]
+    fn a_read_that_cannot_start_says_why() {
+        let zero = |e: CommandError| e.contains("Invalid pull request number");
+        assert!(fetch_pull_request_threads("/nonexistent/waylode", 0)
+            .err()
+            .is_some_and(zero));
+        assert!(
+            fetch_pull_request_timeline("/nonexistent/waylode", 0, None, None)
+                .err()
+                .is_some_and(zero)
+        );
+        assert!(fetch_pull_request_threads("/nonexistent/waylode", 7).is_err());
+        assert!(fetch_pull_request_timeline("/nonexistent/waylode", 7, None, None).is_err());
+    }
+
     #[test]
     fn a_timeline_comment_says_who_wrote_it_whether_it_changed_and_why_it_is_hidden() {
         let q = pr_timeline_graphql_query(7, None, None).unwrap();
