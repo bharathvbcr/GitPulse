@@ -783,6 +783,32 @@ pub fn with_inheritance_lock<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+/// `start`, asked again for a moment when it fails with "Text file busy".
+///
+/// Tests only: they write a program and run it at once. A child started
+/// meanwhile holds a copy of every descriptor until just after its start is
+/// reported here, so the file can still be open for writing in that child.
+#[cfg(test)]
+fn once_not_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let began = std::time::Instant::now();
+    loop {
+        match start() {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && began.elapsed() < Duration::from_millis(500) =>
+            {
+                std::thread::yield_now();
+            }
+            answer => return answer,
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn once_not_busy<T>(start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    start()
+}
+
 /// Creating a child from a [`Command`] without registering it: for tests,
 /// benches and the build script's tools, which start children beside code
 /// whose pipes are not yet close-on-exec.
@@ -827,7 +853,7 @@ pub(crate) fn spawn_handing_over<T>(
     withdraw: impl FnOnce(&mut T),
 ) -> io::Result<Child> {
     with_inheritance_lock(|| {
-        let spawned = offer(ends).and_then(|()| cmd.spawn());
+        let spawned = offer(ends).and_then(|()| once_not_busy(|| cmd.spawn()));
         withdraw(ends);
         spawned
     })
@@ -1054,7 +1080,7 @@ pub fn spawn(
     #[allow(clippy::disallowed_methods)]
     let (born, spawned) = with_inheritance_lock(|| {
         let before = wall_us();
-        let spawned = cmd.spawn();
+        let spawned = once_not_busy(|| cmd.spawn());
         ((before, wall_us()), spawned)
     });
     // Before the `?`: a spawn that failed must not leave a reused command
@@ -4280,6 +4306,33 @@ mod tests {
         assert_eq!(run("git", true), ["offer", "withdraw", "ran"]);
         assert_eq!(run("git", false), ["offer", "withdraw"]);
         assert_eq!(run("no-such-program-here", true), ["offer", "withdraw"]);
+    }
+
+    #[test]
+    fn a_program_still_open_for_writing_is_asked_for_again() {
+        let busy = || io::Error::from(io::ErrorKind::ExecutableFileBusy);
+        let mut asked = 0;
+        let started = once_not_busy(|| {
+            asked += 1;
+            if asked < 3 {
+                Err(busy())
+            } else {
+                Ok(asked)
+            }
+        });
+        assert_eq!(started.expect("started"), 3);
+        // One that stays busy is still an error, and no other error is retried.
+        let stays: io::Result<()> = once_not_busy(|| Err(busy()));
+        assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::ExecutableFileBusy);
+        let mut asked = 0;
+        let missing: io::Result<()> = once_not_busy(|| {
+            asked += 1;
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(
+            (missing.unwrap_err().kind(), asked),
+            (io::ErrorKind::NotFound, 1)
+        );
     }
 
     /// [`spawn`] takes the inheritance lock, deterministically.
