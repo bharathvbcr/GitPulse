@@ -473,6 +473,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - The file tree of another worktree (the terminal dock's, or a moved Explorer)
   creates, renames and deletes files in that worktree, and opens nothing from it
   in the repository in front.
+- The nightly benchmark's `ledger_burst` check no longer fails at random. When the
+  30 ms grouping wait was removed and the benchmark switched to appends that wait
+  for their commit, the check was set to 75% fewer database commits, which left
+  almost no margin: a commit groups only the appends already waiting, and on
+  unchanged code the median cut ran from 74% to 81% and crossed the line on macOS.
+  The check now asks for at least three appends per commit in the best of its
+  rounds and two and a half at the median, so it still fails if grouping stops or
+  weakens in most rounds.
 - A right-click in a terminal names the file under the pointer also after new
   output, and an open tab menu no longer closes by itself.
 - A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
