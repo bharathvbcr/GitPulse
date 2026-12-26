@@ -124,7 +124,7 @@ fn try_lock(_file: &File) -> std::io::Result<bool> {
 /// already stopped, and a daemon starting at that instant could be refused as
 /// a second owner. `LOCK_UN` ends the lock on the description itself.
 #[cfg(unix)]
-fn unlock(file: &File) {
+pub(crate) fn unlock(file: &File) {
     use std::os::unix::io::AsRawFd;
     loop {
         // SAFETY: a valid descriptor owned by `file` for the whole call.
