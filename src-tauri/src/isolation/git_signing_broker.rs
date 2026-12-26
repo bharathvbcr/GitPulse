@@ -121,7 +121,14 @@ impl SigningAuditLog {
         }
     }
 
-    pub fn record(&self, entry: SigningAuditEntry) {
+    pub fn record(&self, mut entry: SigningAuditEntry) {
+        crate::isolation::egress_proxy::clip_audit_text([
+            &mut entry.lane_id,
+            &mut entry.repo_root,
+            &mut entry.object_kind,
+            &mut entry.format,
+            &mut entry.detail,
+        ]);
         if let Ok(mut guard) = self.entries.lock() {
             if guard.len() >= self.capacity {
                 guard.pop_front();

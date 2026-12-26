@@ -19,6 +19,7 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::isolation::effective::IsolationAudit;
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -524,7 +525,12 @@ impl Host {
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
-            Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::OrchestrationSnapshot { audit: None } => {
+                json(engine::hosted_session_snapshot(&self.engine))
+            }
+            Request::OrchestrationSnapshot { audit: Some(limit) } => {
+                json(IsolationAudit::of_this_process(limit).bounded(proto::MAX_HEADER_BYTES / 2))
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -699,7 +705,7 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Transcript { .. } => "host_transcript",
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
-        Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::OrchestrationSnapshot { .. } => "host_orchestration_snapshot",
         Request::List => "host_list",
         _ => "host_control",
     }

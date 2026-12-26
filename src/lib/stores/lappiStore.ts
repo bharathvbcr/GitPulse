@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { writable, type Readable } from "svelte/store";
+import { get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
@@ -273,7 +273,9 @@ export async function saveLappi(settings: LappiSettings): Promise<LappiView> {
     store.update((view) => ({ ...view, settings }));
     return { ...EMPTY, settings };
   }
-  const view = await invoke<LappiView>("cmd_lappi_settings_save", { settings });
+  // Rust saves only what differs from the settings this window was showing.
+  const base = get(store).settings;
+  const view = await invoke<LappiView>("cmd_lappi_settings_save", { settings, base });
   store.set(view);
   return view;
 }

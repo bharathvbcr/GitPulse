@@ -508,7 +508,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_mavi_delegation_deliver and cmd_mavi_delegations_forget).
     // 597 with cmd_runner_rename (a runner's label, without removing it).
     // 598 with cmd_github_pr_conversation (a pull request's comments, reviews and threads).
-    expect(found.size).toBe(598);
+    // 600 with cmd_enterprise_policy_status and cmd_isolation_signing_log (what an
+    // organization's policy decides, and what the signer was asked to sign).
+    // 601 with cmd_enterprise_console_open (the policy console, in the browser).
+    expect(found.size).toBe(601);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
@@ -548,6 +551,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_isolation_enforce_floor",
       "cmd_isolation_reconcile_lanes",
       "cmd_isolation_egress_log",
+      "cmd_isolation_signing_log",
     ]) {
       expect(found.has(isoCmd)).toBe(true);
     }

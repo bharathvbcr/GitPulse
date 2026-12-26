@@ -449,10 +449,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
   ],
   [
-    "SigningDecision",
-    "a field of the host signing broker's in-memory audit log (isolation/git_signing_broker.rs), which no IPC command returns",
-  ],
-  [
     "RunnerTransport",
     "how Rust reaches a runner, stored in the runner registry file (runner/registry.rs); the RunnerView the frontend gets has no transport field",
   ],

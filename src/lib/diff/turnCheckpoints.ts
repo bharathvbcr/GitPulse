@@ -128,8 +128,10 @@ export async function getClaimGuardSettings(): Promise<ClaimGuardSettingsView> {
 
 export async function saveClaimGuardSettings(
   settings: ClaimGuardSettingsView,
+  /** What the page was showing: only what differs from it is saved. */
+  base: ClaimGuardSettingsView,
 ): Promise<ClaimGuardSettingsView> {
-  return invoke<ClaimGuardSettingsView>("cmd_claim_guard_settings_save", { settings });
+  return invoke<ClaimGuardSettingsView>("cmd_claim_guard_settings_save", { settings, base });
 }
 
 /**

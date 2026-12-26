@@ -2329,6 +2329,14 @@ impl TerminalSessions {
         self.host.host_pid()
     }
 
+    /// The egress and signing logs of the sessions the terminal host holds.
+    pub(crate) fn hosted_isolation_audit(
+        &self,
+        limit: usize,
+    ) -> Result<crate::isolation::effective::IsolationAudit, String> {
+        self.host.isolation_audit(limit)
+    }
+
     /// Which backend holds the PTYs: `"host"` on Unix.
     pub fn backend(&self) -> &'static str {
         "host"

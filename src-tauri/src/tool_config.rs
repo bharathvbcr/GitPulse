@@ -12,6 +12,7 @@
 //! longer resolves is reported as stale with its reason — never silently
 //! dropped, never silently used.
 
+use crate::enterprise_policy::locks as policy_locks;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -1922,6 +1923,41 @@ pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", 
 /// them. Mirrored by the frontend's catalog (a parity test pins both).
 pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:terminal", "hide:manvi", "hide:host-load"];
 
+/// Views and view sections the person can turn off. Mirrored by the frontend's
+/// catalog, which derives them from its view registry (a parity test pins both).
+pub const KNOWN_VIEW_FEATURES: &[&str] = &[
+    "section:work:remote",
+    "section:work:tasks",
+    "view:mavi",
+    "view:code",
+    "section:code:map",
+    "view:history",
+    "section:history:diff",
+    "view:insights",
+    "section:insights:coverage",
+    "section:insights:health",
+    "section:insights:storage",
+];
+
+/// Whether this build has a feature with this id. An id it does not know is kept
+/// in `tools.json` but turns nothing off.
+pub fn is_known_feature(id: &str) -> bool {
+    known_features().any(|known| known == id)
+}
+
+/// Every feature this build can turn off.
+pub fn known_features() -> impl Iterator<Item = &'static str> {
+    [
+        KNOWN_VIEW_FEATURES,
+        KNOWN_SURFACE_FEATURES,
+        KNOWN_BACKGROUND_FEATURES,
+        KNOWN_HIDE_FEATURES,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
+
 /// Ids that can never be turned off: Work and each view's landing section, so
 /// an enabled view always has a pane. A hand-edited file may still list them:
 /// they are left out of what is reported as off, because no door honours them,
@@ -2002,7 +2038,7 @@ fn validate_feature_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_feature_ids(ids: &[String]) -> Result<(), String> {
+pub(crate) fn validate_feature_ids(ids: &[String]) -> Result<(), String> {
     if ids.len() > MAX_FEATURE_IDS {
         return Err(format!("more than {MAX_FEATURE_IDS} feature ids"));
     }
@@ -2933,13 +2969,8 @@ pub struct ToolConfigView {
 /// by a stale in-memory copy.
 type Stamp = Option<(std::time::SystemTime, u64)>;
 
-/// The config in force, with the file and the managed policy it was read from.
-type Cached = (
-    PathBuf,
-    Stamp,
-    crate::enterprise_policy::PolicyStamp,
-    ToolConfig,
-);
+/// The person's own config, with the file it was read from.
+type Cached = (PathBuf, Stamp, ToolConfig);
 
 fn cache() -> &'static Mutex<Option<Cached>> {
     static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
@@ -4399,33 +4430,21 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
     parse_config(&text)
 }
 
-/// The settings an administrator locked in the managed `policy.json`; empty
-/// without one. A policy that was refused is an error, not "nothing locked".
-fn enterprise_locks() -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
-    match load_enterprise_policy() {
-        PolicyLoadOutcome::Absent => Ok(serde_json::Map::new()),
-        PolicyLoadOutcome::Loaded { policy, .. } => {
-            let mut locked = policy.locked_tool_config.unwrap_or_default();
-            // The file's own format number, not a setting.
-            locked.remove("version");
-            Ok(locked)
-        }
-        PolicyLoadOutcome::Rejected { path, reason } => Err(format!(
-            "the enterprise policy {} was refused, so the settings it locks are not known: {reason}",
-            path.display()
-        )),
+/// `cfg` with the organization policy's locks in force. A policy that was
+/// refused, or a locked value that cannot be applied, is an error, not "nothing
+/// locked".
+fn with_enterprise_locks(mut cfg: ToolConfig) -> Result<ToolConfig, String> {
+    let locks = policy_locks::active();
+    if let Some(why) = locks.blocked() {
+        return Err(why);
     }
-}
-
-/// `cfg` with the administrator's locked settings laid over it.
-fn with_enterprise_locks(cfg: ToolConfig) -> Result<ToolConfig, String> {
-    let locked = enterprise_locks()?;
-    if locked.is_empty() {
+    locks.apply(&mut cfg);
+    let overlay = locks.overlay();
+    if overlay.is_empty() {
         return Ok(cfg);
     }
     edit_as_json(&cfg, |fields| {
-        crate::enterprise_policy::merge_json_overlay(fields, &locked);
+        crate::enterprise_policy::merge_json_overlay(fields, overlay);
     })
     .map_err(|e| format!("the enterprise policy's locked_tool_config cannot be applied: {e}"))
 }
@@ -4441,20 +4460,54 @@ fn edit_as_json(
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// [`read_disk`], with the administrator's locked settings in force.
-fn read_in_force(path: &Path) -> Result<ToolConfig, String> {
-    read_disk(path).and_then(with_enterprise_locks)
+/// `own`, the person's settings, with the organization policy's locks in force,
+/// for readers that need an answer also while the policy cannot be applied.
+fn under_policy(own: ToolConfig) -> ToolConfig {
+    with_enterprise_locks(own.clone()).unwrap_or_else(|_| while_policy_unknown(own))
+}
+
+/// The settings while the policy cannot be applied: the safe defaults, never
+/// looser than what the person chose, and the locks that could be read.
+fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
+    let stricter = |own: SharedCheckoutGuardMode| match own {
+        SharedCheckoutGuardMode::Enforce => SharedCheckoutGuardMode::Enforce,
+        SharedCheckoutGuardMode::Off | SharedCheckoutGuardMode::Ask => SharedCheckoutGuardMode::Ask,
+    };
+    let mut cfg = ToolConfig {
+        shared_checkout_guard: stricter(own.shared_checkout_guard),
+        cross_worktree_claim_guard: stricter(own.cross_worktree_claim_guard),
+        browser: BrowserSettings { local_only: true },
+        review_gate: own.review_gate,
+        features: own.features,
+        turn_checkpoints: own.turn_checkpoints,
+        ..ToolConfig::default()
+    };
+    cfg.mcp.devmap &= own.mcp.devmap;
+    cfg.mcp.tasks &= own.mcp.tasks;
+    cfg.mcp.terminal &= own.mcp.terminal;
+    cfg.mcp.worktrees &= own.mcp.worktrees;
+    cfg.mcp.insights &= own.mcp.insights;
+    cfg.mcp.browser &= own.mcp.browser;
+    cfg.land_queue.post_land_restack = cfg
+        .land_queue
+        .post_land_restack
+        .min(own.land_queue.post_land_restack);
+    policy_locks::active().apply(&mut cfg);
+    cfg
 }
 
 /// [`load`], with a `tools.json` that cannot be read counting as the defaults,
-/// still under the administrator's locks; it is an error only when those
+/// still under the organization policy's locks; it is an error only when those
 /// cannot be applied.
 fn load_over_defaults() -> Result<ToolConfig, String> {
     load().or_else(|_| with_enterprise_locks(ToolConfig::default()))
 }
 
+/// [`load`], or the defaults when the file cannot be read. Settings the
+/// organization policy locks hold either way: breaking `tools.json` must not be
+/// a way around them.
 pub fn load_or_default() -> ToolConfig {
-    load_over_defaults().unwrap_or_default()
+    load_over_defaults().unwrap_or_else(|_| under_policy(load_own().unwrap_or_default()))
 }
 
 /// A tool family a person can switch off in the `mcp` block of `tools.json`.
@@ -4707,6 +4760,11 @@ fn mcp_gate_refusal(gate: McpGate, mcp: &McpFamilySettings) -> Option<McpFamily>
 
 fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
     let key = family.key();
+    if policy_locks::active().is_locked(&format!("mcp.{key}")) {
+        return format!(
+            "MCP {what} '{name}' is turned off: your organization's policy disables the '{key}' tool family. Only an administrator can change it."
+        );
+    }
     if family.on_by_default() {
         format!(
             "MCP {what} '{name}' is turned off: the '{key}' tool family is disabled by \"mcp\": {{\"{key}\": false}} in tools.json. Set it to true to allow it."
@@ -4793,27 +4851,31 @@ pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: b
 /// locked in the managed `policy.json` in force. Does not refuse on missing
 /// file, but does on a policy that cannot be applied.
 ///
-/// The in-process copy is reused only while both files still have the stamps
-/// they were read at; any outside change is picked up.
+/// The in-process copy is reused only while the file still has the stamp it
+/// was read at; any outside change is picked up. The cache holds the person's
+/// own settings; the organization policy is applied to each copy handed out.
 pub fn load() -> Result<ToolConfig, String> {
+    load_own().and_then(with_enterprise_locks)
+}
+
+/// The settings as the person's own file has them, without the policy's locks.
+fn load_own() -> Result<ToolConfig, String> {
     let path = config_path()?;
     let stamp = stamp_of(&path);
-    let policy_stamp = crate::enterprise_policy::managed_policy_stamp();
     {
         let guard = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_path, cached_stamp, cached_policy, cfg)) = guard.as_ref() {
-            if *cached_path == path && *cached_stamp == stamp && *cached_policy == policy_stamp {
+        if let Some((cached_path, cached_stamp, cfg)) = guard.as_ref() {
+            if *cached_path == path && *cached_stamp == stamp {
                 return Ok(cfg.clone());
             }
         }
     }
-    let cfg = read_in_force(&path)?;
+    let cfg = read_disk(&path)?;
     *cache()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((path, stamp, policy_stamp, cfg.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path, stamp, cfg.clone()));
     Ok(cfg)
 }
 
@@ -5078,6 +5140,16 @@ pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
+    save_confirmed_from(config, None, confirm)
+}
+
+/// [`save_confirmed`] for a page that sends back the whole config it read as
+/// `base`: lockable settings it did not change keep the person's own value.
+pub fn save_confirmed_from(
+    config: &ToolConfig,
+    base: Option<&ToolConfig>,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<PathBuf, String> {
     let current = load().unwrap_or_default();
     confirm_executable_changes(&current, config, confirm)?;
     if !confirm_automatic_restack(
@@ -5088,8 +5160,15 @@ pub fn save_confirmed(
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
     save_with(config, |path, next| {
-        next.browser =
-            read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+        let own = read_disk(path);
+        if let Some(base) = base {
+            // Without the person's file, a value a policy enforced when `base`
+            // was read cannot be told from their own.
+            let own = own.as_ref().map_err(Clone::clone)?;
+            policy_locks::ActiveLocks::keep_unedited(next, base, own);
+        }
+        next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+        Ok(())
     })
 }
 
@@ -5142,15 +5221,10 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
         .map_err(|e| format!("failed to serialise tools.json: {e}"))?;
     devmap_query::write_atomic(path, body.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    let policy_stamp = crate::enterprise_policy::managed_policy_stamp();
-    // The file holds the user's own values; what is in force may differ. When
-    // that cannot be worked out, the next `load` says why.
     *cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        with_enterprise_locks(to_write.clone())
-            .ok()
-            .map(|in_force| (path.to_path_buf(), stamp_of(path), policy_stamp, in_force));
+        Some((path.to_path_buf(), stamp_of(path), to_write.clone()));
     crate::tool_capability::invalidate_all();
     Ok(to_write)
 }
@@ -5159,6 +5233,9 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
 /// what is on disk now (never the cache), so concurrent updates of different
 /// fields do not lose each other and a hand edit is not overwritten by a
 /// stale copy. `edit` failing writes nothing.
+///
+/// `edit` sees the settings in force. Changing one the organization policy
+/// locks is refused, and a locked value is never written to the person's file.
 pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Result<T, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
@@ -5169,23 +5246,32 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    let mut cfg = read_disk(&path)?;
-    let out = edit(&mut cfg)?;
-    write_locked(&path, &cfg)?;
+    let own = read_disk(&path)?;
+    let locks = policy_locks::active();
+    let mut current = own.clone();
+    locks.apply(&mut current);
+    let mut next = current.clone();
+    let out = edit(&mut next)?;
+    if let Some(reason) = locks.refused(&own, &current, &next) {
+        return Err(reason);
+    }
+    locks.restore(&mut next, &own);
+    write_locked(&path, &next)?;
     Ok(out)
 }
 
 /// Replaces the whole config under the same locks as [`update`].
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
-    save_with(config, |_, _| {})
+    save_with(config, |_, _| Ok(()))
 }
 
 /// [`save`], after `prepare` has adjusted the copy to write from what is on
-/// disk at that moment. `config` usually started as what [`load`] returned, so
-/// the fields an administrator locked keep what the file already has.
+/// disk at that moment. `prepare` failing writes nothing. `config` usually
+/// started as what [`load`] returned, so the fields an administrator locked keep
+/// what the file already has.
 fn save_with(
     config: &ToolConfig,
-    prepare: impl FnOnce(&Path, &mut ToolConfig),
+    prepare: impl FnOnce(&Path, &mut ToolConfig) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
@@ -5197,14 +5283,25 @@ fn save_with(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
     let mut next = config.clone();
-    prepare(&path, &mut next);
-    let locked = enterprise_locks()?;
-    if !locked.is_empty() {
-        let saved = serde_json::to_value(read_disk(&path)?).map_err(|e| e.to_string())?;
-        if let Some(saved) = saved.as_object() {
-            next = edit_as_json(&next, |fields| {
-                crate::enterprise_policy::keep_saved_fields(fields, saved, &locked);
-            })?;
+    prepare(&path, &mut next)?;
+    // A whole config is sent back by a page that may have read it before the
+    // policy changed, so its locked settings are put back rather than refused.
+    // Which ones a refused policy locks is not known, so nothing is saved then.
+    let locks = policy_locks::active();
+    if let Some(why) = locks.rejected() {
+        return Err(why);
+    }
+    if locks.guards_saves() {
+        let own = read_disk(&path)?;
+        locks.restore(&mut next, &own);
+        let overlay = locks.overlay();
+        if !overlay.is_empty() {
+            let own = serde_json::to_value(&own).map_err(|e| e.to_string())?;
+            if let Some(own) = own.as_object() {
+                next = edit_as_json(&next, |fields| {
+                    crate::enterprise_policy::keep_saved_fields(fields, own, overlay);
+                })?;
+            }
         }
     }
     write_locked(&path, &next)?;
@@ -5384,10 +5481,7 @@ pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLan
 /// failing closed to safe defaults (`speculative_train_enabled = false`) when
 /// `tools.json` cannot be read.
 pub fn land_queue() -> LandQueueSettings {
-    load()
-        .ok()
-        .map(|cfg| cfg.land_queue.sanitized())
-        .unwrap_or_default()
+    load_or_default().land_queue.sanitized()
 }
 
 /// Drops what a launch could not apply from one model map: all of it when it
@@ -5560,13 +5654,13 @@ pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
 /// whose safe state is not running, so an unreadable file must never be what
 /// turns it on. The read error is surfaced through [`view`].
 pub fn lappi_settings() -> LappiSettings {
-    load().map(|cfg| cfg.lappi).unwrap_or_default()
+    load_or_default().lappi
 }
 
 /// The stored commit trailer settings, defaulting to off on any read error so
 /// an unreadable config never turns opt-in trailers on.
 pub fn commit_trailer_settings() -> CommitTrailerSettings {
-    load().map(|cfg| cfg.commit_trailers).unwrap_or_default()
+    load_or_default().commit_trailers
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -5649,7 +5743,8 @@ pub fn features_view() -> FeaturesView {
             known_background,
         },
         Err(error) => FeaturesView {
-            disabled: Vec::new(),
+            // Only what the organization policy turns off, if anything.
+            disabled: load_or_default().features.disabled,
             unreadable: true,
             error: Some(error),
             known_background,
@@ -5661,14 +5756,20 @@ pub fn features_view() -> FeaturesView {
 /// file enables everything, because turning a feature off is an opt-in that an
 /// unreadable setting must not impose.
 pub fn feature_enabled(id: &str) -> bool {
-    load().map_or(true, |cfg| {
-        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
-    })
+    let features = load_or_default().features;
+    features.unreadable || !features.disabled.iter().any(|off| off == id)
 }
 
 /// Replaces the disabled list. Refused while the block is unreadable and when
 /// an id fails the shape or bounds. Ids this build does not know are kept.
 pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
+    set_features_from(disabled, None)
+}
+
+/// [`set_features`] for a page that edited the list `base`: only what it changed
+/// is saved. Its copy can hold ids an organization policy had turned off, and
+/// those must not become the person's own choice once the policy is lifted.
+pub fn set_features_from(disabled: Vec<String>, base: Option<&[String]>) -> Result<(), String> {
     validate_feature_ids(&disabled)?;
     update(|cfg| {
         if cfg.features.unreadable {
@@ -5676,8 +5777,23 @@ pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
                 "the features block in tools.json could not be read; fix or remove it first".into(),
             );
         }
-        cfg.features.disabled = disabled;
-        Ok(())
+        cfg.features.disabled = match base {
+            None => disabled,
+            Some(base) => {
+                let mut next = cfg.features.disabled.clone();
+                next.retain(|id| {
+                    !PINNED_FEATURES.contains(&id.as_str())
+                        && (disabled.contains(id) || !base.contains(id))
+                });
+                for id in disabled {
+                    if !base.contains(&id) && !next.contains(&id) {
+                        next.push(id);
+                    }
+                }
+                next
+            }
+        };
+        validate_feature_ids(&cfg.features.disabled)
     })
 }
 
@@ -5741,16 +5857,12 @@ pub fn host_load_hook_mode() -> HostLoadHookMode {
 /// What `collision-guard` does when another live session holds a fresh
 /// (< 5 min) claim on the same path in a shared worktree (`ask` by default).
 pub fn shared_checkout_guard() -> SharedCheckoutGuardMode {
-    load()
-        .map(|cfg| cfg.shared_checkout_guard)
-        .unwrap_or_default()
+    load_or_default().shared_checkout_guard
 }
 
 /// [`shared_checkout_guard`] read from `tools.json` in `dir`.
 pub fn shared_checkout_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
-    read_in_force(&dir.join("tools.json"))
-        .map(|cfg| cfg.shared_checkout_guard)
-        .unwrap_or_default()
+    under_policy(read_disk(&dir.join("tools.json")).unwrap_or_default()).shared_checkout_guard
 }
 
 /// Persists `shared_checkout_guard` (`off`, `ask`, or `enforce`) to `tools.json`.
@@ -5764,22 +5876,32 @@ pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), St
 /// What `collision-guard` does when another live session holds a fresh
 /// (< 5 min) claim on the same path in a different worktree (`ask` by default).
 pub fn cross_worktree_claim_guard() -> SharedCheckoutGuardMode {
-    load()
-        .map(|cfg| cfg.cross_worktree_claim_guard)
-        .unwrap_or_default()
+    load_or_default().cross_worktree_claim_guard
 }
 
 /// [`cross_worktree_claim_guard`] read from `tools.json` in `dir`.
 pub fn cross_worktree_claim_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
-    read_in_force(&dir.join("tools.json"))
-        .map(|cfg| cfg.cross_worktree_claim_guard)
-        .unwrap_or_default()
+    under_policy(read_disk(&dir.join("tools.json")).unwrap_or_default()).cross_worktree_claim_guard
 }
 
 /// Persists `cross_worktree_claim_guard` (`off`, `ask`, or `enforce`) to `tools.json`.
 pub fn set_cross_worktree_claim_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
+    set_claim_guards(None, Some(mode))
+}
+
+/// Saves both claim guards at once, so a refusal of one stores neither. `None`
+/// leaves a guard as it is.
+pub fn set_claim_guards(
+    shared: Option<SharedCheckoutGuardMode>,
+    cross_worktree: Option<SharedCheckoutGuardMode>,
+) -> Result<(), String> {
     update(|cfg| {
-        cfg.cross_worktree_claim_guard = mode;
+        if let Some(mode) = shared {
+            cfg.shared_checkout_guard = mode;
+        }
+        if let Some(mode) = cross_worktree {
+            cfg.cross_worktree_claim_guard = mode;
+        }
         Ok(())
     })
 }
@@ -5892,15 +6014,13 @@ pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
 /// checkpoint is work the person opted into, and an unreadable file must not
 /// be what turns it on.
 pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
-    load().map(|cfg| cfg.turn_checkpoints).unwrap_or_default()
+    load_or_default().turn_checkpoints
 }
 
 /// [`turn_checkpoint_settings`] read from `tools.json` in `dir`, for callers
 /// that already hold the profile directory (the hooks) and tests.
 pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
-    read_in_force(&dir.join("tools.json"))
-        .map(|cfg| cfg.turn_checkpoints)
-        .unwrap_or_default()
+    under_policy(read_disk(&dir.join("tools.json")).unwrap_or_default()).turn_checkpoints
 }
 
 /// Turns turn checkpoints on or off. Only the switch changes: keys a newer
@@ -5940,6 +6060,36 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.lappi = next;
+        Ok(())
+    })
+}
+
+/// Saves the switches a page changed from `base`, the settings it was showing.
+/// The others may have been an organization policy's values when it read them.
+pub fn set_lappi_settings_from(next: LappiSettings, base: &LappiSettings) -> Result<(), String> {
+    update(|cfg| {
+        let own = &mut cfg.lappi;
+        for (own, next, base) in [
+            (
+                &mut own.ask_on_ambiguous_commit_type,
+                next.ask_on_ambiguous_commit_type,
+                base.ask_on_ambiguous_commit_type,
+            ),
+            (
+                &mut own.ask_on_pr_triage,
+                next.ask_on_pr_triage,
+                base.ask_on_pr_triage,
+            ),
+            (
+                &mut own.record_caller_data,
+                next.record_caller_data,
+                base.record_caller_data,
+            ),
+        ] {
+            if next != base {
+                *own = next;
+            }
+        }
         Ok(())
     })
 }
@@ -6002,9 +6152,7 @@ pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
 
 /// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.
 pub fn awake_settings_in(dir: &Path) -> crate::desktop::awake::model::AwakeConfig {
-    read_in_force(&dir.join("tools.json"))
-        .map(|cfg| cfg.awake)
-        .unwrap_or_default()
+    under_policy(read_disk(&dir.join("tools.json")).unwrap_or_default()).awake
 }
 
 /// Validates and atomically saves [`crate::desktop::awake::model::AwakeConfig`] to `tools.json`.
@@ -6026,9 +6174,7 @@ pub fn manvi_steward_settings() -> ManviStewardSettings {
 
 /// [`manvi_steward_settings`] read from `tools.json` in `dir`, for hooks and tests.
 pub fn manvi_steward_settings_in(dir: &Path) -> ManviStewardSettings {
-    read_in_force(&dir.join("tools.json"))
-        .map(|cfg| cfg.manvi_steward)
-        .unwrap_or_default()
+    under_policy(read_disk(&dir.join("tools.json")).unwrap_or_default()).manvi_steward
 }
 
 /// Saves validated [`ManviStewardSettings`], sanitizing intervals, retention

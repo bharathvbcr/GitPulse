@@ -1285,10 +1285,22 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
         ("post_land_restack::run(", &[][..]),
         ("land_queue.post_land_restack = ", &["tool_config.rs"][..]),
         // Every way to write the settings: the app's own save, which asks, the mod
-        // list, which edits nothing else, and tests in two of the files.
+        // list, which edits nothing else, and tests in three of the files.
         (
             "save_confirmed(",
-            &["tool_config.rs", "commands/app.rs", "engine/land_queue.rs"][..],
+            &[
+                "tool_config.rs",
+                "engine/land_queue.rs",
+                "enterprise_policy/locks_tests.rs",
+            ][..],
+        ),
+        (
+            "save_confirmed_from(",
+            &[
+                "tool_config.rs",
+                "commands/app.rs",
+                "enterprise_policy/locks_tests.rs",
+            ][..],
         ),
         ("tool_config::update(", &["commands/mods.rs"][..]),
         ("tool_config::save(", &["tool_install/mod.rs"][..]),

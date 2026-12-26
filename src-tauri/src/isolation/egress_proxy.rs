@@ -71,6 +71,19 @@ pub struct EgressAuditEntry {
     pub detail: String,
 }
 
+/// Holds the text of an audit entry to a size the terminal host can send. Part of
+/// it comes from the sandbox or from a signer's stderr, which can be any length.
+pub(crate) fn clip_audit_text<const N: usize>(texts: [&mut String; N]) {
+    const MAX_BYTES: usize = 2048;
+    for text in texts {
+        if text.len() > MAX_BYTES {
+            let end = (0..=MAX_BYTES).rfind(|&at| text.is_char_boundary(at));
+            text.truncate(end.unwrap_or(0));
+            text.push('…');
+        }
+    }
+}
+
 /// Bounded in-memory ring buffer of proxy egress audit records.
 #[derive(Debug, Clone)]
 pub struct EgressAuditLog {
@@ -92,7 +105,13 @@ impl EgressAuditLog {
         }
     }
 
-    pub fn record(&self, entry: EgressAuditEntry) {
+    pub fn record(&self, mut entry: EgressAuditEntry) {
+        clip_audit_text([
+            &mut entry.method,
+            &mut entry.target_host,
+            &mut entry.target_origin,
+            &mut entry.detail,
+        ]);
         if let Ok(mut guard) = self.entries.lock() {
             if guard.len() >= self.capacity {
                 guard.pop_front();

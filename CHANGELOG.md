@@ -85,6 +85,24 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   in Code**, **Open in the dock** and **Open beside the terminal**.
 - Several files or a folder dropped on the window from Finder or Explorer open
   together, up to 20. A folder outside any repository is browsed read-only.
+- **Organization policy you can enforce and see.** An
+  administrator's `policy.json` can now lock settings: agents' MCP tool families,
+  features, the review gate, local-only browsing, the same-file guards and others.
+  **Settings → Privacy & Permissions → Organization policy**, `wl policy status` and `wl policy check <file>`
+  show what is locked and every entry that is not in force. `locked_tool_config`
+  was accepted before and did nothing. See
+  [Organization policy](docs/ORGANIZATION_POLICY.md).
+- **Open more controls in browser**, under **Organization policy**, opens a page
+  Waylode serves on this machine only. An administrator can write a `policy.json`
+  with every setting it can lock, have it checked as they type, compare it with the
+  installed one, and search and export the isolation logs. It changes nothing on the
+  machine: you install the file. `wl policy console` serves it without the app.
+- **Settings → Updates** says when your organization manages updates, and why. A
+  policy that could not be verified showed a default channel there instead.
+- A log of what Waylode's signer was asked to sign for sandboxed sessions, beside
+  the egress log. That log now shows the time and reason of each entry, and the
+  entries of terminal sessions: it was empty on macOS and Linux, where another
+  process runs them.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -780,6 +798,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   credential, also when you or an agent run Git in a shell. Your own hooks still
   run, and `waylode-hook uninstall-pre-push` ends it.
 
+- **A managed isolation floor no longer reads as absent when it cannot be reached.**
+  A dangling symbolic link or an unreadable directory counted as "no floor", so
+  sessions started without it. They are refused now.
+- Denied and writable paths written with `~/` hold in Waylode's own sandbox. They
+  were compared as written and matched nothing.
+- `wl update apply` asks the organization's policy before it fetches anything.
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as
