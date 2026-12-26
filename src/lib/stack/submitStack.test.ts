@@ -5,10 +5,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildStackNavigationTable,
   planStackPrChain,
+  stackReadNote,
   upsertStackNavigationBody,
 } from "./submitStack";
 import type { StackedBranchNode } from "./types";
 import type { PullRequestInfo } from "../github/types";
+import { pullRequestFixture } from "../github/pullRequestFixture";
 
 const NODES: StackedBranchNode[] = [
   {
@@ -90,5 +92,33 @@ describe("submitStack", () => {
     const merged = upsertStackNavigationBody("Implements B2.", nav);
     expect(merged).toContain("Implements B2.");
     expect(upsertStackNavigationBody(merged, nav)).toBe(merged);
+  });
+
+  it("does not take a fork's pull request as this branch's own", () => {
+    const fork = pullRequestFixture({ number: 9, head_ref: "feat/b1", base_ref: "main", is_cross_repository: true });
+    const plan = planStackPrChain(NODES, "main", [], [fork]);
+    expect(plan.items[0]).toMatchObject({ branch: "feat/b1", action: "create", existingPr: null });
+  });
+});
+
+describe("stackReadNote", () => {
+  const read = { available: true, error: null, prs_error: null, prs_truncated: false, pull_requests: [] };
+
+  it("is silent only when every open pull request was read", () => {
+    expect(stackReadNote(read)).toBeNull();
+  });
+
+  it("reports a read that failed inside a resolved context", () => {
+    // `gh` failures resolve with an empty list, which plans every branch as "create".
+    expect(stackReadNote({ ...read, available: false, error: "rate limited." })).toBe(
+      'Couldn\'t read this repository\'s open pull requests: rate limited. A branch marked "create PR" may already have one.',
+    );
+    expect(stackReadNote({ ...read, available: false })).toContain("Couldn't read");
+    expect(stackReadNote({ ...read, prs_error: "bad JSON" })).toContain("bad JSON");
+  });
+
+  it("reports a thrown read and a truncated one", () => {
+    expect(stackReadNote(null, "offline")).toContain("offline");
+    expect(stackReadNote({ ...read, prs_truncated: true })).toContain("there are more");
   });
 });

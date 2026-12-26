@@ -10,9 +10,7 @@
     summarizeVelocity,
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
-  import { notePullRequests } from "../github/pullRequestReads";
-
-
+  import { pullRequestReads } from "../github/pullRequestReads";
 
   // Survive the per-tab remount so revisiting the GitHub view renders the
   // last-known context and workflow listing instantly; the fetches then
@@ -24,7 +22,7 @@
 <script lang="ts">
   import { keyedList } from "../ui/eachKeys";
   import { SvelteSet } from "svelte/reactivity";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -69,6 +67,19 @@
     PrOrderEntry,
     PrOrderReport,
   } from "../github/types";
+  import { mergeContext } from "../github/contextMerge";
+  import { createMergeOrderLoader, NO_MERGE_ORDER, type MergeOrderState } from "../github/mergeOrderLoader";
+  import { authorName, ciFact, reviewFact, stateFact } from "../github/prPresentation";
+  import { pullRequestFocusRequest, takePullRequestFocus, type PullRequestTab } from "../github/pullRequestFocus";
+  import {
+    closePinnedPullRequest,
+    NOTHING_OPEN,
+    pullRequestActed,
+    revealPullRequest,
+    settleWithList,
+    togglePullRequestRow,
+    type PullRequestPlacement,
+  } from "../github/pullRequestPlacement";
   import {
     canCancelRun,
     canRerunRun,
@@ -165,7 +176,8 @@
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
-  let ctx = $state<GitHubContext | null>(null);
+  // Replaced whole by each read, never edited in place.
+  let ctx = $state.raw<GitHubContext | null>(null);
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -203,9 +215,13 @@
   const checkingOut = new SvelteSet<number>();
   /** PR numbers being opened in a new worktree. Either set disables both actions. */
   const openingWorktree = new SvelteSet<number>();
-  /** An expanded detail is running its own action (review, merge, checkout or worktree open). */
-  let detailBusy = $state(false);
-  const prActionsLocked = $derived(checkingOut.size > 0 || openingWorktree.size > 0 || detailBusy);
+  /**
+   * PR numbers whose detail is running its own action (review, merge, checkout
+   * or worktree open). By number, so one detail settling or closing does not
+   * unlock the rows while another's merge is still out.
+   */
+  const busyDetails = new SvelteSet<number>();
+  const prActionsLocked = $derived(checkingOut.size > 0 || openingWorktree.size > 0 || busyDetails.size > 0);
   let inflight: AsyncGuard | null = null;
 
   // --- Actions workflows (CI/CD) ---
@@ -229,8 +245,10 @@
 
   /** Panel-scoped feedback for the last attempted action; cleared on reload. */
   let actionNotice = $state<string | null>(null);
-  /** The pull request whose detail (view, review, merge) is open, if any. */
-  let expandedPr = $state<number | null>(null);
+  /** The pull requests whose detail (view, review, merge) is open, and where. */
+  let placement = $state.raw<PullRequestPlacement>(NOTHING_OPEN);
+  /** The repository `placement` speaks about: its numbers mean nothing in another. */
+  let placementRepo: string | null = null;
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   /** The checked-out branch name, compared by value so a status poll re-runs nothing keyed on it. */
@@ -333,72 +351,37 @@
   );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
 
-  // Shared backend-cached cross-PR merge order & conflict report.
-  let prOrder = $state<PrOrderReport | null>(null);
-  let prOrderLoading = $state(false);
-  let prOrderError = $state<string | null>(null);
-  let prOrderGuard: AsyncGuard | null = null;
-  let lastPrOrderSig = "";
+  // Shared backend-cached cross-PR merge order & conflict report. When it is
+  // read is mergeOrderLoader.ts's; the effect below only says what is listed,
+  // so replacing the context never cancels a read that is still out.
+  let mergeOrder = $state.raw<MergeOrderState>(NO_MERGE_ORDER);
+  const prOrder = $derived(mergeOrder.order);
+  const prOrderLoading = $derived(mergeOrder.loading);
+  const prOrderError = $derived(mergeOrder.error);
+  const orderLoader = createMergeOrderLoader(
+    (repoPath) => invoke<PrOrderReport>("cmd_github_pr_order", { repoPath, prNumbers: null }),
+    (next) => (mergeOrder = next),
+  );
 
   const orderByPr = $derived(
     new Map<number, PrOrderEntry>((prOrder?.order ?? []).map((entry) => [entry.number, entry])),
   );
 
-  async function loadPrOrder(): Promise<PrOrderReport | null> {
-    // The repository key, never the whole store: a caller that runs this
-    // inside an effect would otherwise track every repoStore publish.
-    const repoPath = $currentRepoPath;
-    if (!repoPath || !ctx || ctx.pull_requests.length === 0) {
-      prOrder = null;
-      prOrderError = null;
-      return null;
-    }
-    prOrderGuard?.cancel();
-    const guard = createAsyncGuard();
-    prOrderGuard = guard;
-    prOrderLoading = true;
-    prOrderError = null;
-    try {
-      const next = await invoke<PrOrderReport>("cmd_github_pr_order", {
-        repoPath,
-        prNumbers: null,
-      });
-      if (guard.isLive()) {
-        prOrder = next;
-        return next;
-      }
-      return null;
-    } catch (err) {
-      if (guard.isLive()) {
-        prOrderError = err instanceof Error ? err.message : String(err);
-      }
-      return null;
-    } finally {
-      if (guard.isLive()) prOrderLoading = false;
-    }
+  function loadPrOrder(): Promise<PrOrderReport | null> {
+    return orderLoader.load();
   }
 
   // The memo below returns early on an unchanged signature, and Svelte runs
   // an effect's teardown before every re-run, so this effect has none: a
   // re-run for a fresh but equal listing (a cached context replaced by the
   // loaded one, a background refresh) would cancel the load in flight and the
-  // memo hit would start none, leaving "loading" on for good. `loadPrOrder`
-  // cancels its own predecessor; the panel's teardown cancels the last one.
+  // memo hit would start none, leaving "loading" on for good. The loader
+  // cancels its own predecessor; the panel's teardown disposes of it.
   $effect(() => {
     const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
-    if (!repoPath || prs.length === 0) {
-      lastPrOrderSig = "";
-      prOrder = null;
-      prOrderError = null;
-      return;
-    }
-    const sig = `${repoPath}|${prs.map((p) => `${p.number}:${p.updated_at}`).join(",")}`;
-    if (sig === lastPrOrderSig) return;
-    lastPrOrderSig = sig;
-    untrack(() => void loadPrOrder());
+    untrack(() => orderLoader.sync(repoPath, prs));
   });
-  $effect(() => () => prOrderGuard?.cancel());
   /**
    * The canonical run list for everything on screen.
    *
@@ -463,6 +446,10 @@
 
   /** When the context on screen was fetched; drives the staleness stamp. */
   let fetchedAt = $state<number | null>(null);
+  /** When the pull requests on screen were read; older than `fetchedAt` once their listing fails. */
+  let prsReadAt = $state<number | null>(null);
+  /** Counts the reads a person or an action asked for, so an older quiet one can tell it lost. */
+  let askedReads = 0;
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
 
@@ -613,17 +600,31 @@
     };
   }
 
+  /** Puts a read that worked on screen, keeping good pull requests when only their listing failed. */
+  function showContext(repo: string, next: GitHubContext) {
+    ctx = mergeContext(ctx, next);
+    // The full context is the newer read, so the poll's older snapshot must
+    // stop superseding it. Without this, a Refresh after a paused poll shows
+    // fresh pull requests beside runs from whenever the poll last managed a
+    // call — one panel, two ages, no way to tell.
+    liveRuns = null;
+    fetchedAt = Date.now();
+    if (!next.prs_error) prsReadAt = fetchedAt;
+    // One clock per fetch, so two pull requests opened in the same second
+    // cannot disagree about their age.
+    velocityNow = fetchedAt;
+    ctxCache.set(repo, ctx);
+  }
+
   /** `force` is every refresh a person or an action asked for; only the mount read may reuse a fresh one. */
   async function loadFor(repo: string, force = true) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
+    askedReads += 1;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force });
-      // Row 2's glance reads the branch's pull request from here; a failed
-      // read is not recorded (pullRequestReads.ts).
-      notePullRequests(repo, next);
       if (!guard.isLive()) return;
       // gh reports a rate limit or an outage as a context carrying `error`. On
       // a panel already showing a good read, that is a failed refresh, not the
@@ -633,20 +634,10 @@
         reportRefreshFailure(next.error);
         return;
       }
-      ctx = next;
-      // The full context is the newer read, so the poll's older snapshot must
-      // stop superseding it. Without this, a Refresh after a paused poll shows
-      // fresh pull requests beside runs from whenever the poll last managed a
-      // call — one panel, two ages, no way to tell.
-      liveRuns = null;
+      showContext(repo, next);
       // An explicit fetch is the human action that revives a session which
       // gave up. Nothing else may.
       livePoll?.reset();
-      fetchedAt = Date.now();
-      // One clock per fetch, so two pull requests opened in the same second
-      // cannot disagree about their age.
-      velocityNow = Date.now();
-      ctxCache.set(repo, next);
     } catch (err) {
       if (!guard.isLive()) return;
       if (ctx && !ctx.error) reportRefreshFailure(formatError(err));
@@ -669,22 +660,18 @@
   async function refreshQuietly(repo: string) {
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
+    const asked = askedReads;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
-      // The glance's pull-request read is per repository, so it is recorded
-      // even when the screen has moved on; a failed read is not recorded.
-      notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
+      // A read somebody asked for began and landed meanwhile: it is the newer.
+      if (asked !== askedReads) return;
       if (next.error) {
         backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
         return;
       }
       backgroundError = null;
-      ctx = next;
-      liveRuns = null;
-      fetchedAt = Date.now();
-      velocityNow = Date.now();
-      ctxCache.set(repo, next);
+      showContext(repo, next);
     } catch (err) {
       if ($repoStore.currentPath === repo) {
         backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
@@ -748,6 +735,8 @@
    */
   async function reloadThenNotice(message: string) {
     const repo = $repoStore.currentPath;
+    // What was just merged may leave the list for good; it is not pinned then.
+    if (placement.row) placement = pullRequestActed(placement, placement.row.number);
     await loadAll();
     if ($repoStore.currentPath !== repo) return;
     actionNotice = message;
@@ -757,11 +746,13 @@
   // must not leave its detail open for the next one to inherit the number.
   // Judged against the fetched list, not the filtered one: narrowing the list
   // hides a row without forgetting which detail the reader had open.
+  // One that a link asked for moves to the pinned card instead. A listing that
+  // failed says nothing about who left.
   $effect(() => {
-    const open = ctx?.pull_requests;
-    if (!open) return;
+    const read = ctx;
+    if (!read || read.prs_error) return;
     untrack(() => {
-      if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+      placement = settleWithList(placement, read.pull_requests);
     });
   });
 
@@ -770,6 +761,7 @@
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      orderLoader.dispose();
     };
   });
 
@@ -821,6 +813,11 @@
       // branch switch either — rows missing for a reason that scrolled away
       // with the previous repository is worse than showing all of them.
       fetchedAt = null;
+      prsReadAt = null;
+      if (placementRepo !== repo) {
+        placementRepo = repo;
+        placement = NOTHING_OPEN;
+      }
       clearPrFilter();
       issueQuery = "";
       runsThisBranch = false;
@@ -853,6 +850,64 @@
         if (inflight === startedCtx) startedCtx?.cancel();
         if (workflowsInflight === startedWf) startedWf?.cancel();
       };
+    });
+  });
+
+  // --- a pull request asked for from elsewhere in the app -----------------
+  let panelRoot = $state<HTMLElement | null>(null);
+
+  /** Where actions say they publish. The remote is known before, or without, a listing. */
+  const prSlug = $derived.by(() => {
+    if (ctx?.owner) return `${ctx.owner}/${ctx.repo}`;
+    const read = $pullRequestReads.get($currentRepoPath ?? "");
+    if (read?.owner) return `${read.owner}/${read.repo}`;
+    return discoveredForge?.kind === "git_hub" ? discoveredForge.full_path : "this repository";
+  });
+
+  /**
+   * Shows a pull request, whatever its state: its row when the list on screen
+   * holds it, the pinned card when it does not. The list is never waited for;
+   * the detail reads any number on its own.
+   */
+  async function revealPr(number: number, tab: PullRequestTab = "overview") {
+    const listed = ctx?.pull_requests.some((pr) => pr.number === number) ?? false;
+    const next = revealPullRequest(placement, { number, tab }, listed);
+    // A row the filter hides draws no detail.
+    if (next.row?.number === number) clearPrFilter();
+    placement = next;
+    await tick();
+    const target = panelRoot?.querySelector<HTMLElement>(
+      next.pin?.number === number ? `[data-pr-pinned="${number}"]` : `[data-pr-row="${number}"]`,
+    );
+    target?.scrollIntoView({ block: "start" });
+    target?.focus({ preventScroll: true });
+  }
+
+  function togglePr(number: number) {
+    placement = togglePullRequestRow(placement, number);
+  }
+
+  /**
+   * Reports one detail's own action. The number is taken now, by value: the
+   * detail may settle its merge after its row collapsed, when a value read
+   * through the markup would name another pull request, or none, and leave
+   * this one locked.
+   */
+  function busyReporter(number: number): (busy: boolean) => void {
+    return (busy) => {
+      if (busy) busyDetails.add(number);
+      else busyDetails.delete(number);
+    };
+  }
+
+  // Declared after the load effect: on mount that one hydrates the cached list
+  // this looks the number up in, and clears the filter and the placement.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!$pullRequestFocusRequest) return;
+    untrack(() => {
+      const request = takePullRequestFocus(repo);
+      if (request) void revealPr(request.number, request.tab);
     });
   });
 
@@ -1083,7 +1138,41 @@
   }
 </script>
 
-<div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
+<!-- "#12" inside a chip: hover shows its card, a click shows it here. -->
+{#snippet prRefs(numbers: readonly number[])}
+  {#each numbers as number, index (number)}{#if index > 0},{" "}{/if}<button
+      type="button"
+      class="gp-pr-ref"
+      data-tip-pr={number}
+      data-tip-pr-repo={$currentRepoPath}
+      aria-label="Show pull request #{number}"
+      onclick={() => void revealPr(number)}
+    >#{number}</button>{/each}
+{/snippet}
+
+{#snippet prDetail(number: number, tab: PullRequestTab, repoPath: string, showTitle: boolean)}
+  {@const pr = ctx?.pull_requests.find((listed) => listed.number === number)}
+  <PullRequestDetail
+    {repoPath}
+    {number}
+    slug={prSlug}
+    {showTitle}
+    initialTab={tab}
+    listHeadOid={pr?.head_oid}
+    revision={pr ? `${pr.updated_at}\u0000${pr.ci_status}` : undefined}
+    locked={prActionsLocked}
+    sharedPrOrder={prOrder}
+    sharedPrOrderLoading={prOrderLoading}
+    sharedPrOrderError={prOrderError}
+    onRefreshPrOrder={loadPrOrder}
+    onChanged={(message) => void reloadThenNotice(message)}
+    onCheckedOut={(message) => void checkedOutInPlace(message)}
+    onWorktreeOpened={(message) => openedInWorktree(message)}
+    onBusyChange={busyReporter(number)}
+  />
+{/snippet}
+
+<div class="flex-1 flex flex-col bg-background h-full text-xs font-sans" bind:this={panelRoot}>
   <PageHeader title="Remote">
     {#snippet meta()}
       {#if ctx?.owner}
@@ -1118,8 +1207,8 @@
           title="Open GitHub's new-pull-request form for {$repoStore.currentBranch} onto {$repoStore.defaultBranch ?? "main"}"
         >
           <span class="inline-flex items-center gap-1.5">
-            <Plus size={13} />
-            New pull request
+            <ExternalLink size={13} />
+            Compare on GitHub
           </span>
         </button>
       {/if}
@@ -1276,7 +1365,60 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
+  <!-- Outside the listing branches below: a pull request pinned while the list
+       is still out, or has failed, can be acted on too. -->
+  {#if actionNotice || actionError}
+    <div
+      role={actionError ? "alert" : "status"}
+      class="gp-notice flex-col! gap-0!"
+      data-tone={actionError ? "danger" : "ok"}
+    >
+      <!-- Both when both are true: a merge that went through and a reload that
+           then failed are two facts, and the error must not hide the first. -->
+      {#if actionError && actionNotice}<div>{actionNotice}</div>{/if}
+      <div>{actionError ?? actionNotice}</div>
+    </div>
+  {/if}
+
+  <!-- A pull request the list does not hold, or that was asked for before the
+       list was read. Never also open under its row. -->
+  {#if $currentRepoPath}
+    {@const repoPath = $currentRepoPath}
+    <!-- A list of at most one: another number gets a detail of its own, and one
+         that is closing keeps its own number while its last read settles. -->
+    {#each placement.pin ? [placement.pin] : [] as pin (`${repoPath}:${pin.number}`)}
+      <section
+        class="gp-card scroll-mt-2 p-3.5 focus-visible:outline-2 focus-visible:outline-accent"
+        data-pr-pinned={pin.number}
+        aria-label="Pull request #{pin.number}"
+        tabindex="-1"
+      >
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex min-w-0 items-center gap-2">
+            <GitPullRequest size={14} class="shrink-0 text-accent" />
+            <h3 class="gp-label">Pull request #{pin.number}</h3>
+            {#if ctx && !ctx.error && !ctx.prs_error && !ctx.pull_requests.some((pr) => pr.number === pin.number)}
+              <span class="truncate text-meta text-textMuted">Not in the open pull requests listed below</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-icon-btn shrink-0"
+            title="Close"
+            aria-label="Close pull request #{pin.number}"
+            onclick={() => (placement = closePinnedPullRequest(placement))}
+          >
+            <X size={14} />
+          </button>
+        </div>
+        {@render prDetail(pin.number, pin.tab, repoPath, true)}
+      </section>
+    {/each}
+  {/if}
+
+  <!-- The workflows read is not waited for: it has its own placeholder in the
+       rail, and the pull requests are what most readers came for. -->
+  {#if loading && !ctx}
     <div class="space-y-4">
       <Skeleton variant="card" count={2} />
       <div class="space-y-2 pt-2">
@@ -1300,18 +1442,6 @@
     <!-- The snippet below runs after the branch is left behind in the type
          checker's eyes, so it reads the context through this binding. -->
     {@const c = ctx}
-    {#if actionNotice || actionError}
-      <div
-        role={actionError ? "alert" : "status"}
-        class="gp-notice flex-col! gap-0!"
-        data-tone={actionError ? "danger" : "ok"}
-      >
-        <!-- Both when both are true: a merge that went through and a reload that
-             then failed are two facts, and the error must not hide the first. -->
-        {#if actionError && actionNotice}<div>{actionNotice}</div>{/if}
-        <div>{actionError ?? actionNotice}</div>
-      </div>
-    {/if}
     {#if (ctx.warnings?.length ?? 0) > 0}
       <div class="gp-notice flex-col! gap-1!" data-tone="warn">
         {#each ctx.warnings as warning}
@@ -1365,6 +1495,13 @@
           {:else if ctx.pull_requests.length === 0}
             <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
           {:else}
+            {#if ctx.prs_error}
+              <!-- The rows below are the last good read, kept on purpose. -->
+              <div class="gp-notice mb-2!" data-tone="warn" role="status" data-testid="pr-list-stale">
+                {failure("refresh", "the pull requests", ctx.prs_error)}
+                Showing the last list that was read{prsReadAt === null ? "" : `, ${relativeAge(new Date(prsReadAt).toISOString(), clockTick)}`}.
+              </div>
+            {/if}
             <!-- Median rather than mean: one PR left open for a year should not
                  become the headline number for the queue. Drafts are excluded
                  because they are not waiting on anyone. -->
@@ -1467,12 +1604,35 @@
                   {@const orderEntry = orderByPr.get(pr.number) ?? null}
                   {@const rowTriage = cachedTriageFor($currentRepoPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  {@const rowReview = reviewFact(pr)}
+                  {@const rowCi = ciFact(pr.ci_status)}
+                  {@const rowOpen = placement.row?.number === pr.number && placement.pin?.number !== pr.number}
+                  <div
+                    class="gp-card scroll-mt-2 p-3.5 transition-colors hover:border-accent/35 focus-visible:outline-2 focus-visible:outline-accent"
+                    data-pr-row={pr.number}
+                    role="group"
+                    aria-label="Pull request #{pr.number}"
+                    tabindex="-1"
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <button
+                          type="button"
+                          class="min-w-0 truncate text-left hover:text-accent"
+                          aria-expanded={rowOpen}
+                          data-tip-pr={pr.number}
+                          data-tip-pr-repo={$currentRepoPath}
+                          onclick={() => togglePr(pr.number)}
+                        >#{pr.number} {pr.title}</button>
+                        {#if pr.is_draft}
+                          <span class="gp-chip" data-tone={stateFact(pr.state, true).tone}>{stateFact(pr.state, true).label}</span>
+                        {/if}
+                        <span class="gp-chip" data-tone={rowCi.tone} data-testid="pr-row-checks">{rowCi.label}</span>
+                        {#if rowReview}
+                          <span class="gp-chip" data-tone={rowReview.tone} data-testid="pr-row-review">{rowReview.label}</span>
+                        {/if}
                         <span
                           class="gp-chip"
                           data-tone={triageRiskTone(rowRisk)}
@@ -1497,18 +1657,18 @@
                             class="gp-chip"
                             data-tone={orderEntry.conflicts_with.length > 0 || orderEntry.in_cycle ? "warn" : "neutral"}
                             data-testid="pr-order-rank"
-                            title="Recommended merge queue position #{orderEntry.rank} of {prOrder?.order.length ?? 0}"
+                            title="Recommended position in the merge order: {orderEntry.rank} of {prOrder?.order.length ?? 0}"
                           >
-                            queue #{orderEntry.rank}
+                            merge order {orderEntry.rank}
                           </span>
                           {#if orderEntry.depends_on.length > 0}
                             <span
                               class="gp-chip"
                               data-tone="warn"
                               data-testid="pr-order-deps"
-                              title="Depends on upstream PR(s) {orderEntry.depends_on.map((n) => `#${n}`).join(', ')}"
+                              title="Merges after the pull requests it depends on"
                             >
-                              after {orderEntry.depends_on.map((n) => `#${n}`).join(", ")}
+                              after {@render prRefs(orderEntry.depends_on)}
                             </span>
                           {/if}
                           {#if orderEntry.conflicts_with.length > 0}
@@ -1516,44 +1676,52 @@
                               class="gp-chip"
                               data-tone="danger"
                               data-testid="pr-order-conflicts"
-                              title="File-level conflict with PR(s) {orderEntry.conflicts_with.map((n) => `#${n}`).join(', ')}"
+                              title="Changes the same files in ways that conflict"
                             >
-                              conflicts {orderEntry.conflicts_with.map((n) => `#${n}`).join(", ")}
+                              conflicts with {@render prRefs(orderEntry.conflicts_with)}
                             </span>
                           {/if}
                           {#if orderEntry.in_cycle}
                             <span class="gp-chip" data-tone="danger" data-testid="pr-order-cycle">cycle</span>
                           {/if}
                         {/if}
-                        {#if pr.is_draft}
-                          <span class="gp-chip" data-tone="neutral">draft</span>
-                        {/if}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
+                        <span class="[overflow-wrap:anywhere]">{#if pr.is_cross_repository && pr.head_owner}{pr.head_owner}:{/if}{pr.head_ref} → {pr.base_ref}</span>
+                        {#if pr.author}<span class="ml-2">by {authorName(pr.author)}</span>{/if}
+                        {#if pr.changed_files}
+                          <span class="ml-2 tabular-nums" data-testid="pr-row-size">
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger">−{pr.deletions ?? 0}</span>
+                            in {pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}
+                          </span>
+                        {/if}
                         <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
+                        {#if relativeAge(pr.updated_at, clockTick)}
+                          <span class="ml-2">updated {relativeAge(pr.updated_at, clockTick)}</span>
+                        {/if}
+                        <!-- How long the first review took. What it decided is the chip's. -->
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
-                            reviewed +{formatAge(hoursToFirstReview(pr))}
+                          <span class="ml-2" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                            first review +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="ml-2" title="No review submitted yet">no review yet</span>
                         {/if}
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => togglePr(pr.number)}
                         class="gp-icon-btn hover:text-accent"
-                        aria-expanded={expandedPr === pr.number}
-                        title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
+                        aria-expanded={rowOpen}
+                        title={rowOpen ? "Hide details" : "Details, review and merge"}
+                        aria-label={`${rowOpen ? "Hide" : "Show"} details for pull request #${pr.number}`}
                       >
-                        {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
+                        {#if rowOpen}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
                       <button
                         type="button"
@@ -1586,22 +1754,8 @@
                       </button>
                     </div>
                   </div>
-                  {#if expandedPr === pr.number && $currentRepoPath}
-                    <PullRequestDetail
-                      repoPath={$currentRepoPath}
-                      number={pr.number}
-                      revision={`${pr.updated_at}\u0000${pr.ci_status}`}
-                      slug="{ctx.owner}/{ctx.repo}"
-                      locked={prActionsLocked}
-                      sharedPrOrder={prOrder}
-                      sharedPrOrderLoading={prOrderLoading}
-                      sharedPrOrderError={prOrderError}
-                      onRefreshPrOrder={loadPrOrder}
-                      onChanged={(message) => void reloadThenNotice(message)}
-                      onCheckedOut={(message) => void checkedOutInPlace(message)}
-                      onWorktreeOpened={(message) => openedInWorktree(message)}
-                      onBusyChange={(busy) => (detailBusy = busy)}
-                    />
+                  {#if rowOpen && placement.row && $currentRepoPath}
+                    {@render prDetail(pr.number, placement.row.tab, $currentRepoPath, false)}
                   {/if}
                   </div>
                 {/each}

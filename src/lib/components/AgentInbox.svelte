@@ -76,6 +76,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import PullRequestText from "./github/PullRequestText.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
   import {
@@ -1890,11 +1891,15 @@
 
             <!-- Question/Prompt -->
             <p class="ask-prompt">
-              {currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
+              <!-- The inbox holds one repository's asks, so `#12` in one is that repository's. -->
+              <PullRequestText
+                text={currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
+                {repoPath}
+              />
             </p>
 
             {#if currentAsk.summary && currentAsk.ask_type !== "review"}
-              <p class="text-xs text-textMuted mb-3">{currentAsk.summary}</p>
+              <p class="text-xs text-textMuted mb-3"><PullRequestText text={currentAsk.summary} {repoPath} /></p>
             {/if}
 
             <!-- Case 1: DECIDE -->
@@ -2112,14 +2117,14 @@
                     {@const a = parseStructuredAsk(msg.body)}
                     <div class="parsed-ask-snippet">
                       <span class="font-semibold text-xs">
-                        {a?.ask_type ? a.ask_type.charAt(0).toUpperCase() + a.ask_type.slice(1) : ""}: {a?.question || a?.prompt || a?.title}
+                        {a?.ask_type ? a.ask_type.charAt(0).toUpperCase() + a.ask_type.slice(1) : ""}: <PullRequestText text={a?.question || a?.prompt || a?.title || ""} {repoPath} />
                       </span>
                       {#if a?.options}
                         <span class="text-xs text-textMuted">Choices: {a.options.join(", ")}</span>
                       {/if}
                     </div>
                   {:else}
-                    <p class="message-text">{msg.body}</p>
+                    <p class="message-text"><PullRequestText text={msg.body} {repoPath} /></p>
                   {/if}
                 </div>
               </div>

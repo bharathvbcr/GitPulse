@@ -64,6 +64,7 @@
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { describeError } from "../../ui/copy/describeFailure";
+  import { seedNewThread } from "../../mavi/newThreadSeed";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -135,12 +136,10 @@
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   const initialDraftKey = untrack(() => maviNewThreadDraftKey($currentRepoPath));
-  const hasExplicitSeed = untrack(
-    () => prefill.length > 0 || (initialAttachments !== undefined && initialAttachments.length > 0),
+  const seed = untrack(() =>
+    seedNewThread(prefill, initialAttachments, composerDraftStore.get<MaviNewThreadDraft>(initialDraftKey)),
   );
-  const initialDraft = hasExplicitSeed
-    ? undefined
-    : composerDraftStore.get<MaviNewThreadDraft>(initialDraftKey);
+  const initialDraft = seed.draft;
 
   let agentChosen = Boolean(untrack(() => initialAgent) || initialDraft?.agent);
   let agent = $state<"claude" | "agy">(
@@ -154,7 +153,10 @@
     }
   });
 
-  let where = $state<"local" | "ssh">(initialDraft?.where ?? "local");
+  let where = $state<"local" | "ssh">(
+    // Antigravity runs only here, whatever target the kept draft had.
+    untrack(() => (initialAgent === "agy" ? "local" : (initialDraft?.where ?? "local"))),
+  );
   let host = $state(initialDraft?.host ?? "");
   let dir = $state(initialDraft?.dir ?? "~/");
   let hosts = $state<string[]>([]);
@@ -183,14 +185,10 @@
     ),
   );
   let applyAgyModelAsDefault = $state(true);
-  let message = $state(untrack(() => (prefill.length > 0 ? prefill : (initialDraft?.message ?? ""))));
-  let attachments = $state<MaviAttachmentDraft[]>(
-    untrack(() =>
-      initialAttachments && initialAttachments.length > 0
-        ? [...initialAttachments]
-        : [...(initialDraft?.attachments ?? [])],
-    ),
-  );
+  let message = $state(seed.message);
+  let attachments = $state<MaviAttachmentDraft[]>(seed.attachments);
+  /** Said until the message is sent, cleared or belongs to another repository. */
+  let joinedDraft = $state(seed.joined);
   let caret = $state(untrack(() => message.length));
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
@@ -367,6 +365,7 @@
     const key = draftKey;
     if (key === hydratedDraftKey) return;
     hydratedDraftKey = key;
+    joinedDraft = false;
     const saved = composerDraftStore.get<MaviNewThreadDraft>(key);
     if (saved && saved.kind === "mavi-new-thread") {
       message = saved.message;
@@ -1281,6 +1280,14 @@
     </div>
   </div>
 
+  {#if joinedDraft && message.trim()}
+    <p class="gp-notice text-meta w-full mx-0" data-tone="info" role="status">
+      Added to the draft you hadn't sent. Its text, files and settings are kept.
+      {#if seed.dropped > 0}
+        {seed.dropped === 1 ? "1 file is" : `${seed.dropped} files are`} left out: a message takes at most {MAX_MAVI_ATTACHMENTS}.
+      {/if}
+    </p>
+  {/if}
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}

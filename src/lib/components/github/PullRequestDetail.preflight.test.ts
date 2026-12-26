@@ -103,7 +103,7 @@ describe("PullRequestDetail reload keys", () => {
     const reload = source.slice(source.indexOf("    void detailKey;\n    overridePreflight = false;"));
     expect(reload.slice(0, reload.indexOf("\n  });\n"))).toContain("untrack(() => void load());");
     const reset = source.slice(source.indexOf("    void detailKey;\n    diffGuard?.cancel();"));
-    expect(reset.slice(0, reset.indexOf("\n  });\n"))).toContain('activeTab = "overview";');
+    expect(reset.slice(0, reset.indexOf("\n  });\n"))).toContain('untrack(() => selectTab(initialTab ?? "overview"));');
   });
 });
 
@@ -114,13 +114,15 @@ describe("PullRequestDetail background freshness", () => {
   it("reloads in place when the listing row's version moves, without a reset", () => {
     // It used to reload on every repoStore publish by accident, which is what
     // kept its CI status fresh. The listing's own refresh now says when.
-    expect(panel).toContain("revision={`${pr.updated_at}\\u0000${pr.ci_status}`}");
+    expect(panel).toContain("revision={pr ? `${pr.updated_at}\\u0000${pr.ci_status}` : undefined}");
     const start = source.indexOf("let loadedRevision = untrack(() => revision);");
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, source.indexOf("\n  });\n", start));
     expect(effect).toContain("if (next === loadedRevision) return;");
     expect(effect).toContain("untrack(() => void load());");
-    for (const reset of ['activeTab = "overview"', "overrideReason = \"\"", "expandedCheckKey = null"]) {
+    // A push is announced rather than swapped in under the reader.
+    expect(effect).toContain("if (untrack(() => newCommits)) return;");
+    for (const reset of ['selectTab(', 'activeTab = "overview"', "overrideReason = \"\"", "expandedCheckKey = null"]) {
       expect(effect).not.toContain(reset);
     }
   });
@@ -142,6 +144,9 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     const load = source.slice(source.indexOf("async function loadDiff("), source.indexOf("function selectTab("));
     expect(load).toContain("loadedDiffKey = key;");
     // Only the key is built from the live detail, and only before the request.
-    expect(load.slice(load.indexOf("await invoke"))).not.toContain("detail?.head_oid");
+    expect(load.match(/loadedDiffKey = /g)).toHaveLength(1);
+    // The live head is only compared afterwards, to read the detail again.
+    expect(load.slice(load.indexOf("await invoke")).match(/detail\?\.head_oid/g)).toHaveLength(1);
+    expect(load).toContain('if (patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();');
   });
 });

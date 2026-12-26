@@ -15,6 +15,7 @@ pub mod ci_watch_playbook;
 pub mod forge;
 pub mod orchestrate;
 pub mod outcome;
+pub mod pr_conversation;
 pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
@@ -79,6 +80,17 @@ pub struct PullRequestInfo {
     /// Head commit OID as reported by `gh pr list --json headRefOid`; empty when unavailable.
     #[serde(default)]
     pub head_oid: String,
+    /// Login of the author; empty when gh did not report one (a deleted account).
+    #[serde(default)]
+    pub author: String,
+    /// Diff size as GitHub counts it. All three are absent, never zero, from a
+    /// forge whose listing does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +167,10 @@ pub struct GitHubContext {
     pub owner: String,
     pub repo: String,
     pub html_url: String,
+    /// The Git remote the repository was found on (`origin`); empty when none
+    /// was. A branch of another remote belongs to another repository.
+    #[serde(default)]
+    pub remote_name: String,
     pub pull_requests: Vec<PullRequestInfo>,
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
@@ -751,9 +767,16 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
 }
 
 pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
+    Ok(discover_named_github_remote(repo_path)?.map(|named| named.github))
+}
+
+/// [`discover_github_remote`], with the Git remote's own name.
+pub fn discover_named_github_remote(
+    repo_path: &str,
+) -> Result<Option<NamedGitHubRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
-    Ok(pick_github_remote(&stdout))
+    Ok(pick_named_github_remote(&stdout))
 }
 
 /// Read-only variant of [`discover_github_remote`] that accepts inert
@@ -794,6 +817,14 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,6 +839,26 @@ struct GhReview {
     submitted_at: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+}
+
+/// The login of a pull request's author; empty when there is none to name. gh
+/// takes an author with no id for an app, so a deleted account arrives as the
+/// bare prefix `app/`.
+fn pr_author_login(author: Option<GhAuthor>) -> String {
+    author
+        .map(|a| a.login)
+        .filter(|login| login != "app/")
+        .unwrap_or_default()
+}
+
+/// Whether two logins gh reported are one account. gh prefixes a bot with
+/// `app/` as a pull request's author but not as a review's.
+fn same_gh_account(a: &str, b: &str) -> bool {
+    let bare = |login: &str| login.strip_prefix("app/").unwrap_or(login).to_string();
+    let (a, b) = (bare(a), bare(b));
+    !a.is_empty() && a.eq_ignore_ascii_case(&b)
 }
 
 /// Earliest submitted review timestamp, or empty when there is none.
@@ -815,8 +866,11 @@ struct GhReview {
 /// RFC 3339 timestamps from one source sort correctly as strings, so this
 /// avoids pulling in date parsing for a comparison. PENDING reviews are
 /// excluded: they have not been submitted, and counting one as a review would
-/// report a PR as reviewed when nobody has looked at it.
-fn earliest_review(reviews: &Option<Vec<GhReview>>) -> String {
+/// report a PR as reviewed when nobody has looked at it. The author's own
+/// entries are excluded for the same reason: GitHub records an author's inline
+/// comment or reply as a COMMENTED review. A review whose author is unknown
+/// still counts, since nothing says it is theirs.
+fn earliest_review(reviews: &Option<Vec<GhReview>>, pr_author: &str) -> String {
     let Some(reviews) = reviews else {
         return String::new();
     };
@@ -827,6 +881,12 @@ fn earliest_review(reviews: &Option<Vec<GhReview>>) -> String {
                 .state
                 .as_deref()
                 .is_some_and(|state| state.eq_ignore_ascii_case("PENDING"))
+        })
+        .filter(|review| {
+            !review
+                .author
+                .as_ref()
+                .is_some_and(|author| same_gh_account(&author.login, pr_author))
         })
         .filter_map(|review| review.submitted_at.as_deref())
         .filter(|submitted| !submitted.is_empty())
@@ -1195,6 +1255,15 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
+/// What every pull-request listing asks gh for, and exactly what
+/// [`GhPullRequest`] reads. One list, because a field added to one listing only
+/// would be blank in the other with nothing said.
+///
+/// Every name is verified against `gh pr list --json` with no arguments, which
+/// prints the valid set. A field gh does not know fails the WHOLE listing, not
+/// just that column. `scripts/gh-json-fields-contract.test.ts` pins both.
+const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,additions,deletions,changedFiles";
+
 /// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
 /// `closed`, `merged`, `all`) and display cap.
 pub fn list_pull_requests_for_repo(
@@ -1224,7 +1293,7 @@ pub fn list_pull_requests_for_repo(
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            PR_LIST_JSON_FIELDS,
         ],
         Duration::from_secs(45),
         Some(&repo),
@@ -1246,10 +1315,7 @@ fn list_pull_requests(
             "--limit",
             &fetch_limit,
             "--json",
-            // Every name here is verified against `gh pr list --json` with no
-            // arguments, which prints the valid set. A field gh does not know
-            // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            PR_LIST_JSON_FIELDS,
         ],
         Duration::from_secs(45),
         None,
@@ -1318,25 +1384,32 @@ fn parse_pr_list(
     prs.truncate(display_limit);
     let prs = prs
         .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
-            head_oid: pr.head_ref_oid,
+        .map(|pr| {
+            let author = pr_author_login(pr.author);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: summarize_checks(&pr.status_check_rollup),
+                first_review_at: earliest_review(&pr.reviews, &author),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+                head_oid: pr.head_ref_oid,
+                author,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changed_files: pr.changed_files,
+            }
         })
         .collect();
     Ok((prs, truncated))
@@ -2330,10 +2403,41 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
+///
+/// The two joining controls stay: without U+200D a joined emoji falls apart
+/// into its parts, and without U+200C Persian and Indic words change shape.
+/// The hidden table drops them because it was made for one-line banners, and
+/// titles still do.
 pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
-        .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
+        .filter(|&c| matches!(c, '\u{200C}' | '\u{200D}') || !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
+}
+
+/// The first `max` bytes of `text`, cut on a char boundary, and whether
+/// anything was cut. For text a person reads from the top; [`bounded_error`]
+/// keeps the end instead, which is where stderr puts the reason.
+pub(crate) fn head_cut(mut text: String, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    (text, true)
+}
+
+/// [`head_cut`] for text shown as Markdown: a hidden comment the cut falls in
+/// stays hidden, rather than its open half being shown.
+pub(crate) fn markdown_cut(text: String, max: usize) -> (String, bool) {
+    let (mut text, cut) = head_cut(text, max);
+    if cut {
+        let kept = crate::markdown::without_cut_comment(&text).len();
+        text.truncate(kept);
+    }
+    (text, cut)
 }
 
 /// The title rule every text payload sent to GitHub shares: non-empty, at
@@ -2946,11 +3050,37 @@ pub struct CheckRunAnnotationsReport {
 /// Maximum number of annotations returned for one Check Run.
 const MAX_CHECK_RUN_ANNOTATIONS: usize = 50;
 
+/// Longest annotation message returned, counted before the note that says it
+/// was cut.
+const MAX_ANNOTATION_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// What a cut annotation ends with, so its end never reads as the whole message.
+const ANNOTATION_CUT_NOTE: &str = "\n[Cut here. The rest is on GitHub.]";
+
+/// An annotation's message for display: its beginning, because the first line
+/// states the problem, with a visible note when the rest was left out.
+fn annotation_message(raw: &str) -> String {
+    let (mut message, cut) = head_cut(sanitize_gh_body(raw), MAX_ANNOTATION_MESSAGE_BYTES);
+    if cut {
+        message.push_str(ANNOTATION_CUT_NOTE);
+    }
+    message
+}
+
 /// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
 /// `https://github.com/owner/repo/actions/runs/111/job/222` or
 /// `https://github.com/owner/repo/runs/222`.
+///
+/// Only a GitHub URL names one: another CI service's `/runs/1234` is a number
+/// of its own, and asking GitHub about it would fetch an unrelated check.
 pub(crate) fn extract_check_run_id_from_url(url: &str) -> Option<u64> {
     let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let host = trimmed
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())?;
+    if !is_github_host(host) {
+        return None;
+    }
     let segments: Vec<&str> = trimmed.split('/').collect();
     // Prefer `/job/<id>` over `/runs/<id>` because Actions URLs carry both
     // the workflow run ID and the check run (job) ID.
@@ -3046,11 +3176,22 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             .and_then(Value::as_str)
             .map(sanitize_gh_title)
             .unwrap_or_default();
-        let check_run_id = entry
-            .get("databaseId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .or_else(|| extract_check_run_id_from_url(&details_url));
+        // A commit status is not a check run, whatever its target URL looks
+        // like. gh names the kind; the key is the fallback for an entry
+        // without it, since only a status has a `context`.
+        let is_status_context = match entry.get("__typename").and_then(Value::as_str) {
+            Some(kind) => kind == "StatusContext",
+            None => entry.get("context").is_some(),
+        };
+        let check_run_id = if is_status_context {
+            None
+        } else {
+            entry
+                .get("databaseId")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)
+                .or_else(|| extract_check_run_id_from_url(&details_url))
+        };
         let bucket = classify_check_bucket(&status, &conclusion);
 
         out.push(PullRequestCheckRun {
@@ -3102,7 +3243,7 @@ pub(crate) fn parse_check_run_annotations(
             end_line: a.end_line,
             annotation_level: a.annotation_level,
             title: sanitize_gh_title(a.title.as_deref().unwrap_or("")),
-            message: bounded_error(sanitize_gh_body(a.message.as_deref().unwrap_or(""))),
+            message: annotation_message(a.message.as_deref().unwrap_or("")),
         })
         .collect();
     Ok(CheckRunAnnotationsReport {
@@ -3247,6 +3388,11 @@ pub struct PullRequestDetail {
     /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
     #[serde(default)]
     pub checks: Vec<PullRequestCheckRun>,
+    /// RFC 3339; empty when gh did not report it.
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -3283,6 +3429,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -3294,31 +3444,21 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,createdAt,updatedAt",
     ]
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
-    let clean_body = sanitize_gh_body(&pr.body);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
-    let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        clean_body[..cut].to_string()
-    } else {
-        clean_body
-    };
+    let (body, body_truncated) = markdown_cut(sanitize_gh_body(&pr.body), PR_BODY_DISPLAY_BYTES);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
         state: pr.state,
         url: pr.url,
         is_draft: pr.is_draft,
-        author: pr.author.map(|a| a.login).unwrap_or_default(),
+        author: pr_author_login(pr.author),
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
@@ -3332,6 +3472,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
         checks: parse_check_runs(&pr.status_check_rollup),
+        created_at: pr.created_at.unwrap_or_default(),
+        updated_at: pr.updated_at.unwrap_or_default(),
     })
 }
 
@@ -3943,6 +4085,12 @@ pub struct PullRequestDiff {
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    /// The pull request's head, asked for after the patch; empty when it could
+    /// not be read. `gh pr diff` answers for whatever the head is at that
+    /// moment and never names it, so this is what tells a reader holding an
+    /// older detail that these line numbers belong to another commit.
+    #[serde(default)]
+    pub head_oid: String,
 }
 
 /// Pure argv builder for `gh pr diff <number> --color=never`.
@@ -3959,6 +4107,7 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
             patch: raw.to_string(),
             truncated: false,
             total_bytes,
+            head_oid: String::new(),
         };
     }
     let mut end = MAX_PR_DIFF_BYTES;
@@ -3971,7 +4120,29 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
         patch: raw[..line_cut].to_string(),
         truncated: true,
         total_bytes,
+        head_oid: String::new(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPullRequestHead {
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: String,
+}
+
+/// The `gh pr view` arguments for a pull request's current head alone.
+fn pr_head_leading_args(number: &str) -> Vec<&str> {
+    vec!["pr", "view", number, "--json", "headRefOid"]
+}
+
+/// The head oid in `gh pr view --json headRefOid` output; empty for anything
+/// that is not one.
+fn parse_pr_head_oid(stdout: &[u8]) -> String {
+    serde_json::from_slice::<GhPullRequestHead>(stdout)
+        .map(|head| head.head_ref_oid)
+        .ok()
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default()
 }
 
 /// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
@@ -3996,7 +4167,29 @@ pub fn fetch_pull_request_diff(
         Some(&repo),
     )?;
     let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    let mut diff = parse_pr_diff(number, &patch);
+    // After the patch, never before: a push between the two then shows as a
+    // newer head here, not as an old head vouching for a newer patch. It can
+    // still be newer than the patch, so it proves the patch only together with
+    // an equal head read before it: the caller's, which asks again otherwise.
+    // Losing this read costs the check, not the diff.
+    diff.head_oid = match run_gh(
+        &remote,
+        &pr_head_leading_args(&num_str),
+        Duration::from_secs(20),
+        Some(&repo),
+    ) {
+        Ok(stdout) => parse_pr_head_oid(&stdout),
+        Err(err) => {
+            log::warn!(
+                target: "github",
+                "pull request {number}: the head behind its diff could not be read: {}",
+                err.message()
+            );
+            String::new()
+        }
+    };
+    Ok(diff)
 }
 
 /// What a review says.
@@ -4472,7 +4665,10 @@ pub fn run_pr_action(
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let NamedGitHubRemote {
+        name: remote_name,
+        github: remote,
+    } = match discover_named_github_remote(repo_path) {
         Ok(Some(r)) => r,
         Ok(None) => {
             return GitHubContext {
@@ -4482,6 +4678,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 owner: String::new(),
                 repo: String::new(),
                 html_url: String::new(),
+                remote_name: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_error: None,
@@ -4506,6 +4703,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 owner: String::new(),
                 repo: String::new(),
                 html_url: String::new(),
+                remote_name: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_error: None,
@@ -4532,6 +4730,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
             html_url: remote.html_url(),
+            remote_name,
             pull_requests: Vec::new(),
             prs_truncated: false,
             prs_error: None,
@@ -4582,13 +4781,16 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         )
     });
 
-    assemble_github_context(
-        remote,
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    )
+    GitHubContext {
+        remote_name,
+        ..assemble_github_context(
+            remote,
+            (issues, issues_truncated, issues_error),
+            (releases, releases_truncated, releases_error),
+            pr_outcome,
+            run_outcome,
+        )
+    }
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
@@ -4672,6 +4874,7 @@ fn assemble_github_context(
         owner: remote.owner,
         repo: remote.name,
         html_url,
+        remote_name: String::new(),
         pull_requests,
         prs_truncated,
         prs_error: pr_error.map(CommandError::into_message),
@@ -4699,13 +4902,15 @@ mod tests {
             GhReview {
                 submitted_at: Some("2026-03-02T10:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                author: None,
             },
             GhReview {
                 submitted_at: Some("2026-03-01T09:00:00Z".into()),
                 state: Some("COMMENTED".into()),
+                author: None,
             },
         ]);
-        assert_eq!(earliest_review(&reviews), "2026-03-01T09:00:00Z");
+        assert_eq!(earliest_review(&reviews, "author"), "2026-03-01T09:00:00Z");
     }
 
     #[test]
@@ -4716,26 +4921,162 @@ mod tests {
             GhReview {
                 submitted_at: Some("2026-01-01T00:00:00Z".into()),
                 state: Some("pending".into()),
+                author: None,
             },
             GhReview {
                 submitted_at: Some("2026-03-05T00:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                author: None,
             },
         ]);
-        assert_eq!(earliest_review(&reviews), "2026-03-05T00:00:00Z");
+        assert_eq!(earliest_review(&reviews, "author"), "2026-03-05T00:00:00Z");
     }
 
     #[test]
     fn earliest_review_is_empty_when_there_is_none() {
-        assert_eq!(earliest_review(&None), "");
-        assert_eq!(earliest_review(&Some(vec![])), "");
+        assert_eq!(earliest_review(&None, "author"), "");
+        assert_eq!(earliest_review(&Some(vec![]), "author"), "");
         // An entry with no timestamp must not become an empty-string "review".
         let missing = Some(vec![GhReview {
             submitted_at: None,
             state: Some("APPROVED".into()),
+            author: None,
         }]);
-        assert_eq!(earliest_review(&missing), "");
+        assert_eq!(earliest_review(&missing, "author"), "");
     }
+
+    #[test]
+    fn earliest_review_skips_the_authors_own_entries() {
+        let review = |login: Option<&str>, at: &str| GhReview {
+            submitted_at: Some(at.into()),
+            state: Some("COMMENTED".into()),
+            author: login.map(|login| GhAuthor {
+                login: login.into(),
+            }),
+        };
+        // Replying to your own pull request is not a review of it.
+        let own = Some(vec![review(Some("Octo"), "2026-03-01T00:00:00Z")]);
+        assert_eq!(earliest_review(&own, "octo"), "");
+        let bot = Some(vec![review(Some("renovate"), "2026-03-01T00:00:00Z")]);
+        assert_eq!(earliest_review(&bot, "app/renovate"), "");
+
+        let both = Some(vec![
+            review(Some("octo"), "2026-03-01T00:00:00Z"),
+            review(Some("hubot"), "2026-03-02T00:00:00Z"),
+        ]);
+        assert_eq!(earliest_review(&both, "octo"), "2026-03-02T00:00:00Z");
+
+        // Two accounts gh did not name are not one account.
+        let unnamed = Some(vec![review(Some(""), "2026-03-03T00:00:00Z")]);
+        assert_eq!(earliest_review(&unnamed, ""), "2026-03-03T00:00:00Z");
+        let nobody = Some(vec![review(None, "2026-03-04T00:00:00Z")]);
+        assert_eq!(earliest_review(&nobody, "octo"), "2026-03-04T00:00:00Z");
+    }
+
+    #[test]
+    fn a_listing_carries_the_author_and_the_size_of_each_pull_request() {
+        let raw = serde_json::json!([
+            {
+                "number": 5, "title": "Add search", "state": "OPEN",
+                "headRefName": "feat/search", "baseRefName": "main",
+                "url": "https://github.com/acme/repo/pull/5",
+                "statusCheckRollup": [],
+                "author": { "login": "octo", "is_bot": false },
+                "additions": 12, "deletions": 3, "changedFiles": 2,
+                "reviews": [
+                    { "author": { "login": "octo" }, "state": "COMMENTED",
+                      "submittedAt": "2026-03-01T00:00:00Z" }
+                ]
+            },
+            {
+                "number": 6, "title": "No author", "state": "OPEN",
+                "headRefName": "x", "baseRefName": "main", "url": "",
+                "statusCheckRollup": null, "author": { "is_bot": true, "login": "app/" }
+            }
+        ]);
+        let (prs, _) = parse_pr_list(raw.to_string().as_bytes(), 50).unwrap();
+        assert_eq!(prs[0].author, "octo");
+        assert_eq!(
+            (prs[0].additions, prs[0].deletions, prs[0].changed_files),
+            (Some(12), Some(3), Some(2))
+        );
+        assert_eq!(prs[0].first_review_at, "");
+        // A size gh did not give is left off the wire, never sent as zero.
+        assert_eq!(prs[1].author, "");
+        let wire = serde_json::to_value(&prs[1]).unwrap();
+        assert!(wire.get("additions").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn a_third_party_status_url_is_not_a_check_run() {
+        let rollup = Some(serde_json::json!([
+            { "__typename": "StatusContext", "context": "ci/other", "state": "SUCCESS",
+              "targetUrl": "https://ci.example/projects/x/runs/1234" },
+            { "__typename": "StatusContext", "context": "ci/on-github", "state": "SUCCESS",
+              "targetUrl": "https://github.com/acme/repo/runs/77" },
+            { "context": "untyped", "state": "SUCCESS",
+              "targetUrl": "https://github.com/acme/repo/runs/78" },
+            { "__typename": "CheckRun", "name": "app", "status": "COMPLETED",
+              "conclusion": "SUCCESS", "detailsUrl": "https://ci.example/runs/9" },
+            { "__typename": "CheckRun", "name": "actions", "status": "COMPLETED",
+              "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/repo/runs/79" }
+        ]));
+        let ids: Vec<_> = parse_check_runs(&rollup)
+            .into_iter()
+            .map(|check| check.check_run_id)
+            .collect();
+        assert_eq!(ids, [None, None, None, None, Some(79)]);
+        assert_eq!(
+            extract_check_run_id_from_url("https://github.com.evil.example/a/b/runs/5"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_annotation_keeps_its_beginning_and_says_it_was_cut() {
+        let message = format!("error[E0308]: mismatched types\n{}", "é".repeat(4096));
+        let raw = serde_json::json!([{ "path": "a.rs", "message": message }]);
+        let report = parse_check_run_annotations(1, raw.to_string().as_bytes()).unwrap();
+        let shown = &report.annotations[0].message;
+        assert!(shown.starts_with("error[E0308]: mismatched types\n"));
+        assert!(shown.ends_with(ANNOTATION_CUT_NOTE));
+        assert!(shown.len() <= MAX_ANNOTATION_MESSAGE_BYTES + ANNOTATION_CUT_NOTE.len());
+
+        let short = parse_check_run_annotations(1, br#"[{"message":"short"}]"#).unwrap();
+        assert_eq!(short.annotations[0].message, "short");
+    }
+
+    #[test]
+    fn a_body_keeps_its_joining_controls_and_a_title_does_not() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+        let body = format!("{family} {persian}\u{200B}\u{202E}\u{FEFF}\u{E0041}");
+        let raw = serde_json::json!({
+            "number": 7, "title": family, "state": "OPEN", "url": "", "body": body,
+            "createdAt": "2026-03-01T00:00:00Z", "updatedAt": "2026-03-02T00:00:00Z"
+        });
+        let detail = parse_pr_view(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.body, format!("{family} {persian}"));
+        assert_eq!(detail.title, "\u{1F468}\u{1F469}\u{1F467}");
+        assert_eq!(detail.created_at, "2026-03-01T00:00:00Z");
+        assert_eq!(detail.updated_at, "2026-03-02T00:00:00Z");
+    }
+
+    #[test]
+    fn a_diff_names_its_head_only_when_gh_gave_one() {
+        assert_eq!(
+            pr_head_leading_args("42"),
+            ["pr", "view", "42", "--json", "headRefOid"]
+        );
+        let oid = "a".repeat(40);
+        let reply = format!(r#"{{"headRefOid":"{oid}"}}"#);
+        assert_eq!(parse_pr_head_oid(reply.as_bytes()), oid);
+        for unusable in ["", "[]", r#"{"headRefOid":""}"#, r#"{"headRefOid":"main"}"#] {
+            assert_eq!(parse_pr_head_oid(unusable.as_bytes()), "", "{unusable}");
+        }
+        assert_eq!(parse_pr_diff(42, "diff").head_oid, "");
+    }
+
     use super::*;
 
     /// Regression (audit M7): `gh` succeeding but emitting anything other
@@ -5904,6 +6245,10 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+        let hidden = format!("Shown.\n\n<!-- state {} -->", "x".repeat(200));
+        assert_eq!(markdown_cut(hidden, 100), ("Shown.".into(), true));
+        let code = format!("```\n<!-- kept {}", "x".repeat(200));
+        assert_eq!(markdown_cut(code.clone(), 100), (code[..100].into(), true));
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

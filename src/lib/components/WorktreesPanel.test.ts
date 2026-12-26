@@ -614,3 +614,11 @@ describe("WorktreesPanel move and repair actions", () => {
     expect(fn).not.toContain("captureTarget()");
   });
 });
+
+describe("WorktreesPanel row title", () => {
+  it("is built in an expression, where a line break is one", () => {
+    // In static attribute text Svelte leaves "\\n" as a backslash and an n.
+    expect(source).toContain("title={worktreeRowTitle(wt)}");
+    expect(source).not.toMatch(/="[^"{]*(\{[^}]*\}[^"{]*)*\}\\n\{/);
+  });
+});

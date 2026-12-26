@@ -130,6 +130,9 @@
   import type { TerminalSpawned } from "../terminal/runResult";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
+  import { pullRequestsByCheckout } from "../github/branchPullRequests";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { buildFleetRows } from "../fleet/row";
   import {
     bandsBySeverity,
@@ -229,6 +232,11 @@
         now: Date.now(),
       }),
     ),
+  );
+
+  const openTabsStore = repoStore.openTabs;
+  const pullRequests = $derived.by(
+    surface.derive(() => pullRequestsByCheckout($pullRequestReads, rows, $openTabsStore, pathOpts)),
   );
 
   // Filter, then search, then order. The severity sort delegates to the same
@@ -1111,6 +1119,7 @@
           </tr>
         </thead>
         {#snippet repoRow(row: FleetRow, index: number)}
+            {@const pr = pullRequests.get(row.path)}
             <tr
               class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
               'recent'
@@ -1153,6 +1162,8 @@
                       {#if row.branch}
                         <GitBranch size={9} class="shrink-0" />
                         <span class="truncate max-w-40">{row.branch}</span>
+                        <!-- Only for a repository read this session. A span: the row is the button. -->
+                        {#if pr}<PullRequestChip {pr} repoPath={row.path} interactive={false} inline />{/if}
                         <span aria-hidden="true">·</span>
                       {/if}
                       <span class="truncate">{row.headline}</span>

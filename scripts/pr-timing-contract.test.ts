@@ -38,14 +38,19 @@ describe("pull-request timing contract", () => {
   it("requests only gh fields that were verified against `gh pr list --json`", () => {
     // A field gh does not know fails the WHOLE listing, which once degraded
     // the entire panel into an error.
-    // Scope to the pull-request listing: other gh calls have their own field
-    // sets, and matching the first one found tested the issue listing instead.
-    const listing = block(rust, "fn list_pull_requests");
-    const requested = /"number,title,[^"]*"/.exec(listing)?.[0] ?? "";
+    // Two functions list pull requests, the app's and the MCP tool's. This used
+    // to read the first one found, so the app's own copy could drift unseen:
+    // both must use the one shared list.
+    for (const listing of ["fn list_pull_requests(", "fn list_pull_requests_for_repo("]) {
+      expect(block(rust, listing), listing).toMatch(/"--json",\s*PR_LIST_JSON_FIELDS,/);
+    }
+    const requested = /const PR_LIST_JSON_FIELDS: &str =\s*"([^"]*)"/.exec(rust)?.[1] ?? "";
     expect(requested).toContain("createdAt");
     expect(requested).toContain("updatedAt");
     expect(requested).toContain("reviewDecision");
     expect(requested).toContain("reviews");
+    // Without it the author's own replies cannot be told from a review.
+    expect(requested.split(",")).toContain("author");
     // camelCase is gh's vocabulary; a snake_case name here would be rejected.
     expect(requested).not.toMatch(/created_at|review_decision/);
   });

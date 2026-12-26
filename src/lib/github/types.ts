@@ -208,6 +208,11 @@ export interface PullRequestInfo {
   head_owner?: string;
   /** Head commit OID reported by `gh pr list --json headRefOid`; empty when unavailable. */
   head_oid?: string;
+  /** Login of the author; empty when gh did not report one (a deleted account). */
+  author?: string;
+  additions?: number;
+  deletions?: number;
+  changed_files?: number;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -397,6 +402,88 @@ export interface PullRequestDetail {
   ci_status: string;
   /** Individual Check Runs and Status Contexts from `statusCheckRollup`. */
   checks?: PullRequestCheckRun[];
+  /** RFC 3339; empty when gh did not report it. */
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** Mirrors `PrIssueComment` in src-tauri/src/github/pr_conversation.rs. */
+export interface PrIssueComment {
+  id: string;
+  /** `ghost` for a deleted account, as GitHub shows it. */
+  author: string;
+  /** GitHub's OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE. */
+  author_association: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  edited: boolean;
+  /** Why GitHub hides it (`outdated`, `resolved`, `spam`); empty when it does not. */
+  minimized_reason: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewEntry` in src-tauri/src/github/pr_conversation.rs. */
+export interface PrReviewEntry {
+  id: string;
+  author: string;
+  /** GitHub's APPROVED / CHANGES_REQUESTED / COMMENTED / DISMISSED / PENDING. */
+  state: string;
+  body: string;
+  body_truncated: boolean;
+  submitted_at: string;
+  commit_oid: string;
+  url: string;
+}
+
+/** Mirrors `PrThreadComment` in src-tauri/src/github/pr_conversation.rs. */
+export interface PrThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_conversation.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  /** Null for a comment on the whole file. An outdated thread keeps its original line. */
+  line: number | null;
+  start_line: number | null;
+  resolved: boolean;
+  outdated: boolean;
+  resolved_by: string;
+  /** The end of the hunk the thread was written on. */
+  diff_hunk: string;
+  comments: PrThreadComment[];
+  comments_total: number;
+}
+
+/**
+ * Mirrors `PullRequestConversation` in src-tauri/src/github/pr_conversation.rs.
+ *
+ * `available: false` means nothing could be read, and `partial_sections`
+ * (`comments`, `reviews`, `threads`) names each part GitHub did not answer:
+ * neither may be shown as "no comments".
+ */
+export interface PullRequestConversation {
+  available: boolean;
+  number: number;
+  comments: PrIssueComment[];
+  comments_total: number;
+  reviews: PrReviewEntry[];
+  reviews_total: number;
+  threads: PrReviewThread[];
+  threads_total: number;
+  /** Counted over the threads returned: a floor when `truncated`. */
+  unresolved_threads: number;
+  /** True when anything was left out: entries past the page or bytes past the cap. */
+  truncated: boolean;
+  partial_sections: string[];
+  error: string | null;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -405,6 +492,12 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+  /**
+   * The head the patch was read at, asked for after the patch; empty when it
+   * could not be read. A diff from a newer head than the detail's must not
+   * carry inline comments onto the detail's commit.
+   */
+  head_oid?: string;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
@@ -643,6 +736,8 @@ export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
   host: string;
   html_url: string;
+  /** The Git remote the repository was found on (`origin`); empty when there is none. */
+  remote_name?: string;
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;

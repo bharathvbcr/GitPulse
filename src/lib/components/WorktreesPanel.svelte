@@ -87,6 +87,10 @@
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import { worktreeRowTitle } from "../worktrees/rowTitle";
+  import { localBranchPullRequests } from "../github/branchPullRequests";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { browserStorage } from "../repos/persist";
   import { followRelocation, notFollowedNotice, repairQuestion, unsavedIn, type MovedByHand, type RepairPreview, type Relocation } from "../worktrees/relocate";
   import { submoduleLossNote } from "../repos/submodules";
@@ -264,6 +268,13 @@
   const generation = $derived($repoStore.generation);
   // The open tabs alone, a field store that notifies only when the list is replaced.
   const openTabsStore = repoStore.openTabs;
+  const branchesStore = repoStore.branches;
+  const pullRequestOf = $derived(
+    localBranchPullRequests($currentPullRequests.byHead, $branchesStore, {
+      defaultBranch: $repoStore.defaultBranch,
+      remote: $currentPullRequests.read?.remote,
+    }),
+  );
   $effect(() => {
     void $currentRepoPath;
     void generation;
@@ -1901,6 +1912,7 @@
     {/if}
     <div class="space-y-0.5">
       {#each worktrees as wt (wt.path)}
+        {@const pr = pullRequestOf(wt.branch)}
         <div
           class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
             {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
@@ -1930,7 +1942,7 @@
           <button
             class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
             onclick={() => open(wt)}
-            title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
+            title={worktreeRowTitle(wt)}
           >
             <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
             <!-- Glyphs only, never text: the two marks small enough to share
@@ -2075,6 +2087,8 @@
             {#if wt.is_bare}
               <span class="gp-chip shrink-0" data-tone="neutral" data-kind="count">bare</span>
             {/if}
+            <!-- Before the branch: the branch is what gives way to a narrow sidebar. -->
+            {#if pr}<PullRequestChip {pr} repoPath={$currentRepoPath ?? ""} inline />{/if}
             <span
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>

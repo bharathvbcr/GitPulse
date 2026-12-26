@@ -12,7 +12,7 @@
 
 import { get, writable } from "svelte/store";
 import { movedPathKey } from "../repos/pathKey";
-import { safeText } from "../terminal/agentPromptText";
+import { fenceFor, safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
 export type ReviewCommentSide = "old" | "new" | "ctx";
@@ -210,7 +210,10 @@ function formatCommentBlock(comment: ReviewComment, ordinal: number, includeSnip
   const lines = [`${ordinal}. ${formatLineAnchor(comment)}`];
   if (includeSnippet && comment.snippet) {
     const snippetLines = comment.snippet.split(/\r?\n/).slice(0, 12).map((l) => safeText(l));
-    lines.push("```diff", ...snippetLines, "```");
+    // The lines are the branch's text: a ``` among them must not end the block
+    // and leave the rest reading as the reviewer's own instructions.
+    const fence = fenceFor(snippetLines.join("\n"));
+    lines.push(`${fence}diff`, ...snippetLines, fence);
   }
   lines.push(`Note: ${safeText(comment.note)}`);
   return lines.join("\n");

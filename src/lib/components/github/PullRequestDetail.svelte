@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { preflightForMerge } from "./mergePreflight";
+  import { preflightForMerge, type MergePreflight } from "./mergePreflight";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -12,7 +12,9 @@
    * Published actions go through `confirmAndRunPrAction`, which names what
    * will be published before sending it. A merge is pinned to the head commit
    * this view loaded (`--match-head-commit`), so a push made after the reader
-   * looked makes gh refuse instead of merging what was never shown.
+   * looked makes gh refuse instead of merging what was never shown. For the
+   * same reason a newer head is announced, never swapped in: inline comments
+   * and the merge pin belong to the commit the reader looked at.
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
@@ -41,11 +43,10 @@
     PrOrderReport,
     PrPreflightReport,
     PrReviewVerdict,
-    PullRequestCheckRun,
     PullRequestDetail,
     PullRequestDiff,
   } from "../../github/types";
-  import { shortHash } from "../../format";
+  import { formatDate, shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
@@ -56,10 +57,27 @@
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+  import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
+  import { pullRequestDiscussionPrompt } from "../../github/prAgentPrompt";
+  import {
+    arrangeChecks,
+    checksSummary,
+    newCommitsArrived,
+    patchHeadState,
+    preflightBlocks,
+    type CheckRow,
+  } from "../../github/prDetailView";
+  import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
+  import type { PullRequestTab } from "../../github/pullRequestFocus";
+  import { handlePullRequestLink } from "../../github/pullRequestLink";
+  import { parseTimestamp } from "../../github/prVelocity";
+  import { openWebAddress, webAddress } from "../../github/webAddress";
+  import { formatAge, formatSnapshotTime } from "../../storage/format";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
-  import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
-  import { untrack } from "svelte";
+  import PullRequestBody from "./PullRequestBody.svelte";
+  import PullRequestConversationView from "./PullRequestConversation.svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
@@ -81,6 +99,9 @@
     sharedPrOrderLoading = false,
     sharedPrOrderError = null,
     onRefreshPrOrder = undefined,
+    initialTab = undefined,
+    listHeadOid = undefined,
+    showTitle = false,
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
@@ -97,6 +118,12 @@
     sharedPrOrderLoading?: boolean;
     sharedPrOrderError?: string | null;
     onRefreshPrOrder?: () => Promise<PrOrderReport | null>;
+    /** The tab to open on; a later change selects that one. */
+    initialTab?: PullRequestTab;
+    /** The head the list last saw, to notice a push made since this was read. */
+    listHeadOid?: string;
+    /** Set when it stands without the list row that already carries its title. */
+    showTitle?: boolean;
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -120,7 +147,13 @@
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
   let detail = $state<PullRequestDetail | null>(null);
+  /** The pull request `detail` was read for: the markup drops it before the reset below runs. */
+  let detailOf = $state("");
   let loadError = $state<string | null>(null);
+  let refreshing = $state(false);
+  /** When the detail on screen was read (epoch ms), and the list's head at the time it was asked for. */
+  let readAt = $state(0);
+  let listHeadAtRead = $state<string | undefined>(undefined);
   let actionError = $state<string | null>(null);
   let busy = $state(false);
   let reviewBody = $state(
@@ -135,9 +168,12 @@
   // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
   let expandedCheckKey = $state<string | null>(null);
   let annotationsByCheck = $state<Record<string, CheckRunAnnotationsReport>>({});
-  let annotationsLoadingKey = $state<string | null>(null);
+  let annotationsLoading = $state<Record<string, boolean>>({});
   let logsByCheck = $state<Record<string, CheckRunLogsReport>>({});
-  let logsLoadingKey = $state<string | null>(null);
+  let logsLoading = $state<Record<string, boolean>>({});
+  /** One pull request's diagnostics; replaced when the detail shows another. */
+  let diagnosticsScope = createAsyncGuard();
+  let showPassing = $state(false);
 
   // Local preflight state
   let preflight = $state<PrPreflightReport | null>(null);
@@ -151,6 +187,14 @@
   let prOrderError = $state<string | null>(null);
   let prOrderGuard: AsyncGuard | null = null;
 
+  /**
+   * Which pull request this is, as one string. The list hands over a new object
+   * for the same pull request on every refresh, and an effect that read
+   * `number` itself would re-run then: a silent re-read that also threw away
+   * the tab, the files and an override.
+   */
+  const detailKey = $derived(`${repoPath}:${number}`);
+  const requestedTab = $derived(initialTab);
   const reviewDraftKey = $derived(prReviewDraftKey(repoPath, number));
   let hydratedReviewKey = initialReviewDraftKey;
 
@@ -177,10 +221,21 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
 
-  $effect(() => {
-    onBusyChange?.(busy);
-    return () => onBusyChange?.(false);
-  });
+  /**
+   * Marks an action as running and returns what ends it. The parent is told
+   * when the action settles, not when this row unmounts: collapsing the row
+   * mid-merge must not unlock every other pull request's actions.
+   */
+  function begin(): () => void {
+    const notify = onBusyChange;
+    busy = true;
+    actionError = null;
+    notify?.(true);
+    return () => {
+      busy = false;
+      notify?.(false);
+    };
+  }
 
   async function loadPreflight(): Promise<PrPreflightReport | null> {
     preflightGuard?.cancel();
@@ -196,11 +251,17 @@
       });
       if (guard.isLive()) {
         preflight = next;
+        // An override answers one report. It does not carry to the next clean one.
+        if (detail && !preflightBlocks(next, detail.head_oid)) overridePreflight = false;
         return next;
       }
       return null;
     } catch (error) {
-      if (guard.isLive()) preflightError = failure("run preflight for", `#${number}`, error);
+      if (guard.isLive()) {
+        preflightError = failure("run preflight for", `#${number}`, error);
+        // The report before it is no answer to whether merging is safe now.
+        preflight = null;
+      }
       return null;
     } finally {
       if (guard.isLive()) preflightLoading = false;
@@ -231,10 +292,6 @@
     }
   }
 
-  function checkRowKey(check: PullRequestCheckRun, idx: number): string {
-    return `${check.check_run_id ?? "ctx"}:${check.name}:${idx}`;
-  }
-
   function checkTone(bucket: string): string {
     if (bucket === "pass") return "ok";
     if (bucket === "fail") return "danger";
@@ -249,108 +306,64 @@
     return "neutral";
   }
 
-  function safeExternalUrl(url: string): string | null {
-    return url.startsWith("https://") || url.startsWith("http://") ? url : null;
+  /** Reads a check's annotations; again when asked, since a failed read is kept only to be shown. */
+  async function loadAnnotations({ check, key }: CheckRow) {
+    const scope = diagnosticsScope;
+    const checkRunId = check.check_run_id;
+    if (!checkRunId || annotationsLoading[key]) return;
+    annotationsLoading[key] = true;
+    let report: CheckRunAnnotationsReport;
+    try {
+      report = await invoke<CheckRunAnnotationsReport>("cmd_github_pr_check_annotations", { repoPath, checkRunId });
+    } catch (error) {
+      report = {
+        available: false,
+        check_run_id: checkRunId,
+        annotations: [],
+        truncated: false,
+        error: failure("load annotations for", check.name, error),
+      };
+    }
+    if (!scope.isLive()) return;
+    annotationsByCheck[key] = report;
+    annotationsLoading[key] = false;
   }
 
-  async function toggleCheckAnnotations(check: PullRequestCheckRun, idx: number) {
-    const key = checkRowKey(check, idx);
-    if (expandedCheckKey === key) {
+  async function loadLogs({ check, key }: CheckRow) {
+    const scope = diagnosticsScope;
+    const checkRunId = check.check_run_id;
+    if (!checkRunId || logsLoading[key]) return;
+    const headOid = detail?.head_oid ?? "";
+    logsLoading[key] = true;
+    let report: CheckRunLogsReport;
+    try {
+      report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", { repoPath, checkRunId, headOid });
+    } catch (error) {
+      report = {
+        available: false,
+        check_run_id: checkRunId,
+        head_oid: headOid,
+        cached: false,
+        failed_steps: [],
+        log_tail: "",
+        truncated: false,
+        total_bytes: 0,
+        error: failure("load job logs for", check.name, error),
+      };
+    }
+    if (!scope.isLive()) return;
+    logsByCheck[key] = report;
+    logsLoading[key] = false;
+  }
+
+  function toggleCheckDiagnostics(row: CheckRow) {
+    if (expandedCheckKey === row.key) {
       expandedCheckKey = null;
       return;
     }
-    expandedCheckKey = key;
-    const headOid = detail?.head_oid ?? "";
-    if (!check.check_run_id) {
-      if (!annotationsByCheck[key]) {
-        annotationsByCheck = {
-          ...annotationsByCheck,
-          [key]: {
-            available: false,
-            check_run_id: 0,
-            annotations: [],
-            truncated: false,
-            error: "This check is a legacy status context without a GitHub Check Run ID for annotations.",
-          },
-        };
-      }
-      if (!logsByCheck[key]) {
-        logsByCheck = {
-          ...logsByCheck,
-          [key]: {
-            available: false,
-            check_run_id: 0,
-            head_oid: headOid,
-            cached: false,
-            failed_steps: [],
-            log_tail: "",
-            truncated: false,
-            total_bytes: 0,
-            error: "This check lacks a GitHub Actions job ID for log retrieval.",
-          },
-        };
-      }
-      return;
-    }
-
-    const fetchAnnotations = !annotationsByCheck[key]
-      ? (async () => {
-          annotationsLoadingKey = key;
-          try {
-            const report = await invoke<CheckRunAnnotationsReport>("cmd_github_pr_check_annotations", {
-              repoPath,
-              checkRunId: check.check_run_id,
-            });
-            annotationsByCheck = { ...annotationsByCheck, [key]: report };
-          } catch (error) {
-            annotationsByCheck = {
-              ...annotationsByCheck,
-              [key]: {
-                available: false,
-                check_run_id: check.check_run_id!,
-                annotations: [],
-                truncated: false,
-                error: failure("load annotations for", check.name, error),
-              },
-            };
-          } finally {
-            if (annotationsLoadingKey === key) annotationsLoadingKey = null;
-          }
-        })()
-      : Promise.resolve();
-
-    const fetchLogs = !logsByCheck[key]
-      ? (async () => {
-          logsLoadingKey = key;
-          try {
-            const report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", {
-              repoPath,
-              checkRunId: check.check_run_id,
-              headOid,
-            });
-            logsByCheck = { ...logsByCheck, [key]: report };
-          } catch (error) {
-            logsByCheck = {
-              ...logsByCheck,
-              [key]: {
-                available: false,
-                check_run_id: check.check_run_id!,
-                head_oid: headOid,
-                cached: false,
-                failed_steps: [],
-                log_tail: "",
-                truncated: false,
-                total_bytes: 0,
-                error: failure("load job logs for", check.name, error),
-              },
-            };
-          } finally {
-            if (logsLoadingKey === key) logsLoadingKey = null;
-          }
-        })()
-      : Promise.resolve();
-
-    await Promise.all([fetchAnnotations, fetchLogs]);
+    expandedCheckKey = row.key;
+    if (!annotationsByCheck[row.key]) void loadAnnotations(row);
+    if (!logsByCheck[row.key]) void loadLogs(row);
   }
 
   async function load() {
@@ -358,11 +371,16 @@
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
+    refreshing = true;
+    const listHead = listHeadOid;
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) {
+        detailOf = detailKey;
         detail = next;
         void refreshTriage();
+        readAt = Date.now();
+        listHeadAtRead = listHead;
         if (next.state === "OPEN") {
           void loadPreflight();
           if (sharedPrOrder === undefined) {
@@ -372,32 +390,39 @@
       }
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+    } finally {
+      if (guard.isLive()) refreshing = false;
     }
   }
 
-  /**
-   * What the detail is of, compared by value. Props are getters: a parent
-   * that passes a store member (`repoPath={$store.field}`) hands down a read
-   * of the whole store, which re-ran these effects — a reload, a reset Files
-   * tab, cleared preflight — on every unrelated publish. The effects key on
-   * this, and `load()` (which reads both props before its first await) runs
-   * untracked.
-   */
-  const detailKey = $derived(`${repoPath}:${number}`);
+  /** The reader's Refresh: the detail, and the conversation once that has been opened. */
+  async function refresh() {
+    conversationRevision += 1;
+    await load();
+  }
 
   $effect(() => {
     void detailKey;
     overridePreflight = false;
+    diagnosticsScope = createAsyncGuard();
+    detail = null;
+    actionError = null;
+    readAt = 0;
+    showPassing = false;
     overrideReason = "";
     expandedCheckKey = null;
     annotationsByCheck = {};
     logsByCheck = {};
+    annotationsLoading = {};
+    logsLoading = {};
     preflight = null;
     preflightError = null;
     prOrder = null;
     prOrderError = null;
+    // Untracked: a new `listHeadOid` is announced, it does not re-read.
     untrack(() => void load());
     return () => {
+      diagnosticsScope.cancel();
       inflight?.cancel();
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
@@ -413,6 +438,8 @@
     const next = revision;
     if (next === loadedRevision) return;
     loadedRevision = next;
+    // New commits are announced instead: they are not swapped in under the reader.
+    if (untrack(() => newCommits)) return;
     untrack(() => void load());
   });
 
@@ -430,6 +457,20 @@
 
   const open = $derived(detail?.state === "OPEN");
   const checks = $derived(detail?.checks ?? []);
+  const checkRows = $derived(arrangeChecks(checks));
+  const facts = $derived<PrFact[]>(
+    detail
+      ? [
+          stateFact(detail.state, detail.is_draft),
+          ciFact(detail.ci_status),
+          reviewFact(detail),
+          open ? mergeFact(detail.mergeable, detail.merge_state) : null,
+        ].filter((fact): fact is PrFact => fact !== null)
+      : [],
+  );
+  const openedAt = $derived(parseTimestamp(detail?.created_at));
+  const updatedAt = $derived(parseTimestamp(detail?.updated_at));
+  const newCommits = $derived(detail !== null && newCommitsArrived(listHeadOid, detail.head_oid, listHeadAtRead));
   const effectivePrOrder = $derived(sharedPrOrder !== undefined ? sharedPrOrder : prOrder);
   const effectivePrOrderLoading = $derived(
     sharedPrOrder !== undefined ? sharedPrOrderLoading : prOrderLoading,
@@ -443,80 +484,89 @@
       (c) => c.state === "conflict" && (c.pr_a === number || c.pr_b === number),
     ),
   );
-  const preflightBlocked = $derived(
-    preflight !== null &&
-      (preflight.verdict === "blocked" ||
-        preflight.mergeability.state === "conflict" ||
-        preflight.failing_checks.length > 0 ||
-        preflight.ci_note.status === "failed" ||
-        (preflight.head_oid !== "" && detail !== null && preflight.head_oid !== detail.head_oid)),
-  );
+  const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
+  /** Overriding is offered when preflight said no, and when it could not say anything. */
+  const overrideOffered = $derived(preflightBlocked || (preflight === null && !preflightLoading));
+
+  let gone = false;
+  onDestroy(() => (gone = true));
+
+  /** Says why an action failed: here, or in a toast once this pull request is no longer on screen. */
+  function failed(from: string, message: string) {
+    if (gone || from !== detailKey) toastStore.error(message);
+    else actionError = message;
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
-    busy = true;
-    actionError = null;
+    const end = begin();
+    const from = detailKey;
+    const draftKey = reviewDraftKey;
     const submittedInline = action.kind === "review" && (action.comments?.length ?? 0) > 0;
     const scopeAtSubmit = reviewScopeKey;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
       if (action.kind === "review") {
-        composerDraftStore.delete(reviewDraftKey);
+        composerDraftStore.delete(draftKey);
         if (submittedInline) {
           reviewCommentsStore.clearScope(scopeAtSubmit);
           showFilesReviewForm = false;
         }
       }
-      reviewBody = "";
+      if (draftKey === reviewDraftKey) reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await refresh();
     } catch (error) {
       const baseError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
         : failure("submit", "the review", error);
       if (submittedInline) {
-        actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
+        failed(from, `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`);
       } else {
-        actionError = baseError;
+        failed(from, baseError);
       }
     } finally {
-      busy = false;
+      end();
     }
   }
 
   async function checkoutInPlace() {
     if (busy || locked) return;
-    busy = true;
-    actionError = null;
+    const end = begin();
+    const from = detailKey;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      failed(from, failure("check out", `#${number}`, error));
     } finally {
-      busy = false;
+      end();
     }
   }
 
   async function openInWorktree() {
     if (busy || locked) return;
-    busy = true;
-    actionError = null;
+    const end = begin();
+    const from = detailKey;
     try {
       const result = await openPullRequestWorktree(repoPath, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      failed(from, failure("open", `#${number} in a worktree`, error));
     } finally {
-      busy = false;
+      end();
     }
   }
 
   function review(verdict: PrReviewVerdict, includeInline = includeInlineComments) {
     const attachInline = includeInline && prComments.length > 0 && Boolean(detail?.head_oid);
+    if (attachInline && patchHead === "other") {
+      actionError = "The files shown are from a newer commit than this review would name, so your inline comments could land on the wrong lines. Refresh, then submit again.";
+      return;
+    }
     const comments = attachInline ? mapReviewCommentsToGitHub(prComments) : undefined;
     void run(
       {
@@ -533,30 +583,34 @@
   async function merge() {
     if (!detail || busy) return;
     actionError = null;
-    const checked = await preflightForMerge({
-      current: () => (detail ? { repoPath, number, headOid: detail.head_oid } : null),
-      loaded: preflight,
-      load: loadPreflight,
-      failed: () => preflightError !== null,
-    });
-    if (busy) return;
+    // Locked while it runs: a second click would start another and cancel this one.
+    const end = begin();
+    let checked: MergePreflight<PrPreflightReport>;
+    try {
+      checked = await preflightForMerge({
+        current: () => (detail ? { repoPath, number, headOid: detail.head_oid } : null),
+        loaded: preflight,
+        load: loadPreflight,
+        failed: () => preflightError !== null,
+      });
+    } finally {
+      end();
+    }
     if (!checked.ok) {
       actionError = checked.reason;
       return;
     }
     const { target, report: latestPreflight } = checked;
-    const hasConflict = latestPreflight?.mergeability.state === "conflict";
+    if (!latestPreflight && !overridePreflight) {
+      actionError = `Preflight couldn't be read, so nothing says #${target.number} is safe to merge. Run it again, or check "Override preflight" to merge without it.`;
+      return;
+    }
     const hasStaleHead =
       Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
-    const isBlocked =
-      latestPreflight?.verdict === "blocked" ||
-      hasConflict ||
-      hasStaleHead ||
-      (latestPreflight?.failing_checks.length ?? 0) > 0 ||
-      latestPreflight?.ci_note.status === "failed";
+    const isBlocked = latestPreflight !== null && preflightBlocks(latestPreflight, target.headOid);
     if (isBlocked && !overridePreflight) {
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the PR or check "Override preflight".`;
+        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
         actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
       } else {
@@ -578,11 +632,21 @@
       `Merged #${target.number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
+  /** Unique per instance: a pinned detail can stand beside the same number's row. */
+  const uid = $props.id();
+  const tabGroup = $derived(`pr-${number}-${uid}`);
+  let activeTab = $state<PullRequestTab>("overview");
+  let tablist = $state<HTMLElement | null>(null);
+  /** The conversation is read when its tab is first opened, and then kept. */
+  let conversationOpened = $state(false);
+  let conversationRevision = $state(0);
+  let unresolved = $state<PrFact | null>(null);
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
+  /** The number and head on screen when `diff` was asked for. */
   let loadedDiffKey = $state("");
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
@@ -601,7 +665,8 @@
     triageLoading = true;
     triageError = null;
     try {
-      const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
+      // Paths of another commit's patch would be judged, and kept, as this one's.
+      const paths = diff?.patch && patchCurrent && patchHead !== "other" ? extractPatchPaths(diff.patch) : null;
       const next = await runPrTriage({
         repoPath,
         prNumber: number,
@@ -637,6 +702,44 @@
     partitionReviewCommentsForAgent(prSendPlan.pending, { prNumber: number, alreadySent: prSendPlan.alreadySent })[0],
   );
 
+  // A note still being written when the head moved stays with the commit it was
+  // written on, counted with that commit's comments. Read from the draft store,
+  // so it is found whichever tab was open, or none.
+  $effect(() => {
+    const scope = detail ? reviewScopeKey : null;
+    if (!scope) return;
+    untrack(() => {
+      for (const { scopeKey, key, ...input } of composerDraftStore.diffComments(`pr:${repoPath}:${number}:`)) {
+        if (scopeKey === scope) continue;
+        reviewCommentsStore.add({ ...input, scopeKey });
+        composerDraftStore.delete(key);
+      }
+    });
+  });
+
+  /** Inline comments left on an earlier head of this pull request. */
+  const earlierScopes = $derived(
+    detail === null
+      ? []
+      : Object.keys($reviewCommentsStore).filter(
+          (key) =>
+            key.startsWith(`pr:${repoPath}:${number}:`) && key !== reviewScopeKey && $reviewCommentsStore[key].length > 0,
+        ),
+  );
+  const earlierComments = $derived(earlierScopes.flatMap((key) => $reviewCommentsStore[key]));
+  const earlierCount = $derived(earlierComments.length);
+  /** Asked for at the head on screen, and that head still the same afterwards. */
+  const patchCurrent = $derived(loadedDiffKey === `${repoPath}:${number}:${detail?.head_oid ?? ""}`);
+  const patchHead = $derived(
+    !diff || !detail ? "same" : patchCurrent ? patchHeadState(diff.head_oid, detail.head_oid) : "other",
+  );
+
+  async function discussInMavi() {
+    if (!detail) return;
+    const { composeMaviThread } = await import("../../mavi/navigate");
+    composeMaviThread(pullRequestDiscussionPrompt(detail, slug));
+  }
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
@@ -649,6 +752,7 @@
     if (prComments.length === 0 || sendingComments) return;
     sendingComments = true;
     try {
+      const { composeMaviThread } = await import("../../mavi/navigate");
       const outcome = await sendReviewQueue(
         prComments,
         { scopeKey: reviewScopeKey, target, checkout: repoPath, prNumber: number },
@@ -675,12 +779,14 @@
       const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
-        // The head this was asked for. If the detail reloaded onto a newer one
-        // meanwhile, the keys differ and the effect below reads the diff again.
         loadedDiffKey = key;
-        if ((!triage || triage.diff.source === "empty") && next.patch) {
+        if ((!triage || triage.diff.source === "empty" || triage.diff.source === "pr_paths") && next.patch) {
           void refreshTriage();
         }
+        // A push landed since the detail was read. Read the detail again; the
+        // files are then read again too, because their own head was read after
+        // them and could be newer than they are.
+        if (patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
@@ -689,16 +795,26 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: PullRequestTab) {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "conversation") conversationOpened = true;
+  }
+
+  function onTabKeydown(event: KeyboardEvent) {
+    const move = handleTablistKeydown(event.key, TABS.indexOf(activeTab), TABS.length);
+    if (!move) return;
+    event.preventDefault();
+    selectTab(TABS[move.index]);
+    void tick().then(() => focusTabAt(tablist, move.index));
   }
 
   $effect(() => {
     void detailKey;
     diffGuard?.cancel();
     triageGuard?.cancel();
-    activeTab = "overview";
+    conversationOpened = false;
+    unresolved = null;
+    untrack(() => selectTab(initialTab ?? "overview"));
     showFilesReviewForm = false;
     includeInlineComments = true;
     diff = null;
@@ -715,69 +831,275 @@
   });
 
   $effect(() => {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
-    }
+    const tab = requestedTab;
+    if (tab) untrack(() => selectTab(tab));
+  });
+
+  // Reads the files when their tab is open and they are not of the head on
+  // screen when they were asked for.
+  $effect(() => {
+    const head = detail?.head_oid;
+    if (activeTab !== "files" || head === undefined || diffLoading || diffError) return;
+    if (loadedDiffKey === `${repoPath}:${number}:${head}`) return;
+    untrack(() => void loadDiff());
   });
 </script>
 
+{#snippet prReference(target: number)}
+  {@const entry = effectivePrOrder?.order.find((candidate) => candidate.number === target)}
+  <a
+    class="gp-pr-ref"
+    href={entry?.url || detail?.url.replace(/\/\d+$/, `/${target}`)}
+    data-tip-pr={target}
+    data-tip-pr-repo={repoPath}
+    title={entry?.title ? `#${target} ${entry.title}` : `Pull request #${target}`}
+    onclick={handlePullRequestLink}
+    onauxclick={handlePullRequestLink}
+  >#{target}</a>
+{/snippet}
+
+{#snippet tab(id: PullRequestTab)}
+  <button
+    type="button"
+    {...tabProps(tabGroup, id, activeTab === id)}
+    class="gp-seg-btn px-2! text-micro"
+    data-active={activeTab === id ? "true" : "false"}
+    onclick={() => selectTab(id)}
+    onkeydown={onTabKeydown}
+  >
+    {#if macos && activeTab === id}
+      <span
+        class="gp-liquid-selection gp-gpu"
+        aria-hidden="true"
+        in:receiveSelection={{ key: "pr-detail-view" }}
+        out:sendSelection={{ key: "pr-detail-view" }}
+      ></span>
+    {/if}
+    {#if id === "overview"}
+      <span>Overview</span>
+    {:else if id === "conversation"}
+      <span>Conversation{unresolved && unresolved.tone !== "ok" ? ` (${unresolved.label.toLowerCase()})` : ""}</span>
+    {:else}
+      <span>Files ({detail?.changed_files ?? 0})</span>
+    {/if}
+  </button>
+{/snippet}
+
+{#snippet checkRow(row: CheckRow)}
+  {@const check = row.check}
+  {@const isExpanded = expandedCheckKey === row.key}
+  {@const annReport = annotationsByCheck[row.key]}
+  {@const logReport = logsByCheck[row.key]}
+  {@const extUrl = webAddress(check.details_url)}
+  <div class="rounded border border-edge bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="gp-chip" data-tone={checkTone(check.bucket)}>
+        {check.conclusion || check.status}
+      </span>
+      <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
+        {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
+      </span>
+      {#if check.bucket === "fail"}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="pr-check-annotations-toggle"
+          aria-expanded={isExpanded}
+          onclick={() => toggleCheckDiagnostics(row)}
+        >
+          {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
+        </button>
+      {/if}
+      {#if extUrl}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          aria-label="Details of {check.name} in your browser"
+          onclick={() => void openWebAddress(extUrl)}
+        >Details</button>
+      {/if}
+    </div>
+    {#if isExpanded}
+      <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
+        {#if annotationsLoading[row.key]}
+          <div class="text-textMuted">Loading annotations…</div>
+        {:else if !check.check_run_id}
+          <div class="text-textMuted">This is a commit status, not a check run, so GitHub keeps no annotations or logs for it.</div>
+        {:else if annReport && !annReport.available}
+          <div class="flex flex-wrap items-center gap-2 text-warn">
+            <span class="min-w-0">{annReport.error || "Annotations unavailable."}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadAnnotations(row)}>Try again</button>
+          </div>
+        {:else if annReport && annReport.annotations.length === 0}
+          <div class="text-textMuted">No check-run annotations reported by GitHub.</div>
+        {:else if annReport}
+          {#each annReport.annotations as ann, annIdx (annIdx)}
+            <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
+              <div class="flex items-center gap-2 text-meta">
+                <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
+                <span class="text-textMuted">{ann.path}{ann.start_line ? `:${ann.start_line}` : ""}</span>
+                {#if ann.title}<span class="text-textPrimary font-medium">{ann.title}</span>{/if}
+              </div>
+              {#if ann.message}<div class="whitespace-pre-wrap text-textPrimary/90">{ann.message}</div>{/if}
+            </div>
+          {/each}
+          {#if annReport.truncated}
+            <div class="text-meta text-warn">Showing first {annReport.annotations.length} annotations; open Details on GitHub for more.</div>
+          {/if}
+        {/if}
+        {#if check.check_run_id}
+          <div class="pt-1.5 space-y-1.5" data-testid="pr-check-logs">
+            <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+              <span>Job logs</span>
+              {#if logReport?.cached}
+                <span class="gp-chip" data-tone="neutral">cached</span>
+              {/if}
+            </div>
+            {#if logsLoading[row.key]}
+              <div class="text-textMuted">Loading Actions job logs…</div>
+            {:else if logReport && !logReport.available}
+              <div class="flex flex-wrap items-center gap-2 text-warn">
+                <span class="min-w-0">{logReport.error || "Job logs unavailable."}</span>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadLogs(row)}>Try again</button>
+              </div>
+            {:else if logReport}
+              {#if logReport.failed_steps.length > 0}
+                <div class="space-y-1" data-testid="pr-check-failed-steps">
+                  {#each logReport.failed_steps as step, sIdx (sIdx)}
+                    <div class="rounded bg-surface/70 px-2 py-1 font-mono space-y-0.5">
+                      <div class="text-danger font-medium">Step failed: {step.name}</div>
+                      {#each step.error_lines as errLine, eIdx (eIdx)}
+                        <div class="whitespace-pre-wrap text-textPrimary/90">{errLine}</div>
+                      {/each}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if logReport.log_tail}
+                <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{logReport.log_tail}</pre>
+              {:else}
+                <div class="text-textMuted">Job log output was empty.</div>
+              {/if}
+              {#if logReport.truncated}
+                <div class="text-meta text-warn">Showing trailing 128 KiB of {Math.round(logReport.total_bytes / 1024)} KiB log output.</div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <div data-pr-detail={number} class="mt-2 p-3 rounded-xl border border-edge bg-background/60 text-xs space-y-3">
-  {#if loadError}
+  {#if loadError && !detail}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
       <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
     </div>
-  {:else if !detail}
+  {:else if !detail || detailOf !== detailKey}
     <Skeleton variant="text" count={2} />
   {:else}
-    <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
-      <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
-      <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
-      <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
-      {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
-      {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
+    <div class="space-y-2" data-testid="pr-detail-header">
+      {#if showTitle}
+        <div class="text-sm font-medium text-textPrimary [overflow-wrap:anywhere]">
+          {detail.title} <span class="font-mono font-normal text-textMuted">#{number}</span>
+        </div>
+      {/if}
+      <div class="flex flex-wrap items-center gap-1.5">
+        {#each facts as fact, index (index)}
+          <span class="gp-chip" data-tone={fact.tone}>{fact.label}</span>
+        {/each}
+        <span class="ml-auto flex flex-wrap items-center gap-1.5">
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Mavi</button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-detail-refresh"
+            aria-label="Refresh pull request #{number}"
+            disabled={refreshing || busy}
+            onclick={() => void refresh()}
+          >{refreshing ? "Refreshing…" : "Refresh"}</button>
+          {#if webAddress(detail.url)}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => detail && void openWebAddress(detail.url)}
+            >Open on GitHub</button>
+          {/if}
+        </span>
+      </div>
+      <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
+        <span>by {authorName(detail.author) || "unknown"}</span>
+        <span class="[overflow-wrap:anywhere]">{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+        <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} file{detail.changed_files === 1 ? "" : "s"}</span>
+        {#if openedAt !== null}<span title={formatDate(openedAt / 1000)}>opened {formatAge(openedAt, readAt)}</span>{/if}
+        {#if updatedAt !== null}<span title={formatDate(updatedAt / 1000)}>updated {formatAge(updatedAt, readAt)}</span>{/if}
+        <span>as of {formatSnapshotTime(readAt)}</span>
+      </div>
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "overview"}
-        data-active={activeTab === "overview" ? "true" : "false"}
-        onclick={() => selectTab("overview")}
-      >
-        {#if macos && activeTab === "overview"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Overview</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "files"}
-        data-active={activeTab === "files" ? "true" : "false"}
-        onclick={() => selectTab("files")}
-      >
-        {#if macos && activeTab === "files"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Files ({detail.changed_files})</span>
-      </button>
+    {#if loadError}
+      <div class="gp-notice" data-tone="danger" role="alert">
+        <span class="min-w-0 flex-1">{loadError} What is shown is from the last read.</span>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={refreshing} onclick={() => void load()}>Try again</button>
+      </div>
+    {/if}
+    {#if newCommits}
+      <div class="gp-notice" data-tone="warn" data-testid="pr-new-commits">
+        <span class="min-w-0 flex-1">New commits arrived. This still shows {shortHash(detail.head_oid)}; the head is now {shortHash(listHeadOid)}.</span>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={refreshing || busy} onclick={() => void refresh()}>Refresh</button>
+      </div>
+    {/if}
+    {#if earlierCount > 0}
+      <div class="gp-notice" data-tone="info" data-testid="pr-earlier-comments">
+        <span class="min-w-0 flex-1">
+          {earlierCount} inline comment{earlierCount === 1 ? " was" : "s were"} written on an earlier commit and {earlierCount === 1 ? "is" : "are"} not part of a review of this one.
+        </span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={busy}
+          onclick={() => earlierScopes.forEach((key) => reviewCommentsStore.clearScope(key))}
+        >Discard {earlierCount === 1 ? "it" : "them"}</button>
+      </div>
+      <!-- Their lines may be gone, so they are read here and not on the patch. -->
+      <ul class="my-1 max-h-48 space-y-1 overflow-y-auto text-micro" data-testid="pr-earlier-comments-list">
+        {#each earlierComments as comment (comment.id)}
+          <li class="select-text">
+            <span class="font-mono text-textMuted break-all">{comment.filePath}:{comment.startLine}</span>
+            <span class="block whitespace-pre-wrap break-words text-textPrimary">{comment.note}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <div
+      bind:this={tablist}
+      class="gp-segmented my-2 inline-flex p-0.5!"
+      class:gp-liquid-tabs={macos}
+      role="tablist"
+      aria-label="Pull request view"
+    >
+      {#each TABS as id (id)}{@render tab(id)}{/each}
     </div>
+    <div role="tabpanel" id={panelId(tabGroup, "conversation")} aria-labelledby="{tabGroup}-tab-conversation" hidden={activeTab !== "conversation"}>
+      {#if conversationOpened}
+        <PullRequestConversationView
+          {repoPath}
+          {number}
+          {slug}
+          pr={detail}
+          revision={conversationRevision}
+          onUnresolved={(fact) => (unresolved = fact)}
+        />
+      {/if}
+    </div>
+    <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "files")} aria-labelledby="{tabGroup}-tab-files" hidden={activeTab !== "files"}>
     {#if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
@@ -904,7 +1226,7 @@
                     class="gp-btn"
                     data-variant="primary"
                     data-size="sm"
-                    disabled={busy || locked}
+                    disabled={busy || locked || patchHead === "other"}
                     data-testid="pr-submit-batched-review"
                     onclick={() => review(filesReviewVerdict, true)}
                   >
@@ -915,6 +1237,19 @@
             {/if}
           </div>
         {/if}
+        {#if patchHead === "other" && patchCurrent}
+          <div class="gp-notice" data-tone="warn" data-testid="pr-patch-head">
+            <span class="min-w-0 flex-1">
+              These files are at {shortHash(diff.head_oid)} and the pull request was read at {shortHash(detail.head_oid)}. Inline comments wait until both are of one commit.
+            </span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={refreshing || busy} onclick={() => void refresh()}>Refresh</button>
+          </div>
+        {:else if patchHead === "unknown"}
+          <div class="gp-notice" data-tone="unknown" data-testid="pr-patch-head">
+            <span class="min-w-0 flex-1">Couldn't tell which commit these files were read at, so an inline comment could land on the wrong line if there was a push just now.</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={diffLoading} onclick={() => void loadDiff(true)}>Read files again</button>
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -922,16 +1257,17 @@
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
-          onAddComment={addPrComment}
+          onAddComment={patchHead === "other" || diffLoading ? undefined : addPrComment}
           onRemoveComment={removePrComment}
         />
       {/if}
-    {:else}
-      {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
-      {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
-      {/if}
+    {/if}
+    </div>
+    <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "overview")} aria-labelledby="{tabGroup}-tab-overview" hidden={activeTab !== "overview"}>
+    {#if detail.body.trim() || detail.body_truncated}
+      {#key detailKey}
+        <PullRequestBody source={detail.body} truncated={detail.body_truncated} {repoPath} what="description" />
+      {/key}
     {:else}
       <div class="text-textMuted italic">No description.</div>
     {/if}
@@ -940,105 +1276,24 @@
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-checks-panel">
         <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
           <span>Checks ({checks.length})</span>
-          <span class="font-mono text-textMuted">summary: {detail.ci_status}</span>
+          <span class="font-normal text-textMuted">{checksSummary(checks)}</span>
         </div>
         <div class="space-y-1">
-          {#each checks as check, idx (checkRowKey(check, idx))}
-            {@const rowKey = checkRowKey(check, idx)}
-            {@const isExpanded = expandedCheckKey === rowKey}
-            {@const annReport = annotationsByCheck[rowKey]}
-            {@const logReport = logsByCheck[rowKey]}
-            {@const extUrl = safeExternalUrl(check.details_url)}
-            <div class="rounded border border-edge bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="gp-chip" data-tone={checkTone(check.bucket)}>
-                  {check.conclusion || check.status}
-                </span>
-                <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
-                  {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
-                </span>
-                {#if check.bucket === "fail"}
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="pr-check-annotations-toggle"
-                    onclick={() => void toggleCheckAnnotations(check, idx)}
-                  >
-                    {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
-                  </button>
-                {/if}
-                {#if extUrl}
-                  <a
-                    href={extUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="text-meta text-accent hover:underline shrink-0"
-                  >Details</a>
-                {/if}
-              </div>
-              {#if isExpanded}
-                <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
-                  {#if annotationsLoadingKey === rowKey}
-                    <div class="text-textMuted">Loading annotations…</div>
-                  {:else if annReport && !annReport.available}
-                    <div class="text-warn">{annReport.error || "Annotations unavailable."}</div>
-                  {:else if annReport && annReport.annotations.length === 0}
-                    <div class="text-textMuted">No check-run annotations reported by GitHub.</div>
-                  {:else if annReport}
-                    {#each annReport.annotations as ann, annIdx (annIdx)}
-                      <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
-                        <div class="flex items-center gap-2 text-meta">
-                          <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
-                          <span class="text-textMuted">{ann.path}{ann.start_line ? `:${ann.start_line}` : ""}</span>
-                          {#if ann.title}<span class="text-textPrimary font-medium">{ann.title}</span>{/if}
-                        </div>
-                        {#if ann.message}<div class="whitespace-pre-wrap text-textPrimary/90">{ann.message}</div>{/if}
-                      </div>
-                    {/each}
-                    {#if annReport.truncated}
-                      <div class="text-meta text-warn">Showing first {annReport.annotations.length} annotations; open Details on GitHub for more.</div>
-                    {/if}
-                  {/if}
-
-                  <div class="pt-1.5 space-y-1.5" data-testid="pr-check-logs">
-                    <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
-                      <span>Job Logs</span>
-                      {#if logReport?.cached}
-                        <span class="gp-chip" data-tone="neutral">cached</span>
-                      {/if}
-                    </div>
-                    {#if logsLoadingKey === rowKey}
-                      <div class="text-textMuted">Loading Actions job logs…</div>
-                    {:else if logReport && !logReport.available}
-                      <div class="text-warn">{logReport.error || "Job logs unavailable."}</div>
-                    {:else if logReport}
-                      {#if logReport.failed_steps.length > 0}
-                        <div class="space-y-1" data-testid="pr-check-failed-steps">
-                          {#each logReport.failed_steps as step, sIdx (sIdx)}
-                            <div class="rounded bg-surface/70 px-2 py-1 font-mono space-y-0.5">
-                              <div class="text-danger font-medium">Step failed: {step.name}</div>
-                              {#each step.error_lines as errLine, eIdx (eIdx)}
-                                <div class="whitespace-pre-wrap text-textPrimary/90">{errLine}</div>
-                              {/each}
-                            </div>
-                          {/each}
-                        </div>
-                      {/if}
-                      {#if logReport.log_tail}
-                        <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{logReport.log_tail}</pre>
-                      {:else}
-                        <div class="text-textMuted">Job log output was empty.</div>
-                      {/if}
-                      {#if logReport.truncated}
-                        <div class="text-meta text-warn">Showing trailing 128 KiB of {Math.round(logReport.total_bytes / 1024)} KiB log output.</div>
-                      {/if}
-                    {/if}
-                  </div>
-                </div>
-              {/if}
-            </div>
-          {/each}
+          {#each checkRows.attention as row (row.key)}{@render checkRow(row)}{/each}
+          {#if checkRows.passing.length > 0}
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              aria-expanded={showPassing}
+              data-testid="pr-checks-passing"
+              onclick={() => (showPassing = !showPassing)}
+            >{showPassing ? "Hide" : "Show"} {checkRows.passing.length} passed</button>
+            {#if showPassing}
+              {#each checkRows.passing as row (row.key)}{@render checkRow(row)}{/each}
+            {/if}
+          {/if}
         </div>
       </div>
     {/if}
@@ -1056,7 +1311,7 @@
             type="button"
             class="gp-btn"
             data-size="sm"
-            disabled={preflightLoading}
+            disabled={preflightLoading || busy}
             onclick={() => void loadPreflight()}
           >{preflightLoading ? "Checking…" : "Re-run"}</button>
         </div>
@@ -1113,7 +1368,7 @@
           {#if currentOrderEntry}
             <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
               {#if currentOrderEntry.depends_on.length > 0}
-                <span class="text-warn">land first: {currentOrderEntry.depends_on.map((n) => `#${n}`).join(", ")}</span>
+                <span class="text-warn">land first: {#each currentOrderEntry.depends_on as n, i (n)}{i > 0 ? ", " : ""}{@render prReference(n)}{/each}</span>
               {:else}
                 <span>no upstream PR dependencies</span>
               {/if}
@@ -1126,7 +1381,7 @@
           {#each currentConflicts as pair, cIdx (cIdx)}
             {@const peer = pair.pr_a === number ? pair.pr_b : pair.pr_a}
             <div class="text-danger text-meta font-mono">
-              Conflicts with PR #{peer} ({pair.paths_total} file{pair.paths_total === 1 ? "" : "s"}): {pair.paths.slice(0, 5).join(", ")}
+              Conflicts with {@render prReference(peer)} ({pair.paths_total} file{pair.paths_total === 1 ? "" : "s"}): {pair.paths.slice(0, 5).join(", ")}
             </div>
           {/each}
           {#if effectivePrOrder.truncated}
@@ -1134,6 +1389,8 @@
           {/if}
         {:else if effectivePrOrderLoading}
           <div class="text-meta text-textMuted">Analyzing open pull requests…</div>
+        {:else}
+          <div class="text-meta text-textMuted">Not analyzed: the open pull requests haven't been listed. Refresh to analyze them now.</div>
         {/if}
       </div>
     {/if}
@@ -1290,7 +1547,7 @@
           <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
           delete branch
         </label>
-        {#if preflightBlocked}
+        {#if overrideOffered}
           <label class="flex items-center gap-1.5 text-meta text-warn">
             <Checkbox ariaLabel="Override preflight" checked={overridePreflight} disabled={busy || locked} onchange={(next) => (overridePreflight = next)} />
             override preflight
@@ -1317,7 +1574,7 @@
         >Merge…</button>
       </div>
     {/if}
-    {/if}
+    </div>
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>

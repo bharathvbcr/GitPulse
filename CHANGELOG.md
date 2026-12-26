@@ -13,6 +13,28 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Pull requests show up where you work.** Branch rows, worktrees, Work, code
+  stacks, commits, Fleet and the header carry a chip with the pull request's
+  number, toned by its checks. Resting on one shows a card with the title, state,
+  checks, review, branches, author and size, and the age of the read it comes
+  from. A card never calls `gh`: chips appear once Work has read the repository.
+- **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
+  view, `#` and a number in the command palette, and the header chip open it
+  under **Work → Remote**, merged and closed ones included.
+- **A pull request's Conversation tab** shows its comments, reviews and inline
+  threads, with resolved, outdated and hidden ones folded. It is read when the
+  tab is first opened, and says what was left out or couldn't be read.
+- `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
+  asks, commit messages and pull request text are links to the pull request. A
+  bare number is one only when the last read of that conversation's own
+  repository lists it; an address is one whenever it names that repository.
+- **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
+  places one review thread in an agent's prompt. Neither sends anything by
+  itself, and GitHub text is marked as other people's words, never typed into a
+  plain terminal.
+- A pull request's description is rendered as Markdown, and its header shows
+  state, checks, review and merge state as labelled chips.
+
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -313,6 +335,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
+  page refreshes while it is being worked out.
+- A refresh whose pull request listing failed keeps the list and the open pull
+  request on screen, and says how old they are.
+- A pull request with changes requested is no longer shown in green as reviewed,
+  and the author's own replies no longer count as its first review.
+- An open pull request says when newer commits arrived and can be refreshed.
+  Inline comments can't be submitted against a commit other than the one shown.
+- Submitting a code stack no longer takes a fork's pull request for your branch,
+  and its preview says when pull requests couldn't be read.
+- Opening Mavi again no longer brings back a message that was already used, and
+  handing Mavi a message keeps an unsent draft.
+- Text between two `---` lines is no longer dropped from commit messages and
+  conversations.
+- A review comment on a line holding a code fence can no longer run on into the
+  agent's instructions.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
