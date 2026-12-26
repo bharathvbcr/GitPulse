@@ -16558,12 +16558,27 @@ done
                 |_, _| Ok(()),
                 INJECTED_TRANSPORT,
             );
-            let after_end = crate::engine::agent_bus::list_reconciled_peers(&repo_b_str).unwrap();
-            let ended_peer = after_end
-                .iter()
-                .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
-                .unwrap();
-            assert_eq!(ended_peer.record.turn_state, "exited");
+            // `run_notify` waits 200 ms for this write and then leaves it running, so
+            // on a slow machine it can land after the call has returned.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            for repo in [&repo_a_str, &repo_b_str] {
+                loop {
+                    let after_end = crate::engine::agent_bus::list_reconciled_peers(repo).unwrap();
+                    let ended_peer = after_end
+                        .iter()
+                        .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
+                        .unwrap();
+                    if ended_peer.record.turn_state == "exited" {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the peer in {repo} is still {:?}",
+                        ended_peer.record.turn_state
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
 
         #[test]
