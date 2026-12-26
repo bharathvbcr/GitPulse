@@ -142,6 +142,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },
   { section: "integrations", label: "Issue trackers", settings: ["integration-linear", "integration-jira"] },
 
+  { section: "permissions", label: "Organization policy", settings: ["organization-policy"] },
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },

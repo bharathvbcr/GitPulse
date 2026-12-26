@@ -2,8 +2,9 @@
 //! OS-managed, admin-owned directory:
 //!
 //! - macOS: `/Library/Application Support/Waylode/managed/policy.json`
-//! - Windows: `%ProgramData%\Waylode\managed\policy.json`
 //! - Linux: `/etc/waylode/policy.json`
+//! - Windows: `Waylode\managed\policy.json` in the machine's `ProgramData`. A
+//!   file there that is not an administrator's is passed over.
 //!
 //! Security model:
 //! - Symlinks and non-admin-owned or non-admin-writable files/directories are
@@ -15,6 +16,7 @@
 //!   policy cannot silently re-enable updates or unlock channels.
 //!   `tool_config` does the same: with a rejected policy its settings cannot be
 //!   read, and the gated MCP tools are refused.
+//! - Settings locked by `locked_tool_config` are enforced by [`locks`].
 
 use crate::isolation::effective::{
     is_admin_owned_non_writable, managed_dirs_for, verify_managed_paths_ownership,
@@ -24,11 +26,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use url::Url;
 
+pub mod locks;
+
 /// Managed enterprise policy file name inside the managed directories.
 pub const ENTERPRISE_POLICY_FILE: &str = "policy.json";
 
 /// Supported `policy.json` schema version.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
+
+/// The channels `pinned_channel` can name, without the legacy names it also takes.
+pub const PINNABLE_CHANNELS: &[&str] = &["oss-stable", "oss-beta", "labs-stable", "labs-beta"];
 
 /// Maximum bytes read from `policy.json` (1 MiB) to bound startup I/O.
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
@@ -54,10 +61,14 @@ pub struct EnterprisePolicy {
     /// Optional HTTPS base URL for an enterprise update mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_update_base_url: Option<String>,
-    /// Partial JSON object of `ToolConfig` fields locked by IT policy and
-    /// overlaid onto user-writable `tools.json` during `tool_config::load()`.
+    /// Settings of the user-writable `tools.json` that the policy decides, in the
+    /// shape they have there. Only those in [`locks::LOCKABLE`] can be locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_tool_config: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Keys this build does not know. They are reported, not refused: refusing
+    /// the file would also block updates over a key a newer build understands.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for EnterprisePolicy {
@@ -68,6 +79,7 @@ impl Default for EnterprisePolicy {
             pinned_channel: None,
             custom_update_base_url: None,
             locked_tool_config: None,
+            unknown: serde_json::Map::new(),
         }
     }
 }
@@ -161,10 +173,98 @@ pub fn load_enterprise_policy() -> PolicyLoadOutcome {
     if let Some(dir) = test_managed::dir() {
         return load_enterprise_policy_in_dirs(&[dir], |_| Ok(true));
     }
-    load_enterprise_policy_in_dirs(
+    let outcome = load_enterprise_policy_in_dirs(
         &managed_dirs_for(ENTERPRISE_POLICY_FILE),
         is_admin_owned_non_writable,
-    )
+    );
+    warn_once_per_reason(&outcome);
+    outcome
+}
+
+/// Logs a rejection when it is new. Settings reads load the policy every few
+/// seconds, and the same line each time would bury the rest of the log.
+fn warn_once_per_reason(outcome: &PolicyLoadOutcome) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let reason = match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => Some(reason.clone()),
+        PolicyLoadOutcome::Absent | PolicyLoadOutcome::Loaded { .. } => None,
+    };
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last != reason {
+        if let Some(reason) = &reason {
+            log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
+        }
+        *last = reason;
+    }
+}
+
+/// Reads the text of a policy file, refusing one over [`MAX_POLICY_BYTES`].
+pub fn read_policy_text(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    if (text.len() as u64) > MAX_POLICY_BYTES {
+        return Err(format!(
+            "enterprise policy '{}' exceeds {MAX_POLICY_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(text)
+}
+
+/// Parses and validates the text of a `policy.json`, as [`load_enterprise_policy`]
+/// does once the file's ownership has been checked.
+pub fn parse_policy(text: &str) -> Result<EnterprisePolicy, String> {
+    validate_policy(serde_json::from_str(text).map_err(|err| format!("malformed JSON: {err}"))?)
+}
+
+/// The verdict on a policy that is not installed.
+#[derive(Debug, Serialize)]
+pub struct PolicyCheck {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub locked_settings: Vec<locks::LockedSetting>,
+    pub problems: Vec<String>,
+}
+
+/// What [`parse_policy`]'s answer would mean once installed.
+pub fn check_policy(parsed: Result<EnterprisePolicy, String>) -> PolicyCheck {
+    match parsed {
+        Ok(policy) => {
+            let problems = policy_problems(&policy);
+            let outcome = PolicyLoadOutcome::Loaded {
+                policy,
+                path: PathBuf::new(),
+            };
+            PolicyCheck {
+                ok: problems.is_empty(),
+                error: None,
+                locked_settings: locks::ActiveLocks::from_outcome(&outcome).settings(),
+                problems,
+            }
+        }
+        Err(error) => PolicyCheck {
+            ok: false,
+            error: Some(error),
+            locked_settings: Vec::new(),
+            problems: Vec::new(),
+        },
+    }
+}
+
+/// Every entry of `policy` that is not in force, with the reason.
+pub fn policy_problems(policy: &EnterprisePolicy) -> Vec<String> {
+    policy
+        .unknown
+        .keys()
+        .map(|key| format!("\"{key}\" is not a policy key this version knows"))
+        .chain(locks::locks_of(policy).1)
+        .collect()
 }
 
 /// Testable core of [`load_enterprise_policy`] accepting explicit directories
@@ -180,7 +280,6 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 let reason = format!("failed to stat '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
                 return PolicyLoadOutcome::Rejected { path, reason };
             }
         };
@@ -190,7 +289,6 @@ where
                 "enterprise policy '{}' is a symlink and is refused",
                 path.display()
             );
-            log::warn!(target: "enterprise_policy", "{reason}");
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
@@ -199,63 +297,19 @@ where
                 "enterprise policy '{}' is not a regular file",
                 path.display()
             );
-            log::warn!(target: "enterprise_policy", "{reason}");
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
         if let Err(reason) = verify_managed_paths_ownership(dir, &[&path], &ownership_check) {
-            log::warn!(
-                target: "enterprise_policy",
-                "rejecting enterprise policy '{}': {reason}",
-                path.display()
-            );
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(err) => {
-                let reason = format!("failed to open '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
+        return match read_policy_text(&path).and_then(|text| {
+            parse_policy(&text).map_err(|err| format!("'{}': {err}", path.display()))
+        }) {
+            Ok(policy) => PolicyLoadOutcome::Loaded { policy, path },
+            Err(reason) => PolicyLoadOutcome::Rejected { path, reason },
         };
-
-        let mut buf = String::new();
-        if let Err(err) = file.take(MAX_POLICY_BYTES + 1).read_to_string(&mut buf) {
-            let reason = format!("failed to read '{}': {err}", path.display());
-            log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-            return PolicyLoadOutcome::Rejected { path, reason };
-        }
-        if (buf.len() as u64) > MAX_POLICY_BYTES {
-            let reason = format!(
-                "enterprise policy '{}' exceeds {MAX_POLICY_BYTES} bytes",
-                path.display()
-            );
-            log::warn!(target: "enterprise_policy", "{reason}");
-            return PolicyLoadOutcome::Rejected { path, reason };
-        }
-
-        let parsed: EnterprisePolicy = match serde_json::from_str(&buf) {
-            Ok(p) => p,
-            Err(err) => {
-                let reason = format!("malformed JSON in '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
-        };
-
-        match validate_policy(parsed) {
-            Ok(policy) => return PolicyLoadOutcome::Loaded { policy, path },
-            Err(reason) => {
-                log::warn!(
-                    target: "enterprise_policy",
-                    "rejecting invalid enterprise policy '{}': {reason}",
-                    path.display()
-                );
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
-        }
     }
 
     PolicyLoadOutcome::Absent

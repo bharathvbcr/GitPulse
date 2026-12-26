@@ -642,6 +642,14 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
          quits",
     ),
     (
+        "src/commands/enterprise.rs",
+        ".opener()",
+        1,
+        Outside::Opener,
+        "opens the policy console in the person's browser, which outlives Waylode: in-process \
+         `ShellExecuteExW` on Windows, `xdg-open` on Linux, and not used on macOS",
+    ),
+    (
         "src/desktop/shell.rs",
         ".opener()",
         4,

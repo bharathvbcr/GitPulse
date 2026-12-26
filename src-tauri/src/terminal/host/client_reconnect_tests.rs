@@ -417,7 +417,7 @@ fn answer(
                 })
             })
             .collect(),
-        Request::Receipts | Request::OrchestrationSnapshot => serde_json::json!([]),
+        Request::Receipts | Request::OrchestrationSnapshot { .. } => serde_json::json!([]),
         Request::Size { session } => {
             ask(format!("size {session}"))?;
             serde_json::json!([24, 80])

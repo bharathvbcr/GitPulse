@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 224 contracts over
- * 608 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 227 contracts over
+ * 612 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -462,6 +462,9 @@ export const CONTRACTS = Object.freeze([
   { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
   { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
   { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
+  { label: "isolation-signing-log", rustPath: rust("isolation", "git_signing_broker.rs"), tsPath: ts("isolation", "types.ts"), structs: ["SigningAuditEntry"] },
+  { label: "enterprise-policy", rustPath: rust("enterprise_status.rs"), tsPath: ts("enterprise", "types.ts"), structs: ["EnterprisePolicyStatus", "EnterpriseFloorStatus"] },
+  { label: "enterprise-locks", rustPath: rust("enterprise_policy", "locks.rs"), tsPath: ts("enterprise", "types.ts"), structs: ["LockedSetting"] },
   // Remote runners (spec 004): the Runners panel reads probe results, approvals,
   // sessions and budgets from these, and a renamed field would read as a runner
   // that is not ready, an approval that is gone, or a budget of nothing.

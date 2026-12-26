@@ -40,6 +40,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Load governor](LOAD_GOVERNOR.md) | Admission, build slots, pressure relief, leased-build defaults |
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
 | [Customization and workspace modes](CUSTOMIZATION.md) | Workspace modes (Minimal, Pure Git, Full Agentic), themes, Mods, keybindings, portable profiles |
+| [Organization policy](ORGANIZATION_POLICY.md) | Managed `policy.json`, locked settings, the isolation floor, `wl policy status`, `check` and `console` |
 | [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 

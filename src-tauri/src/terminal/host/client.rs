@@ -19,6 +19,7 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use crate::isolation::effective::IsolationAudit;
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
@@ -1240,6 +1241,23 @@ impl HostClient {
         )
     }
 
+    /// The newest `limit` entries of the egress and signing logs of the sessions
+    /// the host holds.
+    pub fn isolation_audit(&self, limit: usize) -> Result<IsolationAudit, String> {
+        let answer: serde_json::Value = self.call(
+            Request::OrchestrationSnapshot { audit: Some(limit) },
+            CALL_DEADLINE,
+        )?;
+        if answer.is_array() {
+            return Err(
+                "the running terminal host is from an earlier version and cannot report its logs; it is replaced once its sessions have ended"
+                    .into(),
+            );
+        }
+        serde_json::from_value(answer)
+            .map_err(|e| format!("The terminal host answered in a form this app cannot read: {e}"))
+    }
+
     /// Best-effort mirror of `SessionStart` metadata into `gitpulse-ptyd` so an
     /// app restart adopts `conversation_id` and `artifact_dir` intact.
     pub fn set_agent_meta(&self, session: &str, meta: crate::terminal::AgentSessionMeta) {
@@ -1956,7 +1974,11 @@ impl Inner {
         };
         self.adopted.store(true, Ordering::Release);
         if !listed.is_empty() {
-            if let Ok(value) = conn.call(Request::OrchestrationSnapshot, &[], CALL_DEADLINE) {
+            if let Ok(value) = conn.call(
+                Request::OrchestrationSnapshot { audit: None },
+                &[],
+                CALL_DEADLINE,
+            ) {
                 if value.is_array() {
                     if let Ok(snapshots) =
                         serde_json::from_value::<Vec<crate::terminal::HostedSessionMeta>>(value)

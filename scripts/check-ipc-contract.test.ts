@@ -503,7 +503,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 587 with cmd_get_range_files (the files a branch comparison changes).
     // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
     // 590 with cmd_get_file_history (one file's commits, followed through renames).
-      expect(found.size).toBe(590);
+    // 592 with cmd_enterprise_policy_status and cmd_isolation_signing_log (what an
+    // organization's policy decides, and what the signer was asked to sign).
+    // 593 with cmd_enterprise_console_open (the policy console, in the browser).
+    expect(found.size).toBe(593);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
@@ -543,6 +546,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_isolation_enforce_floor",
       "cmd_isolation_reconcile_lanes",
       "cmd_isolation_egress_log",
+      "cmd_isolation_signing_log",
     ]) {
       expect(found.has(isoCmd)).toBe(true);
     }

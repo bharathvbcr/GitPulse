@@ -234,8 +234,15 @@ export function getToolConfig(): Promise<ToolConfigView> {
   return invoke<ToolConfigView>("cmd_tool_config_get");
 }
 
-export function saveToolConfig(config: ToolConfigView["config"]): Promise<ToolConfigView> {
-  return invoke<ToolConfigView>("cmd_tool_config_save", { config });
+/**
+ * `base` is the config `config` was made from. Rust then leaves the settings an
+ * organization can lock as the person has them, unless `config` changed them.
+ */
+export function saveToolConfig(
+  config: ToolConfigView["config"],
+  base: ToolConfigView["config"] | null,
+): Promise<ToolConfigView> {
+  return invoke<ToolConfigView>("cmd_tool_config_save", { config, base });
 }
 
 export function getToolLadder(tool: ExternalTool): Promise<LadderAssessment> {

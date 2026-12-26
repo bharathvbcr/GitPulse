@@ -81,11 +81,13 @@ fn a_save_cannot_lift_a_lock_and_does_not_write_it_into_the_users_file() {
         page.mcp.worktrees = true;
         save(&page).unwrap();
         assert!(!load().unwrap().mcp.worktrees);
+        let refused = save_browser_settings(BrowserSettings { local_only: false }).unwrap_err();
         assert!(
-            save_browser_settings(BrowserSettings { local_only: false })
-                .unwrap()
-                .local_only
+            refused.contains("managed by your organization"),
+            "{refused}"
         );
+        assert!(browser_settings().local_only);
+        assert!(!on_disk(path).browser.local_only);
     });
 }
 
@@ -155,5 +157,64 @@ fn breaking_the_users_file_does_not_lift_a_tool_lock() {
         assert!(load().is_err());
         assert!(mcp_tool_refusal("devmap_search").is_some());
         assert_eq!(mcp_tool_refusal("waylode_terminal_spawn"), None);
+    });
+}
+
+/// The settings a policy cannot promise to lock are still laid over the file,
+/// beside the ones it can, and a save keeps the person's own value of both.
+#[test]
+fn a_setting_outside_the_lockable_ones_is_still_in_force_and_not_saved() {
+    with_managed(|path, policy| {
+        lock(
+            policy,
+            json!({
+                "compiler_cache_off": true,
+                "review_gate": { "default_on": false, "repositories": { "/repo/.git": true } }
+            }),
+        );
+        assert!(!compiler_cache_enabled());
+        assert_eq!(review_gate_enabled("/repo/.git"), Ok(true));
+        assert_eq!(review_gate_enabled("/other/.git"), Ok(false));
+        save(&load().unwrap()).unwrap();
+        let file = on_disk(path);
+        assert!(!file.compiler_cache_off);
+        assert!(file.review_gate.repositories.is_empty());
+    });
+}
+
+/// What the person chose beyond the defaults still holds while the policy is
+/// not known; what they chose below them does not.
+#[test]
+fn while_the_policy_is_not_known_nothing_is_looser_than_the_person_chose() {
+    with_managed(|path, policy| {
+        fs::write(
+            path,
+            r#"{"version":1,"shared_checkout_guard":"enforce","cross_worktree_claim_guard":"off",
+                "mcp":{"terminal":false,"awake":true},"features":{"disabled":["view:mavi"]},
+                "land_queue":{"post_land_restack":"auto"}}"#,
+        )
+        .unwrap();
+        let dir = path.parent().unwrap();
+        for bad in [
+            "not json",
+            r#"{"locked_tool_config":{"mcp":{"tasks":false},"browser":{"local_only":"yes"}}}"#,
+        ] {
+            fs::write(policy, bad).unwrap();
+            assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Enforce);
+            assert_eq!(
+                shared_checkout_guard_in(dir),
+                SharedCheckoutGuardMode::Enforce
+            );
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+            let cfg = load_or_default();
+            assert!(!cfg.mcp.terminal && !cfg.mcp.awake, "{bad}");
+            assert!(!feature_enabled("view:mavi"), "{bad}");
+            assert_eq!(
+                cfg.land_queue.post_land_restack,
+                crate::engine::land_queue::PostLandRestackMode::Suggest
+            );
+        }
+        // The entries that could be read hold beside the one that could not.
+        assert!(!load_or_default().mcp.tasks);
     });
 }
