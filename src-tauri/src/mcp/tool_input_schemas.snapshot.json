@@ -138,6 +138,28 @@
         "minimum": 1,
         "type": "integer"
       },
+      "kind": {
+        "description": "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
+        "enum": [
+          "exact",
+          "structural",
+          "near"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Leave out groups whose smallest member has fewer syntax nodes than this",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,

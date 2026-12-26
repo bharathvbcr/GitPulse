@@ -877,7 +877,7 @@ for reopening, because neither the terminal's listing (which marks a session
 as ending before its first signal) nor the agent's process (alive through its
 hangup grace) tells that case from a slow close. It is **not reachable over MCP** and
 nothing is parked on its own. An observed session is never parked, and Codex
-cannot be resumed from Waylode, so neither is offered.
+does not report when it is waiting, so neither is offered.
 
 ### Owner action: the shim cutover
 

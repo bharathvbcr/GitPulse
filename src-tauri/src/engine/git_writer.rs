@@ -25,10 +25,10 @@ use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
-pub use crate::leak_scan::staged::Policy as SecretPolicy;
 use crate::leak_scan::staged::{
     guard_commit_with_message as guard_staged_secrets, guard_tag_message,
 };
+pub use crate::leak_scan::staged::{Policy as SecretPolicy, ShownFindings};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -2675,7 +2675,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2819,7 +2819,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
@@ -5147,15 +5147,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// [`Self::push_planned`], with the secret scan of the commits the push
     /// would send run under the repository lock just before it.
-    /// [`SecretPolicy::HumanOverride`] skips the scan, and only the "Push
-    /// anyway" button reaches it.
+    /// [`SecretPolicy::HumanOverride`] lets through what a person was shown,
+    /// and only the "Push anyway" button reaches it.
     pub fn push_planned_with_policy(
         repo_path: &str,
         args: &[String],
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if args.first().map(String::as_str) != Some("push") {
             return Err("internal: planned push argv must start with push".into());
         }
@@ -5228,7 +5228,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
+        let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         crate::engine::remotes::require_configured(&repo, remote)?;

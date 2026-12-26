@@ -12,7 +12,8 @@
 //! Fails closed. A git command that fails, times out or overflows its output
 //! cap, a patch the parser cannot account for line by line, and a blob that
 //! could not be read all refuse the commit with the reason. Only a person, in
-//! the commit view, can let a refused commit through ([`Policy::HumanOverride`]).
+//! the commit view, can let a refused commit through ([`Policy::HumanOverride`]),
+//! and only past the findings that refusal showed.
 
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, BlobLines, Paired, RawEntry,
@@ -23,6 +24,7 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, DEFAULT_TIMEOUT, MAX_DRAINED_OUTPUT_BYTES,
 };
 use crate::ipc_error::{CommandError, IpcErrorKind};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
 
@@ -293,35 +295,133 @@ fn stream_blob(repo: &Path, entry: &RawEntry, size: u64, tally: &mut Tally) {
 }
 
 /// Who may let a refused commit through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Policy {
     /// Scan, and refuse on any finding, skip or failed scan.
     Enforce,
-    /// A person saw the refusal in the commit view and chose to commit
-    /// anyway. Reachable only from that button: no MCP tool or agent path
-    /// constructs it.
-    HumanOverride,
+    /// A person saw these findings in a refusal and chose to go on anyway.
+    /// The scan runs again, and refuses again when it finds anything they
+    /// were not shown. Reachable only from the button under that refusal: no
+    /// MCP tool or agent path constructs it.
+    HumanOverride(ShownFindings),
+}
+
+/// What a refusal shows: the part of its detail an override hands back.
+/// Shapes, redacted paths and lines, never a value. A field the caller left
+/// out is empty, which approves less, never more.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShownFindings {
+    pub hits: Vec<ShownHit>,
+    pub hits_total: u64,
+    pub skipped: Vec<ShownSkip>,
+    pub skipped_total: u64,
+    /// Why the scan reached no verdict, when it did not.
+    pub failure: Option<String>,
+}
+
+/// One line that looks like a credential, as a refusal lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownHit {
+    pub rule: String,
+    pub path: String,
+    pub line: u32,
+}
+
+/// One unread input, as a refusal lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownSkip {
+    pub path: String,
+    pub reason: SkipReason,
+    pub bytes: Option<u64>,
+}
+
+impl ShownFindings {
+    fn of(tally: &Tally, failure: Option<&ScanFailure>) -> Self {
+        Self {
+            hits: tally
+                .hits
+                .iter()
+                .map(|hit| ShownHit {
+                    rule: hit.rule.to_string(),
+                    path: shown(&hit.path),
+                    line: hit.line,
+                })
+                .collect(),
+            hits_total: tally.hits_total,
+            skipped: tally
+                .skipped
+                .iter()
+                .map(|skip| ShownSkip {
+                    path: shown(&skip.path),
+                    reason: skip.reason,
+                    bytes: skip.bytes,
+                })
+                .collect(),
+            skipped_total: tally.skipped_total,
+            failure: failure.map(|failure| failure.0.clone()),
+        }
+    }
+
+    /// Whether a person shown `self` was shown everything in `now`. Fewer
+    /// findings than they saw are covered; one they did not see is not.
+    ///
+    /// Two things are matched loosely, because an exact match could refuse
+    /// every override: where a scan runs out of time moves from run to run,
+    /// and a scan that failed again showed nothing the first time either.
+    pub(super) fn covers(&self, now: &Self) -> bool {
+        if now.failure.is_some() {
+            return self.failure.is_some();
+        }
+        let out_of_time = |skip: &ShownSkip| skip.reason == SkipReason::TimeLimit;
+        let ran_out = self.skipped.iter().any(out_of_time);
+        now.hits_total <= self.hits_total
+            && now.hits.iter().all(|hit| self.hits.contains(hit))
+            && (ran_out || now.skipped_total <= self.skipped_total)
+            && now
+                .skipped
+                .iter()
+                .all(|skip| (ran_out && out_of_time(skip)) || self.skipped.contains(skip))
+    }
+}
+
+/// Refuse a scan that is not clean, unless a person was shown all it found.
+pub(super) fn refuse_unless_shown(
+    gate: Gate,
+    policy: &Policy,
+    tally: Option<&Tally>,
+    failure: Option<&ScanFailure>,
+) -> Result<(), CommandError> {
+    let refused = refusal(gate, tally, failure);
+    let Policy::HumanOverride(approved) = policy else {
+        return Err(refused);
+    };
+    let empty = Tally::default();
+    if approved.covers(&ShownFindings::of(tally.unwrap_or(&empty), failure)) {
+        log::warn!(
+            target: "leak_scan",
+            "{} proceeds past the secret scan on a person's explicit override",
+            gate.wording().name
+        );
+        return Ok(());
+    }
+    Err(refused.map_message(|text| {
+        format!("The secret scan now finds something you were not shown. Check it again.\n{text}")
+    }))
 }
 
 /// Rows named in the refusal's text; the detail carries the full lists.
 const NAMED_IN_MESSAGE: usize = 5;
 
 /// The commit gate. `Ok` means the staged changes, and `message` when the
-/// commit is given one, were scanned and are clean, or a person overrode the
-/// gate.
+/// commit is given one, were scanned and are clean, or hold only what a person
+/// was shown and let through.
 pub fn guard_commit_with_message(
     repo: &Path,
     pathspec: &[String],
     message: Option<&str>,
     policy: Policy,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "commit proceeds past the secret scan on a person's explicit override"
-        );
-        return Ok(());
-    }
     let scan = scan_staged(repo, pathspec).map(|mut scan| {
         if let Some(message) = message {
             scan_message("commit message", message.as_bytes(), &mut scan.tally);
@@ -340,32 +440,25 @@ pub fn guard_commit_with_message(
             );
             Ok(())
         }
-        Ok(scan) => Err(refusal(Gate::Commit, Some(&scan.tally), None)),
-        Err(failure) => Err(refusal(Gate::Commit, None, Some(&failure))),
+        Ok(scan) => refuse_unless_shown(Gate::Commit, &policy, Some(&scan.tally), None),
+        Err(failure) => refuse_unless_shown(Gate::Commit, &policy, None, Some(&failure)),
     }
 }
 
-/// The annotated tag gate. `Ok` means `message` was scanned and is clean, or a
-/// person overrode the gate.
+/// The annotated tag gate. `Ok` means `message` was scanned and is clean, or
+/// holds only what a person was shown and let through.
 pub fn guard_tag_message(
     tag_name: &str,
     message: &str,
     policy: Policy,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "tag creation proceeds past the secret scan on a person's explicit override"
-        );
-        return Ok(());
-    }
     let mut tally = Tally::default();
     scan_message(&format!("tag:{tag_name}"), message.as_bytes(), &mut tally);
     note_scan_completed();
     if tally.is_clean() {
         Ok(())
     } else {
-        Err(refusal(Gate::Tag, Some(&tally), None))
+        refuse_unless_shown(Gate::Tag, &policy, Some(&tally), None)
     }
 }
 
@@ -485,26 +578,15 @@ pub fn refusal(gate: Gate, tally: Option<&Tally>, failure: Option<&ScanFailure>)
             message.push_str(&format!("\n  and {unnamed} more"));
         }
     }
-    let hits: Vec<serde_json::Value> = tally
-        .hits
-        .iter()
-        .map(|h| serde_json::json!({ "rule": h.rule, "path": shown(&h.path), "line": h.line }))
-        .collect();
-    let skipped: Vec<serde_json::Value> = tally
-        .skipped
-        .iter()
-        .map(
-            |s| serde_json::json!({ "path": shown(&s.path), "reason": s.reason, "bytes": s.bytes }),
-        )
-        .collect();
+    let found = ShownFindings::of(tally, failure);
     let detail = serde_json::json!({
         "gate": words.name,
         "engine": ENGINE,
-        "hits": hits,
-        "hits_total": tally.hits_total,
-        "skipped": skipped,
-        "skipped_total": tally.skipped_total,
-        "failure": failure.map(|f| f.0.clone()),
+        "hits": found.hits,
+        "hits_total": found.hits_total,
+        "skipped": found.skipped,
+        "skipped_total": found.skipped_total,
+        "failure": found.failure,
     });
     CommandError::typed_with_detail(IpcErrorKind::SecretScanBlocked, message, detail)
 }

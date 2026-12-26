@@ -798,6 +798,12 @@ fn list_is_newest_first_with_stats_and_says_when_it_was_cut() {
     assert!(all.entries[2].additions >= 3);
     // Newer ones are against the previous checkpoint: one new file, one edit.
     assert_eq!(all.entries[0].files, 2);
+    assert_eq!(all.entries[0].touched_files, ["n2.txt", "tracked.txt"]);
+    let answer = serde_json::to_value(&all.entries[0]).unwrap();
+    assert!(
+        answer.get("touched_files").is_none(),
+        "in-process only: {answer}"
+    );
     assert_eq!(all.entries[0].created_at, 20_002);
     assert!(all.entries.iter().all(|e| e.stats_complete));
 

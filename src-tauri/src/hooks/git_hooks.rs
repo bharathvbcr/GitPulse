@@ -51,10 +51,11 @@ pub fn is_mode(mode: &str) -> bool {
 }
 
 /// While the returned guard lives, git started on this thread has hook files
-/// that leave the scan out: a person let these secrets through in the app, and
-/// the hooks must not ask again.
-pub(crate) fn skip_for_override(policy: Policy) -> Option<GitVariable> {
-    (policy == Policy::HumanOverride).then(|| set_for_git(SKIP_SCAN_ENV, "1"))
+/// that leave the scan out: a person let these secrets through in the app,
+/// which scans again itself before it starts git, and the hooks must not ask
+/// again.
+pub(crate) fn skip_for_override(policy: &Policy) -> Option<GitVariable> {
+    matches!(policy, Policy::HumanOverride(_)).then(|| set_for_git(SKIP_SCAN_ENV, "1"))
 }
 
 /// Runs one mode with the arguments after its name:
@@ -358,7 +359,7 @@ mod tests {
             GitWriter::commit_with_policy(root.to_str().unwrap(), "m", false, policy, false)
         };
         assert!(commit(SecretPolicy::Enforce).is_err());
-        commit(SecretPolicy::HumanOverride).unwrap();
+        commit(SecretPolicy::HumanOverride(Default::default())).unwrap();
         std::fs::write(root.join("a.txt"), "two\n").unwrap();
         git_in(root, &["add", "a.txt"]);
         assert!(

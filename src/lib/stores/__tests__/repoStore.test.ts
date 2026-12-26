@@ -2930,10 +2930,10 @@ describe("repoStore diff selection", () => {
       transcriptPath: "/tmp/transcript.jsonl",
       summary: "desktop staged commit",
     };
-    await store.commit("feat: with session", false, false, false, sessionContext);
-    await store.commit("feat: without session", false, false);
-    await store.quickCommit("feat: quick with session", false, false, sessionContext);
-    await store.quickCommit("feat: quick without session", false);
+    await store.commit("feat: with session", false, null, false, sessionContext);
+    await store.commit("feat: without session", false, null);
+    await store.quickCommit("feat: quick with session", null, false, sessionContext);
+    await store.quickCommit("feat: quick without session", null);
 
     expect(payloads[0]).toEqual({
       cmd: "cmd_commit",
@@ -2941,7 +2941,6 @@ describe("repoStore diff selection", () => {
         repoPath: "/r/provenance",
         message: "feat: with session",
         amend: false,
-        allowSecrets: false,
         noVerify: false,
         sessionContext,
       },
@@ -2952,7 +2951,6 @@ describe("repoStore diff selection", () => {
         repoPath: "/r/provenance",
         message: "feat: without session",
         amend: false,
-        allowSecrets: false,
         noVerify: false,
       },
     });
@@ -2961,7 +2959,6 @@ describe("repoStore diff selection", () => {
       args: {
         repoPath: "/r/provenance",
         message: "feat: quick with session",
-        allowSecrets: false,
         noVerify: false,
         sessionContext,
       },
@@ -2971,7 +2968,6 @@ describe("repoStore diff selection", () => {
       args: {
         repoPath: "/r/provenance",
         message: "feat: quick without session",
-        allowSecrets: false,
         noVerify: false,
       },
     });
@@ -2992,9 +2988,9 @@ describe("repoStore diff selection", () => {
     const { store } = makeStore(invoke);
     await store.openRepo("/r/noverify");
 
-    const amendRes = await store.commit("", true, false, true);
+    const amendRes = await store.commit("", true, null, true);
     expect(amendRes.ok).toBe(true);
-    const quickRes = await store.quickCommit("feat: skip", false, true);
+    const quickRes = await store.quickCommit("feat: skip", null, true);
     expect(quickRes.ok).toBe(true);
 
     expect(calls).toEqual([
@@ -3004,7 +3000,6 @@ describe("repoStore diff selection", () => {
           repoPath: "/r/noverify",
           message: "",
           amend: true,
-          allowSecrets: false,
           noVerify: true,
         },
       },
@@ -3013,7 +3008,6 @@ describe("repoStore diff selection", () => {
         args: {
           repoPath: "/r/noverify",
           message: "feat: skip",
-          allowSecrets: false,
           noVerify: true,
         },
       },
@@ -4444,7 +4438,7 @@ describe("repoStore tag actions", () => {
       }),
     );
     await store.openRepo("/r/a");
-    const outcome = await store.publishRelease("v2.1.0", "Release v2.1.0", false, {
+    const outcome = await store.publishRelease("v2.1.0", "Release v2.1.0", null, {
       sign: true,
       signingKey: "SSHKEY",
     });
@@ -6388,15 +6382,23 @@ describe("a push the secret scan refused", () => {
 
   it("offers Push anyway, which alone sends the override, to the repository that was refused", async () => {
     const pushes: Record<string, unknown>[] = [];
+    const detail = {
+      gate: "push",
+      hits: [{ rule: "aws access key id", path: "0123456789ab:k.env", line: 1 }],
+      hits_total: 1,
+      skipped: [],
+      skipped_total: 0,
+      failure: null,
+    };
     const { store } = makeStore(
       makeInvoke({
         cmd_push: async (_cmd, args) => {
           pushes.push({ ...(args ?? {}) });
-          if (!args?.allowSecrets) {
+          if (!args?.shownFindings) {
             throw new IpcError(
               "secret_scan_blocked",
               "Push blocked by the secret scan. Nothing was pushed.\n1 added line looks like a credential:\n  aws access key id at 0123456789ab:k.env:1",
-              { gate: "push" },
+              detail,
             );
           }
           return { policy: null, output: "pushed" } as never;
@@ -6415,8 +6417,33 @@ describe("a push the secret scan refused", () => {
     // The person moves to another repository before pressing the button.
     await store.openRepo("/r/b");
     expect(await toast!.action!.onClick()).toBe(true);
-    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, allowSecrets: true });
+    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, shownFindings: detail });
     expect(pushes).toHaveLength(2);
+  });
+
+  it("offers the override again when the scan finds what the first refusal did not show", async () => {
+    const found = [{ hits_total: 1 }, { hits_total: 2 }];
+    const shown: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          shown.push(args?.shownFindings);
+          const detail = found[shown.length - 1];
+          if (detail) throw new IpcError("secret_scan_blocked", `Push blocked: ${detail.hits_total}`, detail);
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push();
+    const offers = () => get(toastStore).filter((t) => t.action?.label === "Push anyway");
+    const [first] = offers();
+    // The first toast is done (it is dismissed); a second carries the new findings.
+    expect(await first.action!.onClick()).toBe(true);
+    expect(offers()).toHaveLength(2);
+    expect(offers()[1].message).toContain("Push blocked: 2");
+    expect(await offers()[1].action!.onClick()).toBe(true);
+    expect(shown).toEqual([undefined, found[0], found[1]]);
   });
 
   it("raises no override for any other failure", async () => {
@@ -6437,13 +6464,14 @@ describe("a push the secret scan refused", () => {
     const source = readFileSync(new URL("../repoStore.ts", import.meta.url), "utf8");
     const push = source.slice(source.indexOf("    push: async ("), source.indexOf("    reportIssue: async ("));
     const signature = push.slice(0, push.indexOf("=> {"));
-    expect(signature).not.toContain("allowSecrets");
-    // `run(true, …)` is the override; it is reached only through the toast's button.
-    expect(push.match(/run\(true/g)).toHaveLength(1);
-    expect(push).toContain("offerPushPastSecretScan(await run(false, target), () => run(true, refused))");
+    expect(signature).not.toContain("shown");
+    // `run(seen, …)` is the override; it is reached only through the toast's button.
+    expect(push.match(/run\(seen/g)).toHaveLength(1);
+    expect(push).toContain("(seen) => run(seen, refused))");
+    expect(push).toContain("return run(null, target);");
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
-    expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+    expect(offer).toContain("await again(shown)");
   });
 });
 

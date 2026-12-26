@@ -248,6 +248,8 @@
           {
             symbol_name: "unused_helper", file_path: "src/legacy.rs",
             confidence: 0.9, is_exempt: false, exemption_reason: null,
+            evidence: { sites: 1, first_path: "src/main.rs", first_byte: 120, first_line: 9 },
+            test_reachability: "tested_only", test_caller_count: 2,
           },
           {
             symbol_name: "kept_for_api", file_path: "src/api.rs",
@@ -260,6 +262,17 @@
         walk_incomplete: undefined,
         overlay_note: undefined,
         rungs: { deterministic: 2, high: 1, speculative: 2, filtered_out: 0 },
+        dead_clusters: [
+          { cluster_id: 0, members: ["src/legacy.rs::a", "src/legacy.rs::b"], size: 2, confidence: 0.5, reason: "reached by nothing outside the component" },
+        ],
+        dead_clusters_truncated: 0,
+        dead_clusters_incomplete: undefined,
+        excluded: {
+          not_examined: 40, exempt: 6,
+          languages: [{ language: "rust", not_examined: 40, exempt: 6, by_reason: { exported: 40, entrypoint: 6 } }],
+        },
+        // Set on an impact answer only.
+        unresolved_namesakes: undefined,
       });
       const codeintelStatus = () => ({
         available: true,
@@ -276,6 +289,11 @@
         reason: null,
         index_state: null,
         recovery_command: null,
+        coverage_gaps: {
+          discovery_refused: 0, parse_failed: 2, pattern_recovered: 0, call_blind: 0, import_blind: 0,
+          not_parsed: 1, partial_parse: 0, resolution_budget: 0, over_limit: 1, excluded_by_policy: 0,
+        },
+        quarantined_count: 0,
       });
       const terminalRun = (args) => ({
         command: Array.isArray(args?.args) ? args.args.join(" ") : "true",

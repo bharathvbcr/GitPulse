@@ -35,7 +35,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
-  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
+  import { ipcErrorKind, shownFindings, type IpcErrorKind, type ShownFindings } from "../ipc/invoke";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -101,7 +101,7 @@
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
-  let commitError = $state<{ message: string; kind: IpcErrorKind } | null>(null);
+  let commitError = $state<{ message: string; kind: IpcErrorKind; shown: ShownFindings | null } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
@@ -272,7 +272,11 @@
     if (!outcome.ok) {
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+        shown: shownFindings(outcome.cause),
+      };
       return;
     }
     commitDraft.set("");
@@ -284,11 +288,11 @@
   }
 
   /**
-   * `allowSecrets` only from the "Commit anyway" button under a
+   * `shown` only from the "Commit anyway" button under a
    * `secret_scan_blocked` refusal: the person has read what the scan found
-   * (or could not read) and commits past it.
+   * (or could not read) and commits past that, and nothing found since.
    */
-  async function handleCommit(forceQuick = false, allowSecrets = false) {
+  async function handleCommit(forceQuick = false, shown: ShownFindings | null = null) {
     // A second commit would be queued behind this one and run again.
     if (commitRunning) return;
     const message = commitMessage.trim();
@@ -311,10 +315,10 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)
+          ? await repoStore.quickCommit(message, shown, skipHooks, sessionContext)
           : activeTarget
-            ? await repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)
-            : await repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext),
+            ? await repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts)
+            : await repoStore.commit(message, isAmending, shown, skipHooks, sessionContext),
         epoch,
       );
     } finally {
@@ -636,7 +640,12 @@
           data-size="sm"
           data-variant="danger"
           title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
+          onclick={() => {
+            // Read before the refusal is cleared.
+            const shown = commitError?.shown ?? null;
+            commitError = null;
+            void handleCommit(lastAttemptQuick, shown);
+          }}
         >
           Commit anyway
         </button>

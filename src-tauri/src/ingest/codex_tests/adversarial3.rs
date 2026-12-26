@@ -347,6 +347,8 @@ fn j01_a_deferred_resume_keeps_its_cursor_and_is_read_next_pass() {
         })
         .collect();
     with_roots(Some(claude.path()), Some(codex.path()), || pair.pass());
+    // Only a cursor without a usable saved context needs a replay to defer.
+    forget_saved_state(&w1);
     let before: Vec<Option<u64>> = paths.iter().map(|p| offset_of(&pair, p)).collect();
     assert!(before.iter().all(|o| o.is_some()), "{before:?}");
     for path in &paths {

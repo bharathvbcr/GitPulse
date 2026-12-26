@@ -245,7 +245,7 @@ window is next shown otherwise).
   so their shell commands and file writes are not gated by the command gate or the collision guard. Antigravity
   keeps the session brief, the peer inbox and notifications.
 - After a crash or reboot (on `main`, not in beta.1), an app-wide notice lists the agent sessions that were cut
-  off, and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children.
+  off, and "Reopen all" relaunches the Claude Code, Codex (macOS only) and Antigravity ones with resume, parents before children.
 - Under sustained memory pressure, pressure relief (on `main`, not in beta.1; default on) lowers the priority of
   running agent process trees and can pause the heaviest build subtree of a session Waylode launched; Health →
   Host load → Memory protection shows it. A launch is refused, not queued, on memory pressure, swap, compressor or low disk by

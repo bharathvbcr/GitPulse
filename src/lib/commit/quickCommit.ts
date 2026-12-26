@@ -52,7 +52,7 @@ export function defaultQuickCommitDeps(): QuickCommitPromptDeps {
         repoState.currentPath,
       ).context;
       return sessionContext
-        ? repoStore.quickCommit(message, false, false, sessionContext)
+        ? repoStore.quickCommit(message, null, false, sessionContext)
         : repoStore.quickCommit(message);
     },
     setDraft: (message) => repoStore.commitDraft.set(message),

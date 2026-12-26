@@ -28,12 +28,19 @@
   // A click on Rescan also asks Kingfisher for a second opinion, which is a
   // different request from the automatic in-process scan, so it is joined
   // under its own key: a click must not attach itself to an automatic scan
-  // that never starts Kingfisher.
+  // that never starts Kingfisher. A click that also reads commit history is a
+  // third request, for the same reason.
   const SECOND_OPINION_KEY = "\0second-opinion";
+  const HISTORY_KEY = "\0history";
 
-  function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
-    return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
+  function scanRepository(repoPath: string, secondOpinion: boolean, includeHistory: boolean): Promise<SecretsReport> {
+    const key = secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath;
+    return inflightScans.run(includeHistory ? key + HISTORY_KEY : key, () =>
+      invoke<unknown>("cmd_scan_secrets", {
+        repoPath,
+        ...(secondOpinion ? { secondOpinion: true } : {}),
+        ...(includeHistory ? { includeHistory: true } : {}),
+      }).then((payload) => {
         const next = parseSecretsReport(payload);
         if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
         return next;
@@ -57,6 +64,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
+  import Checkbox from "../Checkbox.svelte";
   import EmptyState from "../EmptyState.svelte";
   import HealthSection from "./HealthSection.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
@@ -133,6 +141,8 @@
   let errorMsg = $state<string | null>(null);
   let filter = $state<LocationFilter>("all");
   let expanded = $state(false);
+  /** Opt-in for the next Rescan: also read the commits already here. */
+  let includeHistory = $state(false);
   let nowMs = $state(Date.now());
   let failureCopied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -195,8 +205,11 @@
     pending = false;
   }
 
-  /** `secondOpinion` is true only for a click: an automatic scan never starts Kingfisher. */
-  async function scan(path?: string, secondOpinion = false) {
+  /**
+   * `secondOpinion` and `history` are true only for a click: an automatic scan
+   * never starts Kingfisher and never reads commit history.
+   */
+  async function scan(path?: string, secondOpinion = false, history = false) {
     const repoPath = path ?? $repoStore.currentPath;
     if (!repoPath) return;
     stopPending();
@@ -208,7 +221,7 @@
     held = null;
     const failureKey = `secrets:${repoPath}`;
     try {
-      const next = await scanRepository(repoPath, secondOpinion);
+      const next = await scanRepository(repoPath, secondOpinion, history);
       if (!next.ok) recordFailure(scanFailureCopy(next));
       // Per repository, not per pane: it must be recorded even when this pane
       // was left before the scan returned. A scan a newer one replaced is
@@ -240,6 +253,7 @@
     const path = currentPath;
     filter = "all";
     expanded = false;
+    includeHistory = false;
     if (!path) {
       report = null;
       errorMsg = null;
@@ -394,11 +408,20 @@
           Fix with agent
         </button>
       {/if}
+      <span title="On Rescan, also read the commits HEAD, local branches and tags reach. A long history is read in part, newest first.">
+        <Checkbox
+          label="Commit history"
+          checked={includeHistory}
+          disabled={loading || !$repoStore.currentPath}
+          testId="secrets-include-history"
+          onchange={(next) => (includeHistory = next)}
+        />
+      </span>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
-        onclick={() => scan(undefined, true)}
+        onclick={() => scan(undefined, true, includeHistory)}
         title="Rescan the working tree, then ask Kingfisher (when installed) for a second opinion"
         disabled={loading || !$repoStore.currentPath}
         aria-label="Rescan secrets"
@@ -465,7 +488,7 @@
       {/if}
       <div class="space-y-1 min-w-0 flex-1">
         <p class="font-medium">
-          {headline.title}{#if findings.length > 0}<span class="font-normal opacity-80"
+          {headline.title}{#if findings.length > 0 && !report.history_scanned}<span class="font-normal opacity-80"
               >{` · ${plural(distinctSecrets(findings), "distinct value")} shown`}</span
             >{/if}
         </p>
@@ -509,7 +532,7 @@
         {/each}
       </div>
 
-      <HealthTable caption="Secret findings in the working tree" columns={FINDING_COLUMNS}>
+      <HealthTable caption="Secret findings" columns={FINDING_COLUMNS}>
         {#each keyedList(previewRows, findingKey) as { item: finding, key } (key)}
           {@const copy = LOCATION_COPY[finding.location]}
           {@const sameValue = sizes.get(finding.secret_group) ?? 0}
@@ -539,7 +562,7 @@
             </td>
             <td class="px-3 py-1.5 text-textMuted capitalize">{finding.confidence || "—"}</td>
             <td class="px-2 py-1.5 text-right">
-              {#if finding.location !== "outside"}
+              {#if finding.location !== "outside" && finding.location !== "history"}
                 <button
                   type="button"
                   class="gp-icon-btn"

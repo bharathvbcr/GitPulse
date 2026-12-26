@@ -16,16 +16,18 @@
 //! opt-in deep scan, which also reads the files git ignores.
 //!
 //! The module is pure over bytes. [`staged`] (what a commit adds), [`range`]
-//! (what a push sends or a landing adds) and [`worktree`] (every tracked and untracked,
-//! non-ignored file on disk, the Health panel's Secrets scan) are the places
+//! (what a push sends or a landing adds), [`worktree`] (every tracked and untracked,
+//! non-ignored file on disk, the Health panel's Secrets scan) and [`history`]
+//! (the commits already here, when that scan is asked for them) are the places
 //! that run git.
 
+pub mod history;
 pub mod range;
 pub mod staged;
 pub mod worktree;
 pub mod worktree_include;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,7 +59,7 @@ pub struct Hit {
 
 /// Why an input was not read. Each one is a hole in the scan, and a hole is
 /// reported, never folded into "clean".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// Larger than the per-file cap.
@@ -70,7 +72,7 @@ pub enum SkipReason {
     /// ([`crate::fs_entry::names_database`]). A staged or pushed one is read
     /// from git's copy and is not skipped.
     Database,
-    /// Commits past the most one push scan reads.
+    /// Commits past the most one push or history scan reads.
     CommitLimit,
     /// Not reached before the scan's time limit.
     TimeLimit,

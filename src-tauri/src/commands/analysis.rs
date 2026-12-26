@@ -123,13 +123,22 @@ pub async fn cmd_scan_deps_health(repo_path: String) -> Result<DepsHealthReport,
 /// the report says it was unavailable and why. Kingfisher stdout is parsed in
 /// memory and dropped, never logged. A scan that skipped inputs is `partial`;
 /// no failure or gap is ever implied clean.
+///
+/// `include_history` (absent means false) also reads the commits HEAD, the
+/// local branches and the tags reach, within bounds; a history read in part,
+/// or not at all, makes the scan `partial`.
 #[tauri::command(async)]
 pub async fn cmd_scan_secrets(
     repo_path: String,
     second_opinion: Option<bool>,
+    include_history: Option<bool>,
 ) -> Result<crate::secrets::SecretsReport, IpcError> {
     off_thread(move || {
-        crate::secrets::scan_working_tree(&repo_path, second_opinion.unwrap_or(false))
+        crate::secrets::scan_working_tree(
+            &repo_path,
+            second_opinion.unwrap_or(false),
+            include_history.unwrap_or(false),
+        )
     })
     .await
 }
