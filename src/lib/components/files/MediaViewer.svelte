@@ -9,6 +9,7 @@
   const loadSvgPreviewViewer = () => import("./SvgPreviewViewer.svelte");
   export const loadTextFormatViewer = () => import("./preview/TextFormatViewer.svelte");
   export const loadBinaryFormatViewer = () => import("./preview/BinaryFormatViewer.svelte");
+  export const loadAssetViewer = () => import("./AssetViewer.svelte");
 </script>
 
 <script lang="ts">
@@ -56,6 +57,7 @@
       base64?: string | null;
       invalid_utf8_bytes?: number;
       disk_base?: string | null;
+      prefix_stamp?: string | null;
       eol?: LineEnding | null;
     };
     repoPath?: string | null;
@@ -119,6 +121,16 @@
   });
   let isBinaryView = $derived(
     blob.is_binary || (binaryFormat === "pdf" && Boolean(blob.text?.startsWith("%PDF-"))),
+  );
+  /**
+   * The asset viewer reads the working tree, so an old version never opens in
+   * it. Archives and PDFs have the richer viewer beside it, which needs the whole
+   * file: one past the text limit arrives as its first bytes alone.
+   */
+  let isAssetView = $derived(
+    blob.is_binary &&
+      !isOldVersion &&
+      (Boolean(blob.prefix_stamp) || (binaryFormat !== "archive" && binaryFormat !== "pdf")),
   );
 
   let lastRasterPath = untrack(() => filePath);
@@ -253,7 +265,7 @@
       </div>
     </div>
   </div>
-{:else if isMarkdown}
+{:else if isMarkdown && !blob.is_binary}
   <!-- MarkDev Integrated Markdown Viewer -->
   <LazyMount
     load={loadMarkDevViewer}
@@ -296,8 +308,21 @@
       onSendSelectionToAgent,
     }}
   />
+{:else if isAssetView}
+  <!-- Audio, video, game files, archives and every other binary -->
+  <LazyMount
+    load={loadAssetViewer}
+    name="The asset viewer"
+    props={{
+      filePath,
+      blob,
+      repoPath: effectiveRepoPath,
+      folderMode,
+      readOnly,
+    }}
+  />
 {:else if isBinaryView}
-  <!-- Archives, media, fonts, PDF, and the bytes of anything else -->
+  <!-- Archives, PDF, and any binary as an old version had it -->
   <LazyMount
     load={loadBinaryFormatViewer}
     name="The binary file viewer"

@@ -506,9 +506,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 595 with cmd_get_file_preview (tables, notebooks and archive listings) and the four
     // cmd_vscode_extensions_* commands (declarative VS Code extensions).
     // 596 with cmd_check_language_guards (layout checks in the file editor).
-    expect(found.size).toBe(596);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
+    // 600 with the asset viewer's cmd_inspect_asset, cmd_read_asset_bytes,
+    // cmd_read_asset_texture and cmd_read_asset_model.
+    expect(found.size).toBe(600);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

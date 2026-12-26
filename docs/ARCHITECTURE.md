@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["596 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["600 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (596 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (600 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -205,7 +205,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        596 Registered Handlers
+        600 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -334,6 +334,7 @@ for contracts, regression evidence and platform verification limits.
 
 - **`engine/`**: Git execution sandbox, output parsers, safe diff generation, blame readers, and repository status pollers. Also owns dead-branch evaluation and safe deletion planning (`deadbranch.rs`), DevMap-guided `--cone` sparse worktree provisioning, six-point branch integration verification, orphan process reaping, and ODB-quarantined merge pipelines (`worktree.rs`), copy-on-write worktree cache sync via APFS clonefile / Linux FICLONE (`cow_clone.rs`), lock-serialized `<git-common-dir>/gitpulse/lanes/` multi-agent intent claims, bounded messaging, and read-only three-layer collision radar (`agent_bus.rs`), portless and deterministic worktree route matching (`portless.rs`), and repository-trust-gated lifecycle hooks (`worktree_hooks.rs`). Repeated reads are answered from two caches. `ref_cache.rs` serves ref listings, the config listing and history walks from a file stamp of the ref store, and keeps them in memory only. `churn_store.rs` keeps branch churn across restarts in `churn.v1.sqlite`, under the platform cache directory (`~/Library/Caches/Waylode`, `%LOCALAPPDATA%\Waylode\Cache` or `$XDG_CACHE_HOME/waylode`, migrated from legacy `GitPulse` paths). It measures with the tip's own attributes (`--attr-source=<tip>`) and keys each answer on the diff config, replace refs, `shallow`, `info/grafts`, the attributes files outside the worktree and the git version. The file holds commit ids, counts and 64-bit hashes, never a path. Only the app writes it; deleting it costs recomputation.
 - **`graph/`**: Native commit-history lane solver — stable columns by interval allocation, a pinned mainline (the default branch's first-parent chain holds column 0 for the whole window), history simplification for server-side commit filters (a dropped commit hands its lineage to its children, git-style, so a filtered graph stays connected and the mainline re-anchors on the chain's first survivor), parent-child edge layout, and nogap lookback bounds.
+- **`asset/`**: What a binary file is, read from its headers: audio, video, images, game assets and packages, textures, fonts, archives and programs. Pure Rust with no Tauri, Git or filesystem access, so the GPUI crates can use it. Every parser reads through a `Source` that bounds the size, the total and the number of reads. `engine/asset_read.rs` opens the files, under the same admission as the text viewer.
 - **`analyzer/`**: 
   - `language.rs`: Multi-language classifier (60+ languages), GitHub Linguist color mappings, and fast line-of-code breakdown.
   - `coverage.rs`: Universal coverage artifact scanner (LCOV, Cobertura, Go cover, Istanbul, JaCoCo, Clover), toolchain installer detection, and file-level metrics.
@@ -489,8 +490,8 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 
 | Contract Tool | Command | Description |
 | --- | --- | --- |
-| **IPC Checker** | `bun run check:ipc` | Verifies all 596 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 4266 data fields, over 608 structs, in 224 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **IPC Checker** | `bun run check:ipc` | Verifies all 600 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 4281 data fields, over 612 structs, in 225 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import { preloadMountForTests } from "../LazyMount.svelte";
-import MediaViewer, { loadBinaryFormatViewer, loadTextFormatViewer } from "./MediaViewer.svelte";
+import MediaViewer, { loadAssetViewer, loadBinaryFormatViewer, loadTextFormatViewer } from "./MediaViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
@@ -94,6 +94,7 @@ describe("MediaViewer", () => {
   it("renders each kind of file in its own viewer", async () => {
     await preloadMountForTests(loadTextFormatViewer);
     await preloadMountForTests(loadBinaryFormatViewer);
+    await preloadMountForTests(loadAssetViewer);
     const text = { path: "", is_binary: false, is_image: false, mime: "", text: "%PDF-1.4" };
     const binary = { ...text, text: null, is_binary: true, base64: btoa("\0\u0001") };
     const body = (filePath: string, blob: typeof text | typeof binary) =>
@@ -102,14 +103,38 @@ describe("MediaViewer", () => {
     expect(body("a.ipynb", text)).toContain('data-format="notebook"');
     expect(body("a.json", text)).toContain('data-format="json"');
     expect(body("a.zip", binary)).toContain('data-format="archive"');
-    expect(body("a.bin", binary)).toContain('data-format="binary"');
+    for (const path of ["a.bin", "a.mp3", "a.ttf", "a.glb"]) {
+      expect(body(path, binary), path).toContain('data-testid="asset-viewer"');
+    }
     // A UTF-16 CSV is binary to the reader: its bytes, not an empty table.
-    expect(body("a.csv", binary)).toContain('data-format="binary"');
+    expect(body("a.csv", binary)).toContain('data-testid="asset-viewer"');
+    expect(body("a.md", binary)).toContain('data-testid="asset-viewer"');
+    // Only the start of an oversized archive or PDF is here, which the viewers
+    // that need the whole file would present as all of it.
+    for (const path of ["a.zip", "a.pdf"]) {
+      expect(body(path, { ...binary, prefix_stamp: "1:2" }), path).toContain('data-testid="asset-viewer"');
+    }
     expect(body("a.pdf", text)).toContain('data-testid="pdf-card"');
     // A Git LFS pointer named like a PDF is text and stays in the editor.
     const pointer = { ...text, text: "version https://git-lfs.github.com/spec/v1" };
     expect(body("a.pdf", pointer)).not.toContain("binary-format-viewer");
     expect(body("a.ts", text)).not.toContain("format-viewer");
+  });
+
+  it("hands every other binary to the deferred asset viewer", () => {
+    expect(source).toMatch(
+      /const loadAssetViewer = \(\) => import\("\.\/AssetViewer\.svelte"\)/,
+    );
+    const branch = source.slice(source.indexOf("{:else if isAssetView}"));
+    const props = branch.slice(0, branch.indexOf("/>"));
+    expect(props).toContain("load={loadAssetViewer}");
+    for (const prop of ["filePath", "blob", "repoPath: effectiveRepoPath", "folderMode", "readOnly"]) {
+      expect(props).toContain(prop);
+    }
+  });
+
+  it("never opens a binary file in the Markdown editor", () => {
+    expect(source).toContain("{:else if isMarkdown && !blob.is_binary}");
   });
 
   it("delegates HTML files to lazy HtmlPreviewViewer with full draft and reveal props", () => {
@@ -165,10 +190,12 @@ describe("MediaViewer", () => {
   });
 
   it("opens through the validated shell gate, not the opener plugin", () => {
-    // The button moved to the binary viewer with the hex view it sat above.
-    const binary = readFileSync(join(here, "preview/BinaryFormatViewer.svelte"), "utf8");
-    expect(binary).toContain("openInDefaultApp");
-    for (const text of [source, binary]) expect(text).not.toContain("@tauri-apps/plugin-opener");
+    // The buttons are in the two binary viewers, with the bytes they sit above.
+    const viewers = ["preview/BinaryFormatViewer.svelte", "AssetViewer.svelte"].map((file) =>
+      readFileSync(join(here, file), "utf8"),
+    );
+    for (const viewer of viewers) expect(viewer).toContain("openInDefaultApp");
+    for (const text of [source, ...viewers]) expect(text).not.toContain("@tauri-apps/plugin-opener");
   });
 
   describe("an old version", () => {
@@ -198,6 +225,17 @@ describe("MediaViewer", () => {
       await preloadMountForTests(loadBinaryFormatViewer);
       const body = old("a.zip", { ...text("a.zip", ""), text: null, is_binary: true, base64: "UEsDBA==", mime: "application/zip" });
       expect(body).toContain('data-format="binary"');
+    });
+
+    it("keeps every binary out of the asset viewer, which reads the working tree", async () => {
+      await preloadMountForTests(loadBinaryFormatViewer);
+      await preloadMountForTests(loadAssetViewer);
+      const blob = { text: null, is_binary: true, base64: "UEsDBA==", mime: "application/octet-stream" };
+      for (const path of ["a.bin", "a.mp3", "a.ttf", "a.glb", "a.pdf"]) {
+        const body = old(path, { ...text(path, ""), ...blob });
+        expect(body, path).toContain('data-testid="binary-format-viewer"');
+        expect(body, path).not.toContain('data-testid="asset-viewer"');
+      }
     });
   });
 });

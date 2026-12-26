@@ -62,6 +62,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   local `.vsix` file in **Settings → VS Code extensions**. Waylode never runs
   extension code, so commands, panels, debuggers and language servers from an
   extension do not work. An extension stays off until you enable it.
+- **Audio, video, game files and other binaries open in Explorer.** They showed a hex
+  dump only. Sound and video play, game textures (TGA, DDS, VTF, KTX, PVR,
+  ASTC and others), Aseprite art, fonts, BMP and ICO are drawn, and 3D models (GLB,
+  STL, PLY, 3DS, Quake MD2 and MD3) can be turned and zoomed. Engine packages, ROMs,
+  archives and programs show what they are and what is inside. Every byte is behind
+  **Hex**, with a search and a jump to an offset. A binary over 8 MB opens too, where it used to fail. See [View reference](docs/VIEW_REFERENCE.md).
+- Shader, Godot, Unity, glTF and Unreal project files have a language name.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,

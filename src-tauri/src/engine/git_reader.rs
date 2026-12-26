@@ -655,6 +655,11 @@ pub struct FileBlob {
     /// content, `None` for a commit read, which is not a file on disk.
     #[serde(default)]
     pub disk_base: Option<String>,
+    /// Set when `base64` holds only the start of a binary file that is over
+    /// `budget::MAX_FILE_BYTES`. It changes when the file does, so a viewer can
+    /// tell a refresh from an edit; it is no digest and no save may rest on it.
+    #[serde(default)]
+    pub prefix_stamp: Option<String>,
 }
 
 pub struct GitReader;
@@ -2639,6 +2644,15 @@ impl GitReader {
         } else {
             match sandbox_join_canonical(&repo, file_path) {
                 Ok(dest) if dest.exists() => {
+                    // Only the viewer (which asks for a base) can show a
+                    // prefix; every other reader still gets the size error.
+                    if with_base {
+                        if let Some(blob) =
+                            crate::engine::asset_read::oversized_binary_blob(file_path, &dest)?
+                        {
+                            return Ok(blob);
+                        }
+                    }
                     let bytes = read_working_tree_file(&dest, MAX_WORKING_TREE_BYTES)?;
                     if with_base {
                         disk_base = Some(crate::diff::content_token(Some(&bytes)));
@@ -6359,7 +6373,7 @@ fn ls_tree_records(
 /// Index blob for a missing working-tree path. Never concatenates the path
 /// into a `git show` object name (`:path` / `:0:path`): those DWIM globs and
 /// revisions, and a missing glob exits 0 with empty stdout.
-fn read_index_blob(repo: &Path, file_path: &str) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn read_index_blob(repo: &Path, file_path: &str) -> Result<Vec<u8>, CommandError> {
     let entries = ls_files_stage_records(repo, file_path)?;
     let entry = stage0_blob(&entries, file_path)?;
     read_sized_blob(repo, &entry.oid)
@@ -7383,7 +7397,25 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
         return Err("Expected a regular working-tree file".into());
     }
     check_working_tree_size(path, max_bytes)?;
-    // Pinned: the checks above resolved the parent chain by name, so a
+    let file = open_regular_pinned(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read from disk: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "file exceeds the {} MB working-tree size limit",
+            max_bytes / (1024 * 1024)
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// Opens a validated working-tree path for reading: a regular file, reached
+/// through no link.
+pub(crate) fn open_regular_pinned(path: &Path) -> Result<std::fs::File, CommandError> {
+    // Pinned: the caller's checks resolved the parent chain by name, so a
     // directory swapped for a link since then must not redirect this open.
     let file = crate::fs_entry::open_nofollow_pinned(path)
         .map_err(|e| format!("Cannot open file: {e}"))?;
@@ -7400,18 +7432,7 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
     if is_link || !file_meta.is_file() {
         return Err("Expected a regular working-tree file".into());
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read from disk: {e}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "file exceeds the {} MB working-tree size limit",
-            max_bytes / (1024 * 1024)
-        )
-        .into());
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
 /// Pure parser for NUL-separated `ls-files -z` output.
@@ -9179,6 +9200,7 @@ pub(crate) fn build_file_blob(
         },
         eol: (!is_binary).then(|| text_shape::line_ending(bytes)),
         disk_base,
+        prefix_stamp: None,
     }
 }
 
@@ -9201,7 +9223,7 @@ fn mime_from_path(path: &str) -> String {
     .to_string()
 }
 
-fn b64_encode(bytes: &[u8]) -> String {
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let capacity = 4 * bytes.len().div_ceil(3);
     let mut out = String::with_capacity(capacity);
@@ -12067,20 +12089,25 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(output.status.success());
         crate::test_support::trust_repo(dir.path());
 
-        // Sparse 64 MiB+1 file: get_file_blob must reject on metadata before
-        // attempting the (never-materialized) read.
+        // Sparse 64 MiB+1 file: every reader but the viewer must reject on
+        // metadata before attempting the (never-materialized) read; the viewer
+        // gets only the first bytes.
         let big = dir.path().join("big.bin");
         std::fs::File::create(&big)
             .unwrap()
             .set_len(MAX_WORKING_TREE_BYTES + 1)
             .unwrap();
-        let err = GitReader::get_file_blob(&dir.path().to_string_lossy(), "big.bin", None)
+        let root = dir.path().to_string_lossy();
+        let err = GitReader::get_file_blob_view(&root, "big.bin", None)
             .expect_err("oversized working-tree file");
         assert!(
             err.contains("working-tree size limit"),
             "got: {err}",
             err = err.message()
         );
+        let blob = GitReader::get_file_blob(&root, "big.bin", None).unwrap();
+        assert!(blob.is_binary && blob.prefix_stamp.is_some() && blob.disk_base.is_none());
+        assert_eq!(blob.base64.unwrap().len(), (16usize * 1024).div_ceil(3) * 4);
     }
 
     /// Coverage.py reports `SF:__main__.py` for `python -m` runs. That path is
