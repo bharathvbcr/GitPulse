@@ -609,6 +609,10 @@ pub(crate) mod hermetic {
             "lets `real_repo_commit_graph` fetch that repository, or stops it",
         ),
         (
+            "WAYLODE_BENCH_GITPULSE_REPO",
+            "where `real_repo_commit_graph` keeps the pinned GitPulse history it walks",
+        ),
+        (
             "WAYLODE_SOAK_WINDOW_MS",
             "how long `idle_trim_soak` runs; `bench-idle-soak.mjs` sets it",
         ),
