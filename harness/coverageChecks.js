@@ -68,7 +68,7 @@ export async function runCoverageChecks(ctx) {
   const captureClipboard = () => setClipboard(async text => { copied.push(text); });
   const originalExec = document.execCommand;
   const resetKnobs = () => {
-    Object.assign(knobs, { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 });
+    Object.assign(knobs, { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0, writeTarget: null });
     setRunDelay(0);
     runs.length = 0;
     aiCalls.length = 0;
@@ -705,6 +705,12 @@ export async function runCoverageChecks(ctx) {
       () => get(promptState)?.options.title === "Create coverage issue" && get(promptState).options.message.includes("The draft excludes the local checkout path and command output."));
     completePrompt(false); await wait();
     ok("declining files nothing", () => created().length === 0);
+    knobs.writeTarget = { repository: "acme/app", apart_from_origin: true };
+    issueButton().click(); await wait();
+    ok("a repository apart from origin is named in the confirmation",
+      () => get(promptState).options.message.includes("This goes to acme/app, not to origin."));
+    completePrompt(false); await wait();
+    knobs.writeTarget = null;
     issueButton().click(); await wait(); completePrompt(true);
     await until(() => region().textContent.includes("Coverage issue created"));
     ok("confirming files a redacted snapshot, with no label requirement, for this repository",

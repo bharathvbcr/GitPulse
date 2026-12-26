@@ -431,6 +431,8 @@ export interface PullRequestDetail {
   /** RFC 3339; empty when gh did not report it. */
   created_at?: string;
   updated_at?: string;
+  /** The repository this was read from, as `repositoryRef` names it. Actions pass it back. */
+  repository: string;
 }
 
 /** Mirrors `PrIssueComment` in src-tauri/src/github/pr_conversation.rs. */
@@ -865,6 +867,12 @@ export interface ReviewRequestInbox {
   total_count: number;
   /** Set when GitHub left something out: the list is then not the whole answer. */
   warning?: string | null;
+}
+
+/** Mirrors `GitHubWriteTarget`. */
+export interface GitHubWriteTarget {
+  repository: string;
+  apart_from_origin: boolean;
 }
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */

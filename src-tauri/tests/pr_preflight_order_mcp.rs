@@ -661,7 +661,7 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
     let repo_str = repo.to_str().unwrap();
 
     // Blocked by default fail-closed policy due to merge conflict against main.
-    let blocked = coord.enforce_create_gate(repo_str, "main", false, false, None);
+    let blocked = coord.enforce_create_gate(repo_str, "main", None, false, false, None);
     assert!(
         blocked.is_err(),
         "expected conflicting branch to be blocked on PR create"
@@ -672,6 +672,7 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
         .enforce_create_gate(
             repo_str,
             "main",
+            None,
             false,
             true,
             Some("drafting conflict resolution"),
@@ -717,6 +718,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
         Some(pins.clone()),
         Some(0),
         None,
+        None,
     ));
     let err = ipc.expect_err("the IPC command executed a plan in an untrusted repository");
     assert_eq!(
@@ -729,6 +731,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
     // CLI: `wl pr execute`.
     let code = waylode_lib::cli::pr::run(waylode_lib::cli::pr::PrCommand::Execute {
         repo: Some(repo_str.clone()),
+        repository: None,
         plan_hash: plan_hash.clone(),
         approval_receipt: receipt.clone(),
         approved_by: None,

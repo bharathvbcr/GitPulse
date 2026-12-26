@@ -168,6 +168,13 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(0);
   });
 
+  it("sends the commit on screen with every approval, inline comments or not", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const review = source.slice(source.indexOf("function review("), source.indexOf("async function merge("));
+    expect(review).toContain('(attachInline || verdict === "approve") && detail?.head_oid ? { commit_id: detail.head_oid } : {}');
+    expect(review).toContain("...pinned,");
+  });
+
   it("drops a posted comment's draft itself, for the pull request it was sent to", () => {
     // A row closed mid-post has no draft effect left to do it.
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
@@ -289,8 +296,8 @@ describe("GitHub review threads on the diff", () => {
   it("sends thread actions only through the confirming path", () => {
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
     const action = source.slice(source.indexOf("async function runThreadAction("), source.indexOf("function replyToThread("));
-    expect(action).toContain("await confirmAndRunPrAction(repoPath, action, slug, { pr: detail })");
-    expect(action).toContain("if (busy || locked) return false;");
+    expect(action).toContain("await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail })");
+    expect(action).toContain("if (busy || locked || !detail) return false;");
     expect(action.indexOf("if (!result) return false;")).toBeLessThan(action.indexOf("onChanged("));
   });
 });

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
   describePrAction,
+  elsewhereNotice,
   describePrWorktree,
   mapReviewCommentSide,
   mapReviewCommentsToGitHub,
@@ -31,6 +32,7 @@ const pr: PullRequestDetail = {
   head_ref: "feat/search",
   base_ref: "main",
   head_oid: "c".repeat(40),
+  repository: "acme/gitpulse",
   body: "",
   body_truncated: false,
   additions: 1,
@@ -261,17 +263,37 @@ describe("a pull request's lifecycle actions", () => {
   });
 });
 
+describe("an approval's confirmation", () => {
+  it("names the commit it approves", () => {
+    const { message } = describePrAction(
+      { kind: "review", number: 7, verdict: "approve", body: "", commit_id: "d".repeat(40) },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(message).toContain("Approves commit ddddddd. If the head has moved past it, nothing is approved.");
+  });
+});
+
+describe("a write that goes somewhere other than origin", () => {
+  it("is said, naming the repository, and only then", () => {
+    expect(elsewhereNotice({ repository: "acme/app", apart_from_origin: true })).toBe("This goes to acme/app, not to origin.");
+    expect(elsewhereNotice({ repository: "me/app", apart_from_origin: false })).toBe("");
+    expect(elsewhereNotice(null)).toBe("");
+  });
+});
+
 describe("setPullRequestFileViewed", () => {
   it("goes through the gated pull-request action", async () => {
     invoke.mockReset();
     invoke.mockResolvedValue({ policy: null, output: "" });
-    await setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", true);
+    await setPullRequestFileViewed("/repo", "acme/gitpulse", 7, "PR_1", "src/a.ts", true);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("cmd_github_pr_action", {
       repoPath: "/repo",
+      repository: "acme/gitpulse",
       action: { kind: "set_file_viewed", number: 7, pull_request_id: "PR_1", path: "src/a.ts", viewed: true },
     });
     invoke.mockRejectedValue(new Error("refused by policy"));
-    await expect(setPullRequestFileViewed("/repo", 7, "PR_1", "src/a.ts", false)).rejects.toThrow("refused by policy");
+    await expect(setPullRequestFileViewed("/repo", "acme/gitpulse", 7, "PR_1", "src/a.ts", false)).rejects.toThrow("refused by policy");
   });
 });
 
@@ -404,7 +426,7 @@ describe("opening a pull request", () => {
 
   it("opens in a new worktree through its own command, never the in-place checkout", async () => {
     invoke.mockResolvedValue({ policy: null, output: opened });
-    const result = await openPullRequestWorktree("/repo", 7);
+    const result = await openPullRequestWorktree("/repo", "acme/app", 7);
     expect(result.output).toEqual(opened);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke).toHaveBeenCalledWith("cmd_github_open_pr_worktree", {
@@ -412,18 +434,19 @@ describe("opening a pull request", () => {
       number: 7,
       cowCaches: true,
       runHooks: false,
+      repository: "acme/app",
     });
   });
 
   it("keeps in-place checkout as a separate command", async () => {
     invoke.mockResolvedValue({ policy: null, output: "Switched" });
-    await checkoutPullRequestInPlace("/repo", 7);
-    expect(invoke).toHaveBeenCalledWith("cmd_github_checkout_pr", { repoPath: "/repo", number: 7 });
+    await checkoutPullRequestInPlace("/repo", "acme/app", 7);
+    expect(invoke).toHaveBeenCalledWith("cmd_github_checkout_pr", { repoPath: "/repo", number: 7, repository: "acme/app" });
   });
 
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
-    await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+    await expect(openPullRequestWorktree("/repo", "acme/app", 7)).rejects.toThrow("already exists");
   });
 });
 

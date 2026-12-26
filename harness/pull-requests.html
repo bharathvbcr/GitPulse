@@ -36,7 +36,7 @@
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
         url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
         head_ref: "feat/search", base_ref: "main", head_oid: heads[number] ?? HEAD,
-        is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme",
+        is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme", repository: "acme/gitpulse",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**",
         body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",

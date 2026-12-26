@@ -2670,6 +2670,7 @@ fn a_person_in_the_app_may_ignore_guessed_dependencies() {
             None,
             Some(0),
             None,
+            None,
         ))
         .expect("execute")
         .refusal

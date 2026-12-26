@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script module lang="ts">
+  import { elsewhereNotice, readWriteTarget } from "../github/prActions";
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
@@ -604,10 +605,12 @@
     issueUrl = null;
     try {
       const draft = buildCoverageIssueDraft(current, repo, aiGeneration?.text);
+      const target = await readWriteTarget(repo);
       const confirmed = await askConfirm({
         title: "Create coverage issue",
         message:
           `${draft.title}\n\nCreate this issue on the repository's configured GitHub remote? ` +
+          (target.apart_from_origin ? `${elsewhereNotice(target)} ` : "") +
           "The draft excludes the local checkout path and command output.",
         confirmLabel: "Create issue",
       });
@@ -615,7 +618,7 @@
 
       // Do not require a `coverage` label: repositories are not guaranteed to
       // define one, and a missing label would make an otherwise valid issue fail.
-      const outcome = await repoStore.reportIssue(draft.title, draft.body, []);
+      const outcome = await repoStore.reportIssue(draft.title, draft.body, [], { repository: target.repository });
       if ($repoStore.currentPath !== repo) return;
       if (!outcome.ok) {
         issueError = outcome.error ?? "No reason was reported.";

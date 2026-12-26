@@ -137,6 +137,7 @@
         cmd_get_file_diff: () => ({ text: "diff --git a/README.md b/README.md\n", truncated: false, truncation_reason: null }),
         cmd_get_commit_diff: () => ({ text: "", truncated: false, truncation_reason: null }),
         cmd_get_stack_hierarchy: () => stackPayload ?? ({ stacks: [], branches: [], truncated: false }),
+        cmd_github_write_target: () => ({ repository: "acme/app", apart_from_origin: false }),
         cmd_detect_language: () => "markdown",
         cmd_get_language_stats: () => ({ languages: [], total_files: 0, total_lines: 0, truncated: false }),
         cmd_scan_coverage: () => null,

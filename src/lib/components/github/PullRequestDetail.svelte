@@ -547,7 +547,7 @@
   }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
-    if (busy) return;
+    if (busy || !detail) return;
     const end = begin();
     const from = detailKey;
     const draftKey = reviewDraftKey;
@@ -555,7 +555,7 @@
     const scopeAtSubmit = reviewScopeKey;
     const commentKeyAtSubmit = commentDraftKey;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail });
       if (!result) return;
       if (action.kind === "review") {
         composerDraftStore.delete(draftKey);
@@ -599,11 +599,11 @@
   }
 
   async function checkoutInPlace() {
-    if (busy || locked) return;
+    if (busy || locked || !detail) return;
     const end = begin();
     const from = detailKey;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
+      const result = await checkoutPullRequestInPlace(repoPath, detail.repository, number);
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
     } catch (error) {
       failed(from, failure("check out", `#${number}`, error));
@@ -613,11 +613,11 @@
   }
 
   async function openInWorktree() {
-    if (busy || locked) return;
+    if (busy || locked || !detail) return;
     const end = begin();
     const from = detailKey;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
+      const result = await openPullRequestWorktree(repoPath, detail.repository, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
       failed(from, failure("open", `#${number} in a worktree`, error));
@@ -633,13 +633,16 @@
       return;
     }
     const comments = attachInline ? mapReviewCommentsToGitHub(prComments) : undefined;
+    // An approval always names the commit on screen; the host refuses it once the head moves.
+    const pinned = (attachInline || verdict === "approve") && detail?.head_oid ? { commit_id: detail.head_oid } : {};
     void run(
       {
         kind: "review",
         number,
         verdict,
         body: reviewBody,
-        ...(attachInline && detail ? { commit_id: detail.head_oid, comments } : {}),
+        ...pinned,
+        ...(comments ? { comments } : {}),
       },
       "Review submitted.",
     );
@@ -967,10 +970,10 @@
     viewedSync?.dispose();
     viewedKey = key;
     // Bound now: a write can outlive this row, which a list reload may take away.
-    const [repo, pr, scope] = [repoPath, number, `pr:${key}`];
+    const [repo, pr, scope, shown] = [repoPath, number, `pr:${key}`, detail?.repository ?? ""];
     viewedSync = createViewedSync({
       read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
-      write: (id, path, viewed) => setPullRequestFileViewed(repo, pr, id, path, viewed),
+      write: (id, path, viewed) => setPullRequestFileViewed(repo, shown, pr, id, path, viewed),
       local: {
         paths: () => viewedFilesStore.getSet(scope),
         set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
@@ -993,11 +996,11 @@
     action: Extract<PrAction, { kind: "reply_thread" | "resolve_thread" }>,
     done: string,
   ): Promise<boolean> {
-    if (busy || locked) return false;
+    if (busy || locked || !detail) return false;
     const end = begin();
     const from = detailKey;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail });
       if (!result) return false;
       onChanged(withVerdict(result.output || done, result.policy));
       conversationRevision += 1;

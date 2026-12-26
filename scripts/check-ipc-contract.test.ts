@@ -520,7 +520,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_read_asset_texture and cmd_read_asset_model.
     // 613 with cmd_palette_files and cmd_palette_warm (the palette's file index).
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
-    expect(found.size).toBe(614);
+    // 615 with cmd_github_write_target (where a write from this checkout goes).
+    expect(found.size).toBe(615);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

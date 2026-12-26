@@ -947,3 +947,251 @@ fn signed_tag_and_release_commands_run_exact_judged_argv() {
     result.expect("signed publish release");
     seen.assert_run_as_judged("signed publish release", 2);
 }
+
+/// A pull request action goes to the repository the page was showing, or
+/// nowhere: a fork checkout whose `gh` default moves to the upstream while the
+/// page is open must not act on the same number there.
+#[cfg(unix)]
+#[test]
+fn a_pull_request_action_goes_only_to_the_repository_shown() {
+    let serial = sidecar::test_serial();
+    let fixture = tempfile::TempDir::new().unwrap();
+    let log = fixture.path().join("gh.log");
+    let bin = fixture.path().join("bin");
+    let gate = crate::test_support::write_path_stub(
+        &bin,
+        "fake-gate",
+        &FAKE_GATE.replace("@REPLY@", ALLOW),
+        "",
+    );
+    crate::test_support::write_path_stub(
+        &bin,
+        "gh",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             echo \"$*\" >> {}\n\
+             case \"$2\" in view) echo '{{\"number\":7,\"title\":\"t\",\"state\":\"OPEN\",\"url\":\"u\"}}';; esac\n",
+            crate::test_support::sh_quote(&log)
+        ),
+        "",
+    );
+    let _gate = sidecar::bind_test_binary(&serial, gate.to_string_lossy());
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("PATH", crate::test_support::prepend_path_dir(&bin));
+    let repo = crate::test_support::git_repo();
+    for (name, url) in [
+        ("origin", "https://github.com/me/app.git"),
+        ("upstream", "https://github.com/acme/app.git"),
+    ] {
+        crate::test_support::git_in(repo.path(), &["remote", "add", name, url]);
+    }
+    let root = repo.path().to_string_lossy().to_string();
+
+    let shown = crate::github::view_pull_request(&root, 7)
+        .expect("view")
+        .repository;
+    assert_eq!(shown, "me/app");
+    crate::test_support::git_in(
+        repo.path(),
+        &["config", "remote.upstream.gh-resolved", "base"],
+    );
+    std::fs::remove_file(&log).unwrap();
+
+    let close = |repository: &str| {
+        tauri::async_runtime::block_on(cmd_github_pr_action(
+            root.clone(),
+            crate::github::PrAction::Close { number: 7 },
+            repository.to_string(),
+        ))
+        .map(|_| ())
+        .map_err(|e| e.message)
+    };
+    assert_eq!(
+        close(&shown).unwrap_err(),
+        "This page shows me/app, but this checkout's GitHub repository is now acme/app, so nothing was sent. Refresh to see acme/app, or choose me/app as the GitHub repository again."
+    );
+    assert_eq!(
+        close("").unwrap_err(),
+        "Waylode doesn't know which repository this page was showing, so nothing was sent to GitHub. Refresh and try again."
+    );
+    assert!(!log.exists(), "gh ran for a refused action");
+
+    close("ACME/app").expect("the repository on screen, in any case of letters");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("pr close 7 --repo acme/app"),
+        "the action was not sent: {calls}"
+    );
+}
+
+/// A rule about approving reads an approval, although it is sent through the
+/// API with its verdict on stdin.
+#[cfg(unix)]
+#[test]
+fn an_approval_is_judged_as_an_approval() {
+    let fx = Fixture::new(ALLOW);
+    let bin = tempfile::TempDir::new().unwrap();
+    crate::test_support::write_path_stub(
+        bin.path(),
+        "gh",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             --version*) echo 'gh version 2.102.0';;\n\
+             'pr view'*) echo '{{\"headRefOid\":\"{}\"}}';;\n\
+             *pulls/8/*) cat >/dev/null; echo '[]';;\n\
+             *) cat >/dev/null; echo '{{\"state\":\"APPROVED\",\"commit_id\":\"{}\"}}';;\n\
+             esac\n",
+            "c".repeat(40),
+            "c".repeat(40)
+        ),
+        "",
+    );
+    let _env = crate::test_support::env::bind_env(&fx._serial)
+        .set("PATH", crate::test_support::prepend_path_dir(bin.path()));
+    git(
+        fx.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/app.git",
+        ],
+    );
+    let approve = |number, commit: &str| {
+        fx.observe(cmd_github_pr_action(
+            fx.repo.clone(),
+            crate::github::PrAction::Review {
+                number,
+                verdict: crate::github::PrReviewVerdict::Approve,
+                body: String::new(),
+                commit_id: Some(commit.repeat(40)),
+                comments: Vec::new(),
+            },
+            "acme/app".to_string(),
+        ))
+    };
+
+    let (result, seen) = approve(7, "c");
+    result.expect("approve");
+    assert_eq!(seen.judged.len(), 2, "{:?}", seen.judged);
+    assert_eq!(
+        seen.judged[0],
+        ["gh", "pr", "review", "7", "--approve", "--repo", "acme/app"]
+    );
+    assert_eq!(seen.judged[1][..4], ["gh", "api", "--method", "POST"]);
+    assert!(seen.judged[1].contains(&"repos/acme/app/pulls/7/reviews".to_string()));
+
+    let (moved, seen) = approve(7, "d");
+    assert!(moved.map(|_| ()).is_err());
+    assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+
+    // `gh` succeeds and the answer holds no review.
+    let (unconfirmed, _) = approve(8, "c");
+    let refused = unconfirmed.map(|_| ()).map_err(|e| e.message).unwrap_err();
+    assert!(
+        refused.contains("can't confirm it was recorded"),
+        "{refused}"
+    );
+}
+
+/// Checking a pull request out by number compares the repository on screen too.
+#[cfg(unix)]
+#[test]
+fn a_checkout_by_number_goes_only_to_the_repository_shown() {
+    let fx = Fixture::new(ALLOW);
+    git(
+        fx.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/me/app.git",
+        ],
+    );
+    git(
+        fx.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ],
+    );
+    git(
+        fx.path(),
+        &["config", "remote.upstream.gh-resolved", "base"],
+    );
+    let refused = "This page shows me/app, but this checkout's GitHub repository is now acme/app, so nothing was sent. Refresh to see acme/app, or choose me/app as the GitHub repository again.";
+
+    let (checkout, seen) = fx.observe(cmd_github_checkout_pr(
+        fx.repo.clone(),
+        7,
+        "me/app".to_string(),
+    ));
+    assert_eq!(
+        checkout.map(|_| ()).map_err(|e| e.message).unwrap_err(),
+        refused
+    );
+    assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+
+    let refusals = [
+        fx.observe(cmd_github_create_issue(
+            fx.repo.clone(),
+            "title".to_string(),
+            String::new(),
+            Vec::new(),
+            "me/app".to_string(),
+        )),
+        fx.observe(cmd_github_trigger_workflow(
+            fx.repo.clone(),
+            ".github/workflows/ci.yml".to_string(),
+            "main".to_string(),
+            "me/app".to_string(),
+        )),
+        fx.observe(cmd_github_rerun_run(
+            fx.repo.clone(),
+            7,
+            "me/app".to_string(),
+        )),
+        fx.observe(cmd_github_cancel_run(
+            fx.repo.clone(),
+            7,
+            "me/app".to_string(),
+        )),
+    ];
+    let profile = tempfile::TempDir::new().unwrap();
+    let workbench =
+        crate::workbench::WorkbenchState::for_profile(&profile.path().join("workbench.sqlite"));
+    let posted = super::app::post_verify_status_as_shown(
+        &workbench, &fx.repo, "task", false, false, "me/app",
+    );
+    assert_eq!(
+        posted
+            .map(|_| ())
+            .map_err(CommandError::into_message)
+            .unwrap_err(),
+        refused
+    );
+    for (sent, seen) in refusals {
+        assert_eq!(
+            sent.map(|_| ()).map_err(|e| e.message).unwrap_err(),
+            refused
+        );
+        assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+    }
+
+    let (worktree, seen) = fx.observe(cmd_github_open_pr_worktree(
+        fx.repo.clone(),
+        7,
+        false,
+        false,
+        "me/app".to_string(),
+    ));
+    assert_eq!(
+        worktree.map(|_| ()).map_err(|e| e.message).unwrap_err(),
+        refused
+    );
+    assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+}

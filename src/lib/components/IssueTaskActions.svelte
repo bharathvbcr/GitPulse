@@ -2,6 +2,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { elsewhereNotice, readWriteTarget } from "../github/prActions";
+  import type { GitHubWriteTarget } from "../github/types";
   import { onMount, untrack, type Snippet } from "svelte";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import Bug from "@lucide/svelte/icons/bug";
@@ -96,15 +98,34 @@
     repoStore.setViewSection("work", "tasks");
   }
 
+  /** Where the open report form sends, read when it opens and when the checkout changes. */
+  let reportTarget = $state<{ repo: string; target: GitHubWriteTarget | null; error: string } | null>(null);
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!reportOpen || !repo) return;
+    reportTarget = null;
+    void readWriteTarget(repo).then(
+      (target) => {
+        if ($currentRepoPath === repo) reportTarget = { repo, target, error: "" };
+      },
+      (error) => {
+        if ($currentRepoPath === repo) reportTarget = { repo, target: null, error: failure("read", "the repository the issue would go to", error) };
+      },
+    );
+  });
+  /** Only ever the read of the checkout on screen. */
+  const shownTarget = $derived(reportTarget?.repo === $currentRepoPath ? reportTarget : null);
+
   async function reportIssue() {
     const title = issueTitle.trim();
-    if (!title || working) return;
+    const target = shownTarget?.target;
+    if (!title || working || !target) return;
     const repo = $repoStore.currentPath;
     reporting = true;
     notice = null;
     try {
       const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
-      const outcome = await repoStore.reportIssue(title, issueBody, labels);
+      const outcome = await repoStore.reportIssue(title, issueBody, labels, { repository: target.repository });
       if (!outcome.ok) {
         say(outcome.error ?? "Couldn't report the issue.", { tone: "danger" });
         return;
@@ -389,11 +410,16 @@
       ></textarea>
       <div class="flex gap-2">
         <input class="gp-field min-w-0 flex-1" placeholder="Labels, comma-separated" aria-label="Issue labels" bind:value={issueLabels} />
-        <button type="button" class="gp-btn" data-variant="primary" onclick={reportIssue} disabled={!issueTitle.trim() || working}>
+        <button type="button" class="gp-btn" data-variant="primary" onclick={reportIssue} disabled={!issueTitle.trim() || working || !shownTarget?.target}>
           {#if reporting}<LoaderCircle size={13} class="animate-spin" />{:else}<Bug size={13} />{/if} Report issue
         </button>
         <button type="button" class="gp-btn" onclick={() => (reportOpen = false)} disabled={reporting}>Cancel</button>
       </div>
+      {#if shownTarget?.error}
+        <div class="gp-notice" data-tone="danger" role="alert">{shownTarget.error}</div>
+      {:else if elsewhereNotice(shownTarget?.target)}
+        <div class="gp-notice" data-tone="warn" role="status" data-testid="issue-report-target">{elsewhereNotice(shownTarget?.target)}</div>
+      {/if}
     </div>
   {/if}
 

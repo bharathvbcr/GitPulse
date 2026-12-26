@@ -22,7 +22,7 @@ use super::pr_order::{
     order_snapshot_entries_with_coordinator, ListedPrs, PrConflictPair, PrOrderReport,
     PrSnapshotEntry, PrSnapshotOptions,
 };
-use super::pr_preflight::{preflight_pull_request, PrPreflightReport};
+use super::pr_preflight::{preflight_against, preflight_pull_request, PrPreflightReport};
 use super::{
     bounded_error, capture_gh_api, discover_github_remote, gh_api_error_message,
     gh_unavailable_reason, probe_gh_cli, sanitize_gh_body,
@@ -735,11 +735,12 @@ impl PrCoordinator {
         &self,
         repo_path: &str,
         base_ref: &str,
+        base_remote: Option<&str>,
         is_draft: bool,
         override_preflight: bool,
         override_reason: Option<&str>,
     ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
-        let report = preflight_pull_request(repo_path, None, Some(base_ref))?;
+        let report = preflight_against(repo_path, None, Some(base_ref), base_remote)?;
         let policy = self.gate_policy();
         let action = PrGateAction::Create {
             base_ref: base_ref.to_string(),

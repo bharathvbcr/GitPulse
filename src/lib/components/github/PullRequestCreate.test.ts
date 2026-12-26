@@ -13,7 +13,7 @@ function form(unpublished: boolean): string {
   return render(PullRequestCreate, {
     props: {
       repoPath: "/repo",
-      slug: "acme/app",
+      repository: "acme/app",
       headBranch: "feat/new",
       unpublished,
       defaultBase: "main",
@@ -44,12 +44,12 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     expect(submit.indexOf("repoStore.captureTarget()")).toBeLessThan(submit.indexOf("await "));
     expect(source).toContain("repoStore.push(undefined, undefined, false, target)");
     // The pull request opens in that same repository, whatever tab is active by then.
-    for (const captured of ["const repo = repoPath;", "const repoSlug = slug;"]) {
+    for (const captured of ["const repo = repoPath;", "const shownRepository = repository;"]) {
       expect(submit).toContain(captured);
       expect(submit.indexOf(captured)).toBeLessThan(submit.indexOf("await "));
     }
     expect(submit).toMatch(/confirmAndRunPrAction\(\s*repo,/);
-    expect(submit).toMatch(/\},\s*repoSlug,\s*\{ headBranch: branch/);
+    expect(submit).toMatch(/\},\s*shownRepository,\s*\{ headBranch: branch/);
   });
 
   it("is told by the panel when the checked-out branch tracks nothing or lost its remote branch", () => {

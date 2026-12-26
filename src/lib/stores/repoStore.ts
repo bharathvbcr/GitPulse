@@ -1977,13 +1977,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     reportIssue: async (
       title: string,
       body: string,
-      labels: string[] = [],
-      target?: { repoPath: string },
+      labels: string[],
+      target: { repository: string; repoPath?: string },
     ): Promise<MutationOutcome<string>> => {
       const create = (path: string) =>
-        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels });
+        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels, repository: target.repository });
       const label = title.slice(0, 80);
-      if (!target) return runMutating<string>("issue-report", label, create);
+      if (target.repoPath === undefined) return runMutating<string>("issue-report", label, create);
       const path = target.repoPath.trim();
       if (!path) return { ok: false, error: "No repository checkout was given for the issue." };
       try {

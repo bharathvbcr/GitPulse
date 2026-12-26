@@ -7,6 +7,7 @@ use crate::engine::process::{
     capture_command, capture_command_with_stdin, classify_tool_probe, run_command_in,
     CapturedOutput, RunError, ToolProbe,
 };
+use crate::harness::{PolicyStatus, PolicyVerdict};
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod ast_dedup;
@@ -884,6 +885,102 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
 
 pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
     Ok(discover_named_github_remote(repo_path)?.map(|named| named.github))
+}
+
+/// The repository a pull-request action goes to: the one this checkout's GitHub
+/// features use now, and only when it is the one the person was shown. `shown`
+/// is the [`gh_repo_flag_value`] the page was read from.
+pub fn shown_github_remote(repo_path: &str, shown: &str) -> Result<GitHubRepoRef, CommandError> {
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let shown = shown.trim();
+    let now = gh_repo_flag_value(&remote);
+    if shown.is_empty() {
+        return Err("Waylode doesn't know which repository this page was showing, so nothing was sent to GitHub. Refresh and try again.".into());
+    }
+    if !now.eq_ignore_ascii_case(shown) {
+        return Err(format!("This page shows {shown}, but this checkout's GitHub repository is now {now}, so nothing was sent. Refresh to see {now}, or choose {shown} as the GitHub repository again.").into());
+    }
+    Ok(remote)
+}
+
+/// What a page names beside a button that writes to GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubWriteTarget {
+    /// The repository written to, as [`gh_repo_flag_value`] names it. The
+    /// action passes it back to [`shown_github_remote`].
+    pub repository: String,
+    /// `origin` points somewhere else, so the page says where this goes.
+    pub apart_from_origin: bool,
+}
+
+/// [`GitHubWriteTarget`] for a checkout.
+pub fn github_write_target(repo_path: &str) -> Result<GitHubWriteTarget, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let (remote_v, choice) = remote_choice::read(&repo)?;
+    let remote = remote_choice::pick(&remote_v, &choice)
+        .ok_or_else(|| "No GitHub remote configured".to_string())?
+        .github;
+    Ok(GitHubWriteTarget {
+        repository: gh_repo_flag_value(&remote),
+        apart_from_origin: remote_choice::origin_apart(
+            &remote_v,
+            &remote,
+            &ssh_alias::resolve_ssh_host,
+        )
+        .is_some(),
+    })
+}
+
+/// Where an unattended write (an agent's tool, a merge plan) goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnattendedTarget {
+    pub remote: GitHubRepoRef,
+    /// The repository GitHub features read pull requests from.
+    pub default: String,
+}
+
+impl UnattendedTarget {
+    /// Whether the write goes to the repository pull requests are read from.
+    pub fn is_default(&self) -> bool {
+        gh_repo_flag_value(&self.remote).eq_ignore_ascii_case(&self.default)
+    }
+
+    /// The Git remote whose base branch a pull request opened here is checked
+    /// against; `None` for the default repository's. The only other repository
+    /// there is to write to is `origin`'s.
+    pub fn base_remote(&self) -> Option<&'static str> {
+        (!self.is_default()).then_some("origin")
+    }
+
+    /// Refuses a merge anywhere but where its checks are read: the preflight
+    /// and the review gate read the default repository.
+    pub fn require_default_for_merge(self) -> Result<GitHubRepoRef, CommandError> {
+        if self.is_default() {
+            return Ok(self.remote);
+        }
+        let named = gh_repo_flag_value(&self.remote);
+        Err(format!(
+            "Nothing was sent: Waylode checks a pull request in {}, the default repository, before merging, so it cannot merge one in {named}. Run `gh repo set-default {named}` first, or merge it with gh.",
+            self.default
+        )
+        .into())
+    }
+}
+
+/// [`remote_choice::write_target`] for a checkout.
+pub fn unattended_write_target(
+    repo_path: &str,
+    named: Option<&str>,
+) -> Result<UnattendedTarget, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let (remote_v, choice) = remote_choice::read(&repo)?;
+    let (remote, _) =
+        remote_choice::write_target(&remote_v, &choice, named, &ssh_alias::resolve_ssh_host)?;
+    let default = remote_choice::pick(&remote_v, &choice)
+        .map(|picked| gh_repo_flag_value(&picked.github))
+        .unwrap_or_default();
+    Ok(UnattendedTarget { remote, default })
 }
 
 /// [`discover_github_remote`], with the Git remote's own name.
@@ -4193,6 +4290,11 @@ pub struct PullRequestDetail {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// The repository this was read from, as [`gh_repo_flag_value`] names it.
+    /// An action on the pull request passes it back, so it cannot land on the
+    /// same number somewhere else.
+    #[serde(default)]
+    pub repository: String,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4288,6 +4390,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         checks: parse_check_runs(&pr.status_check_rollup),
         created_at: pr.created_at.unwrap_or_default(),
         updated_at: pr.updated_at.unwrap_or_default(),
+        repository: String::new(),
     })
 }
 
@@ -4309,7 +4412,9 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
         Duration::from_secs(45),
         Some(&repo),
     )?;
-    parse_pr_view(&stdout).map_err(CommandError::from)
+    let mut detail = parse_pr_view(&stdout).map_err(CommandError::from)?;
+    detail.repository = gh_repo_flag_value(&remote);
+    Ok(detail)
 }
 
 /// Default check-run name / commit-status context published by Waylode's
@@ -5179,11 +5284,16 @@ fn read_pull_request_head(repo_path: &str, number: u64) -> Result<String, Comman
     let repo = validate_repo(repo_path)?;
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    read_head_of(&repo, &remote, number)
+}
+
+/// [`read_pull_request_head`] in a repository already chosen.
+fn read_head_of(repo: &Path, remote: &GitHubRepoRef, number: u64) -> Result<String, CommandError> {
     let stdout = run_gh(
-        &remote,
+        remote,
         &pr_head_leading_args(&number.to_string()),
         Duration::from_secs(20),
-        Some(&repo),
+        Some(repo),
     )?;
     Ok(parse_pr_head_oid(&stdout))
 }
@@ -6307,8 +6417,10 @@ fn pr_number_arg(number: u64) -> Result<String, CommandError> {
     Ok(number.to_string())
 }
 
-/// The exact argv a [`PrAction`] runs, program name included — the single
-/// value both the command gate judges and [`run_pr_action`] executes.
+/// The exact argv a [`PrAction`] runs, program name included, and what
+/// [`run_pr_action`] executes. The command gate judges
+/// [`pr_action_judged_argv`], which is this line for all but a review sent
+/// through the reviews API.
 /// `head_branch` is the current branch, needed only by `Create`.
 pub fn pr_action_argv(
     remote: &GitHubRepoRef,
@@ -6370,7 +6482,12 @@ pub fn pr_action_argv(
                 return Err("Invalid pull request number".into());
             }
             validate_gh_body("Review", body)?;
-            if !comments.is_empty() {
+            let approves = matches!(verdict, PrReviewVerdict::Approve);
+            if approves {
+                approval_commit(commit_id.as_deref())?;
+            }
+            // An approval names its commit, and `gh pr review` cannot.
+            if approves || !comments.is_empty() {
                 validate_batched_review(commit_id.as_deref(), comments)?;
                 let endpoint = format!(
                     "repos/{}/{}/pulls/{number}/reviews",
@@ -6392,13 +6509,14 @@ pub fn pr_action_argv(
                 api_args.extend(api_host_flags(remote));
                 return Ok(api_args);
             }
-            let flag = match verdict {
-                PrReviewVerdict::Approve => "--approve",
-                PrReviewVerdict::RequestChanges => "--request-changes",
-                PrReviewVerdict::Comment => "--comment",
+            // An approval returned above, so these are the two that are left.
+            let flag = if matches!(verdict, PrReviewVerdict::RequestChanges) {
+                "--request-changes"
+            } else {
+                "--comment"
             };
             // gh requires a body for these two and would otherwise prompt.
-            if !matches!(verdict, PrReviewVerdict::Approve) && body.trim().is_empty() {
+            if body.trim().is_empty() {
                 return Err("A review that comments or requests changes needs a body".into());
             }
             args.extend(["review".to_string(), number.to_string(), flag.to_string()]);
@@ -6616,9 +6734,167 @@ fn validate_batched_review(
     Ok(())
 }
 
+/// The line the command gate judges for `action`, which runs as `run`.
+///
+/// A review sent through the reviews API carries its verdict on stdin, where no
+/// rule reads it. The gate is shown the `gh pr review` line that means the same,
+/// so a rule about approving, requesting changes or commenting holds however the
+/// review is sent. `gh pr review` has no flag for a commit, so none is added.
+/// Every other action is judged as it runs.
+pub fn pr_action_judged_argv(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    run: &[String],
+) -> Vec<String> {
+    let PrAction::Review {
+        number,
+        verdict,
+        body,
+        ..
+    } = action
+    else {
+        return run.to_vec();
+    };
+    let flag = match verdict {
+        PrReviewVerdict::Approve => "--approve",
+        PrReviewVerdict::RequestChanges => "--request-changes",
+        PrReviewVerdict::Comment => "--comment",
+    };
+    let mut argv: Vec<String> = ["gh", "pr", "review", &number.to_string(), flag]
+        .map(String::from)
+        .to_vec();
+    if !body.trim().is_empty() {
+        argv.extend(["--body".to_string(), body.clone()]);
+    }
+    argv.extend(gh_repo_flags(remote));
+    argv
+}
+
+/// Every line the command gate judges for `action`, which runs as `run`: what
+/// it means ([`pr_action_judged_argv`]) where that differs from the line that
+/// runs, and then the line that runs.
+pub fn pr_action_gate_lines(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    run: &[String],
+) -> Vec<Vec<String>> {
+    let meant = pr_action_judged_argv(remote, action, run);
+    if meant == run {
+        vec![meant]
+    } else {
+        vec![meant, run.to_vec()]
+    }
+}
+
+/// Puts each of [`pr_action_gate_lines`] to `judge`; one refusal refuses. The
+/// verdict returned is the first that is not a clean allow.
+pub fn judge_pr_action(
+    lines: &[Vec<String>],
+    mut judge: impl FnMut(&[&str]) -> Result<PolicyVerdict, String>,
+) -> Result<PolicyVerdict, String> {
+    let mut answer: Option<PolicyVerdict> = None;
+    for line in lines {
+        let words: Vec<&str> = line.iter().map(String::as_str).collect();
+        let verdict = judge(&words)?;
+        if answer
+            .as_ref()
+            .is_none_or(|kept| kept.status == PolicyStatus::Allowed)
+        {
+            answer = Some(verdict);
+        }
+    }
+    answer.ok_or_else(|| "There was no command line to judge, so nothing was run.".to_string())
+}
+
+/// The review GitHub says it created, checked against what was sent. A POST to
+/// a renamed or moved repository can be redirected and replayed as a GET, which
+/// answers with success and creates nothing, so success alone is not believed.
+fn posted_review_url(sent: &[u8], answer: &[u8]) -> Result<String, CommandError> {
+    let sent: Value = serde_json::from_slice(sent).unwrap_or_default();
+    let answer: Value = serde_json::from_slice(answer).unwrap_or_default();
+    let field = |from: &Value, key: &str| {
+        from.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let approval = field(&sent, "event") == "APPROVE";
+    let state = field(&answer, "state");
+    let commit = field(&sent, "commit_id");
+    let same_commit =
+        commit.is_empty() || field(&answer, "commit_id").eq_ignore_ascii_case(&commit);
+    // An approval must be one; any other review must at least be a review.
+    let is_review = if approval {
+        state == "APPROVED"
+    } else {
+        !state.is_empty()
+    };
+    if is_review && same_commit {
+        return Ok(field(&answer, "html_url"));
+    }
+    let (missing, again) = if approval {
+        let short: String = commit.chars().take(7).collect();
+        (format!("an approval of commit {short}"), "approving again")
+    } else {
+        (
+            "the review".to_string(),
+            "sending it again, or its comments may be posted twice",
+        )
+    };
+    Err(format!("GitHub's answer doesn't show {missing}, so Waylode can't confirm it was recorded. Check the pull request on GitHub before {again}. If the repository was renamed or moved, point the remote at its new address.").into())
+}
+
+/// The commit an approval names: the full id of the head that was on screen.
+fn approval_commit(commit_id: Option<&str>) -> Result<&str, CommandError> {
+    commit_id
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            "Waylode needs the full id of the commit that was reviewed, and has none, so nothing was approved. Read the pull request again and retry.".into()
+        })
+}
+
+/// Refuses an approval once the pull request's head is no longer the commit it
+/// names. GitHub's reviews API accepts an older `commit_id`, so the comparison
+/// is made here, just before the review is sent. Any other action passes.
+pub fn ensure_approval_head(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+) -> Result<(), CommandError> {
+    let PrAction::Review {
+        number,
+        verdict: PrReviewVerdict::Approve,
+        commit_id,
+        ..
+    } = action
+    else {
+        return Ok(());
+    };
+    let shown = approval_commit(commit_id.as_deref())?;
+    let head = read_head_of(&validate_repo(repo_path)?, remote, *number).map_err(|e| {
+        e.wrap(|e| {
+            format!("Couldn't read the pull request's current head commit, so nothing was approved: {e}")
+        })
+    })?;
+    if head.is_empty() {
+        return Err("Couldn't read the pull request's current head commit, so nothing was approved. Try again.".into());
+    }
+    if !head.eq_ignore_ascii_case(shown) {
+        let short = |oid: &str| oid.chars().take(7).collect::<String>();
+        return Err(format!(
+            "The pull request's head is now {}, not {}, the commit that was reviewed, so nothing was approved. Read the new commits and approve again.",
+            short(&head),
+            short(shown)
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Serializes the JSON request body piped to `gh api --input -` when a
-/// [`PrAction`] submits inline review comments, or returns `Ok(None)` when the
-/// action uses `gh pr` CLI flags alone.
+/// [`PrAction`] approves or submits inline review comments, or returns
+/// `Ok(None)` when the action uses `gh pr` CLI flags alone.
 pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandError> {
     let PrAction::Review {
         verdict,
@@ -6630,7 +6906,9 @@ pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandErro
     else {
         return Ok(None);
     };
-    if comments.is_empty() {
+    if matches!(verdict, PrReviewVerdict::Approve) {
+        approval_commit(commit_id.as_deref())?;
+    } else if comments.is_empty() {
         return Ok(None);
     }
     validate_gh_body("Review", body)?;
@@ -6664,11 +6942,15 @@ pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandErro
         .collect();
     let mut payload = serde_json::Map::new();
     payload.insert("event".into(), Value::String(event.into()));
-    payload.insert("body".into(), Value::String(body.clone()));
+    if !body.is_empty() || !comments.is_empty() {
+        payload.insert("body".into(), Value::String(body.clone()));
+    }
     if let Some(oid) = commit_id.as_deref().filter(|s| !s.is_empty()) {
         payload.insert("commit_id".into(), Value::String(oid.to_string()));
     }
-    payload.insert("comments".into(), Value::Array(serialized_comments));
+    if !serialized_comments.is_empty() {
+        payload.insert("comments".into(), Value::Array(serialized_comments));
+    }
     let bytes = serde_json::to_vec(&Value::Object(payload))
         .map_err(|e| format!("could not serialize pull request review payload: {e}"))?;
     Ok(Some(bytes))
@@ -6831,8 +7113,7 @@ fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, Com
     }
 }
 
-/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
-/// never a rebuild of it. Accepts `gh pr ...`, a scoped `gh api` pull-request
+/// Runs an argv [`pr_action_argv`] built, never a rebuild of it. Accepts `gh pr ...`, a scoped `gh api` pull-request
 /// reviews POST with JSON stdin bytes, or a review-thread or viewed-mark
 /// GraphQL mutation.
 pub fn run_pr_action(
@@ -6863,12 +7144,7 @@ pub fn run_pr_action(
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             return Err(bounded_error(detail).into());
         }
-        if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
-            if let Some(url) = parsed.get("html_url").and_then(Value::as_str) {
-                return Ok(url.trim().to_string());
-            }
-        }
-        return Ok(String::new());
+        return posted_review_url(stdin_bytes, &out.stdout);
     }
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
@@ -8266,26 +8542,6 @@ mod tests {
                 "acme/gitpulse"
             ]
         );
-        let review = PrAction::Review {
-            number: 12,
-            verdict: PrReviewVerdict::Approve,
-            body: String::new(),
-            commit_id: None,
-            comments: Vec::new(),
-        };
-        assert_eq!(
-            pr_action_argv(&acme(), &review, None).unwrap(),
-            [
-                "gh",
-                "pr",
-                "review",
-                "12",
-                "--approve",
-                "--repo",
-                "acme/gitpulse"
-            ]
-        );
-        assert!(pr_action_stdin(&review).unwrap().is_none());
         let changes = PrAction::Review {
             number: 12,
             verdict: PrReviewVerdict::RequestChanges,
@@ -8592,6 +8848,201 @@ mod tests {
             "Issue title must not be empty"
         );
         assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()], None).is_err());
+    }
+
+    fn approval(commit_id: Option<&str>) -> PrAction {
+        PrAction::Review {
+            number: 12,
+            verdict: PrReviewVerdict::Approve,
+            body: String::new(),
+            commit_id: commit_id.map(String::from),
+            comments: Vec::new(),
+        }
+    }
+
+    /// What the gate reads says what the review does and where, and agrees
+    /// with what is sent.
+    #[test]
+    fn a_review_sent_through_the_api_is_judged_as_the_gh_review_it_means() {
+        let inline = PrReviewComment {
+            path: "src/a.rs".into(),
+            line: 1,
+            side: PrReviewCommentSide::Right,
+            body: "here".into(),
+            start_line: None,
+            start_side: None,
+        };
+        for (verdict, flag, event) in [
+            (PrReviewVerdict::Approve, "--approve", "APPROVE"),
+            (
+                PrReviewVerdict::RequestChanges,
+                "--request-changes",
+                "REQUEST_CHANGES",
+            ),
+            (PrReviewVerdict::Comment, "--comment", "COMMENT"),
+        ] {
+            let action = PrAction::Review {
+                number: 12,
+                verdict,
+                body: "Why".into(),
+                commit_id: Some("b".repeat(40)),
+                comments: vec![inline.clone()],
+            };
+            let run = pr_action_argv(&acme(), &action, None).unwrap();
+            assert_eq!(run[1], "api");
+            assert!(run.contains(&"repos/acme/gitpulse/pulls/12/reviews".to_string()));
+            let payload: serde_json::Value =
+                serde_json::from_slice(&pr_action_stdin(&action).unwrap().unwrap()).unwrap();
+            assert_eq!(payload["event"], event);
+            assert_eq!(
+                pr_action_judged_argv(&acme(), &action, &run),
+                [
+                    "gh",
+                    "pr",
+                    "review",
+                    "12",
+                    flag,
+                    "--body",
+                    "Why",
+                    "--repo",
+                    "acme/gitpulse"
+                ]
+            );
+        }
+        let close = PrAction::Close { number: 12 };
+        let run = pr_action_argv(&acme(), &close, None).unwrap();
+        assert_eq!(pr_action_judged_argv(&acme(), &close, &run), run);
+    }
+
+    #[test]
+    fn a_review_counts_only_when_github_answers_with_it() {
+        let oid = "b".repeat(40);
+        let sent = serde_json::to_vec(&serde_json::json!({ "event": "APPROVE", "commit_id": oid }))
+            .unwrap();
+        let answer = |value: serde_json::Value| {
+            posted_review_url(&sent, value.to_string().as_bytes())
+                .map_err(CommandError::into_message)
+        };
+        assert_eq!(
+            answer(serde_json::json!({ "state": "APPROVED", "commit_id": oid, "html_url": "u" })),
+            Ok("u".to_string())
+        );
+        for unconfirmed in [
+            // What a redirected POST replayed as a GET answers.
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({ "state": "PENDING", "commit_id": oid }),
+            serde_json::json!({ "state": "APPROVED", "commit_id": "c".repeat(40) }),
+        ] {
+            let refused = answer(unconfirmed).unwrap_err();
+            assert!(
+                refused.contains("can't confirm it was recorded"),
+                "{refused}"
+            );
+        }
+        let changes =
+            serde_json::to_vec(&serde_json::json!({ "event": "REQUEST_CHANGES" })).unwrap();
+        assert!(posted_review_url(&changes, br#"{"state":"CHANGES_REQUESTED"}"#).is_ok());
+        assert!(posted_review_url(&changes, b"[]").is_err());
+    }
+
+    #[test]
+    fn a_refusal_of_either_line_refuses_the_review() {
+        let action = PrAction::Review {
+            number: 12,
+            verdict: PrReviewVerdict::Approve,
+            body: String::new(),
+            commit_id: Some("b".repeat(40)),
+            comments: Vec::new(),
+        };
+        let run = pr_action_argv(&acme(), &action, None).unwrap();
+        let lines = pr_action_gate_lines(&acme(), &action, &run);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0][..3], ["gh", "pr", "review"]);
+        assert_eq!(lines[1], run);
+        let allowed: PolicyVerdict = serde_json::from_value(serde_json::json!({
+            "status": "allowed", "checked": true, "target": "", "rule": "", "severity": "",
+            "reason": "", "demoted": "", "grant_id": "", "granted_by": "", "widened": "",
+            "degraded": [], "task_id": "", "detail": "", "detail_code": ""
+        }))
+        .unwrap();
+        for refused_line in ["pr", "api"] {
+            let refused = judge_pr_action(&lines, |words| {
+                if words[1] == refused_line {
+                    Err("refused".to_string())
+                } else {
+                    Ok(allowed.clone())
+                }
+            });
+            assert_eq!(refused.map(|_| ()), Err("refused".to_string()));
+        }
+    }
+
+    #[test]
+    fn an_approval_names_the_commit_through_the_reviews_api() {
+        let oid = "b".repeat(40);
+        let action = approval(Some(&oid));
+        let argv = pr_action_argv(&acme(), &action, None).unwrap();
+        assert_eq!(argv[..4], ["gh", "api", "--method", "POST"]);
+        assert!(argv.contains(&"repos/acme/gitpulse/pulls/12/reviews".to_string()));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&pr_action_stdin(&action).unwrap().expect("a payload")).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({ "event": "APPROVE", "commit_id": oid })
+        );
+        assert!(validate_pr_action_argv(&argv, true).unwrap());
+    }
+
+    #[test]
+    fn an_approval_without_a_full_commit_id_is_refused() {
+        for commit_id in [None, Some(""), Some("abc1234"), Some("not-a-commit")] {
+            let action = approval(commit_id);
+            for refused in [
+                pr_action_argv(&acme(), &action, None).map(|_| ()),
+                pr_action_stdin(&action).map(|_| ()),
+            ] {
+                assert_eq!(
+                    refused.unwrap_err().into_message(),
+                    "Waylode needs the full id of the commit that was reviewed, and has none, so nothing was approved. Read the pull request again and retry.",
+                    "{commit_id:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_is_refused_once_the_head_has_moved() {
+        let serial = crate::harness::sidecar::test_serial();
+        let fixture = tempfile::TempDir::new().unwrap();
+        let head = fixture.path().join("head.json");
+        let bin = fixture.path().join("bin");
+        crate::test_support::write_path_stub(
+            &bin,
+            "gh",
+            &format!("#!/bin/sh\ncat {}\n", crate::test_support::sh_quote(&head)),
+            "",
+        );
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", crate::test_support::prepend_path_dir(&bin));
+        let repo = github_remote_repo();
+        let root = repo.path().to_str().unwrap();
+        let shown = "b".repeat(40);
+        let answer = |oid: &str| {
+            std::fs::write(&head, format!("{{\"headRefOid\":\"{oid}\"}}")).unwrap();
+            ensure_approval_head(root, &acme(), &approval(Some(&shown)))
+                .map_err(CommandError::into_message)
+        };
+        assert_eq!(answer(&shown), Ok(()));
+        assert_eq!(
+            answer(&"c".repeat(40)).unwrap_err(),
+            "The pull request's head is now ccccccc, not bbbbbbb, the commit that was reviewed, so nothing was approved. Read the new commits and approve again."
+        );
+        assert_eq!(
+            answer("").unwrap_err(),
+            "Couldn't read the pull request's current head commit, so nothing was approved. Try again."
+        );
     }
 
     #[test]

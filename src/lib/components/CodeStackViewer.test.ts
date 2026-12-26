@@ -238,8 +238,21 @@ describe("CodeStackViewer stack sync", () => {
     expect(run).toContain('if (item.action === "create" && !created.has(item.branch)) {');
     expect(source).not.toContain("gh pr edit");
     const send = source.slice(source.indexOf("async function sendPrAction"), source.indexOf("async function executeSubmitStack"));
-    expect(send).toContain('"cmd_github_pr_action"');
+    expect(send).toContain('"cmd_github_pr_action", { repoPath, action, repository }');
+    // The repository the plan was read from, not whichever is chosen by then.
+    expect(run).toContain('const repository = stackPrTarget?.repository ?? "";');
     expect(send).toContain("harnessStore.recordVerdict(res.policy, repoPath)");
+  });
+});
+
+describe("CodeStackViewer stack sync without a confirmed repository", () => {
+  it("refuses before the first push", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    const refusal = run.indexOf("if (!repository) {");
+    expect(refusal).toBeGreaterThan(-1);
+    expect(run.slice(refusal, run.indexOf("}", refusal))).toContain("nothing was pushed or changed");
+    expect(refusal).toBeLessThan(run.indexOf("repoStore.push("));
+    expect(refusal).toBeLessThan(run.indexOf("repoStore.checkoutBranch("));
   });
 });
 

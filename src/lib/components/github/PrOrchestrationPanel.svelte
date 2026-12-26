@@ -10,11 +10,13 @@
    * - Requires explicit human approval receipt + pinned `plan_hash` + `expected_head_shas`
    *   before submitting remote mutations via `cmd_github_pr_execute_plan`.
    */
+  import type { GitHubWriteTarget } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { shortHash } from "../../format";
+  import { elsewhereNotice, readWriteTarget } from "../../github/prActions";
   import { DEPENDENCY_POLICY_HELP, ignoredDependencyLines, receiptNamesPlan } from "../../github/mergePlan";
   import type {
     PrClusterMatchKind,
@@ -190,6 +192,23 @@
     }
   }
 
+  /** Where the plan's merges and closes go, read when the plan is shown. */
+  let writeTarget = $state<{ repo: string; target: GitHubWriteTarget } | null>(null);
+  $effect(() => {
+    const repo = repoPath;
+    if (!dryRunPlan) return;
+    void readWriteTarget(repo).then(
+      (target) => {
+        if (repoPath === repo) writeTarget = { repo, target };
+      },
+      // Sent without a name, the host refuses whenever one has to be given.
+      () => {
+        if (repoPath === repo) writeTarget = null;
+      },
+    );
+  });
+  const executeTarget = $derived(writeTarget?.repo === repoPath ? writeTarget.target : null);
+
   async function runExecutePlan() {
     if (!dryRunPlan) return;
     executeLoading = true;
@@ -201,6 +220,7 @@
       }
       const res = await invoke<PrExecuteResult>("cmd_github_pr_execute_plan", {
         repoPath,
+        repository: executeTarget?.repository ?? null,
         planHash: dryRunPlan.plan_hash,
         approvalReceipt: approvalReceipt.trim(),
         approvedBy: approvedBy.trim() || null,
@@ -581,6 +601,9 @@
               disabled={executeLoading}
             />
           </div>
+          {#if elsewhereNotice(executeTarget)}
+            <div class="gp-notice" data-tone="warn" role="status" data-testid="pr-orchestrate-target">{elsewhereNotice(executeTarget)}</div>
+          {/if}
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="flex items-center gap-1.5 text-micro text-textMuted">
               <Checkbox

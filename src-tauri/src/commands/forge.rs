@@ -124,6 +124,7 @@ pub async fn cmd_github_create_issue(
     title: String,
     body: String,
     labels: Vec<String>,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // Validate before anything external runs, then judge the exact argv
@@ -131,8 +132,7 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -140,6 +140,16 @@ pub async fn cmd_github_create_issue(
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Which repository a write from this checkout goes to, and whether that is
+/// somewhere other than `origin`, so the page can say so where the person
+/// clicks.
+#[tauri::command(async)]
+pub async fn cmd_github_write_target(
+    repo_path: String,
+) -> Result<crate::github::GitHubWriteTarget, IpcError> {
+    off_thread(move || crate::github::github_write_target(&repo_path)).await
 }
 
 /// The text of the given issues, for adding them to the task board. Read-only
@@ -156,14 +166,14 @@ pub async fn cmd_github_issue_texts(
 pub async fn cmd_github_checkout_pr(
     repo_path: String,
     number: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // pr_checkout_argv refuses a fabricated number before discovery, so
         // an invalid request never produces a judged-but-unexecutable line.
         // One remote discovery feeds both the gate and the executor: the
         // `--repo` the gate approved is exactly the one gh is pinned to.
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -183,8 +193,10 @@ pub async fn cmd_github_open_pr_worktree(
     number: u64,
     cow_caches: bool,
     run_hooks: bool,
+    repository: String,
 ) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
     off_thread(move || {
+        crate::github::shown_github_remote(&repo_path, &repository)?;
         let fold = VerdictFold::default();
         let gate = |repo: &str, argv: &GateArgv<'_>| -> Result<(), String> {
             let verdict = guard_argv(repo, argv)?;
@@ -469,6 +481,7 @@ pub async fn cmd_github_pr_execute_plan(
     expected_head_shas: Option<std::collections::BTreeMap<u64, String>>,
     rate_limit_delay_ms: Option<u64>,
     admin: Option<bool>,
+    repository: Option<String>,
 ) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
     off_thread(move || {
         // A click in the panel: admit the rest of this command body as
@@ -479,6 +492,7 @@ pub async fn cmd_github_pr_execute_plan(
         crate::engine::process::mark_user_action(&repo_path);
         let req = crate::github::orchestrate::PrExecuteRequest {
             repo_path,
+            repository,
             plan_hash,
             approval_receipt,
             approved_by,
@@ -574,16 +588,18 @@ pub async fn cmd_github_pr_viewed_files(
 /// Creates, reviews, comments on, edits, answers review threads of, closes,
 /// reopens, updates or merges a pull request through gh. Each is published on
 /// GitHub, so the frontend confirms first; the reader's own viewed mark on a
-/// file is the one that is not. The argv is built once, judged, and
-/// that same argv is what runs.
+/// file is the one that is not. The argv is built once. The gate judges it, and
+/// for a review sent through the API also the `gh pr review` line that means
+/// the same ([`crate::github::pr_action_gate_lines`]). `repository` names the one the page was showing:
+/// when the checkout now works with another, nothing is sent.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv = match &action {
             crate::github::PrAction::ToggleChecklistItem {
                 number,
@@ -640,6 +656,7 @@ pub async fn cmd_github_pr_action(
                 coordinator.enforce_create_gate(
                     &repo_path,
                     base,
+                    None,
                     draft,
                     override_preflight,
                     override_reason.as_deref(),
@@ -672,8 +689,11 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::UpdateBranch { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
         }
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        // Read before the gate is asked, so a head that moved leaves no record
+        // of an approval.
+        crate::github::ensure_approval_head(&repo_path, &remote, &action)?;
+        let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
+        let policy = crate::github::judge_pr_action(&lines, |words| guard(&repo_path, words))?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
@@ -739,10 +759,10 @@ pub async fn cmd_github_trigger_workflow(
     repo_path: String,
     workflow: String,
     git_ref: String,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned =
             crate::github::actions::trigger_workflow_argv(&remote, &workflow, &git_ref)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -759,10 +779,10 @@ pub async fn cmd_github_trigger_workflow(
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -777,10 +797,10 @@ pub async fn cmd_github_rerun_run(
 pub async fn cmd_github_cancel_run(
     repo_path: String,
     run_id: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

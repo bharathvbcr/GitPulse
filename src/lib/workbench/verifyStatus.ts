@@ -39,9 +39,11 @@ export function setVerifyStatus(repoPath: string, enabled: boolean): Promise<voi
 export function postVerifyResult(
   repoPath: string,
   taskId: string,
+  repository: string,
   options: { comment?: boolean; dryRun?: boolean } = {},
 ): Promise<PostedVerifyStatus> {
   return invoke<PostedVerifyStatus>("cmd_verify_status_post", {
+    repository,
     repoPath,
     taskId,
     comment: options.comment === true,

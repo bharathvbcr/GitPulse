@@ -36,6 +36,7 @@ DEPENDENCIES:
 
 OPTIONS:
     --repo <path>              Repository path (defaults to current working directory)
+    --repository <owner/name>  GitHub repository `execute` writes to; required when the default one is not `origin`'s
     --remote <name>            Git remote name for `sync` (default: the one pull requests are read from)
     --pr <number>              Specific PR number to sync (repeatable)
     --offline                  Skip network fetch in `sync` and report local PR refs only
@@ -84,6 +85,7 @@ pub enum PrCommand {
     },
     Execute {
         repo: Option<String>,
+        repository: Option<String>,
         plan_hash: String,
         approval_receipt: String,
         approved_by: Option<String>,
@@ -340,6 +342,7 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
     let mut expected_head_shas = BTreeMap::new();
     let mut rate_limit_delay_ms = None;
     let mut admin = false;
+    let mut repository = None;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -354,6 +357,10 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
             delete_branch = true;
         } else if arg == "--admin" {
             admin = true;
+        } else if arg == "--repository" {
+            repository = Some(take_value(args, &mut i, "--repository")?);
+        } else if let Some(val) = strip_eq_value(arg, "--repository=")? {
+            repository = Some(val);
         } else if arg == "--repo" {
             repo = Some(take_value(args, &mut i, "--repo")?);
         } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
@@ -404,6 +411,7 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
     }
     Ok(PrCommand::Execute {
         repo,
+        repository,
         plan_hash,
         approval_receipt,
         approved_by,
@@ -722,6 +730,7 @@ pub fn run(cmd: PrCommand) -> i32 {
         }
         PrCommand::Execute {
             repo,
+            repository,
             plan_hash,
             approval_receipt,
             approved_by,
@@ -740,6 +749,7 @@ pub fn run(cmd: PrCommand) -> i32 {
             };
             let req = PrExecuteRequest {
                 repo_path,
+                repository,
                 plan_hash,
                 approval_receipt,
                 approved_by,
@@ -881,6 +891,7 @@ mod tests {
             ])),
             Ok(PrCommand::Execute {
                 repo: Some("/tmp/r".into()),
+                repository: None,
                 plan_hash: "deadbeef".into(),
                 approval_receipt: "rcpt-1".into(),
                 approved_by: Some("dev".into()),
@@ -894,6 +905,27 @@ mod tests {
                 json: true,
             })
         );
+    }
+
+    #[test]
+    fn execute_reads_the_repository_it_writes_to() {
+        for given in [
+            &["--repository", "acme/app"][..],
+            &["--repository=acme/app"][..],
+        ] {
+            let args = [&["execute", "--repo", "/tmp/r"][..], given].concat();
+            let parsed = parse(&os(&args)).expect("parses");
+            assert!(
+                matches!(
+                    &parsed,
+                    PrCommand::Execute { repo: Some(path), repository: Some(named), .. }
+                        if path == "/tmp/r" && named == "acme/app"
+                ),
+                "{parsed:?}"
+            );
+        }
+        assert!(parse(&os(&["execute", "--repository="])).is_err());
+        assert!(parse(&os(&["plan", "--repository", "acme/app"])).is_err());
     }
 
     #[test]

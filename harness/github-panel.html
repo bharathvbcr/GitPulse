@@ -204,7 +204,7 @@
         cmd_markdown_render: (a) => ({ html: `<p>${String(a.text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: a.number >= 90 ? "MERGED" : "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
-          author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
+          author: "ada", repository: "acme/app", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
         cmd_github_pr_search: (a) => ({
@@ -333,6 +333,10 @@
           findings: [{ commit_id: "f".repeat(40), short_id: "fffffff", severity: "warning", code: "not-conventional", subject: "wip stuff", detail: "Use type(scope): summary." }],
         }),
         cmd_github_create_issue: () => ({ policy: VERDICT, output: "https://github.com/acme/app/issues/99" }),
+        // B stands for a checkout whose default repository is not `origin`'s.
+        cmd_github_write_target: (a) => a.repoPath === B
+          ? { repository: "acme/beta", apart_from_origin: true }
+          : { repository: "acme/app", apart_from_origin: false },
         cmd_publish_release: (a) => ({ policy: VERDICT, output: { tag: a.tag, remote: "origin", created_tag: true, tag_policy: null, output: "" } }),
         cmd_github_issue_texts: (a) => a.numbers.map((number) => ({ number, body: `Steps for ${number}`, body_truncated: false })),
         cmd_workbench_register_repository: (a) => JSON.stringify({
@@ -669,7 +673,8 @@
             !text().includes("[object Object]"));
           check("and files its verdict against the repository", () =>
             verdicts.at(-1)?.verdict?.status === "warned" && verdicts.at(-1)?.repoPath === A &&
-            lastArgs("cmd_github_trigger_workflow")?.workflow === ".github/workflows/w1.yml" && lastArgs("cmd_github_trigger_workflow")?.gitRef === "feat/search");
+            lastArgs("cmd_github_trigger_workflow")?.workflow === ".github/workflows/w1.yml" && lastArgs("cmd_github_trigger_workflow")?.gitRef === "feat/search" &&
+            lastArgs("cmd_github_trigger_workflow")?.repository === "acme/app" && !$('[data-testid="workflow-target"]', stage));
           actionOutput = "gh: created workflow_dispatch event";
           await settle();
           buttonLabelled("Dispatch Workflow 1 at feat/search").click();
@@ -751,6 +756,10 @@
             !text().includes("npx vitest run") && text().includes("recorded on 01234567"));
 
           // ---- B: empty and narrowed states -------------------------------------------
+          await until(() => $('[data-testid="run-target"]', stage));
+          check("a repository apart from origin is named above its workflows and its runs", () =>
+            words($('[data-testid="workflow-target"]', stage)) === "This goes to acme/beta, not to origin." &&
+            words($('[data-testid="run-target"]', stage)) === "This goes to acme/beta, not to origin.");
           check("a successful listing of zero pull requests still says there are none", () =>
             text().includes("No open pull requests") && !text().includes("Pull request listing unavailable"));
           check("a failed issue listing says so rather than 'No open issues'", () =>

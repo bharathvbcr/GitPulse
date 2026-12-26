@@ -710,6 +710,18 @@ pub fn preflight_pull_request(
     number: Option<u64>,
     base_ref_override: Option<&str>,
 ) -> Result<PrPreflightReport, CommandError> {
+    preflight_against(repo_path, number, base_ref_override, None)
+}
+
+/// [`preflight_pull_request`] for a pull request opened in a repository other
+/// than the one pull requests are read from. The base is then `base_remote`'s
+/// branch and nothing stands in for it: unfetched, mergeability is unknown.
+pub(crate) fn preflight_against(
+    repo_path: &str,
+    number: Option<u64>,
+    base_ref_override: Option<&str>,
+    base_remote: Option<&str>,
+) -> Result<PrPreflightReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     let (working_tree_clean, dirty_files_count) = check_working_tree_clean(&repo)
         .map_err(|e| CommandError::plain(format!("could not check working tree: {e}")))?;
@@ -865,7 +877,15 @@ pub fn preflight_pull_request(
         )
     };
 
-    let base_oid = resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default();
+    let base_oid = match base_remote {
+        Some(remote) => {
+            let tracked = format!("refs/remotes/{remote}/{base_ref}^{{commit}}");
+            git_text(&repo, &["rev-parse", "--verify", &tracked])
+                .map(|oid| oid.trim().to_string())
+                .unwrap_or_default()
+        }
+        None => resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default(),
+    };
     let ci_note = inspect_ci_note(repo_path, &head_oid);
     match ci_note.status.as_str() {
         "failed" => blockers.push("Local ci_local verification note recorded a failure".into()),
@@ -878,7 +898,13 @@ pub fn preflight_pull_request(
         _ => {}
     }
 
-    let mergeability = quarantined_merge_check(&repo, &base_oid, &head_oid, PREFLIGHT_MERGE_BUDGET);
+    let mut mergeability =
+        quarantined_merge_check(&repo, &base_oid, &head_oid, PREFLIGHT_MERGE_BUDGET);
+    if let Some(remote) = base_remote.filter(|_| base_oid.is_empty()) {
+        mergeability.reason = Some(format!(
+            "`{base_ref}` of the `{remote}` remote has not been fetched, so the merge was not checked against it"
+        ));
+    }
     match mergeability.state.as_str() {
         "conflict" => blockers.push(format!(
             "Local merge-tree dry run found {} conflicting path(s) against {base_ref}",
@@ -1030,6 +1056,39 @@ mod tests {
         assert_eq!(report.mergeability.state, "clean");
         assert!(report.blockers.is_empty());
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_base_of_another_repository_is_never_stood_in_for() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "shared.txt", "line1\n", "base");
+        let base = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(root, &["checkout", "-b", "feat/clean"]);
+        make_commit(root, "feature.txt", "hello\n", "feat");
+        let path = root.to_str().unwrap();
+
+        // The local branch of that name is there and does merge cleanly.
+        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        assert_eq!(report.mergeability.state, "unknown");
+        assert_eq!(report.base_oid, "");
+        assert!(
+            report
+                .mergeability
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("has not been fetched")),
+            "{:?}",
+            report.mergeability.reason
+        );
+
+        let tracked = format!("refs/remotes/origin/{base}");
+        git_in(root, &["update-ref", &tracked, &base]);
+        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        assert_eq!(report.mergeability.state, "clean");
     }
 
     #[test]

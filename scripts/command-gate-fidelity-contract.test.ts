@@ -80,7 +80,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_github_rerun_run: "shells out to gh, not git",
   cmd_github_cancel_run: "shells out to gh, not git",
   cmd_github_set_default_remote: "shells out to gh, not git",
-  cmd_github_pr_action: "shells out to gh, not git; github::pr_action_argv builds the one argv the gate judges and run_pr_action executes",
+  cmd_github_pr_action: "shells out to gh, not git; github::pr_action_argv builds the argv run_pr_action executes, and the gate judges every github::pr_action_gate_lines: that argv, and for a review sent through the API also the `gh pr review` line that means it",
   cmd_forge_post_note: "posts over HTTPS and runs no process; forge::forge_post_note_argv names the host and project the request goes to",
   cmd_firebase_backends: "shells out to firebase, not git; apphosting::backends_list_argv is the one builder the gate and the executor both read",
   cmd_firebase_rollouts: "shells out to firebase, not git; apphosting::rollouts_list_argv is the one builder the gate and the executor both read",

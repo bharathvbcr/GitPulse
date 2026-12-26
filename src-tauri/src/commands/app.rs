@@ -735,15 +735,35 @@ pub async fn cmd_verify_status_post(
     task_id: String,
     comment: bool,
     dry_run: bool,
+    repository: String,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::workbench::verify_status::PostedVerifyStatus, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        crate::workbench::verify_status::post_via_app(
-            &workbench, &repo_path, &task_id, comment, dry_run,
+        post_verify_status_as_shown(
+            &workbench,
+            &repo_path,
+            &task_id,
+            comment,
+            dry_run,
+            &repository,
         )
     })
     .await
+}
+
+/// [`cmd_verify_status_post`] without the app's state: posts only when
+/// `repository`, the one named to the person, is still the one written to.
+pub(super) fn post_verify_status_as_shown(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    task_id: &str,
+    comment: bool,
+    dry_run: bool,
+    repository: &str,
+) -> Result<crate::workbench::verify_status::PostedVerifyStatus, CommandError> {
+    crate::github::shown_github_remote(repo_path, repository)?;
+    crate::workbench::verify_status::post_via_app(workbench, repo_path, task_id, comment, dry_run)
 }
 
 /// One agent attempt's review, for its task panel (`docs/AGENT_OUTPUT_REVIEW.md`).

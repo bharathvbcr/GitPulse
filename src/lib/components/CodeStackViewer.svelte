@@ -61,7 +61,8 @@
     type StackPrPlan,
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
-  import type { GitHubContext, PrAction, PullRequestDetail } from "../github/types";
+  import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
+  import { elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
   import { localBranchPullRequests } from "../github/branchPullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import PullRequestChip from "./github/PullRequestChip.svelte";
@@ -154,6 +155,8 @@
   /** What the plan on screen could not see of GitHub; stands as long as the plan does. */
   let submitReadNote = $state<string | null>(null);
   let stackPrPlan = $state<StackPrPlan | null>(null);
+  /** Where the plan's pull requests go; its actions go nowhere else. */
+  let stackPrTarget = $state<GitHubWriteTarget | null>(null);
   /** The pull requests this preview has opened, so that running it again after a failure doesn't open them twice. */
   let stackPrCreated = new Map<string, { number: number; url: string }>();
   let stackPrTitles = $state<Record<string, string>>({});
@@ -174,11 +177,16 @@
     submitReadNote = null;
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
+      let target = await readWriteTarget(repoPath).catch(() => null);
       try {
         const ctx = await readGitHubContext<GitHubContext>(repoPath);
+        // Pull request numbers from a listing of another repository would be
+        // retargeted in this one.
+        if (!ctx.owner || repositoryRef(ctx.host, ctx.owner, ctx.repo) !== target?.repository) target = null;
         existingPrs = ctx.pull_requests ?? [];
         submitReadNote = stackReadNote(ctx);
       } catch (error) {
+        target = null;
         submitReadNote = stackReadNote(null, describeError(error, "stack"));
       }
       const plan = planStackPrChain(
@@ -189,6 +197,7 @@
         $repoStore.currentBranch || null,
       );
       stackPrPlan = plan;
+      stackPrTarget = target;
       stackPrCreated = new Map();
       const titles: Record<string, string> = {};
       for (const item of plan.items) {
@@ -201,10 +210,10 @@
   }
 
   /** Sends one pull-request action of a sync. The preview the person ran it from named it. */
-  async function sendPrAction(repoPath: string, action: PrAction, label: string): Promise<string> {
+  async function sendPrAction(repoPath: string, repository: string, action: PrAction, label: string): Promise<string> {
     const kind = `pr-${action.kind}`;
     try {
-      const res = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+      const res = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
       harnessStore.recordVerdict(res.policy, repoPath);
       harnessStore.recordAction({ repoPath, kind, label, ok: true, verdict: res.policy });
       return res.output;
@@ -220,6 +229,13 @@
     if (!repoPath || !plan || submitSyncing) return;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
+    const repository = stackPrTarget?.repository ?? "";
+    if (!repository) {
+      // Before the first push: a sync that cannot open its pull requests must
+      // not leave the branches published.
+      submitError = "Waylode couldn't confirm which GitHub repository this stack goes to, so nothing was pushed or changed. Close this and open stack sync again.";
+      return;
+    }
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -254,7 +270,7 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const output = await sendPrAction(repoPath, action, `pr create ${item.branch} -> ${item.baseBranch}`);
+          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`);
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;
@@ -263,6 +279,7 @@
           submitProgress = `Retargeting #${number} to ${item.baseBranch}…`;
           await sendPrAction(
             repoPath,
+            repository,
             { kind: "edit", number, base: item.baseBranch },
             `pr edit #${number} base ${item.baseBranch}`,
           );
@@ -272,7 +289,7 @@
       submitProgress = "Updating the stack tables…";
       const tables = await fillStackTables(plan, created, {
         read: (number) => invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number }),
-        edit: (action) => sendPrAction(repoPath, action, `pr edit #${action.number} stack table`),
+        edit: (action) => sendPrAction(repoPath, repository, action, `pr edit #${action.number} stack table`),
       });
       invalidateGitHubContext(repoPath);
       await repoStore.refresh();
@@ -867,6 +884,10 @@
         {/if}
         {#if submitError}
           <div class="gp-notice" data-tone="danger" role="alert">{submitError}</div>
+        {/if}
+
+        {#if elsewhereNotice(stackPrTarget)}
+          <div class="gp-notice" data-tone="warn" role="status" data-testid="stack-submit-target">{elsewhereNotice(stackPrTarget)}</div>
         {/if}
 
         <div class="flex items-center justify-end gap-2">

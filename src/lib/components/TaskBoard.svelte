@@ -72,9 +72,10 @@
   import { hiddenByRepository, hiddenRepositoryNote, hiddenRepositoryPhrase, hidesRepositories } from "../workbench/taskHiddenRepositories";
   import { cardsById, contextMenuAnchor, duplicateTitle, flattenVisibleIds, isContextMenuKey, rangeSelect, taskMenuItems, toggleSelection, type TaskMenuItem } from "../workbench/taskMenu";
   import { checkoutCandidates, handoffFromTarget, type HandoffSettings } from "../workbench/taskHandoff";
-  import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
+  import { linkTaskToIssue, locateTaskIssues, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
   import { askConfirm } from "../stores/modalStore";
   import { openExternal } from "../desktop/openExternal";
+  import { readWriteTarget } from "../github/prActions";
   import { cardMatchesQuery, controlFilter, relaxations, dueRangeFilter, facetToQuery, mergeFilters, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
   import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, retextCandidates, textMatched, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
@@ -2668,11 +2669,12 @@
     issueStop = false;
     error = "";
     try {
-      const { ready, skipped } = await prepareTaskIssues(cards, {
+      const prepared = await prepareTaskIssues(cards, {
         resolve: issueTarget,
         read: getTask,
         unlinked: (id) => relinks.find((entry) => entry.taskId === id)?.number ?? null,
       });
+      const { ready, skipped } = await locateTaskIssues(prepared, readWriteTarget);
       if (disposed) return;
       if (!ready.length) { error = summarizeTaskIssues([], skipped, false).message; return; }
       const one = ready.length === 1;
@@ -2683,7 +2685,7 @@
       });
       if (!confirmed || disposed) return;
       const results = await runTaskIssues(ready, {
-        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout }),
+        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout, repository: entry.target.github?.repository ?? "" }),
         stopped: () => issueStop || disposed,
         progress: (index, total, title) => { issueProgress = { index, total, title }; announce = `Filing issue ${index} of ${total}: ${title}`; },
       });

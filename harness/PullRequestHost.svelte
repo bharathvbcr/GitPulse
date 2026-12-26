@@ -42,10 +42,10 @@
     <span><PullRequestText text="Continues #7, not #99." repoPath="/fixture/GitPulse" /></span>
   </section>
   <section data-create="branch">
-    <PullRequestCreate repoPath="/fixture/GitPulse" slug="acme/gitpulse" headBranch="feat/search" defaultBase="main" {onCreated} onCancel={() => {}} />
+    <PullRequestCreate repoPath="/fixture/GitPulse" repository="acme/gitpulse" headBranch="feat/search" defaultBase="main" {onCreated} onCancel={() => {}} />
   </section>
   <section data-create="detached">
-    <PullRequestCreate repoPath="/fixture/GitPulse" slug="acme/gitpulse" headBranch={null} defaultBase="main" {onCreated} onCancel={() => {}} />
+    <PullRequestCreate repoPath="/fixture/GitPulse" repository="acme/gitpulse" headBranch={null} defaultBase="main" {onCreated} onCancel={() => {}} />
   </section>
   {#each NUMBERS as number (number)}
     <PullRequestDetail repoPath="/fixture/GitPulse" {number} slug="acme/gitpulse" {onChanged} {onCheckedOut} />

@@ -34,7 +34,7 @@
 
   let {
     repoPath,
-    slug,
+    repository,
     headBranch,
     unpublished = false,
     defaultBase,
@@ -42,7 +42,8 @@
     onCancel,
   }: {
     repoPath: string;
-    slug: string;
+    /** The repository on screen, as `repositoryRef` names it. */
+    repository: string;
     /** Null when HEAD is detached: there is nothing to open a PR from. */
     headBranch: string | null;
     /** The head branch tracks no existing remote branch, so pushing it first is offered. */
@@ -254,7 +255,7 @@
     // push in one repository and open the pull request in another.
     const branch = headBranch;
     const repo = repoPath;
-    const repoSlug = slug;
+    const shownRepository = repository;
     const target = repoStore.captureTarget();
     busy = true;
     error = null;
@@ -286,7 +287,7 @@
           override_preflight: overridePreflight,
           ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
         },
-        repoSlug,
+        shownRepository,
         { headBranch: branch, ...(publishing ? { publish: () => publish(branch, target) } : {}) },
       );
       if (!result) return;

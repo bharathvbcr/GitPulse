@@ -60,7 +60,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       // (or zero) outside a scenario, so the checks above see the fixtures they
       // always did.
       const ipcLog = [], aiCalls = [];
-      const knobs = { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
+      const knobs = { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0, writeTarget: null };
       // Runs held open until stopped, by run id: the backend ends one when asked.
       const heldRuns = new Map();
       const stopRun = id => {
@@ -119,6 +119,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           // Starting an agent asks whether this repository is trusted before it spawns; "repository" is the approval that needs no prompt.
           case "cmd_repository_trust": return { path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 };
           case "cmd_github_create_issue": return { output: "https://example.invalid/issues/7" };
+          case "cmd_github_write_target": return knobs.writeTarget ?? { repository: "fixture/GitPulse", apart_from_origin: false };
           case "cmd_terminal_spawn": {
             if (mode === "spawn-error" && args.program) { mode = "empty"; throw new Error("Fixture agent executable unavailable"); }
             const id = `coverage-${++sequence}`;

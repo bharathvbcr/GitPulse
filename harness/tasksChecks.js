@@ -214,6 +214,7 @@ mockIPC(async (cmd, args) => {
   // Never reaches `gh`: filing an issue is published the moment it runs, so
   // the fixture records what the board sent and answers the way the guarded
   // command does — a policy verdict plus gh's printed URL.
+  if (cmd === "cmd_github_write_target") return { repository: "fixture/GitPulse", apart_from_origin: true };
   if (cmd === "cmd_github_create_issue") {
     issueCalls.push(structuredClone(args));
     if (holdIssue) await new Promise(resolve => { releaseIssue = resolve; });
@@ -2944,14 +2945,15 @@ if (params.has("check")) {
       const promptText = issuePrompt().textContent;
       check("the confirmation names the task, the repository and the checkout its remote is read from",
         promptText.includes("Ready task 11") && promptText.includes("GitHub remote of GitPulse")
-        && promptText.includes("/fixture/GitPulse") && promptText.includes("inferred"));
+        && promptText.includes("/fixture/GitPulse") && promptText.includes("inferred")
+        && promptText.includes("This goes to fixture/GitPulse, not to origin."));
       check("nothing is published before the reader confirms", issueCalls.length === 0);
       button("Create issue", issuePrompt()).click();
       await wait(() => labelsOf("task-20").includes("issue-77"));
       await settle(100);
       const sent = issueCalls[0];
       check(`the issue is filed through the guarded command on the task's own checkout (sent ${JSON.stringify(sent && { repoPath: sent.repoPath, title: sent.title, labels: sent.labels })})`,
-        issueCalls.length === 1 && sent.repoPath === "/fixture/GitPulse" && sent.title === "Ready task 11"
+        issueCalls.length === 1 && sent.repoPath === "/fixture/GitPulse" && sent.repository === "fixture/GitPulse" && sent.title === "Ready task 11"
         && Array.isArray(sent.labels) && sent.labels.length === 0);
       check("the issue body carries the description and no local path",
         sent.body.includes("Keep changes focused and verify the result.") && !sent.body.includes("/fixture"));

@@ -22,6 +22,8 @@
 
 import { outcomeUnknown } from "../async/deferral";
 import { clipUtf8 } from "../terminal/agentPromptText";
+import { elsewhereNotice } from "../github/prActions";
+import type { GitHubWriteTarget } from "../github/types";
 import { explainError, putTask, taskDraft, taskWrite, type Task, type TaskCard } from "./client";
 import { issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
@@ -172,12 +174,15 @@ export function taskIssueConfirmation(input: {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  github?: GitHubWriteTarget;
 }): string {
+  const elsewhere = input.github?.apart_from_origin ? `\n\n${elsewhereNotice(input.github)}` : "";
   const clipped = input.draft.clipped ? "\n\nThe description is too long for an issue and will be clipped." : "";
   return (
     `${input.draft.title}\n\n` +
     `Create this issue on the GitHub remote of ${input.repositoryName}, read from ${checkoutPhrase(input.checkout, input.derived)}? ` +
     CARRIES +
+    elsewhere +
     clipped
   );
 }
@@ -198,6 +203,8 @@ export interface TaskIssueTarget {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  /** Read from the checkout before anything is asked; see {@link locateTaskIssues}. */
+  github?: GitHubWriteTarget;
 }
 
 /** A task read, drafted and ready to file. */
@@ -262,6 +269,30 @@ export async function prepareTaskIssues(
 }
 
 /**
+ * Adds to each prepared task the repository its checkout files issues on, read
+ * once per checkout. One whose repository cannot be read is not filed.
+ */
+export async function locateTaskIssues(
+  prepared: { ready: readonly PreparedTaskIssue[]; skipped: readonly SkippedTaskIssue[] },
+  read: (checkout: string) => Promise<GitHubWriteTarget>,
+): Promise<{ ready: PreparedTaskIssue[]; skipped: SkippedTaskIssue[] }> {
+  const reads = new Map<string, Promise<GitHubWriteTarget>>();
+  const ready: PreparedTaskIssue[] = [];
+  const skipped = [...prepared.skipped];
+  for (const entry of prepared.ready) {
+    const { checkout } = entry.target;
+    const pending = reads.get(checkout) ?? read(checkout);
+    reads.set(checkout, pending);
+    try {
+      ready.push({ ...entry, target: { ...entry.target, github: await bounded(pending) } });
+    } catch (cause) {
+      skipped.push({ title: entry.task.title, reason: `the repository it would go to couldn't be read: ${explainError(cause)}` });
+    }
+  }
+  return { ready, skipped };
+}
+
+/**
  * One confirmation for the whole run: every issue it will publish, grouped by
  * the repository whose remote receives it, and every task it will not file.
  * A run of exactly one task reads the way the single confirmation always did.
@@ -281,6 +312,7 @@ export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skip
   const lines = [ready.length === 1 ? "Create 1 issue on GitHub?" : `Create ${ready.length} issues on GitHub?`];
   for (const { target, titles } of groups.values()) {
     lines.push("", `${target.repositoryName} — remote read from ${checkoutPhrase(target.checkout, target.derived)}:`);
+    if (target.github?.apart_from_origin) lines.push(elsewhereNotice(target.github));
     for (const title of titles) lines.push(`• ${title}`);
   }
   if (skipped.length) {

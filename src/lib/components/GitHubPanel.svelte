@@ -9,7 +9,7 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type { WorkflowsReport, GitHubContext, GitHubWriteTarget } from "../github/types";
   import { pullRequestReads } from "../github/pullRequestReads";
 
   // Survive the per-tab remount so revisiting the GitHub view renders the
@@ -104,7 +104,10 @@
   import {
     checkoutPullRequestInPlace,
     describePrWorktree,
+    elsewhereNotice,
     openPullRequestWorktree,
+    readWriteTarget,
+    repositoryRef,
     withVerdict,
   } from "../github/prActions";
   import {
@@ -1107,6 +1110,36 @@
     return discoveredForge?.kind === "git_hub" ? discoveredForge.full_path : "this repository";
   });
 
+  /** The repository the rows on screen were listed from; actions pass it back. */
+  const shownRepository = $derived.by(() => {
+    if (ctx?.owner) return repositoryRef(ctx.host, ctx.owner, ctx.repo);
+    const read = $pullRequestReads.get($currentRepoPath ?? "");
+    return read?.owner ? repositoryRef(read.host, read.owner, read.repo) : "";
+  });
+
+  /** Said beside the workflow buttons when they act somewhere other than `origin`. */
+  let writeTarget = $state<{ repo: string; target: GitHubWriteTarget } | null>(null);
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const listed = shownRepository;
+    if (!repo || !listed) return;
+    void readWriteTarget(repo).then(
+      (target) => {
+        if ($currentRepoPath === repo) writeTarget = { repo, target };
+      },
+      // Unsaid rather than guessed: the action itself still refuses any
+      // repository but the one listed.
+      () => {
+        if ($currentRepoPath === repo) writeTarget = null;
+      },
+    );
+  });
+  const workflowNotice = $derived(
+    writeTarget?.repo === $currentRepoPath && writeTarget.target.repository === shownRepository
+      ? elsewhereNotice(writeTarget.target)
+      : "",
+  );
+
   /**
    * Shows a pull request, whatever its state: its row when the list on screen
    * holds it, the pinned card when it does not. The list is never waited for;
@@ -1209,7 +1242,7 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await openPullRequestWorktree(repo, number);
+      const result = await openPullRequestWorktree(repo, shownRepository, number);
       // No repoStore refresh: the checkout this panel shows did not change, and
       // a refresh reloads its commit graph (the github-panel harness pins that).
       if ($repoStore.currentPath !== repo) return;
@@ -1228,7 +1261,7 @@
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = await checkoutPullRequestInPlace(repo, shownRepository, number);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -1297,6 +1330,7 @@
         repoPath: repo,
         workflow: workflow.path,
         gitRef: refName,
+        repository: shownRepository,
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -1321,6 +1355,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
         repoPath: repo,
         runId: run.id,
+        repository: shownRepository,
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
@@ -1342,6 +1377,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
         repoPath: repo,
         runId: run.id,
+        repository: shownRepository,
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -1768,7 +1804,7 @@
           {#if creatingPr && $currentRepoPath}
             <PullRequestCreate
               repoPath={$currentRepoPath}
-              slug="{ctx.owner}/{ctx.repo}"
+              repository={repositoryRef(ctx.host, ctx.owner, ctx.repo)}
               headBranch={currentBranch}
               unpublished={currentUnpublished}
               defaultBase={$repoStore.defaultBranch ?? "main"}
@@ -2277,6 +2313,9 @@
       <div class="space-y-5 min-w-0">
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
+          {#if workflowNotice}
+            <div class="gp-notice mb-2!" data-tone="warn" role="status" data-testid="workflow-target">{workflowNotice}</div>
+          {/if}
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -2381,6 +2420,9 @@
               </button>
             {/if}
           </div>
+          {#if workflowNotice}
+            <div class="gp-notice mb-2!" data-tone="warn" role="status" data-testid="run-target">{workflowNotice}</div>
+          {/if}
           {#if failureNotice}
             <!-- Something went red while we were watching. Dismissible, and
                  never auto-cleared: a notice that disappears on the next poll

@@ -187,6 +187,82 @@ pub(crate) fn options(
         .collect()
 }
 
+/// How `origin` differs from the default repository `default`, in words; `None`
+/// when `origin` points there, or when there is no `origin` and no remote names
+/// another repository.
+pub(crate) fn origin_apart(
+    remote_v: &str,
+    default: &GitHubRepoRef,
+    resolve: Resolve<'_>,
+) -> Option<String> {
+    let name = super::gh_repo_flag_value;
+    match fetch_remotes(remote_v).find(|(remote, _)| *remote == "origin") {
+        Some((_, url)) => match trusted_github_remote(url, resolve) {
+            Some(origin) if same_repository(&origin, default) => None,
+            Some(origin) => Some(format!("its `origin` is {}", name(&origin))),
+            None => Some("its `origin` is not a GitHub repository".to_string()),
+        },
+        None => github_remotes(remote_v, resolve)
+            .into_iter()
+            .find(|remote| !same_repository(&remote.github, default))
+            .map(|remote| {
+                format!(
+                    "it has no `origin`, and its remote `{}` is {}",
+                    remote.name,
+                    name(&remote.github)
+                )
+            }),
+    }
+}
+
+/// The repository an unattended write goes to, and whether it is the default
+/// one. It is the default or `origin`'s, never another configured remote's.
+/// `named` is what the caller asked for, and must be given when `origin` is not
+/// the default.
+pub(crate) fn write_target(
+    remote_v: &str,
+    choice: &RemoteChoice,
+    named: Option<&str>,
+    resolve: Resolve<'_>,
+) -> Result<(GitHubRepoRef, bool), String> {
+    let default = pick_with(remote_v, choice, resolve)
+        .ok_or_else(|| "No GitHub remote configured".to_string())?
+        .github;
+    let name = super::gh_repo_flag_value;
+    let Some(named) = named.map(str::trim).filter(|named| !named.is_empty()) else {
+        return match origin_apart(remote_v, &default, resolve) {
+            None => Ok((default, true)),
+            Some(apart) => Err(format!(
+                "Nothing was sent: this checkout's default GitHub repository is {}, but {apart}. Name the one to write to as `repository`.",
+                name(&default)
+            )),
+        };
+    };
+    let origin = fetch_remotes(remote_v)
+        .find(|(remote, _)| *remote == "origin")
+        .and_then(|(_, url)| trusted_github_remote(url, resolve));
+    let is_named = |repo: &GitHubRepoRef| {
+        name(repo).eq_ignore_ascii_case(named) || repo.slug().eq_ignore_ascii_case(named)
+    };
+    if is_named(&default) {
+        return Ok((default, true));
+    }
+    match origin {
+        // Not the default, which `is_named` has just ruled out.
+        Some(origin) if is_named(&origin) => Ok((origin, false)),
+        origin => {
+            let other = origin
+                .filter(|origin| !same_repository(origin, &default))
+                .map(|origin| format!(", or the one `origin` points at, {}", name(&origin)))
+                .unwrap_or_default();
+            Err(format!(
+                "Nothing was sent: an agent may write only to this checkout's default GitHub repository, {}{other}. A person can write to {named} with gh.",
+                name(&default)
+            ))
+        }
+    }
+}
+
 /// The GitHub remote called `name`.
 pub(crate) fn by_name(remote_v: &str, name: &str, resolve: Resolve<'_>) -> Option<GitHubRepoRef> {
     fetch_remotes(remote_v)
@@ -250,6 +326,64 @@ mod tests {
 
     fn pair(name: &str, slug: &str) -> Option<(String, String)> {
         Some((name.to_string(), slug.to_string()))
+    }
+
+    fn target(config: &str, named: Option<&str>) -> Result<(String, bool), String> {
+        write_target(FORK, &RemoteChoice::parse(config), named, &no_alias)
+            .map(|(repo, is_default)| (repo.slug(), is_default))
+    }
+
+    #[test]
+    fn a_write_apart_from_origin_must_name_its_repository() {
+        let upstream = "remote.upstream.gh-resolved\nbase\0";
+        // `origin` is the default: nothing needs naming, and naming still works.
+        assert_eq!(target("", None), Ok(("me/app".into(), true)));
+        // With `origin` the default, no other repository is the agent's.
+        assert_eq!(
+            target("", Some("acme/app")).unwrap_err(),
+            "Nothing was sent: an agent may write only to this checkout's default GitHub repository, me/app. A person can write to acme/app with gh."
+        );
+        assert_eq!(
+            target(upstream, None).unwrap_err(),
+            "Nothing was sent: this checkout's default GitHub repository is acme/app, but its `origin` is me/app. Name the one to write to as `repository`."
+        );
+        assert_eq!(
+            target(upstream, Some("ACME/app")),
+            Ok(("acme/app".into(), true))
+        );
+        assert_eq!(
+            target(upstream, Some("me/app")),
+            Ok(("me/app".into(), false))
+        );
+        assert_eq!(
+            target(upstream, Some("other/app")).unwrap_err(),
+            "Nothing was sent: an agent may write only to this checkout's default GitHub repository, acme/app, or the one `origin` points at, me/app. A person can write to other/app with gh."
+        );
+        // A third remote is configured, and still not the agent's to write to.
+        let three = format!("{FORK}friend\thttps://github.com/friend/app.git (fetch)\n");
+        let refused = write_target(
+            &three,
+            &RemoteChoice::parse(upstream),
+            Some("friend/app"),
+            &no_alias,
+        )
+        .unwrap_err();
+        assert!(refused.contains("an agent may write only to"), "{refused}");
+    }
+
+    #[test]
+    fn a_checkout_without_an_origin_names_the_target_only_between_repositories() {
+        let one = "work\thttps://github.com/me/app.git (fetch)\n";
+        assert!(write_target(one, &RemoteChoice::default(), None, &no_alias).is_ok());
+        let two = "work\thttps://github.com/me/app.git (fetch)\n\
+                   other\thttps://github.com/acme/app.git (fetch)\n";
+        let refused = write_target(two, &RemoteChoice::default(), None, &no_alias).unwrap_err();
+        assert!(refused.contains("it has no `origin`"), "{refused}");
+        let elsewhere = "origin\thttps://gitlab.com/me/app.git (fetch)\n\
+                         upstream\thttps://github.com/acme/app.git (fetch)\n";
+        let refused =
+            write_target(elsewhere, &RemoteChoice::default(), None, &no_alias).unwrap_err();
+        assert!(refused.contains("not a GitHub repository"), "{refused}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
+import type { GitHubWriteTarget, PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
 import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { isForkPr, prHeadLabel } from "../provenance/pullRequests";
@@ -60,6 +60,7 @@ function withVerdict(message: string, policy: PolicyVerdict | null | undefined):
  */
 export async function openPullRequestWorktree(
   repoPath: string,
+  repository: string,
   number: number,
 ): Promise<Guarded<PrWorktreeOpened>> {
   const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
@@ -67,6 +68,7 @@ export async function openPullRequestWorktree(
     number,
     cowCaches: true,
     runHooks: false,
+    repository,
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
@@ -78,11 +80,13 @@ export async function openPullRequestWorktree(
  */
 export async function checkoutPullRequestInPlace(
   repoPath: string,
+  repository: string,
   number: number,
 ): Promise<Guarded<string>> {
   const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
     repoPath,
     number,
+    repository,
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
@@ -106,11 +110,33 @@ export interface PrActionContext {
 }
 
 /**
+ * One repository as the host names it: `owner/repo` on github.com, else
+ * `host/owner/repo`. A pull-request action passes the one on screen.
+ */
+export function repositoryRef(host: string, owner: string, repo: string): string {
+  return host && host.toLowerCase() !== "github.com" ? `${host}/${owner}/${repo}` : `${owner}/${repo}`;
+}
+
+/** Where a write from this checkout goes; rejects when that cannot be read. */
+export function readWriteTarget(repoPath: string): Promise<GitHubWriteTarget> {
+  return invoke<GitHubWriteTarget>("cmd_github_write_target", { repoPath });
+}
+
+/**
+ * What to say beside a button or in its confirmation: the repository, when it
+ * is not the one `origin` points at. Empty otherwise.
+ */
+export function elsewhereNotice(target: GitHubWriteTarget | null | undefined): string {
+  return target?.apart_from_origin ? `This goes to ${target.repository}, not to origin.` : "";
+}
+
+/**
  * Sets the reader's own viewed mark on one file, through the same gate as any
  * pull-request action. Only they see it, so it is not confirmed.
  */
 export async function setPullRequestFileViewed(
   repoPath: string,
+  repository: string,
   number: number,
   pullRequestId: string,
   path: string,
@@ -119,7 +145,7 @@ export async function setPullRequestFileViewed(
   const action: PrAction = { kind: "set_file_viewed", number, pull_request_id: pullRequestId, path, viewed };
   const label = `pr ${viewed ? "mark" : "unmark"} viewed #${number} ${path}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
   } catch (error) {
@@ -131,22 +157,23 @@ export async function setPullRequestFileViewed(
 /**
  * Confirms, sends and journals one published pull-request action — the only way
  * the panel sends one. Resolves `null` when the person cancels; a refusal or a
- * gh failure rejects with gh's own message.
+ * gh failure rejects with gh's own message. `repository` is the one on screen:
+ * the confirmation names it, and the host refuses to send anywhere else.
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
   action: PublishedPrAction,
-  slug: string,
+  repository: string,
   context: PrActionContext,
 ): Promise<Guarded<string> | null> {
-  const confirmation = describePrAction(action, slug, context);
+  const confirmation = describePrAction(action, repository, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
   // Only after the yes: that dialog is where the person agreed to the push.
   if (context.publish && !(await context.publish())) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -316,6 +343,9 @@ export function describePrAction(
         lines.push(
           `Includes ${inlineCount} inline comment${inlineCount === 1 ? "" : "s"}${pinned}.`,
         );
+      }
+      if (action.verdict === "approve" && commitOid) {
+        lines.push(`Approves commit ${shortHash(commitOid)}. If the head has moved past it, nothing is approved.`);
       }
       lines.push(
         action.body.trim()

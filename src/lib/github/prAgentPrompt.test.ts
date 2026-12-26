@@ -17,6 +17,7 @@ const pr: PullRequestDetail = {
   head_ref: "feat/search",
   base_ref: "main",
   head_oid: HEAD,
+  repository: "acme/gitpulse",
   body: "Adds search.",
   body_truncated: false,
   additions: 1,

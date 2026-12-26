@@ -99,7 +99,7 @@ describe("composer hydration & guard wiring", () => {
     const { body } = render(PullRequestCreate, {
       props: {
         repoPath: "/repo/app",
-        slug: "owner/app",
+        repository: "owner/app",
         headBranch: "feat/drafts",
         defaultBase: "main",
         onCreated: () => {},
@@ -124,7 +124,7 @@ describe("composer hydration & guard wiring", () => {
     const { body } = render(PullRequestCreate, {
       props: {
         repoPath: "/repo/app",
-        slug: "owner/app",
+        repository: "owner/app",
         headBranch: "feat/current",
         defaultBase: "main",
         onCreated: () => {},

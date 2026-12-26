@@ -2873,6 +2873,11 @@ tool_args! {
             0,
             512,
         ),
+        repository: Option<String> = Spec::chars(
+            "The GitHub repository to write to, as owner/name: the default repository or `origin`'s. Required when they differ",
+            1,
+            256,
+        ),
     }
 }
 
@@ -2888,6 +2893,16 @@ tool_args! {
             "Review comment body (required for 'comment' and 'request_changes')",
             0,
             65536,
+        ),
+        head_oid: Option<String> = Spec::bytes(
+            "Full 40- or 64-character hex head commit SHA you reviewed, as waylode_pr_view reports it (required for 'approve'; refused once the head has moved)",
+            40,
+            64,
+        ),
+        repository: Option<String> = Spec::chars(
+            "The GitHub repository to write to, as owner/name: the default repository or `origin`'s. Required when they differ",
+            1,
+            256,
         ),
     }
 }
@@ -2915,6 +2930,11 @@ tool_args! {
             "Optional justification recorded when override_preflight is true",
             0,
             512,
+        ),
+        repository: Option<String> = Spec::chars(
+            "The GitHub repository to write to, as owner/name: the default repository or `origin`'s. Required when they differ",
+            1,
+            256,
         ),
     }
 }
@@ -3042,6 +3062,11 @@ tool_args! {
         ),
         admin: Option<bool> = Spec::flag(
             "Always rejected if true; --admin bypass is forbidden for PR orchestration",
+        ),
+        repository: Option<String> = Spec::chars(
+            "The GitHub repository to write to, as owner/name: the default repository or `origin`'s. Required when they differ",
+            1,
+            256,
         ),
     }
 }
@@ -6125,7 +6150,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_pr_review",
             "Submit GitHub pull request review",
-            "Submit an approve, comment, or request_changes review on a pull request via `gh pr review` under repository trust and `harness::guard_command`.",
+            "Submit an approve, comment, or request_changes review on a pull request under repository trust and `harness::guard_command`. An approval needs head_oid, the commit you reviewed, goes through GitHub's reviews API pinned to it, and is refused once the head has moved.",
             PrReviewArgs::properties(),
             &PrReviewArgs::required(),
             json!({
@@ -6133,7 +6158,8 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "output": { "type": "string" },
-                    "policy": { "type": "object" }
+                    "policy": { "type": "object" },
+                    "triage_record": { "type": "string" }
                 },
                 "required": ["ok", "output", "policy"]
             }),
@@ -8938,9 +8964,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: PrCreateArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let remote = crate::github::discover_github_remote(&a.repo_path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let target =
+                crate::github::unattended_write_target(&a.repo_path, a.repository.as_deref())
+                    .map_err(CommandError::into_message)?;
+            let base_remote = target.base_remote();
+            let remote = target.remote;
             let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
                 .map_err(CommandError::into_message)?
                 .map(|branch| crate::github::pull_request_head(&a.repo_path, &remote, &branch))
@@ -8964,6 +8992,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .enforce_create_gate(
                     &a.repo_path,
                     &a.base,
+                    base_remote,
                     draft,
                     override_preflight,
                     override_reason.as_deref(),
@@ -8984,9 +9013,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: PrReviewArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let remote = crate::github::discover_github_remote(&a.repo_path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let target =
+                crate::github::unattended_write_target(&a.repo_path, a.repository.as_deref())
+                    .map_err(CommandError::into_message)?;
+            // A triage record is keyed by number in the default repository.
+            let unrecorded = (!target.is_default()).then(|| {
+                format!(
+                    "No triage record was stored: they are kept for pull requests of {} only.",
+                    target.default
+                )
+            });
+            let remote = target.remote;
             let verdict = match a.verdict.as_str() {
                 "approve" => crate::github::PrReviewVerdict::Approve,
                 "request_changes" => crate::github::PrReviewVerdict::RequestChanges,
@@ -8997,29 +9034,40 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 number: a.number,
                 verdict,
                 body: a.body.unwrap_or_default(),
-                commit_id: None,
+                commit_id: a.head_oid,
                 comments: Vec::new(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, None)
                 .map_err(CommandError::into_message)?;
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
+            let stdin =
+                crate::github::pr_action_stdin(&action).map_err(CommandError::into_message)?;
+            crate::github::ensure_approval_head(&a.repo_path, &remote, &action)
                 .map_err(CommandError::into_message)?;
-            crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
-            Ok(json!({
+            let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
+            let policy = crate::github::judge_pr_action(&lines, |words| {
+                crate::harness::guard_command(&a.repo_path, words)
+            })?;
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, stdin.as_deref())
+                .map_err(CommandError::into_message)?;
+            let mut answer = json!({
                 "ok": true,
                 "output": output,
                 "policy": policy
-            }))
+            });
+            match unrecorded {
+                Some(why) => answer["triage_record"] = json!(why),
+                None => crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action),
+            }
+            Ok(answer)
         }
         "waylode_pr_merge" => {
             let a: PrMergeArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let remote = crate::github::discover_github_remote(&a.repo_path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let remote =
+                crate::github::unattended_write_target(&a.repo_path, a.repository.as_deref())
+                    .and_then(crate::github::UnattendedTarget::require_default_for_merge)
+                    .map_err(CommandError::into_message)?;
             let method = match a.method.as_deref().unwrap_or("squash") {
                 "merge" => crate::github::PrMergeMethod::Merge,
                 "squash" => crate::github::PrMergeMethod::Squash,
@@ -9165,6 +9213,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
             let req = crate::github::orchestrate::PrExecuteRequest {
                 repo_path: a.repo_path.clone(),
+                repository: a.repository,
                 plan_hash: a.plan_hash.unwrap_or_default(),
                 approval_receipt: a.approval_receipt.unwrap_or_default(),
                 approved_by: a.approved_by,
@@ -11550,6 +11599,151 @@ mod tests {
     fn modern_call(method: &str, mut params: Value) -> Value {
         params["_meta"] = modern_meta();
         call(method, params).result.expect("result")
+    }
+
+    /// An agent approves the commit it was shown, never whatever the head has
+    /// become.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_approves_only_the_head_it_names() {
+        let serial = crate::harness::sidecar::test_serial();
+        let fixture = tempfile::TempDir::new().unwrap();
+        let log = fixture.path().join("gh.log");
+        let bin = fixture.path().join("bin");
+        let quoted = crate::test_support::sh_quote;
+        crate::test_support::write_path_stub(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+                 echo \"$*\" >> {log}\n\
+                 case \"$1 $2\" in\n\
+                 'pr view') echo '{{\"headRefOid\":\"{head}\"}}';;\n\
+                 'api --method') cat >> {log}; echo '{{\"state\":\"APPROVED\",\"commit_id\":\"{head}\"}}';;\n\
+                 esac\n",
+                log = quoted(&log),
+                head = "c".repeat(40)
+            ),
+            "",
+        );
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", crate::test_support::prepend_path_dir(&bin));
+        let repo = crate::test_support::git_repo();
+        crate::test_support::git_in(
+            repo.path(),
+            &["remote", "add", "origin", "https://github.com/acme/r.git"],
+        );
+        let approve = |head_oid: Option<String>| {
+            let mut arguments =
+                json!({ "repo_path": repo.path(), "number": 7, "verdict": "approve" });
+            if let Some(head_oid) = head_oid {
+                arguments["head_oid"] = json!(head_oid);
+            }
+            handle_tool_call("waylode_pr_review", &arguments)
+        };
+
+        let unnamed = approve(None).expect_err("no commit named");
+        assert!(unnamed.contains("nothing was approved"), "{unnamed}");
+        let stale = approve(Some("b".repeat(40))).expect_err("the head moved");
+        assert!(
+            stale.contains("head is now ccccccc, not bbbbbbb"),
+            "{stale}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls.contains("POST") && !calls.contains("review "),
+            "{calls}"
+        );
+
+        approve(Some("c".repeat(40))).expect("the head on GitHub");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("repos/acme/r/pulls/7/reviews"), "{calls}");
+        assert!(
+            calls.contains(&format!("\"commit_id\":\"{}\"", "c".repeat(40))),
+            "{calls}"
+        );
+    }
+
+    /// A fork checkout whose default repository is the upstream: nothing is
+    /// written to either without the call naming it.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_names_the_repository_when_origin_is_not_the_default() {
+        let serial = crate::harness::sidecar::test_serial();
+        let fixture = tempfile::TempDir::new().unwrap();
+        let log = fixture.path().join("gh.log");
+        let bin = fixture.path().join("bin");
+        crate::test_support::write_path_stub(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+                 echo \"$*\" >> {}\n",
+                crate::test_support::sh_quote(&log)
+            ),
+            "",
+        );
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", crate::test_support::prepend_path_dir(&bin));
+        let repo = crate::test_support::git_repo();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("upstream", "https://github.com/acme/app.git"),
+        ] {
+            crate::test_support::git_in(repo.path(), &["remote", "add", name, url]);
+        }
+        crate::test_support::git_in(
+            repo.path(),
+            &["config", "remote.upstream.gh-resolved", "base"],
+        );
+        let call = |tool: &str, mut arguments: Value, repository: Option<&str>| {
+            arguments["repo_path"] = json!(repo.path());
+            if let Some(repository) = repository {
+                arguments["repository"] = json!(repository);
+            }
+            handle_tool_call(tool, &arguments)
+        };
+        let review = json!({ "number": 1, "verdict": "comment", "body": "x" });
+        let merge = json!({ "number": 1, "head_oid": "a".repeat(40) });
+        for (tool, arguments) in [
+            ("waylode_pr_create", json!({ "title": "t", "base": "main" })),
+            ("waylode_pr_review", review.clone()),
+            ("waylode_pr_merge", merge.clone()),
+        ] {
+            let refused = call(tool, arguments, None).expect_err("no repository named");
+            assert_eq!(
+                refused,
+                "Nothing was sent: this checkout's default GitHub repository is acme/app, but its `origin` is me/app. Name the one to write to as `repository`.",
+                "{tool}"
+            );
+        }
+        let elsewhere = call("waylode_pr_merge", merge, Some("me/app")).expect_err("not checked");
+        assert!(
+            elsewhere.contains("cannot merge one in me/app"),
+            "{elsewhere}"
+        );
+        assert!(!log.exists(), "gh ran for a refused call");
+
+        let third = call("waylode_pr_review", review.clone(), Some("friend/app"))
+            .expect_err("not an agent's to write to");
+        assert!(
+            third.contains("A person can write to friend/app"),
+            "{third}"
+        );
+        let answered = call("waylode_pr_review", review, Some("me/app")).expect("named");
+        assert!(
+            answered.to_string().contains("No triage record was stored"),
+            "{answered}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("pr review 1 --comment --body x --repo me/app"),
+            "{calls}"
+        );
     }
 
     /// Every modern request method this server answers, with params that reach

@@ -1205,6 +1205,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_author_avatars,
             cmd_github_code_scanning_alerts,
             cmd_github_create_issue,
+            cmd_github_write_target,
             cmd_github_checkout_pr,
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
