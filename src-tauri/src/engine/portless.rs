@@ -1056,10 +1056,11 @@ mod tests {
 
     /// A port nothing listens on: bound, then released.
     fn closed_port() -> u16 {
-        crate::test_support::listener_on_a_port_of_its_own()
-            .local_addr()
-            .unwrap()
-            .port()
+        let listener = crate::test_support::listener_on_a_port_of_its_own();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        crate::test_support::wait_refused(addr);
+        addr.port()
     }
 
     #[test]
@@ -1880,6 +1881,10 @@ mod tests {
             is_port_available(port),
             "is_port_available must check live socket state, not cache"
         );
+
+        // That check listens on the port for a moment, and a child forked
+        // meanwhile keeps a copy of that listener too.
+        crate::test_support::wait_refused(([127, 0, 0, 1], port).into());
 
         // Clearing the probe cache lets probe_ports observe the closed state immediately.
         clear_probe_cache();

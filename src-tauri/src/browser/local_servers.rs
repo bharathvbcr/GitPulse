@@ -481,8 +481,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(site_answers("127.0.0.1", port));
         drop(listener);
-        assert!(!site_answers("127.0.0.1", port));
         let closed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        crate::test_support::wait_refused(closed);
+        assert!(!site_answers("127.0.0.1", port));
         assert!(!any_answers(std::iter::repeat_n(closed, 4)));
         assert!(any_answers(std::iter::repeat_n(closed, 5)), "one untried");
         // Not a name at all, so no resolver is asked.

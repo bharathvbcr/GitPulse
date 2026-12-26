@@ -336,6 +336,7 @@ site | src/procguard/mod.rs | a_reaped_child_is_forgotten | 0 | bounded-poll
 site | src/procguard/mod.rs | adv_a_kept_pid_that_later_becomes_a_leader_is_not_killed | 0 | bounded-poll
 site | src/procguard/mod.rs | locked_spawns_wait_behind_the_inheritance_lock | 0 | hold
 site | src/procguard/mod.rs | reap_within | 0 | bounded-poll
+site | src/procguard/mod.rs | spawn_under_lock | 0 | bounded-poll
 site | src/procguard/mod.rs | spawning_waits_behind_the_inheritance_lock | 0 | hold
 site | src/procguard/mod.rs | the_sweep_asks_before_it_insists | 0 | bounded-poll
 

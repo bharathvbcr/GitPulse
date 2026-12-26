@@ -1146,9 +1146,16 @@ pub(crate) fn dead_socket(path: &Path) {
 pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
     // Bounded: with its queue full, a listener nobody accepts from leaves a
     // connect hanging, and that is not a refusal either.
+    // Windows asks a closed port again for about two seconds before it says
+    // so, and a shorter bound there takes every refusal for a hang.
+    let bound = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(250)
+    };
     let refused = || {
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
-            .is_err_and(|error| error.kind() != std::io::ErrorKind::TimedOut)
+        std::net::TcpStream::connect_timeout(&addr, bound)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
     };
     assert!(
         wait_until(Duration::from_secs(10), refused),
@@ -1543,6 +1550,8 @@ mod tests {
     /// rather than `GIT_CONFIG_GLOBAL`, so the home copy is the one checked.
     #[test]
     fn a_fresh_repository_resolves_the_hermetic_identity_not_the_hosts() {
+        // The app's own reader follows the process's HOME.
+        let _serial = crate::test_support::env::env_serial();
         let repo = tempfile::tempdir().unwrap();
         super::git_in(repo.path(), &["init", "-q"]);
         let identity =

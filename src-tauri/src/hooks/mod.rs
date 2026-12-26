@@ -11143,9 +11143,11 @@ done
     /// one left on disk still there.
     #[cfg(unix)]
     struct BoundFarm {
-        farm: Farm,
-        _serial: crate::harness::sidecar::SidecarTestGuard,
+        // Field order is drop order: the stand-in is removed while the serial
+        // guard is still held, or the next test loses the one it installed.
         _binary: crate::harness::sidecar::TestBinaryBinding,
+        _serial: crate::harness::sidecar::SidecarTestGuard,
+        farm: Farm,
         _memory: tempfile::TempDir,
         _remembering: crate::engine::worktree::family_disk_dir::Reset,
     }
@@ -11167,9 +11169,9 @@ done
                 .expect("private memory");
             let remembering = crate::engine::worktree::family_disk_dir::set(memory.path());
             BoundFarm {
-                farm,
-                _serial: serial,
                 _binary: binary,
+                _serial: serial,
+                farm,
                 _memory: memory,
                 _remembering: remembering,
             }
