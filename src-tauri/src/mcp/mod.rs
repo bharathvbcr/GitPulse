@@ -9315,7 +9315,8 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
 }
 
 /// The board part of `waylode_task_view`, read from the board `profile`.
-#[cfg(test)]
+// Its only callers are unix-only tests.
+#[cfg(all(test, unix))]
 pub(crate) fn board_view_of(profile: &std::path::Path, repo_path: &str) -> Value {
     PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(profile.to_owned()));
     let view = read_reconciled_board_view(repo_path, None);
