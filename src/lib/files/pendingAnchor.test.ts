@@ -13,6 +13,7 @@ const viewer = readFileSync(join(here, "../components/files/MarkDevViewer.svelte
 const route = readFileSync(join(here, "openNoteFile.ts"), "utf8");
 const media = readFileSync(join(here, "../components/files/MediaViewer.svelte"), "utf8");
 const terminalPane = readFileSync(join(here, "../components/TerminalFilePane.svelte"), "utf8");
+const editorGroup = readFileSync(join(here, "../components/files/EditorGroup.svelte"), "utf8");
 const codePage = readFileSync(join(here, "../components/FileViewer.svelte"), "utf8");
 
 describe("pendingAnchor", () => {
@@ -127,7 +128,8 @@ describe("openLinkedFile", () => {
     );
     expect(terminalPane).toContain("onSelectFile ? (path, line, column) => chooseFile(path, line, column) : undefined,");
     expect(terminalPane.match(/onOpenLinkedFile=\{openLinkedFile\}/g)).toHaveLength(2);
-    expect(codePage).toContain("onOpenLinkedFile={openLinkedFile}");
+    expect(codePage).toContain("openLinkedFile: (path, line, column) => openLinkedFile(path, line, column),");
+    expect(editorGroup).toContain("onOpenLinkedFile={actions.openLinkedFile}");
     expect(codePage).toContain("if (line !== null) requestReveal(path, line, column);\n    previewFile(path);");
   });
 });

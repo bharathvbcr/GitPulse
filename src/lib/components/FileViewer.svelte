@@ -5,14 +5,13 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import type { EditorTabState } from "../files/editorTabs";
+  import type { ClosedEditorTab, EditorGroupsState } from "../files/editorGroups";
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
   import { requestReveal, requestTreeReveal, revealIsFor, revealRequest, treeRevealRequest } from "../files/revealRequests";
-  import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
-  import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
+  import { loadPersistedEditorGroups, MAX_EDITOR_TABS, savePersistedEditorGroups } from "../files/editorTabPersist";
   import {
     createLatestOwnerRegistry,
     editorFileSaveQueue,
@@ -20,7 +19,9 @@
   } from "../files/serialSave";
 
   const tabCache = createRepoPanelCache<{
-    tabs: EditorTabState;
+    groups: EditorGroupsState;
+    /** Closed tabs, most recent last. For this session only. */
+    closed: ClosedEditorTab[];
     explorerOpen: boolean;
     preferredSidePane: FileSidePane;
   }>({
@@ -32,12 +33,11 @@
   // Both registries must outlive a rendered FileViewer: App remounts this
   // component when switching views while an accepted write may still settle.
   const fileSaveQueue = editorFileSaveQueue;
-  // Module scope so LazyView sees one stable loader (see LazyView). Blame is
-  // the editor's other lens and stays out of the Code chunk until it is used.
-  const loadBlame = () => import("./BlameViewer.svelte");
   // The newest live viewer of a repository is the only one whose pending
   // decisions (a discard confirmation) may still be applied.
   const viewerOwners = createLatestOwnerRegistry<true>();
+  /** Repositories already told that not every open tab is remembered. */
+  const tabLimitTold = new Set<string>();
 </script>
 
 <script lang="ts">
@@ -47,18 +47,7 @@
   import { currentHeadTip } from "../stores/headTip";
   import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
-  import FileText from "@lucide/svelte/icons/file-text";
-  import Copy from "@lucide/svelte/icons/copy";
-  import ExternalLink from "@lucide/svelte/icons/external-link";
-  import FileCode2 from "@lucide/svelte/icons/file-code-2";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
-  import X from "@lucide/svelte/icons/x";
-  import Layers from "@lucide/svelte/icons/layers";
-  import GitCommit from "@lucide/svelte/icons/git-commit";
-  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import Activity from "@lucide/svelte/icons/activity";
-  import Columns2 from "@lucide/svelte/icons/columns-2";
-  import XCircle from "@lucide/svelte/icons/x-circle";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -72,6 +61,7 @@
     documentIn,
     documentKey,
     editDocument,
+    getDocument,
     hasDraft,
     holdDocument,
     isHeldElsewhere,
@@ -79,11 +69,11 @@
     openDocuments,
     saveDocument,
   } from "../files/openDocuments";
-  import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
   import FileTreeColumn from "./files/FileTreeColumn.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
-  import LazyView from "./LazyView.svelte";
+  import EditorGroup from "./files/EditorGroup.svelte";
   import { explorerLens, setEditorLens, toggleBlameLens } from "../files/explorerLens";
+  import { keepHistoryPanels } from "../files/history/panels";
   import {
     clearExplorerBrowseFolder,
     explorerBrowseFolder,
@@ -93,93 +83,97 @@
   import { htmlViewModeRequest, matchHtmlViewMode } from "../files/htmlPreview";
   import { matchSvgViewMode, svgViewModeRequest } from "../files/svgPreview";
   import { dockExplorerRepos, sidebarExplorerDocked } from "../sidebar/layoutStore";
-  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
-  import MediaViewer from "./files/MediaViewer.svelte";
+  import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import LivePulseDashboard from "./files/LivePulseDashboard.svelte";
-  import FileHistoryMenu from "./files/FileHistoryMenu.svelte";
-  import EmptyState from "./EmptyState.svelte";
-  import LanguageLogo from "./LanguageLogo.svelte";
-  import ScrollCue from "./ScrollCue.svelte";
-  import { classifyFileChange, statusBadgeClass, statusBadgeLabel } from "../files/fileStatus";
-  import { focusTabAt, handleTablistKeydown } from "../dom/tablist";
+  import type { FileStatus } from "../repos/storeTypes";
+  import { invoke } from "../ipc/invoke";
+  import { toastStore } from "../stores/toastStore";
+  import { addToTray, MAX_TRAY_ENTRIES } from "../terminal/contextTray";
+  import { formatSelectionRef } from "../terminal/selectionContent";
+  import { safeText } from "../terminal/agentPromptText";
+  import { LAYERS } from "../ui/layers";
   import { observeResize } from "../dom/observeResize";
   import { isCommitSearchChord } from "../views/commitFilter";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { extractSelectionSeed, triggerFileSearch } from "../files/fileSearchTarget";
   import {
+    EDITOR_GROUP_MIN_WIDTH,
     FILE_DASHBOARD_WIDTH,
     FILE_EDITOR_MIN_WIDTH,
     FILE_SIDE_CARD_GUTTERS,
+    resolveEditorGroupLayout,
     resolveFilePaneLayout,
   } from "../files/filePaneLayout";
   import {
     activateEditorTab,
-    closeEditorTabs,
+    activeEditorTab,
     dirtyEditorTabPaths,
-    emptyEditorTabs,
+    editorTabKey,
+    openDiffTab,
     openPinned,
     openPreview,
     pinEditorTab,
     type EditorTabState as Tabs,
   } from "../files/editorTabs";
+  import {
+    activeEditorGroup,
+    closeInGroup,
+    createDocumentHolds,
+    EDITOR_GROUP_IDS,
+    editorGroupHolder,
+    filePathsOf,
+    focusEditorGroup,
+    groupById,
+    moveEditorTab,
+    moveTabToNextGroup,
+    openFileToSide,
+    rememberClosed,
+    reopenClosedTab,
+    resizeEditorGroups,
+    shownFilePath,
+    singleEditorGroup,
+    splitEditorGroup,
+    tabsToClose,
+    withGroupTabs,
+    type EditorGroupActions,
+    type EditorTabAction,
+  } from "../files/editorGroups";
 
-  /** Id of the editor region the open-file tabs control. */
-  const EDITOR_PANE_ID = "gitpulse-editor-pane";
-  let tabStrip: HTMLDivElement | undefined = $state();
+  /** The groups on screen, for the shortcuts that act inside the active one. */
+  const groupViews: Record<string, ReturnType<typeof EditorGroup> | undefined> = $state({});
+
   let livePulseToggle: HTMLButtonElement | undefined = $state();
-  let pathStrip: HTMLElement | undefined = $state();
-
 
   let explorerOpen = $state(true);
   // App-wide and remembered across launches (`livePulsePref`), so hiding Live
   // pulse sticks across repository switches and restarts.
   const dashboardOpen = $derived($livePulsePref.visible);
-  let tabState = $state<Tabs>(emptyEditorTabs());
+  // Raw: every change replaces it whole (`editorGroups` is pure).
+  let editorGroups = $state.raw<EditorGroupsState>(singleEditorGroup());
+  let closedTabs = $state.raw<ClosedEditorTab[]>([]);
+  let editorAreaWidth = $state(0);
   let fileViewRoot: HTMLDivElement | undefined = $state();
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
   let compactPane = $state<FileSidePane | null>(null);
 
-  /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
-  const HOLDER = "code-page";
-  let prevLoadKey = "";
   let hydratedRepo: string | null = null;
   let lastAppliedStoreFile = "";
   let viewerLease: LatestOwnerLease | null = null;
 
-  let openTabs = $derived(tabState.tabs);
-  let activeTabPath = $derived(tabState.active);
+  /** The group the explorer opens files into, and the one page shortcuts act on. */
+  const activeGroup = $derived(activeEditorGroup(editorGroups));
+  const activeTab = $derived(activeEditorTab(activeGroup.tabs));
+  /** The file the active group is about, whether it shows the file or its diff. */
+  const activeTabPath = $derived(activeTab?.path ?? null);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
-  /** The open file's document: its text, its one draft, and a refused save's conflict. */
-  const activeDoc = $derived(documentIn($openDocuments, activeRoot, activeTabPath));
-  /**
-   * A reload of the open file (a status change, an agent edit, a refused save)
-   * swaps the blob in place, so the viewer keeps its scroll, selection, find
-   * bar and view mode; only a different file, or a different repository's file
-   * of the same name (its own document), shows the placeholder.
-   */
-  const activeBlob = $derived(activeDoc?.blob ?? null);
-  const isLoadingFile = $derived(Boolean(activeDoc?.loading));
-  const fileError = $derived(activeDoc?.error ?? null);
-  let activeDraft = $derived(activeDoc?.draft ?? undefined);
-  let activeTabDirty = $derived(activeDraft !== undefined);
-  /** True when `path` carries a draft in the repository on screen; tracked when read in a template. */
-  function isTabDirty(path: string): boolean {
-    return documentIn($openDocuments, activeRoot, path)?.draft != null;
-  }
-  /** The same question, answered from the store as it is now (for state transitions, which must not wait for a render). */
+  /** Whether `path` carries a draft, from the store as it is now: a state transition must not wait for a render. */
   function isDirtyHere(path: string): boolean {
     return hydratedRepo !== null && hasDraft(hydratedRepo, path);
   }
-  /**
-   * Set while the open file's draft was made from a version of it that is no
-   * longer on disk: a save was refused, or the blob that reloaded carries a
-   * different base than the draft. `actual` is the version Overwrite saves over.
-   */
-  let activeConflict = $derived(documentConflict(activeDoc));
   // One file tree per checkout, sidebar > dock > page. This page's rail always
   // shows the current repository (its ExplorerRail takes no repoPath). The
   // sidebar's Explorer shows that same checkout, so "the sidebar shows its
@@ -215,40 +209,55 @@
     FILE_EDITOR_MIN_WIDTH + FILE_SIDE_CARD_GUTTERS + (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
   );
 
-  let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
+  const groupLayout = $derived(resolveEditorGroupLayout(editorAreaWidth, editorGroups.groups.map((group) => group.size)));
+  /** What is drawn: every group, or only the active one when they do not fit beside each other. */
+  const visibleGroups = $derived(groupLayout.mode === "split" ? editorGroups.groups : [activeGroup]);
 
-  let activeStatus = $derived.by(() => {
-    if (!activeTabPath || isBrowseFolder) return null;
-    return $repoStore.statuses.find((s) => s.path === activeTabPath) ?? null;
+  // The field store, so a publish of anything else does not walk the list again.
+  const statuses = repoStore.statuses;
+  const statusByPath = $derived.by(() => {
+    const map = new Map<string, FileStatus>();
+    if (isBrowseFolder) return map;
+    for (const status of $statuses) if (!map.has(status.path)) map.set(status.path, status);
+    return map;
   });
 
-  let activeKind = $derived(classifyFileChange(activeStatus));
+  function setActiveTabs(change: (tabs: Tabs) => Tabs) {
+    editorGroups = withGroupTabs(editorGroups, editorGroups.activeId, change);
+  }
+
+  /** What each group has open, under its own name: closing a tab in one leaves the draft another still shows. */
+  function claimOpenFiles(repo: string) {
+    for (const id of EDITOR_GROUP_IDS) {
+      const group = groupById(editorGroups, id);
+      claimDocuments(repo, editorGroupHolder(id), group ? filePathsOf(group) : []);
+    }
+  }
 
   function persistTabs(repo: string | null, commit = false) {
     if (!repo) return;
     tabCache.set(repo, {
-      tabs: {
-        tabs: tabState.tabs,
-        active: tabState.active,
-      },
+      groups: editorGroups,
+      closed: closedTabs,
       explorerOpen,
       preferredSidePane,
     });
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
-    claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+    claimOpenFiles(repo);
     if (isExplorerBrowseFolder(repo)) return;
-    savePersistedEditorTabs(repo, {
-      tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
-      active: tabState.active,
-    }, commit);
+    const { omitted } = savePersistedEditorGroups(repo, editorGroups, commit);
+    if (omitted > 0 && !tabLimitTold.has(repo)) {
+      tabLimitTold.add(repo);
+      toastStore.info(`Each editor group remembers its first ${MAX_EDITOR_TABS} tabs. The rest stay open until you quit.`);
+    }
   }
 
   function previewFile(path: string) {
     if (!path) return;
     compactPane = null;
-    tabState = openPreview(tabState, path, isDirtyHere);
-    repoStore.selectFilePath(path);
+    setActiveTabs((tabs) => openPreview(tabs, path, isDirtyHere));
+    syncSelectedFilePath();
     persistTabs(hydratedRepo);
   }
 
@@ -264,15 +273,30 @@
   function pinFile(path: string) {
     if (!path) return;
     compactPane = null;
-    tabState = openPinned(tabState, path);
-    repoStore.selectFilePath(path);
+    setActiveTabs((tabs) => openPinned(tabs, path));
+    syncSelectedFilePath();
     persistTabs(hydratedRepo);
   }
 
-  function activateTab(path: string) {
-    if (!path) return;
-    tabState = activateEditorTab(tabState, path);
-    repoStore.selectFilePath(path);
+  function activateTab(groupId: string, key: string) {
+    editorGroups = focusEditorGroup(withGroupTabs(editorGroups, groupId, (tabs) => activateEditorTab(tabs, key)), groupId);
+    syncSelectedFilePath();
+    persistTabs(hydratedRepo);
+  }
+
+  function focusGroup(groupId: string) {
+    const next = focusEditorGroup(editorGroups, groupId);
+    if (next === editorGroups) return;
+    editorGroups = next;
+    syncSelectedFilePath();
+    persistTabs(hydratedRepo);
+  }
+
+  /** Applies a change that opens, moves or arranges tabs. */
+  function arrange(next: EditorGroupsState) {
+    if (next === editorGroups) return;
+    editorGroups = next;
+    syncSelectedFilePath();
     persistTabs(hydratedRepo);
   }
 
@@ -280,10 +304,11 @@
    * Asks before the drafts of `candidatePaths` are thrown away. Resolves the
    * paths whose drafts the caller must now discard, or null when the user kept
    * them. `closing` is a tab going away rather than a draft being thrown away:
-   * a draft another host (a terminal split) still shows is that host's to
-   * keep, so it neither asks nor goes.
+   * a draft another host (another group, a terminal split) still has open is
+   * that host's to keep, so it neither asks nor goes.
    */
   async function confirmDiscardDrafts(
+    groupId: string,
     candidatePaths: readonly string[],
     closing: boolean,
   ): Promise<string[] | null> {
@@ -295,10 +320,12 @@
     const saveKeys = [...new Set(candidatePaths)].map((path) => documentKey(repo, path));
     await fileSaveQueue.whenIdle(saveKeys);
     if (!isCurrentViewer(repo)) return null;
+    const group = groupById(editorGroups, groupId);
+    if (!group) return null;
     const dirtyPaths = dirtyEditorTabPaths(
-      tabState,
+      group.tabs,
       candidatePaths,
-      (path) => hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, HOLDER)),
+      (path) => hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, editorGroupHolder(groupId))),
     );
     if (dirtyPaths.length === 0) return [];
     const names = dirtyPaths.length <= 3
@@ -313,14 +340,19 @@
     return confirmed ? dirtyPaths : null;
   }
 
-  /** Closes exactly these tabs after asking about their drafts; false when the user kept them. */
-  async function closeTabsAfterConfirm(paths: readonly string[]): Promise<boolean> {
+  /** Closes exactly these tabs (by key) of a group after asking about their drafts; false when the user kept them. */
+  async function closeTabsAfterConfirm(groupId: string, keys: readonly string[]): Promise<boolean> {
     const repo = hydratedRepo;
-    if (!repo) return false;
-    const discarded = await confirmDiscardDrafts(paths, true);
+    const group = groupById(editorGroups, groupId);
+    if (!repo || !group) return false;
+    const closing = new Set(keys);
+    const paths = group.tabs.tabs.filter((tab) => tab.kind !== "diff" && closing.has(editorTabKey(tab))).map((tab) => tab.path);
+    const discarded = await confirmDiscardDrafts(groupId, paths, true);
     if (discarded === null || !isCurrentViewer(repo)) return false;
     for (const path of discarded) discardDraft(repo, path);
-    tabState = closeEditorTabs(tabState, paths);
+    const current = groupById(editorGroups, groupId);
+    if (current) closedTabs = rememberClosed(closedTabs, current, keys);
+    editorGroups = closeInGroup(editorGroups, groupId, keys);
     return true;
   }
 
@@ -328,43 +360,157 @@
     return hydratedRepo === repo && viewerLease?.isCurrent() === true;
   }
 
+  /**
+   * The app's selected file follows the active group. A diff tab selects
+   * nothing: with its file still selected, choosing that file in the sidebar
+   * would change nothing and so would not open it.
+   */
   function syncSelectedFilePath() {
-    lastAppliedStoreFile = tabState.active ?? "";
-    repoStore.selectFilePath(tabState.active);
+    const path = shownFilePath(activeEditorGroup(editorGroups));
+    lastAppliedStoreFile = path ?? "";
+    repoStore.selectFilePath(path);
   }
 
-  async function closeTab(path: string, event?: MouseEvent) {
-    event?.stopPropagation();
+  /** Every way a tab closes. The keys are taken now: a tab opened while a question is pending is not part of it. */
+  async function closeTabs(groupId: string, action: EditorTabAction, key: string) {
     const repo = hydratedRepo;
-    if (!repo) return;
-    if (!(await closeTabsAfterConfirm([path]))) return;
+    const group = groupById(editorGroups, groupId);
+    if (!repo || !group) return;
+    const keysAtRequest = tabsToClose(group.tabs, action, key, isDirtyHere);
+    if (keysAtRequest.length === 0) return;
+    if (!(await closeTabsAfterConfirm(groupId, keysAtRequest))) return;
+    if (action === "close-others") {
+      editorGroups = withGroupTabs(editorGroups, groupId, (tabs) => pinEditorTab(tabs, key));
+    }
     syncSelectedFilePath();
     persistTabs(repo, true);
-    if (!tabState.active) prevLoadKey = "";
+    await tick();
+    // The focused tab went with the close: the keyboard carries on from the one now shown.
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || focused.closest("[data-editor-tab-menu]")) focusShownTab();
   }
 
-  async function closeAllTabs() {
-    const repo = hydratedRepo;
-    if (!repo) return;
-    const pathsAtRequest = tabState.tabs.map((tab) => tab.path);
-    if (!(await closeTabsAfterConfirm(pathsAtRequest))) return;
-    syncSelectedFilePath();
-    persistTabs(repo, true);
-    if (!tabState.active) prevLoadKey = "";
+  function reopenClosed() {
+    const { state, closed } = reopenClosedTab(editorGroups, closedTabs);
+    closedTabs = closed;
+    arrange(state);
   }
 
-  async function closeOtherTabs() {
-    const keepPath = tabState.active;
-    if (!keepPath) return;
+  function runTabAction(groupId: string, action: EditorTabAction, key: string) {
+    const tab = groupById(editorGroups, groupId)?.tabs.tabs.find((entry) => editorTabKey(entry) === key);
+    if (!tab) return;
+    switch (action) {
+      case "close":
+      case "close-others":
+      case "close-right":
+      case "close-saved":
+      case "close-all":
+        void closeTabs(groupId, action, key);
+        break;
+      case "reopen":
+        reopenClosed();
+        break;
+      case "pin":
+        arrange(withGroupTabs(editorGroups, groupId, (tabs) => pinEditorTab(tabs, key)));
+        break;
+      case "split-right":
+        arrange(splitEditorGroup(editorGroups, groupId, key));
+        break;
+      case "move-next-group":
+        arrange(moveTabToNextGroup(editorGroups, groupId, key));
+        break;
+      case "copy-path":
+        void copyPath(tab.path);
+        break;
+      case "reveal":
+        revealInExplorer(tab.path);
+        break;
+      case "open-file":
+        openFileAt(tab.path, null);
+        break;
+      case "open-changes":
+        arrange(focusEditorGroup(withGroupTabs(editorGroups, groupId, (tabs) => openDiffTab(tabs, tab.path)), groupId));
+        break;
+      case "send-file":
+        void sendToAgentFromPage(formatSelectionRef(safeText(tab.path), null, null), hydratedRepo ?? undefined);
+        break;
+      case "add-to-tray":
+        void addFileToTray(tab.path);
+        break;
+      case "send-diff":
+        void sendFileDiff(tab.path);
+        break;
+    }
+  }
+
+  /** The tray holds line ranges, so a whole file goes in as all of its lines. */
+  async function addFileToTray(path: string) {
     const repo = hydratedRepo;
     if (!repo) return;
-    const pathsToClose = tabState.tabs
-      .filter((tab) => tab.path !== keepPath)
-      .map((tab) => tab.path);
-    if (!(await closeTabsAfterConfirm(pathsToClose))) return;
-    tabState = pinEditorTab(tabState, keepPath);
-    syncSelectedFilePath();
-    persistTabs(repo, true);
+    // A tab that is not on screen may have no text loaded; it is held while it is read.
+    const release = holdDocument(repo, path, "code-page:tray");
+    try {
+      const loaded = await loadDocument(repo, path);
+      const blob = getDocument(repo, path)?.blob;
+      if (!blob) {
+        toastStore.error(loaded.status === "failed" ? `Couldn't read ${path}: ${loaded.error}` : `Couldn't read ${path}.`);
+        return;
+      }
+      if (blob.is_binary || blob.text == null) {
+        toastStore.error(`${path} is not a text file, so it has no lines to add.`);
+        return;
+      }
+      const lines = blob.text.split("\n");
+      const endLine = Math.max(1, lines.at(-1) === "" ? lines.length - 1 : lines.length);
+      const added = addToTray(repo, { checkout: repo, path, startLine: 1, endLine });
+      if (!added.ok) toastStore.error(added.reason);
+      else if (added.added) toastStore.info(`Added ${path} to the context tray (up to ${MAX_TRAY_ENTRIES}).`);
+      else toastStore.info("That file is already in the context tray.");
+    } finally {
+      release();
+    }
+  }
+
+  async function sendFileDiff(path: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    try {
+      // The diff tab's own model and wording; its chunk loads when first needed.
+      const { buildChange, composeDiffForAgent, readFileChange } = await import("./files/EditorDiffPane.svelte");
+      const change = await readFileChange(invoke, repo, path);
+      if (hydratedRepo !== repo) return;
+      const model = buildChange(change);
+      const cut = [change.staged, change.unstaged].map((side) => side.truncation_reason).filter(Boolean).join("; ") || null;
+      const composed = composeDiffForAgent({ path, checkoutName: displayName(repo), model, start: 0, end: model.lines.length, cut });
+      if (!composed.text) {
+        toastStore.info(`${path} has no uncommitted changes to send.`);
+        return;
+      }
+      if (composed.omittedLines > 0) {
+        toastStore.warning(`The diff is too long to send whole: ${composed.omittedLines} lines were left out, and the text says so.`);
+      }
+      await sendToAgentFromPage(composed.text, repo);
+    } catch (err: unknown) {
+      repoStore.setError(describeError(err, "repo"));
+    }
+  }
+
+  /** The file itself, from its diff: kept, since the reader asked for it by name. */
+  function openFileAt(path: string, line: number | null) {
+    if (line !== null) requestReveal(path, line, null);
+    if ($explorerLens.lens === "blame") setEditorLens("edit");
+    pinFile(path);
+  }
+
+  /** From the file tree: a file's uncommitted changes as a tab of the active group. */
+  function openChangesOf(path: string) {
+    compactPane = null;
+    arrange(withGroupTabs(editorGroups, editorGroups.activeId, (tabs) => openDiffTab(tabs, path)));
+  }
+
+  function openToSide(path: string) {
+    compactPane = null;
+    arrange(openFileToSide(editorGroups, path));
   }
 
   function handleDraftChange(path: string, newContent: string, sourceContent: string) {
@@ -413,10 +559,10 @@
   }
 
   /** Overwrite: save the draft over exactly the disk version the refusal saw. */
-  async function overwriteDraft() {
-    const path = activeTabPath;
-    const draft = activeDraft;
-    const conflict = activeConflict;
+  async function overwriteDraft(path: string) {
+    const doc = hydratedRepo ? getDocument(hydratedRepo, path) : undefined;
+    const draft = doc?.draft;
+    const conflict = documentConflict(doc);
     if (!path || !draft || !conflict) return;
     // With no version on record the write is unconditional, so it is asked for.
     if (
@@ -441,9 +587,7 @@
   }
 
   /** Reload: discard the draft (after confirming) and show what is on disk. */
-  async function reloadFromDisk() {
-    const path = activeTabPath;
-    if (!path) return;
+  async function reloadFromDisk(path: string) {
     if (!(await requestDiscardDraft(path))) return;
     const repo = hydratedRepo;
     if (!repo) return;
@@ -453,42 +597,48 @@
     await loadDocument(repo, path, { force: true, remount: true });
   }
 
+  /** A group that has `path` open: the active one if it does. */
+  function holderOf(path: string): string {
+    const holds = (group: { tabs: Tabs }) => group.tabs.tabs.some((tab) => editorTabKey(tab) === path);
+    const active = activeEditorGroup(editorGroups);
+    return holds(active) ? active.id : editorGroups.groups.find(holds)?.id ?? active.id;
+  }
+
   async function requestDiscardDraft(path: string): Promise<boolean> {
     const repo = hydratedRepo;
     if (!repo) return false;
-    const discarded = await confirmDiscardDrafts([path], false);
+    const discarded = await confirmDiscardDrafts(holderOf(path), [path], false);
     if (discarded === null || !isCurrentViewer(repo)) return false;
     for (const draftPath of discarded) discardDraft(repo, draftPath);
     return true;
   }
 
-  function openActiveInDefaultApp() {
+  function openPathInDefaultApp(path: string) {
     const repo = $repoStore.currentPath;
-    if (!repo || !activeTabPath) return;
+    if (!repo || !path) return;
     // Rust validates containment and rebuilds the absolute path; a failure
     // surfaces rather than leaving a menu item that quietly does nothing.
-    void openInDefaultApp(repo, activeTabPath).catch((err) =>
+    void openInDefaultApp(repo, path).catch((err) =>
       repoStore.setError(describeError(err, "repo")),
     );
   }
 
-  async function openActiveInPreferredEditor() {
+  async function openPathInPreferredEditor(path: string) {
     const repo = activeRoot;
-    if (!repo || !activeTabPath || isBrowseFolder) return;
+    if (!repo || !path || isBrowseFolder) return;
     const revealed = $revealRequest;
-    const line = revealIsFor(revealed, activeTabPath) && revealed.line > 0
+    const line = revealIsFor(revealed, path) && revealed.line > 0
       ? revealed.line
       : undefined;
     try {
-      await openInPreferredEditor(repo, activeTabPath, { line });
+      await openInPreferredEditor(repo, path, { line });
     } catch (err) {
       reportEditorFailure(err);
     }
   }
 
-  async function copyActivePath() {
-    if (!activeTabPath) return;
-    if (!(await copyText(activeTabPath))) {
+  async function copyPath(path: string) {
+    if (!(await copyText(path))) {
       repoStore.setError("Couldn't copy path to clipboard");
     }
   }
@@ -501,9 +651,8 @@
    * repository's history. Selecting the path first is what makes the switch
    * land on the file the user is looking at rather than the last one.
    */
-  function inspectInDiff() {
-    if (!activeTabPath) return;
-    repoStore.selectFilePath(activeTabPath);
+  function inspectInDiff(path: string) {
+    repoStore.selectFilePath(path);
     repoStore.setActiveTab("history", "diff");
   }
 
@@ -519,14 +668,14 @@
   });
 
   /**
-   * Ask the Explorer to show a directory. A nonce rather than the bare path,
+   * Ask the Explorer to show a path. A nonce rather than the bare path,
    * because clicking the same crumb twice is a repeat request, not a no-op —
    * the tree may have been scrolled away in between.
    */
-  function revealDirectory(dir: string) {
-    if (!dir) return;
+  function revealInExplorer(path: string) {
+    if (!path) return;
     if (!paneLayout.explorerVisible) toggleSidePane("explorer");
-    requestTreeReveal(dir);
+    requestTreeReveal(path);
   }
 
   function toggleSidePane(pane: FileSidePane) {
@@ -584,22 +733,85 @@
     void tick().then(() => livePulseToggle?.focus());
   }
 
-  /**
-   * Arrow keys walk the tab strip, as `role="tab"` implies. Focus follows the
-   * key rather than activating on arrival: moving across tabs should not load
-   * six files on the way to the seventh.
-   */
-  function handleTabStripKeydown(e: KeyboardEvent) {
-    const current = openTabs.findIndex((tab) => tab.path === activeTabPath);
-    const move = handleTablistKeydown(e.key, current, openTabs.length);
-    if (!move) return;
-    e.preventDefault();
-    const target = openTabs[move.index];
-    if (!target) return;
-    // Selection follows focus, as it does in the view and section switchers:
-    // the tab a keyboard user has arrowed onto is the one that is open.
-    activateTab(target.path);
-    focusTabAt(tabStrip, move.index);
+  const groupActions: EditorGroupActions = {
+    focus: focusGroup,
+    activate: activateTab,
+    pin: (groupId, key) => runTabAction(groupId, "pin", key),
+    run: runTabAction,
+    move: (fromId, key, groupId, index) => arrange(moveEditorTab(editorGroups, fromId, key, groupId, index)),
+    revealDirectory: revealInExplorer,
+    openLinkedFile: (path, line, column) => openLinkedFile(path, line, column),
+    openFileAt,
+    openInEditor: (path) => void openPathInPreferredEditor(path),
+    openInDefaultApp: openPathInDefaultApp,
+    inspectInDiff,
+    toggleBlame: (groupId, wasActive) => {
+      focusGroup(groupId);
+      if (wasActive) toggleBlameLens();
+      else setEditorLens("blame");
+    },
+    save: (path, newContent) => saveDraft(path, newContent),
+    draftChange: handleDraftChange,
+    requestDiscard: requestDiscardDraft,
+    reloadFromDisk,
+    overwrite: overwriteDraft,
+  };
+
+  function groupElement(id: string): HTMLElement | null {
+    return fileViewRoot?.querySelector<HTMLElement>(`[data-editor-group="${id}"]`) ?? null;
+  }
+
+  function focusShownTab() {
+    groupElement(editorGroups.activeId)?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+  }
+
+  function focusNextGroup() {
+    const { groups, activeId } = editorGroups;
+    if (groups.length < 2) return;
+    const next = groups[(groups.findIndex((group) => group.id === activeId) + 1) % groups.length];
+    focusGroup(next.id);
+    void tick().then(focusShownTab);
+  }
+
+  let dividerDrag = $state<{ index: number; startX: number; widths: number[] } | null>(null);
+
+  function startDividerDrag(event: PointerEvent, index: number) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    dividerDrag = { index, startX: event.clientX, widths: groupLayout.widths.slice() };
+  }
+
+  function moveDivider(event: PointerEvent) {
+    if (!dividerDrag) return;
+    const { index, startX, widths } = dividerDrag;
+    editorGroups = resizeEditorGroups(editorGroups, index, widths[index] + event.clientX - startX, widths, EDITOR_GROUP_MIN_WIDTH);
+  }
+
+  function endDividerDrag() {
+    if (!dividerDrag) return;
+    dividerDrag = null;
+    persistTabs(hydratedRepo);
+  }
+
+  function setDivider(index: number, leftWidth: number) {
+    editorGroups = resizeEditorGroups(editorGroups, index, leftWidth, groupLayout.widths, EDITOR_GROUP_MIN_WIDTH);
+    persistTabs(hydratedRepo);
+  }
+
+  const DIVIDER_STEP = 24;
+
+  function handleDividerKeydown(event: KeyboardEvent, index: number) {
+    const { widths } = groupLayout;
+    const pair = widths[index] + widths[index + 1];
+    let left: number | null = null;
+    if (event.key === "ArrowLeft") left = widths[index] - DIVIDER_STEP;
+    else if (event.key === "ArrowRight") left = widths[index] + DIVIDER_STEP;
+    else if (event.key === "Home") left = EDITOR_GROUP_MIN_WIDTH;
+    else if (event.key === "End") left = pair - EDITOR_GROUP_MIN_WIDTH;
+    if (left === null) return;
+    event.preventDefault();
+    setDivider(index, left);
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
@@ -620,10 +832,29 @@
     } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
       e.preventDefault();
       toggleSidePane("dashboard");
+    } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === "\\" && activeTab) {
+      // Not from the dock, whose shell reads Ctrl+\ as quit.
+      if (e.target instanceof Element && e.target.closest("[data-terminal-dock]")) return;
+      e.preventDefault();
+      arrange(splitEditorGroup(editorGroups, editorGroups.activeId, editorTabKey(activeTab)));
+    } else if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && (e.code === "KeyT" || e.code === "KeyG")) {
+      // By physical key: Option types another character on macOS.
+      if (!isSurfaceShortcutEligible(fileViewRoot, e.target)) return;
+      e.preventDefault();
+      if (e.code === "KeyT") reopenClosed();
+      else focusNextGroup();
+    } else if (
+      e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey &&
+      (e.code === "KeyH" || e.code === "BracketLeft" || e.code === "BracketRight")
+    ) {
+      // The open file's history: show or hide it, and step to an older or newer version.
+      if (!isSurfaceShortcutEligible(fileViewRoot, e.target)) return;
+      const view = groupViews[editorGroups.activeId];
+      if (e.code === "KeyH" ? view?.toggleHistory() : view?.stepHistory(e.code === "BracketLeft" ? 1 : -1)) e.preventDefault();
     } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
       if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
         e.preventDefault();
-        void openActiveInPreferredEditor();
+        void openPathInPreferredEditor(activeTabPath);
       }
     }
   }
@@ -655,9 +886,10 @@
     if (!repo) {
       untrack(() => {
         compactPane = null;
-        tabState = emptyEditorTabs();
+        editorGroups = singleEditorGroup();
+        closedTabs = [];
       });
-      prevLoadKey = "";
+      loadKeys.clear();
       return;
     }
     const browsingNow = isExplorerBrowseFolder(repo);
@@ -673,10 +905,11 @@
     }
     let cached = tabCache.get(repo);
     if (!cached && !browsingNow) {
-      const disk = loadPersistedEditorTabs(repo);
-      if (disk && disk.tabs.length > 0) {
+      const disk = loadPersistedEditorGroups(repo);
+      if (disk) {
         cached = {
-          tabs: disk,
+          groups: disk,
+          closed: [],
           explorerOpen: true,
           preferredSidePane: "explorer",
         };
@@ -686,24 +919,25 @@
     untrack(() => {
       compactPane = null;
       if (cached) {
-        tabState = cached.tabs;
+        editorGroups = cached.groups;
+        closedTabs = cached.closed;
         explorerOpen = cached.explorerOpen;
         preferredSidePane = cached.preferredSidePane ?? "explorer";
       } else {
-        tabState = emptyEditorTabs();
+        editorGroups = singleEditorGroup();
+        closedTabs = [];
         explorerOpen = true;
         preferredSidePane = "explorer";
       }
       // Tabs restored from storage are open before any mutation announces them.
-      claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+      claimOpenFiles(repo);
       // Leaving a read-only browse folder restores the repository's own active tab
       // so a browse-only file name does not try to load inside the Git repository.
       if (prevWasBrowse && !browsingNow) {
-        lastAppliedStoreFile = tabState.active ?? "";
-        repoStore.selectFilePath(tabState.active);
+        syncSelectedFilePath();
       }
     });
-    prevLoadKey = "";
+    loadKeys.clear();
   });
 
   const storeSelection = $derived($repoStore.selectedFilePath);
@@ -716,11 +950,11 @@
     if (storeSelected === lastAppliedStoreFile) return;
     lastAppliedStoreFile = storeSelected;
     untrack(() => {
-      if (!tabState.tabs.some((t) => t.path === storeSelected)) {
-        tabState = openPreview(tabState, storeSelected, isDirtyHere);
+      if (!activeEditorGroup(editorGroups).tabs.tabs.some((tab) => editorTabKey(tab) === storeSelected)) {
+        setActiveTabs((tabs) => openPreview(tabs, storeSelected, isDirtyHere));
         persistTabs(hydratedRepo);
       } else {
-        tabState = activateEditorTab(tabState, storeSelected);
+        setActiveTabs((tabs) => activateEditorTab(tabs, storeSelected));
       }
     });
   });
@@ -779,53 +1013,81 @@
     });
   });
 
-  // The open file is held while it is shown, so the store keeps its text
-  // loaded and drops it once no host shows it. Declared before the read below,
-  // which needs the hold in place.
+  // Each shown file is held under its group's name, so the store keeps its
+  // text loaded and drops it once no host shows it.
+  const holds = createDocumentHolds();
+  const shownFiles = $derived(
+    visibleGroups.flatMap((group) => {
+      const path = shownFilePath(group);
+      return path ? [{ groupId: group.id, path }] : [];
+    }),
+  );
   $effect(() => {
     const repo = activeRoot;
-    const path = tabState.active;
-    if (!repo || !path) return;
-    return holdDocument(repo, path, HOLDER);
+    const shown = shownFiles;
+    // While a repository switch is being hydrated the tabs are still the last one's.
+    untrack(() => holds.sync(repo === hydratedRepo ? repo : null, shown));
   });
+  $effect(() => () => holds.sync(null, []));
 
   // A tab that owns unsaved work is kept: the draft may have been typed in a
   // terminal split, which this page's own handlers never see.
   $effect(() => {
     const docs = $openDocuments;
     const repo = activeRoot;
-    const tabs = tabState.tabs;
+    const current = editorGroups;
     if (!repo) return;
     untrack(() => {
-      let next = tabState;
-      for (const tab of tabs) {
-        if (tab.preview && documentIn(docs, repo, tab.path)?.draft) next = pinEditorTab(next, tab.path);
+      let next = current;
+      for (const group of current.groups) {
+        for (const tab of group.tabs.tabs) {
+          if (!tab.preview || !documentIn(docs, repo, tab.path)?.draft) continue;
+          next = withGroupTabs(next, group.id, (tabs) => pinEditorTab(tabs, tab.path));
+        }
       }
-      if (next === tabState) return;
-      tabState = next;
+      if (next === current) return;
+      editorGroups = next;
       persistTabs(hydratedRepo);
     });
   });
 
-  const activeStatusCode = $derived(
-    tabState.active && !isBrowseFolder
-      ? ($repoStore.statuses.find((s) => s.path === tabState.active)?.status_code ?? "")
-      : "",
-  );
+  $effect(() => {
+    const ids = editorGroups.groups.map((group) => group.id);
+    untrack(() => keepHistoryPanels(ids));
+  });
+
+  /** What each shown file was last read for; a file off screen is forgotten and read again when it returns. */
+  const loadKeys = new Map<string, string>();
   $effect(() => {
     const repo = activeRoot;
-    const path = tabState.active;
-    const code = activeStatusCode;
+    const paths = new Set(shownFiles.map((entry) => entry.path));
     // A checkout or pull can replace a file whose status stays clean.
     const head = isBrowseFolder ? "" : $currentHeadTip;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}\u0000${head}`;
-    if (key === prevLoadKey) return;
-    prevLoadKey = key;
-    if (!repo || !path) return;
-    // Forced: the open file is read again on every activation, status change
-    // and HEAD move, kept on screen meanwhile. Held above, so the store keeps it.
-    void loadDocument(repo, path, { force: true });
+    const codes = statusByPath;
+    for (const path of [...loadKeys.keys()]) if (!paths.has(path)) loadKeys.delete(path);
+    if (!repo) return;
+    for (const path of paths) {
+      const key = `${repo}\u0000${codes.get(path)?.status_code ?? ""}\u0000${head}`;
+      if (loadKeys.get(path) === key) continue;
+      loadKeys.set(path, key);
+      // Forced: an open file is read again on every activation, status change
+      // and HEAD move, kept on screen meanwhile. Held above, so the store keeps
+      // it. Two groups showing one file share this one read.
+      untrack(() => void loadDocument(repo, path, { force: true }));
+    }
   });
+
+  /**
+   * An open diff is read again when the repository's status or HEAD moves, and
+   * when its file is saved or reread as something else in another tab.
+   */
+  const diffedBase = $derived(
+    visibleGroups
+      .map((group) => activeEditorTab(group.tabs))
+      .map((tab) => (tab?.kind === "diff" ? documentIn($openDocuments, activeRoot, tab.path)?.blob?.disk_base ?? "" : ""))
+      .join("\u0000"),
+  );
+  const diffRevision = $derived({ statuses: $statuses, head: $currentHeadTip, base: diffedBase });
 
   $effect(() => {
     return () => {
@@ -859,14 +1121,16 @@
       ) {
         return;
       }
+      // Find and Go to line act on the active group, not on the first one.
+      const searchRoot = groupElement(editorGroups.activeId) ?? fileViewRoot;
       if (isCommitSearchChord(e)) {
-        if (triggerFileSearch(fileViewRoot, "find", extractSelectionSeed(null, fileViewRoot))) {
+        if (triggerFileSearch(searchRoot, "find", extractSelectionSeed(null, searchRoot))) {
           e.preventDefault();
         }
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
-        if (triggerFileSearch(fileViewRoot, "line")) {
+        if (triggerFileSearch(searchRoot, "line")) {
           e.preventDefault();
         }
       }
@@ -897,21 +1161,7 @@
   class="flex-1 flex flex-col min-h-0 min-w-0 bg-background overflow-hidden relative select-none"
   data-pane-layout={paneLayout.mode}
 >
-  <!--
-    Tab strip.
-
-    `role="tablist"` used to wrap the Explorer toggle, a decorative divider and
-    the tabs alike, so assistive tech counted three tabs where there was one
-    file open. The toggle now sits outside the list, which is also why the tab
-    strip finally gets the full width between the two control clusters.
-
-    Tabs are one tab stop, not one per file: `tabindex` roves to the active tab
-    and Left/Right/Home/End move between them, which is what `role="tab"`
-    already promised a keyboard user.
-  -->
-  <!-- The Code page's own bar sits on the page's ground, like the window's
-       header rows: no band fill and no edge line under it. -->
-  <div class="flex items-center px-1.5 shrink-0 h-9 gap-1.5" data-file-view-bar>
+  {#snippet explorerToggle()}
     <button
       type="button"
       onclick={() => toggleSidePane("explorer")}
@@ -928,236 +1178,22 @@
     </button>
 
     <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
+  {/snippet}
 
-    {#if openTabs.length === 0}
-      <span class="text-xs text-faint italic pl-1 flex-1">No open files</span>
-    {:else}
-      <!-- The strip listens for the arrow keys but is not itself a tab stop:
-           the roving tabindex on the tabs is what the user lands on. -->
-      <div class="relative min-w-0 flex-1 h-full">
-      <div
-        bind:this={tabStrip}
-        class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-1"
-        role="tablist"
-        aria-label="Open files"
-        tabindex="-1"
-        onkeydown={handleTabStripKeydown}
-      >
-        {#each openTabs as tab (tab.path)}
-          {@const isActive = tab.path === activeTabPath}
-          {@const tabDirty = isTabDirty(tab.path)}
-          {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
-          <div
-            role="tab"
-            data-editor-tab={tab.path}
-            tabindex={isActive ? 0 : -1}
-            aria-selected={isActive}
-            aria-controls={EDITOR_PANE_ID}
-            onclick={() => activateTab(tab.path)}
-            ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                activateTab(tab.path);
-              }
-            }}
-            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
-              ? 'bg-background text-textPrimary font-semibold shadow-card'
-              : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
-            title={tabDirty
-              ? `${tab.path} — Unsaved changes`
-              : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path}
-          >
-            <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
-            <span class="truncate">{tab.name}</span>
-            {#if tabDirty}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
-                title="Unsaved changes"
-                aria-label="Unsaved changes"
-              ></span>
-            {:else if tabKind !== "clean"}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
-                title={statusBadgeLabel(tabKind, true)}
-                aria-label={statusBadgeLabel(tabKind, true)}
-              ></span>
-            {/if}
-            <button
-              type="button"
-              tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
-              aria-label={`Close ${tab.name}`}
-              title="Close tab"
-            >
-              <X size={11} />
-            </button>
-          </div>
-        {/each}
-      </div>
-      <ScrollCue target={tabStrip} axis="x" />
-      </div>
-    {/if}
-
-    <div class="flex items-center gap-1 shrink-0">
-      {#if openTabs.length > 1}
-        <!-- Two word-buttons used to sit here eating roughly 130px of the tab
-             strip on every repository with more than one file open. -->
-        <button
-          type="button"
-          onclick={closeOtherTabs}
-          aria-label="Close other tabs"
-          title="Close other tabs"
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-        >
-          <Columns2 size={13} />
-        </button>
-        <button
-          type="button"
-          onclick={closeAllTabs}
-          aria-label="Close all tabs"
-          title="Close all tabs"
-          class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
-        >
-          <XCircle size={13} />
-        </button>
-        <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
-      {/if}
-
-      <button
-        type="button"
-        bind:this={livePulseToggle}
-        onclick={() => toggleSidePane("dashboard")}
-        aria-pressed={paneLayout.dashboardVisible}
-        aria-label="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard"
-        title="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard ({shortcutTextLabel('⌘⇧D', $hostPlatform.os)})"
-        class="gp-btn px-2! flex items-center gap-1 text-meta {paneLayout.dashboardVisible ? 'border-accent bg-accent/15 text-accent font-semibold' : ''}" data-size="sm"
-      >
-        <Activity size={12} />
-        <span>Live pulse</span>
-      </button>
-    </div>
-  </div>
-
-  {#if activeTabPath}
-    <!--
-      Subject line. The breadcrumb was decoration: it printed the same segments
-      the tab already named and did nothing when clicked. Each folder segment
-      is now a control that reveals that folder in the Explorer, which is the
-      question a breadcrumb exists to answer — "where is this?" — and the
-      answer used to require scrolling the tree by hand.
-    -->
-    <div class="flex items-center justify-between gap-2 px-2.5 py-1 gp-section-edge shrink-0 text-xs" data-file-path-strip>
-      <div class="relative min-w-0 flex-1">
-      <nav
-        bind:this={pathStrip}
-        class="gp-header-scroll text-meta text-textMuted font-mono"
-        aria-label="Path to the open file"
-      >
-        <div class="flex items-center gap-0.5 min-w-max py-0.5">
-        {#each pathSegments as seg, idx}
-          {#if idx > 0}
-            <ChevronRight size={10} class="shrink-0 text-faint" aria-hidden="true" />
-          {/if}
-          {#if idx === pathSegments.length - 1}
-            <span class="text-textPrimary font-semibold select-text">{seg}</span>
-          {:else}
-            {@const dir = pathSegments.slice(0, idx + 1).join("/")}
-            <button
-              type="button"
-              onclick={() => revealDirectory(dir)}
-              title="Reveal {dir}/ in the Explorer"
-              class="shrink-0 rounded px-1 py-0.5 hover:bg-surfaceHover hover:text-textPrimary transition-colors"
-            >{seg}</button>
-          {/if}
-        {/each}
-
-        {#if activeKind !== "clean"}
-          <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
-            {statusBadgeLabel(activeKind, true)}
-          </span>
-        {/if}
-        {#if activeTabDirty}
-          <span class="ml-1.5 shrink-0 text-micro font-semibold text-warn">Unsaved</span>
-        {/if}
-        </div>
-      </nav>
-      <ScrollCue target={pathStrip} axis="x" />
-      </div>
-
-      <div class="flex items-center gap-1 shrink-0">
-        <button
-          type="button"
-          onclick={copyActivePath}
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-          aria-label="Copy relative path"
-          title="Copy relative path"
-        >
-          <Copy size={12} />
-        </button>
-
-        {#if !isBrowseFolder}
-        <button
-          type="button"
-          onclick={() => void openActiveInPreferredEditor()}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-textMuted hover:text-textPrimary"
-          data-size="sm"
-          data-testid="file-open-in-editor"
-          aria-label="Open in preferred editor"
-          title="Open in preferred editor (O)"
-        >
-          <FileCode2 size={11} />
-          <span class="hidden md:inline">Editor</span>
-        </button>
-
-        <button
-          type="button"
-          onclick={openActiveInDefaultApp}
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-          aria-label="Open in default application"
-          title="Open in Default Application"
-        >
-          <ExternalLink size={12} />
-        </button>
-
-        <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
-
-        <button
-          type="button"
-          onclick={inspectInDiff}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info" data-size="sm"
-          title="View in Diff Tab"
-        >
-          <Layers size={11} />
-          <span>Diff</span>
-        </button>
-
-        <!-- Diff is this file's uncommitted change; History is the way back
-             through the commits before it, each opening on the Diff page. -->
-        <FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />
-
-        <!-- A toggle, not a destination: the open file reads as its blame
-             in place, and the tabs, tree and selection stay where they are. -->
-        <button
-          type="button"
-          onclick={toggleBlameLens}
-          aria-pressed={$explorerLens.lens === "blame"}
-          data-blame-lens
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame' ? 'text-accent bg-accent/15 border-accent!' : 'text-accent'}" data-size="sm"
-          title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
-        >
-          <GitCommit size={11} />
-          <span>Blame</span>
-        </button>
-        {:else}
-        <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
-          Read-only folder
-        </span>
-        {/if}
-      </div>
-    </div>
-  {/if}
+  {#snippet livePulseButton()}
+    <button
+      type="button"
+      bind:this={livePulseToggle}
+      onclick={() => toggleSidePane("dashboard")}
+      aria-pressed={paneLayout.dashboardVisible}
+      aria-label="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard"
+      title="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard ({shortcutTextLabel('⌘⇧D', $hostPlatform.os)})"
+      class="gp-btn px-2! flex items-center gap-1 text-meta {paneLayout.dashboardVisible ? 'border-accent bg-accent/15 text-accent font-semibold' : ''}" data-size="sm"
+    >
+      <Activity size={12} />
+      <span>Live pulse</span>
+    </button>
+  {/snippet}
 
   {#snippet explorerTree()}
     <ExplorerRail
@@ -1165,10 +1201,23 @@
       revealRequest={$treeRevealRequest}
       onSelectFile={(path, line, col) => openLinkedFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => pinFile(path)}
+      onOpenChanges={isBrowseFolder ? undefined : openChangesOf}
+      onOpenToSide={openToSide}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}
     />
   {/snippet}
+
+  {#if !paneLayout.editorVisible}
+    <!-- With a side pane filling the page there is no tab strip to carry the
+         toggles. This bar sits on the page's ground like the strip does: no
+         band fill and no edge line. -->
+    <div class="flex h-9 shrink-0 items-center gap-1.5 px-1.5" data-file-view-bar>
+      {@render explorerToggle()}
+      <span class="flex-1"></span>
+      {@render livePulseButton()}
+    </div>
+  {/if}
 
   <div class="flex-1 flex min-h-0 overflow-hidden relative">
     {#if paneLayout.explorerVisible}
@@ -1184,62 +1233,55 @@
     {/if}
 
     {#if paneLayout.editorVisible}
-      <!-- The panel the open-file tabs control; the strip announced the
-           relationship with no referent before this id existed. -->
-      <div
-        id={EDITOR_PANE_ID}
-        role="tabpanel"
-        class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
-      >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
-          <!-- Blame reads the same selection the tabs drive, so it follows
-               the active tab. It does not wait for the editor's read. -->
-          <LazyView load={loadBlame} name="Blame" />
-        {:else if isLoadingFile && !activeBlob}
-          <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
-            <span>Loading file contents…</span>
-          </div>
-        {:else if fileError}
-          <div role="alert" class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
-            <ShieldAlert size={28} class="mb-2 text-danger" />
-            <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
-            <span class="max-w-md font-mono text-meta">{fileError}</span>
-          </div>
-        {:else if activeBlob && activeTabPath}
-          {#if activeConflict && activeDraft}
-            <EditorConflictBanner
-              path={activeTabPath}
-              unbased={activeConflict.actual === null}
-              overwriteNote={overwriteNote(activeBlob)}
-              disk={activeBlob.text ?? ""}
-              draft={activeDraft.content}
-              onReload={() => void reloadFromDisk()}
-              onOverwrite={() => void overwriteDraft()}
+      <!-- The editor area: one group, or up to three side by side. The page's
+           two column toggles ride at its outer ends. -->
+      <div class="relative flex h-full min-w-0 flex-1 overflow-hidden" bind:clientWidth={editorAreaWidth} data-editor-area={groupLayout.mode}>
+        {#each visibleGroups as group, index (group.id)}
+          {@const isLast = index === visibleGroups.length - 1}
+          <div
+            class="relative flex h-full min-w-0 {index > 0 ? 'bg-surface pl-1' : ''}"
+            style={groupLayout.mode === "split" ? `flex: ${group.size} 1 ${group.size * 100}%; min-width: ${EDITOR_GROUP_MIN_WIDTH}px` : "flex: 1 1 0"}
+          >
+            <EditorGroup
+              bind:this={groupViews[group.id]}
+              {group}
+              groups={editorGroups}
+              repoPath={activeRoot}
+              {isBrowseFolder}
+              {statusByPath}
+              {diffRevision}
+              canReopen={closedTabs.length > 0}
+              hiddenGroups={editorGroups.groups.length - visibleGroups.length}
+              actions={groupActions}
+              leading={index === 0 ? explorerToggle : undefined}
+              trailing={isLast ? livePulseButton : undefined}
             />
-          {/if}
-          <MediaViewer
-            filePath={activeTabPath}
-            blob={activeBlob}
-            repoPath={activeRoot}
-            readOnly={isBrowseFolder}
-            draftContent={activeDraft?.content ?? null}
-            dirty={activeTabDirty}
-            onSave={(newContent) => saveDraft(activeTabPath, newContent)}
-            onDraftChange={(newContent, sourceContent) =>
-              handleDraftChange(activeTabPath, newContent, sourceContent)}
-            onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
-            onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
-            onOpenLinkedFile={openLinkedFile}
-          />
-        {:else}
-          <EmptyState
-            icon={FileText}
-            title="No file opened"
-            hint={$explorerLens.lens === "blame"
-              ? "Blame is on: the file you open shows its line authorship and code age."
-              : "Single-click previews a file; double-click pins it. Filter the tree with globs, /regex/, or ~fuzzy."}
-          />
-        {/if}
+            {#if !isLast}
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+              <!-- Justified: the WAI-ARIA window-splitter pattern, as on the file tree's column. -->
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize editor groups {index + 1} and {index + 2}"
+                tabindex="0"
+                aria-valuemin={EDITOR_GROUP_MIN_WIDTH}
+                aria-valuemax={Math.round(groupLayout.widths[index] + groupLayout.widths[index + 1] - EDITOR_GROUP_MIN_WIDTH)}
+                aria-valuenow={Math.round(groupLayout.widths[index])}
+                title="Drag to resize · double-click to even out · ←/→ to nudge"
+                data-editor-divider={index}
+                style:z-index={LAYERS.STICKY}
+                class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize touch-none hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden {dividerDrag?.index === index ? 'bg-accent/50' : ''}"
+                onpointerdown={(e) => startDividerDrag(e, index)}
+                onpointermove={moveDivider}
+                onpointerup={endDividerDrag}
+                onpointercancel={endDividerDrag}
+                onkeydown={(e) => handleDividerKeydown(e, index)}
+                ondblclick={() => setDivider(index, (groupLayout.widths[index] + groupLayout.widths[index + 1]) / 2)}
+              ></div>
+            {/if}
+          </div>
+        {/each}
       </div>
     {/if}
 

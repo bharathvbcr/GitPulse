@@ -18,6 +18,7 @@ import { promptQuickCommit } from "../commit/quickCommit";
 import { LAUNCHERS } from "../terminal/tabs";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import { explorerLens, resetExplorerLens } from "../files/explorerLens";
+import { marginPref } from "../files/margin/marginPref";
 import { takeManviFocus } from "../ui/manviFocus";
 import { harnessStore } from "../stores/harnessStore";
 
@@ -86,6 +87,12 @@ describe("command catalog and context", () => {
     await blame?.action();
     expect(navigate).toHaveBeenLastCalledWith("code", "explorer");
     expect(get(explorerLens).lens).toBe("blame");
+    const strip = commands.find(command => command.id === "code:margin:blame-strip");
+    expect(strip?.label).toBe("Beside the code: blame, colour strip");
+    await strip?.action();
+    expect(get(explorerLens).lens).toBe("edit");
+    expect(get(marginPref).side).toBe("blame-strip");
+    marginPref.change({ side: "changes" });
     expect(buildCommands(snapshot({ currentPath: null }), () => {}).find(command => command.id === "code:search")?.disabledReason).toBeTruthy();
     // Ids stay unique now that two are hand-written beside the generated ones.
     const ids = commands.map(command => command.id);

@@ -45,7 +45,7 @@ const fileCommits = [
   { id: "e".repeat(40), author_name: "Ada", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app" },
   { id: "d".repeat(40), author_name: "Bob", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app" },
 ];
-const graphReads = [], fileDiffReads = [];
+const historyReads = [], fileDiffReads = [];
 let historyFails = false;
 const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
 const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
@@ -64,7 +64,7 @@ mockIPC((cmd, args) => {
     case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
     case "cmd_docs_backlinks": return [];
     case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
-    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
+    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (args.commitId) return { ...blob(), text: "one\nas it was\n", disk_base: null }; if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
       if (args.filePath === splitFile) {
         splitSaves.push(args);
@@ -84,12 +84,15 @@ mockIPC((cmd, args) => {
     case "cmd_repo_operation": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
     case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
     case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
-    // A file's history is the graph limited by `path:`; the rows are the shape
-    // `CommitGraphPayload` really has, and `has_more` says older ones exist.
+    // Live pulse's history of a file is the graph limited by `path:`; the rows are
+    // the shape `CommitGraphPayload` really has, and `has_more` says older ones exist.
     case "cmd_get_commit_graph":
-      graphReads.push(args);
-      if (historyFails) throw new Error("git log failed (fixture)");
       return { rows: String(args.query ?? "").startsWith("path:") ? fileCommits : [], head_id: null, refs: [], has_more: String(args.query ?? "").startsWith("path:") };
+    // The first page has both commits and says older ones exist; reading those fails.
+    case "cmd_get_file_history":
+      historyReads.push(args);
+      if (historyFails || args.skip > 0) throw new Error("git log failed (fixture)");
+      return { entries: fileCommits.map(c => ({ commit_id: c.id, author: c.author_name, timestamp: c.timestamp, summary: c.summary, path: args.filePath, previous_path: null, change: "modified", additions: 1, deletions: 1 })), has_more: true };
     case "cmd_get_commit_file_diff":
       fileDiffReads.push(args);
       return { text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1 +1 @@\n-one\n+two\n`, truncated: false, truncation_reason: null };
@@ -98,6 +101,8 @@ mockIPC((cmd, args) => {
     case "cmd_codeintel_cancel": return true;
     case "cmd_get_file_blame": blameReads.push(args); return [1, 2].map(line_no => ({ line_no, commit_id: "c".repeat(40), author_name: "Ada", author_email: "ada@example.invalid", timestamp: Math.floor(Date.now() / 1000) - 86400, content: line_no === 1 ? "one" : "two" }));
     case "cmd_get_file_coverage": return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false };
+    // Asked for the draft of a file with language rules while it is edited.
+    case "cmd_check_language_guards": return { findings: [], truncated: false, skipped: null };
     default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
   }
 }, { shouldMockEvents: true });
@@ -702,25 +707,51 @@ const type = async value => { const area = textarea(); area.value = value; area.
     listing = [file];
   }
 
-  // --- The open file's History: previous changes, one click to the Diff page ---
+  // --- The open file's History: a panel beside the editor, old versions in place, one click to the Diff page ---
   {
     repoStore.selectFilePath(file); await tick(); await wait(80);
     const toggle = () => host.querySelector("[data-file-history-toggle]");
-    const menu = () => document.querySelector('[data-testid="file-history-menu"]');
-    const items = () => [...(menu()?.querySelectorAll("[data-file-history-commit]") ?? [])];
+    const panel = () => host.querySelector('[data-testid="file-history-panel"]');
+    const items = () => [...(panel()?.querySelectorAll("[data-file-history-commit]") ?? [])];
+    const button = (within, text) => [...(within?.querySelectorAll("button") ?? [])].find(b => b.textContent.trim() === text);
     await until(() => Boolean(toggle()), "the open file's path bar offers History");
-    graphReads.length = 0;
+    historyReads.length = 0;
     toggle().click(); await tick();
-    await until(() => items().length > 0, "the history menu lists commits");
+    await until(() => items().length > 0, "the history panel lists commits");
     check("History asks for the open file's own commits from HEAD, bounded", () =>
-      graphReads.at(-1)?.query === `path:${file}` && graphReads.at(-1)?.revision === "HEAD" && graphReads.at(-1)?.maxCommits === 20);
+      historyReads[0]?.filePath === file && [null, "HEAD", "a".repeat(40)].includes(historyReads[0]?.revision ?? null) && historyReads[0]?.skip === 0 && historyReads[0]?.limit === 100);
     check("and lists them newest first, with subject and author", () =>
       items().length === 2 && items()[0].textContent.includes("second change to app") && items()[0].textContent.includes("Ada"));
-    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("most recent changes"));
+    await until(() => panel().textContent.includes("Couldn't read older commits"), "a failed older page is stated");
+    check("and says older ones exist when they could not be read", () =>
+      items().length === 2 && panel().textContent.includes("2+") && Boolean(button(panel(), "Try again")));
+    check("with the file's uncommitted changes first", () => Boolean(panel().querySelector("[data-history-uncommitted]")));
+
+    // An old version, in place.
+    const version = () => host.querySelector("[data-file-version]");
+    const under = () => host.querySelector("[data-editor-current]");
     items()[1].click(); await tick();
+    await until(() => version()?.dataset.fileVersion === fileCommits[1].id, "the chosen version is shown");
+    check("choosing a commit shows the file as of it, in place, and says so", () =>
+      blobReads.some(read => read.commitId === fileCommits[1].id && read.filePath === file) && version().textContent.includes("Old version, read-only") && version().textContent.includes("as it was"));
+    check("its text can't be typed into or saved", () =>
+      [...version().querySelectorAll("textarea")].every(t => t.readOnly) && !button(version(), "Save"));
+    check("the editor waits underneath, out of reach", () => under().inert && under().childElementCount > 0);
+    check("the label says which version it is", () => panel().querySelector("[data-version-label]").textContent.trim() === "Version 2 of 2+");
+    const press = (code) => toggle().dispatchEvent(new KeyboardEvent("keydown", { code, key: code, altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    press("BracketRight");
+    await until(() => version()?.dataset.fileVersion === fileCommits[0].id, "the newer version is shown");
+    check("Alt+Shift+] steps to the newer version", () => panel().querySelector("[data-version-label]").textContent.trim() === "Version 1 of 2+");
+    press("BracketRight"); await tick();
+    check("and from the newest one back to the file itself", () => !version() && !under().inert);
+
+    // One commit's change, on the History page.
+    fileDiffReads.length = 0;
+    panel().querySelector(`[data-file-history-actions="${fileCommits[1].id}"]`).click(); await tick();
+    [...document.querySelectorAll('[role="menuitem"]')].find(b => b.textContent.includes("Open commit on the History page")).click(); await tick();
     await until(() => get(repoStore).selectedCommitId === fileCommits[1].id, "the chosen change is selected");
     await until(() => fileDiffReads.length > 0, "the change's diff is read");
-    check("choosing one reads that commit's diff of this file only", () =>
+    check("opening one reads that commit's diff of this file only", () =>
       fileDiffReads.at(-1)?.commitId === fileCommits[1].id && fileDiffReads.at(-1)?.filePath === file);
     await until(() => get(repoStore).activeTab === "history", "History → Diff comes forward");
     check("and brings History → Diff forward on it", () => {
@@ -728,25 +759,24 @@ const type = async value => { const area = textarea(); area.value = value; area.
       return s.activeTab === "history" && s.viewSections?.history === "diff";
     });
     check("on this file's change", () => get(repoStore).selectedFilePath === file && get(repoStore).selectionKind === "commit");
-    // The menu leaves through its exit transition, which ends on a later frame.
-    await until(() => !menu(), "the history menu closes");
-    check("and the menu closes", () => !menu());
+
+    repoStore.setActiveTab("code"); await tick(); await wait(80);
+    items()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await tick();
+    await until(() => !panel(), "Escape closes the history panel");
+    check("Escape closes the panel", () => !panel());
 
     // A failed read says so and offers a retry, never "no commits".
-    repoStore.setActiveTab("code"); await tick(); await wait(80);
     historyFails = true;
     toggle().click(); await tick();
-    await until(() => menu()?.querySelector('[role="alert"]'), "the failed read is reported");
+    await until(() => panel()?.querySelector('[role="alert"]'), "the failed read is reported");
     check("a history that could not be read says so, not that there are no commits", () =>
-      menu().textContent.includes("Couldn't read this file's history") && !menu().textContent.includes("No commits have changed"));
+      panel().textContent.includes("Couldn't read this file's history") && !panel().textContent.includes("No commits have changed"));
     historyFails = false;
-    [...menu().querySelectorAll("button")].find(b => b.textContent.trim() === "Try again").click(); await tick();
+    button(panel(), "Try again").click(); await tick();
     await until(() => items().length > 0, "Try again reads it");
     check("and Try again reads it again", () => items().length === 2);
-    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick();
-    // Through its exit transition again, see above.
-    await until(() => !menu(), "Escape closes the history menu");
-    check("Escape closes the menu", () => !menu());
+    toggle().click(); await tick();
+    check("the History control closes it too", () => !panel());
   }
 
   // --- Send to an agent from the Code page: ⌘L, the recipient on the button, the picker, content and tray ---

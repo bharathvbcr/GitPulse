@@ -22,5 +22,6 @@ mod hermetic_env;
 
 pub mod bench;
 pub mod bridge;
+pub mod explorer;
 pub mod handle;
 pub mod shell;

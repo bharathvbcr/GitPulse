@@ -84,6 +84,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "features", label: "Background work", settings: ["features-background"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
+  { section: "extensions", label: "Installed extensions", settings: ["extensions-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },

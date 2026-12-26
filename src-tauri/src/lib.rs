@@ -136,6 +136,10 @@ pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
 
+// Declarative VS Code extensions share mods' safe mode, folder and audience.
+#[cfg(feature = "gui")]
+pub mod vscode_ext;
+
 #[cfg(feature = "gui")]
 use commands::*;
 #[cfg(feature = "gui")]
@@ -1033,10 +1037,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_land_resolved_proposal,
             cmd_detect_language,
             cmd_get_file_blame,
+            cmd_get_file_history,
             cmd_list_repo_files,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_get_file_preview,
+            cmd_check_language_guards,
             cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
@@ -1417,6 +1424,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_mods_uninstall,
             cmd_mods_approve_consent,
             cmd_mods_safe_mode,
+            cmd_vscode_extensions_list,
+            cmd_vscode_extensions_install,
+            cmd_vscode_extensions_set_enabled,
+            cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
             cmd_keybindings_read,

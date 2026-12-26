@@ -17,6 +17,7 @@ export const SETTINGS_SECTION_IDS = [
   "views",
   "features",
   "mods",
+  "extensions",
   "terminal",
   "profiles",
   "graph",
@@ -65,6 +66,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "mods",
     label: "Mods",
     summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+  },
+  {
+    id: "extensions",
+    label: "VS Code extensions",
+    summary: "Themes, snippets and language settings from .vsix files. Waylode does not run extension code.",
   },
   {
     id: "terminal",

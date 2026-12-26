@@ -155,7 +155,9 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   it("wires FileViewer preferred editor button and O shortcut", () => {
     const source = readFileSync(new URL("./FileViewer.svelte", import.meta.url), "utf8");
     expect(source).toContain("openInPreferredEditor");
-    expect(source).toContain('data-testid="file-open-in-editor"');
+    const group = readFileSync(new URL("./files/EditorGroup.svelte", import.meta.url), "utf8");
+    expect(group).toContain('data-testid="file-open-in-editor"');
+    expect(group).toContain("actions.openInEditor(activePath)");
     expect(source).toContain('e.key.toLowerCase() === "o"');
   });
 
