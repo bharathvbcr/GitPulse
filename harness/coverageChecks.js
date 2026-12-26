@@ -162,10 +162,15 @@ export async function runCoverageChecks(ctx) {
     knobs.aiHandler = () => aiResult("**Coverage is low.**\n\n1. Run the first: `npm run cov-one`");
     byText("Generate AI report").click();
     const aiText = () => region().querySelector('[data-testid="coverage-ai-text"]');
+    // WebKit, which the macOS app runs on, answers only to the prefixed name.
+    const userSelect = element => {
+      const style = getComputedStyle(element);
+      return style.userSelect ?? style.webkitUserSelect;
+    };
     await until(() => !!aiText()?.querySelector("strong")).catch(() => {});
     ok("the analysis renders its Markdown, and one click still selects all of it",
       () => aiText()?.querySelector(".gp-markdown strong")?.textContent === "Coverage is low." && !aiText().textContent.includes("**")
-        && getComputedStyle(aiText()).userSelect === "all" && getComputedStyle(aiText().querySelector("strong")).userSelect !== "text");
+        && userSelect(aiText()) === "all" && userSelect(aiText().querySelector("strong")) !== "text");
     knobs.aiHandler = () => { throw new Error("Fixture model down"); };
     byText("Generate AI report").click();
     await until(() => region().textContent.includes("Couldn't analyze coverage."));
