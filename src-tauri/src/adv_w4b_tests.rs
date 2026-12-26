@@ -18,7 +18,7 @@ use crate::engine::process::{
 use crate::procguard::{self, band_refusal, spawn_background, with_band_hook};
 use std::os::raw::c_int;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -33,6 +33,16 @@ const PROBE_GIT: &str = "adv_w4b_tests::adv_w4b_probe_background_git";
 fn child_limit() -> Duration {
     crate::test_support::coverage_relaxed(Duration::from_secs(60))
         .min(crate::engine::process::NETWORK_TIMEOUT)
+}
+
+/// Held by the tests here that start many banded children, and by the one that
+/// owns `NEXT_ERRNO`. A small host has one background slot for the whole
+/// process, and the band runs only on CPU that normal-priority threads leave
+/// free, so side by side they time each other out.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Not a test of anything when run directly: as a child of the tests below it
@@ -87,7 +97,7 @@ fn self_band(stdout: &[u8]) -> i32 {
 /// grandchild behind `sh`. 30 rounds each.
 #[test]
 fn adv_w4b_every_entry_point_banded_under_background_scope() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for round in 0..30 {
         for (name, build) in [
             ("direct", probe_command as fn() -> Command),
@@ -128,7 +138,7 @@ fn adv_w4b_every_entry_point_banded_under_background_scope() {
 /// whatever the admission class, and an unforced user action or read does not.
 #[test]
 fn adv_w4b_forced_band_and_unbanded_classes() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for round in 0..20 {
         for class in [Admission::Interactive, Admission::Reactive] {
             let run = with_admission(class, || {
@@ -155,7 +165,7 @@ fn adv_w4b_forced_band_and_unbanded_classes() {
 /// scheduler settles into: 150 children on a loaded host, none may read 0.
 #[test]
 fn adv_w4b_first_instruction_reads_the_band_every_time() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut zero = 0;
     for _ in 0..150 {
         let run = with_background_processes(|| {
@@ -173,11 +183,6 @@ fn adv_w4b_first_instruction_reads_the_band_every_time() {
 }
 
 static NEXT_ERRNO: AtomicI32 = AtomicI32::new(0);
-/// Held by the test that owns `NEXT_ERRNO`, and by every test that waits on many
-/// banded children: the six churning threads of the hammer below run at normal
-/// priority and take the cores a banded child needs, so beside them (one
-/// process, `cargo test`) a probe does not run at all.
-static SERIAL: Mutex<()> = Mutex::new(());
 
 fn hook_failing_with_the_chosen_errno() -> Result<(), c_int> {
     Err(NEXT_ERRNO.load(Ordering::Relaxed))
@@ -188,7 +193,7 @@ fn hook_failing_with_the_chosen_errno() -> Result<(), c_int> {
 /// `Other` for every one of them.
 #[test]
 fn adv_w4b_every_hook_errno_round_trips_as_a_band_refusal() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut wrong = Vec::new();
     for errno in (1..=0x200).chain([0x7ff, 0xfff]) {
         NEXT_ERRNO.store(errno, Ordering::Relaxed);
@@ -268,13 +273,21 @@ fn adv_w4b_real_spawn_errors_are_never_band_refusals() {
 /// finishing. Evidence about the hook's behaviour, not a proof of safety.
 #[test]
 fn adv_w4b_hook_survives_fork_beside_allocating_threads() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let stop = AtomicBool::new(false);
+    let churned = AtomicUsize::new(0);
     let shared = Mutex::new(Vec::<Vec<u8>>::new());
     std::thread::scope(|scope| {
         for seed in 0..6usize {
-            let (stop, shared) = (&stop, &shared);
+            let (stop, shared, churned) = (&stop, &shared, &churned);
             scope.spawn(move || {
+                // At normal priority these threads starve every banded child in
+                // the process, their own test's included. A refusal only leaves
+                // them at the priority they had.
+                // SAFETY: affects only the calling thread; no pointers.
+                let _ = unsafe {
+                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0)
+                };
                 let mut n = seed;
                 while !stop.load(Ordering::Relaxed) {
                     n = n.wrapping_mul(31).wrapping_add(7);
@@ -284,10 +297,18 @@ fn adv_w4b_hook_survives_fork_beside_allocating_threads() {
                     if held.len() > 64 {
                         held.clear();
                     }
+                    drop(held);
+                    churned.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
         for round in 0..400 {
+            // Every fork is made beside threads that are running, however
+            // little CPU the host leaves them.
+            let seen = churned.load(Ordering::Relaxed);
+            while churned.load(Ordering::Relaxed) == seen {
+                std::thread::sleep(Duration::from_micros(100));
+            }
             let mut cmd = Command::new("/usr/bin/true");
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())

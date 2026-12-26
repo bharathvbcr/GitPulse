@@ -199,14 +199,47 @@ static SOCKETS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> 
 #[cfg(all(test, unix))]
 static TEST_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// [`TEST_ENDPOINT`] for the Land Queue's threads. A slot of its own, because
+/// the two bindings take different locks: sharing one, each overwrote and
+/// cleared the other's endpoint in a test running alongside.
 #[cfg(all(test, unix))]
-static TEST_ENDPOINT_RESOLVES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static TEST_WORKER_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// How many times the uncached resolution has run since the binding was taken.
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Set on a thread that holds a [`TestEndpointOverrideGuard`]: a test may
+    /// call the planner itself as well as through the queue.
+    static HOLDS_WORKER_ENDPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Per thread, so a probe another test makes meanwhile is not counted.
+    static TEST_ENDPOINT_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the uncached resolution has run on this thread since it took
+/// the binding.
 #[cfg(all(test, unix))]
 pub(crate) fn test_endpoint_resolves() -> usize {
-    TEST_ENDPOINT_RESOLVES.load(std::sync::atomic::Ordering::Relaxed)
+    TEST_ENDPOINT_RESOLVES.get()
+}
+
+/// Whether [`TEST_WORKER_ENDPOINT`], and not [`TEST_ENDPOINT`], applies to the
+/// calling thread.
+#[cfg(all(test, unix))]
+fn uses_worker_endpoint() -> bool {
+    HOLDS_WORKER_ENDPOINT.get() || super::cli::on_land_queue_thread()
+}
+
+/// The override that applies to the calling thread.
+#[cfg(all(test, unix))]
+fn test_endpoint() -> Option<String> {
+    let slot = if uses_worker_endpoint() {
+        &TEST_WORKER_ENDPOINT
+    } else {
+        &TEST_ENDPOINT
+    };
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 #[cfg(all(test, unix))]
@@ -222,16 +255,18 @@ impl Drop for TestEndpointBinding {
         *TEST_ENDPOINT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        TEST_ENDPOINT_RESOLVES.store(0, std::sync::atomic::Ordering::Relaxed);
+        clear_socket_cache();
     }
 }
 
 /// Answer every uncached endpoint resolution with `endpoint`, counting each one,
-/// until the returned binding is dropped.
+/// until the returned binding is dropped. The cache is cleared at both ends,
+/// under the serial, so one binding cannot clear it during another.
 #[cfg(all(test, unix))]
 pub(crate) fn bind_test_endpoint(endpoint: impl Into<String>) -> TestEndpointBinding {
     let serial = crate::test_support::env::env_serial();
-    TEST_ENDPOINT_RESOLVES.store(0, std::sync::atomic::Ordering::Relaxed);
+    TEST_ENDPOINT_RESOLVES.set(0);
+    clear_socket_cache();
     *TEST_ENDPOINT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint.into());
@@ -249,33 +284,27 @@ pub(crate) struct TestEndpointOverrideGuard {
 #[cfg(all(test, unix))]
 impl Drop for TestEndpointOverrideGuard {
     fn drop(&mut self) {
-        *TEST_ENDPOINT
+        *TEST_WORKER_ENDPOINT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        clear_socket_cache();
+        HOLDS_WORKER_ENDPOINT.set(false);
     }
 }
 
-/// Waits until no test has an endpoint bound for a landing worker, and keeps it
-/// so until the guard is dropped. It binds nothing. A test that also needs
-/// [`super::cli::hold_worker_binary`] takes this one first, as the tests that
-/// bind both do.
-#[cfg(all(test, unix))]
-pub(crate) fn hold_worker_endpoint() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
+/// A test that also binds [`super::cli::bind_test_binary_for_worker`] takes this
+/// one first, as every test that binds both does.
 #[cfg(all(test, unix))]
 pub(crate) fn bind_test_endpoint_for_worker(
     endpoint: impl Into<String>,
 ) -> TestEndpointOverrideGuard {
-    let lock = hold_worker_endpoint();
-    clear_socket_cache();
-    *TEST_ENDPOINT
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *TEST_WORKER_ENDPOINT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint.into());
+    HOLDS_WORKER_ENDPOINT.set(true);
     TestEndpointOverrideGuard { _lock: lock }
 }
 
@@ -285,6 +314,13 @@ pub(crate) fn bind_test_endpoint_for_worker(
 /// creating any file, which is what makes it safe to call on a path that has
 /// never been indexed.
 pub fn socket_path(repo: &Path) -> Result<String, CommandError> {
+    // Ahead of the cache and never in it, so this binding has nothing to clear.
+    #[cfg(all(test, unix))]
+    if uses_worker_endpoint() {
+        if let Some(canned) = test_endpoint() {
+            return Ok(canned);
+        }
+    }
     if let Some(hit) = SOCKETS
         .lock()
         .ok()
@@ -300,10 +336,10 @@ pub fn socket_path(repo: &Path) -> Result<String, CommandError> {
 }
 
 /// Forget every cached endpoint. Only the tests need this — a running app
-/// cannot change either input. Its one caller resolves a unix socket path and
-/// is `#[cfg(unix)]`, so off unix this is dead and `-D warnings` says so.
+/// cannot change either input. Its callers bind a unix socket path and are
+/// `#[cfg(unix)]`, so off unix this is dead and `-D warnings` says so.
 #[cfg(all(test, unix))]
-pub(crate) fn clear_socket_cache() {
+fn clear_socket_cache() {
     if let Ok(mut cache) = SOCKETS.lock() {
         cache.clear();
     }
@@ -312,12 +348,8 @@ pub(crate) fn clear_socket_cache() {
 fn resolve_socket_path_uncached(repo: &Path) -> Result<String, CommandError> {
     #[cfg(all(test, unix))]
     {
-        if let Some(canned) = TEST_ENDPOINT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            TEST_ENDPOINT_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(canned) = test_endpoint() {
+            TEST_ENDPOINT_RESOLVES.set(TEST_ENDPOINT_RESOLVES.get() + 1);
             return Ok(canned);
         }
     }
@@ -1635,11 +1667,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let endpoint = dir.path().join("ipc.sock").to_string_lossy().into_owned();
 
-        clear_socket_cache();
         let _bound = bind_test_endpoint(endpoint.clone());
-        let _reset = std::mem::DropGuard::new((), |()| {
-            clear_socket_cache();
-        });
 
         let first = socket_path(dir.path()).expect("first");
         let second = socket_path(dir.path()).expect("second");
@@ -1723,9 +1751,11 @@ mod tests {
         // Mock MCP stdio server using sh + awk/sed-free line parsing:
         // handles initialize (id=1), ignores notifications/initialized, and
         // responds to tools/call with structuredContent containing pid + id.
+        // Only `mcp` runs are counted: a test beside this one that resolves
+        // devmap from the environment runs this binary too, for a build.
         let script = format!(
             r#"#!/bin/sh
-pwd -P >> "{log}"
+case " $* " in *" mcp "*) pwd -P >> "{log}" ;; esac
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -1968,11 +1998,7 @@ done
             let _ = w2.write_all(b"\n");
         });
 
-        clear_socket_cache();
         let _bound = bind_test_endpoint(socket.to_string_lossy().into_owned());
-        let _reset = std::mem::DropGuard::new((), |()| {
-            clear_socket_cache();
-        });
 
         let mut hot_files = BTreeMap::new();
         hot_files.insert("lane-a".to_string(), vec!["src/a.rs".to_string()]);

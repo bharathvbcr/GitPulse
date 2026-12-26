@@ -16207,20 +16207,6 @@ qa = "require_full_suite"
         }
     }
 
-    /// Keeps the `devmap` stand-ins that other tests bind for a landing worker
-    /// away until the guards are dropped. A batch of two or more lanes is planned
-    /// by whatever `devmap` is bound in the process, and a stand-in answers for
-    /// its own test's repository or writes its own map into this one.
-    #[cfg(unix)]
-    fn no_worker_stand_ins() -> (
-        std::sync::MutexGuard<'static, ()>,
-        std::sync::MutexGuard<'static, ()>,
-    ) {
-        let endpoint = crate::devmap::serve::hold_worker_endpoint();
-        let binary = crate::devmap::cli::hold_worker_binary();
-        (endpoint, binary)
-    }
-
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
     /// and returns for each check, in order, whether it ran a selection. Every lane
     /// but `bad` must land: one refused before its check leaves no check to see.
@@ -16267,6 +16253,9 @@ qa = "require_full_suite"
         let seen = Arc::clone(&checks);
         let verifier: PolicyScratchVerifier = Arc::new(move |scratch, _, _, manifest| {
             let affected = &manifest.expect("a manifest").affected;
+            if let Some(reason) = &affected.fail_closed_reason {
+                eprintln!("a check ran everything: {reason}");
+            }
             seen.lock().unwrap().push(!affected.fail_closed);
             let holds = |i: usize| {
                 let text = std::fs::read_to_string(scratch.join(format!("src/unit_{i}.rs")));
@@ -16285,8 +16274,13 @@ qa = "require_full_suite"
             },
             verifier,
         ));
+        // No planner is needed here, and one another test has bound may write to
+        // the map this test compares with.
         #[cfg(unix)]
-        let _no_stand_ins = no_worker_stand_ins();
+        let _no_planner = (
+            crate::devmap::serve::bind_test_endpoint_for_worker("/nonexistent/devmap.sock"),
+            crate::devmap::cli::bind_test_binary_for_worker("/nonexistent/devmap"),
+        );
         let outcomes = reqs
             .chunks(per_batch)
             .flat_map(|batch| submit_batch_within_limit(&registry, batch.to_vec()));
@@ -17378,8 +17372,23 @@ qa = "require_full_suite"
         );
     }
 
+    /// Until dropped, the queue plans with the installed devmap, never with the
+    /// canned or missing planner another test has bound.
+    #[cfg(unix)]
+    fn installed_planner() -> (
+        crate::devmap::serve::TestEndpointOverrideGuard,
+        crate::devmap::cli::TestBinaryOverrideGuard,
+    ) {
+        (
+            crate::devmap::serve::bind_test_endpoint_for_worker("/nonexistent/devmap.sock"),
+            crate::devmap::cli::bind_resolved_test_binary_for_worker(),
+        )
+    }
+
     #[test]
     fn merge_planner_batches_body_only_callee_and_caller_edits_in_parallel() {
+        #[cfg(unix)]
+        let _planner = installed_planner();
         let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "main"]);
@@ -17439,8 +17448,6 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
-        #[cfg(unix)]
-        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-body", "main", &caller_oid),
             app_request(repo, "feat/callee-body", "main", &callee_oid),
@@ -17458,6 +17465,8 @@ qa = "require_full_suite"
 
     #[test]
     fn merge_planner_batches_comment_only_callee_edit_in_parallel_without_conflicts() {
+        #[cfg(unix)]
+        let _planner = installed_planner();
         let dir = seed_indexed_repo_with_caller_callee_csr();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "main"]);
@@ -17512,8 +17521,6 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
-        #[cfg(unix)]
-        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-edit", "main", &caller_oid),
             app_request(repo, "feat/callee-comment", "main", &callee_comment_oid),
@@ -17531,6 +17538,8 @@ qa = "require_full_suite"
 
     #[test]
     fn merge_planner_extracts_ast_deltas_for_newly_added_files_and_surfaces_symbol_conflicts() {
+        #[cfg(unix)]
+        let _planner = installed_planner();
         let dir = seed_indexed_repo_with_caller_callee_csr();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "main"]);
@@ -17869,10 +17878,10 @@ exit 0
         let d_oid = make_branch_commit(stale_repo, "feat/d", "d.txt", "d\n", &new_base);
         git(stale_repo, &["checkout", "-q", "main"]);
 
+        #[cfg(unix)]
+        let _planner = installed_planner();
         let req_c = app_request(stale_repo, "feat/c", "main", &c_oid);
         let req_d = app_request(stale_repo, "feat/d", "main", &d_oid);
-        #[cfg(unix)]
-        let _no_stand_ins = no_worker_stand_ins();
         let stale_results = reg.submit_batch_with_plan(vec![req_c, req_d]);
         assert_eq!(stale_results.len(), 2);
         for (res, meta) in &stale_results {
@@ -18326,7 +18335,7 @@ exit 0
         std::fs::write(
             &stub_script,
             format!(
-                "#!/bin/sh\nmkdir -p '{}'\ncp '{}' '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+                "#!/bin/sh\n[ \"$1\" = build ] || exit 2\nmkdir -p '{}'\ncp '{}' '{}'\nprintf '{{\"ok\":true}}\\n'\n",
                 rel_store_parent.display(),
                 cli_fixture_db.display(),
                 rel_store.display(),
@@ -22167,7 +22176,7 @@ exit 0
         std::fs::write(
             &slow,
             format!(
-                "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho run >> '{}'\nexec sleep 10\n",
+                "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\necho \"${{PWD##*/}}\" >> '{}'\nexec sleep 10\n",
                 log.display()
             ),
         )
@@ -22182,9 +22191,6 @@ exit 0
             .unwrap()
             .success());
 
-        // Both locks, worker first: each kind of binding clears the one shared
-        // override when it drops, so with only one held another test could end this one.
-        let _worker = crate::devmap::cli::bind_test_binary_for_worker(slow.to_string_lossy());
         let _binding = crate::devmap::cli::bind_test_binary(slow.to_string_lossy());
         crate::engine::conflict_resolver::set_test_fallback_deadline(Some(Duration::from_secs(3)));
         let parked = create_conflict_proposal_best_effort(
@@ -22196,6 +22202,8 @@ exit 0
             &std::sync::atomic::AtomicUsize::new(0),
         );
         crate::engine::conflict_resolver::set_test_fallback_deadline(None);
+        // Only this test's extractions: one beside it can run the bound script too.
+        let own = crate::engine::conflict_resolver::take_test_base_extract_dirs();
 
         let proposal = parked.expect("the unresolved files are still parked");
         let pkg = crate::engine::land_proposals::read_proposal_by_ref(repo, &proposal)
@@ -22209,6 +22217,7 @@ exit 0
         let calls = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
+            .filter(|ran_in| own.iter().any(|dir| dir.ends_with(ran_in)))
             .count();
         assert!(
             (1..=3).contains(&calls),
@@ -23319,8 +23328,51 @@ exit 0
         child.commit_tree(&tree, &stacked, None, "child").unwrap();
     }
 
+    /// Whether this is the process `test` has to itself, where its body runs.
+    /// Elsewhere it runs `test` in such a process, fails if that fails, and
+    /// answers `false`.
+    ///
+    /// For the tests that set the commit identity, or dates git refuses: every
+    /// commit a test alongside makes reads the same variables.
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "GITPULSE_TEST_COMMIT_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        use crate::procguard::LockedSpawn;
+        use std::process::Stdio;
+        let (mut command, _harness) = crate::test_support::isolated_libtest_command(&format!(
+            "engine::land_queue::tests::{test}"
+        ));
+        command
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            // The child keeps the environment it starts with, so no other
+            // test's override may be in place at that moment.
+            let _env = crate::test_support::env::env_serial();
+            command
+                .spawn_locked()
+                .expect("start the test's own process")
+        };
+        let run = child.wait_with_output().expect("wait for the test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // `--exact` with a name that matches nothing also exits 0.
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
     #[test]
     fn in_process_commit_tree_matches_git_and_passes_fsck_strict() {
+        if !in_own_process("in_process_commit_tree_matches_git_and_passes_fsck_strict") {
+            return;
+        }
         let serial = crate::test_support::env::env_serial();
         let dir = init_repo();
         let repo = dir.path();
@@ -23964,6 +24016,9 @@ exit 0
     /// is not UTF-8 cannot reach `commit_tree`, which takes `&str`.)
     #[test]
     fn in_process_commit_is_the_commit_git_commit_tree_writes() {
+        if !in_own_process("in_process_commit_is_the_commit_git_commit_tree_writes") {
+            return;
+        }
         let serial = crate::test_support::env::env_serial();
         let dir = init_repo();
         let repo = dir.path();
@@ -24235,6 +24290,9 @@ exit 0
     #[test]
     fn an_identity_variable_that_is_not_unicode_is_left_to_git() {
         use std::os::unix::ffi::OsStrExt as _;
+        if !in_own_process("an_identity_variable_that_is_not_unicode_is_left_to_git") {
+            return;
+        }
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .set("GIT_AUTHOR_DATE", "1700000000 +0000")

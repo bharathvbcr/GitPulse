@@ -2136,6 +2136,28 @@ mod diskio_guard {
     }
 }
 
+/// A listener on a loopback port the system never hands out by itself, for a
+/// test that closes it and then expects nobody there. A port from `bind(":0")`
+/// goes back to the pool when it is closed, and another test's `bind(":0")` or
+/// outgoing connection can be given it at once.
+#[cfg(test)]
+pub(crate) fn listener_on_a_port_of_its_own() -> std::net::TcpListener {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Below every platform's ephemeral range (Linux starts lowest, at 32768).
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 10_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Test processes that run at once start in different places.
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    (0..COUNT)
+        .find_map(|_| {
+            let step = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+            let port = FIRST + (start + step) % COUNT;
+            std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+        })
+        .expect("a free loopback port below the ephemeral range")
+}
+
 /// Waits until another process holds the write lock on the SQLite database at
 /// `db`. The probe takes the lock and gives it straight back, and only a busy
 /// or locked answer counts as "held".

@@ -2870,6 +2870,9 @@ mod tests {
         );
     }
 
+    /// Hold `env_serial` (a bound devmap does) for as long as the anchor is used:
+    /// provisioning runs DevMap's own `git`, which follows a `GIT_WORK_TREE`
+    /// another test has set.
     fn seed_fresh_anchor_for_zero_copy() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path();

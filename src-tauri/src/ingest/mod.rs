@@ -1063,9 +1063,42 @@ fn remembered_default_ref(ledger_repo: &str) -> Option<(bool, Option<String>)> {
         .map(|(at, name)| (at.elapsed() < REFLOG_CYCLE_FRESH, name.clone()))
 }
 
+/// Makes [`look_up_default_ref`] slow for one repository. Keyed by repository
+/// and not by thread, because the lookup runs on the pass's worker.
+#[cfg(test)]
+mod test_default_ref_delay {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    static DELAYS: Mutex<Option<HashMap<String, Duration>>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    pub(super) fn set(ledger_repo: &str, delay: Duration) {
+        DELAYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .insert(ledger_repo.to_string(), delay);
+    }
+
+    pub(super) fn wait(ledger_repo: &str) {
+        let delay = DELAYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delays| delays.get(ledger_repo).copied());
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
 /// Asks git for the default branch (several processes on a cold cache) and
 /// remembers the answer for the passes after this one.
 fn look_up_default_ref(ledger_repo: &str) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    test_default_ref_delay::wait(ledger_repo);
     let base = crate::engine::git_reader::default_base(std::path::Path::new(ledger_repo));
     let name = match base.checked() {
         Ok(base) => base.base.map(|(short, _)| format!("refs/heads/{short}")),

@@ -49,13 +49,14 @@ const BASE_EXTRACT_FALLBACK_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 thread_local! {
     static TEST_FALLBACK_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// Every [`IsolatedBaseExtractDir`] created on this thread.
+    static TEST_BASE_EXTRACT_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The extraction directories created on this thread since the last call.
 #[cfg(test)]
-thread_local! {
-    /// Every extraction directory this thread has made, so a test asks after its
-    /// own and not after those of the tests running beside it.
-    static TEST_BASE_EXTRACT_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+pub(crate) fn take_test_base_extract_dirs() -> Vec<PathBuf> {
+    TEST_BASE_EXTRACT_DIRS.take()
 }
 
 /// Shortens the extraction deadline on this thread, for tests outside this module.
@@ -4783,14 +4784,26 @@ mod tests {
         }
     }
 
-    /// This thread made one extraction directory since the list was last
-    /// cleared, and it is gone. The temp folder as a whole says nothing: other
-    /// tests make and remove such directories in it all the time.
-    fn assert_base_extract_dir_removed(context: &str) {
-        let made = TEST_BASE_EXTRACT_DIRS.take();
-        assert_eq!(made.len(), 1, "one extraction directory per run: {made:?}");
-        let left: Vec<_> = made.iter().filter(|dir| dir.exists()).collect();
-        assert!(left.is_empty(), "{context}: {left:?}");
+    /// Runs `f` and checks that the one extraction directory it created is gone.
+    /// By path and not by a count of the temp dir, which other tests' own
+    /// extractions change while this one runs.
+    fn with_extract_dirs_removed<T>(f: impl FnOnce() -> T) -> T {
+        take_test_base_extract_dirs();
+        let out = f();
+        let created = take_test_base_extract_dirs();
+        assert_eq!(
+            created.len(),
+            1,
+            "one extraction directory per run: {created:?}"
+        );
+        for dir in created {
+            assert!(
+                !dir.exists(),
+                "isolated temp directory must be removed on exit: {}",
+                dir.display()
+            );
+        }
+        out
     }
 
     #[test]
@@ -4892,14 +4905,14 @@ mod tests {
         std::fs::set_permissions(&stub_script, perms).unwrap();
 
         let _binding = crate::devmap::cli::bind_test_binary(stub_script.to_string_lossy());
-        TEST_BASE_EXTRACT_DIRS.set(Vec::new());
-        let tree = load_fresh_devmap_symbol_tree(
-            Path::new("/nonexistent-repo-for-fallback"),
-            "src/lib.rs",
-            base_src,
-            &mut DevMapFallbackBudget::single_file(),
-        );
-        assert_base_extract_dir_removed("isolated temp directory must be removed on exit");
+        let tree = with_extract_dirs_removed(|| {
+            load_fresh_devmap_symbol_tree(
+                Path::new("/nonexistent-repo-for-fallback"),
+                "src/lib.rs",
+                base_src,
+                &mut DevMapFallbackBudget::single_file(),
+            )
+        });
         let tree = tree.expect("fallback devmap CLI must extract base spans");
         assert_eq!(tree.roots.len(), 2);
         assert_eq!(tree.nodes.len(), 2);
@@ -4909,15 +4922,15 @@ mod tests {
     fn fallback_returns_cli_error_when_devmap_cli_is_missing() {
         let _binding = crate::devmap::cli::bind_test_binary("/nonexistent/devmap-binary-missing");
         let base_src = "fn alpha() -> i32 {\n    1\n}\n";
-        TEST_BASE_EXTRACT_DIRS.set(Vec::new());
-        let tree = load_fresh_devmap_symbol_tree(
-            Path::new("/nonexistent-repo-for-missing-cli"),
-            "src/lib.rs",
-            base_src,
-            &mut DevMapFallbackBudget::single_file(),
-        );
+        let tree = with_extract_dirs_removed(|| {
+            load_fresh_devmap_symbol_tree(
+                Path::new("/nonexistent-repo-for-missing-cli"),
+                "src/lib.rs",
+                base_src,
+                &mut DevMapFallbackBudget::single_file(),
+            )
+        });
         assert!(matches!(tree, Err(Tier2Failure::DevMapCliFailed(_))));
-        assert_base_extract_dir_removed("no temp directories may remain on missing CLI");
     }
 
     #[cfg(unix)]
@@ -4934,14 +4947,15 @@ mod tests {
 
         let _binding = crate::devmap::cli::bind_test_binary(slow_script.to_string_lossy());
         TEST_FALLBACK_DEADLINE.with(|slot| slot.set(Some(Duration::from_millis(120))));
-        TEST_BASE_EXTRACT_DIRS.set(Vec::new());
         let start = std::time::Instant::now();
-        let tree = load_fresh_devmap_symbol_tree(
-            Path::new("/nonexistent-repo-for-timeout"),
-            "src/lib.rs",
-            "fn alpha() -> i32 {\n    1\n}\n",
-            &mut DevMapFallbackBudget::single_file(),
-        );
+        let tree = with_extract_dirs_removed(|| {
+            load_fresh_devmap_symbol_tree(
+                Path::new("/nonexistent-repo-for-timeout"),
+                "src/lib.rs",
+                "fn alpha() -> i32 {\n    1\n}\n",
+                &mut DevMapFallbackBudget::single_file(),
+            )
+        });
         let elapsed = start.elapsed();
         TEST_FALLBACK_DEADLINE.with(|slot| slot.set(None));
 
@@ -4953,7 +4967,6 @@ mod tests {
             elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
             "fallback must enforce strict timeout, elapsed={elapsed:?}"
         );
-        assert_base_extract_dir_removed("no temp directories may remain after timeout");
     }
 
     #[cfg(unix)]

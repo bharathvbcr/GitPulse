@@ -86,6 +86,12 @@ thread_local! {
 
 /// The directory Codex keeps its rollouts in.
 pub(super) fn sessions_root() -> Option<SourceRoot> {
+    // A test that gave its thread a transcript root reads that one only: the
+    // variables below may be another test's.
+    #[cfg(test)]
+    if super::test_transcript_root::get().is_some() {
+        return None;
+    }
     if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
         return Some(SourceRoot {
             path: PathBuf::from(path),

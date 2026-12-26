@@ -65,7 +65,7 @@ fn a_catch_up_pass_starts_its_git_children_in_the_background_class() {
         .collect();
 
     let deadline = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(60));
-    let out = with_empty_transcripts(|| catch_up_through(flight::gate(), &anchor, deadline));
+    let out = with_empty_transcripts(|| catch_up_through(&eager_gate(), &anchor, deadline));
     assert!(out.error.is_empty(), "{out:?}");
 
     let children = classed_git_children(&dirs);
@@ -91,14 +91,6 @@ fn a_catch_up_pass_starts_its_git_children_in_the_background_class() {
 /// and the tests that run git through it are Unix only.
 #[cfg(unix)]
 fn slow_git_dir(millis: u64) -> tempfile::TempDir {
-    slow_git_dir_for(millis, &[])
-}
-
-/// [`slow_git_dir`] for the git subcommands in `verbs` only (every one when
-/// empty): a lookup that costs several of them can be made slow while the
-/// reflog reads stay fast.
-#[cfg(unix)]
-fn slow_git_dir_for(millis: u64, verbs: &[&str]) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .map(|dir| dir.join("git"))
@@ -107,18 +99,12 @@ fn slow_git_dir_for(millis: u64, verbs: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("shim dir");
     let shim = dir.path().join("git");
     let seconds = millis as f64 / 1000.0;
-    let delay = if verbs.is_empty() {
-        format!("sleep {seconds}\n")
-    } else {
-        let patterns: Vec<String> = verbs.iter().map(|verb| format!("*\" {verb} \"*")).collect();
-        format!(
-            "case \" $* \" in {}) sleep {seconds} ;; esac\n",
-            patterns.join("|")
-        )
-    };
     std::fs::write(
         &shim,
-        format!("#!/bin/sh\n{delay}exec \"{}\" \"$@\"\n", real.display()),
+        format!(
+            "#!/bin/sh\nsleep {seconds}\nexec \"{}\" \"$@\"\n",
+            real.display()
+        ),
     )
     .expect("write the shim");
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -150,7 +136,6 @@ fn with_paced_git<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> T) -> T {
 }
 
 /// A gate that answers nothing from the last pass, so passes run back to back.
-#[cfg(unix)]
 fn eager_gate() -> flight::Gate {
     flight::Gate::new(flight::Intervals {
         complete: std::time::Duration::ZERO,
@@ -169,10 +154,14 @@ fn git_count(dirs: &[std::path::PathBuf], verb: &[&str]) -> usize {
 
 /// The production report: 22 worktrees, a host that takes a good fraction of a
 /// second to start any process, and a catch-up that stayed `truncated` for 39
-/// hours. One pass cannot read every reflog in five seconds, so the passes
+/// hours. One pass cannot read every reflog in its budget, so the passes
 /// must add up: each resumes where the last stopped, the transcripts get their
 /// own share of the budget rather than what the reflogs leave, and the pass
 /// that reads the last reflog is complete.
+///
+/// The budget and the shim's delay are both four times the app's five seconds
+/// and a 150 ms process start: the same ratio, with the time a loaded host adds
+/// on its own a quarter of the weight.
 #[cfg(unix)]
 #[test]
 fn passes_over_a_slow_git_and_twenty_worktrees_add_up_to_a_completed_catch_up() {
@@ -181,7 +170,6 @@ fn passes_over_a_slow_git_and_twenty_worktrees_add_up_to_a_completed_catch_up() 
     let anchor = plain(main.path());
     let corpus = one_transcript_corpus(&anchor);
 
-    // 150 ms of the app's five seconds.
     let (deadline, delay) = pass_deadline_and_share(3);
     let shim = slow_git_dir(delay);
     let path = std::env::join_paths(
@@ -250,7 +238,7 @@ fn one_transcript_corpus(anchor: &str) -> tempfile::TempDir {
     corpus
 }
 
-/// The default branch is found with several git processes (the config, the
+/// The default branch can take several git processes to find (the config, the
 /// remote's HEAD, the candidate branches). On a cold cache, on a host where
 /// each process takes over a second to start, that lookup alone outlasts a
 /// pass, and it ran before the reflogs' slice was cut: it spent the
@@ -264,34 +252,34 @@ fn a_slow_default_branch_lookup_does_not_spend_the_transcripts_share() {
     let (main, _parent, linked) = repo_with_worktrees(2);
     let anchor = plain(main.path());
     let corpus = one_transcript_corpus(&anchor);
-    // Five lookups at this cost (1.5 s of the app's five seconds) are well past
-    // the pass; the reflog reads and the address are not slowed.
-    let (deadline, delay) = pass_deadline_and_share(30);
-    let shim = slow_git_dir_for(delay, &["config", "symbolic-ref"]);
-    let path = std::env::join_paths(
-        std::iter::once(shim.path().to_path_buf())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    // The lookup itself is delayed, not git: it is answered in-process where it
+    // can be, and a slow `git config` is charged to the transcripts, which read
+    // the ledger's identity with it. Longer than the pass, so a lookup made
+    // before the transcripts leaves them nothing.
+    let budget = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(15));
+    test_default_ref_delay::set(&anchor, budget + std::time::Duration::from_secs(1));
+    let path = std::env::var_os("PATH").expect("PATH");
 
     let gate = eager_gate();
     let mut passes = Vec::new();
     test_transcript_root::with(corpus.path(), || {
-        with_paced_git(&path, || {
-            let first = catch_up_through(&gate, &anchor, deadline);
-            assert!(
-                first.transcripts > 0,
-                "the default-branch lookup spent the transcripts' share: {first:?}"
-            );
-            passes.push(first);
-            for _ in 0..8 {
-                let last = passes.last().unwrap();
-                if !last.truncated && last.error.is_empty() {
-                    break;
-                }
-                passes.push(catch_up_through(&gate, &anchor, deadline));
+        let first = catch_up_through(&gate, &anchor, budget);
+        assert!(
+            first.transcripts > 0,
+            "the default-branch lookup spent the transcripts' share: {first:?}"
+        );
+        assert!(
+            first.truncated,
+            "the default-branch lookup did not outlast the pass: {first:?}"
+        );
+        passes.push(first);
+        for _ in 0..8 {
+            let last = passes.last().unwrap();
+            if !last.truncated && last.error.is_empty() {
+                break;
             }
-        });
+            passes.push(catch_up_through(&gate, &anchor, budget));
+        }
     });
     let last = passes.last().unwrap();
     assert!(
