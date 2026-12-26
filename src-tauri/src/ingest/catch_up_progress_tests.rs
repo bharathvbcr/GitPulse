@@ -64,6 +64,8 @@ fn a_catch_up_pass_starts_its_git_children_in_the_background_class() {
         .chain(linked.iter().cloned())
         .collect();
 
+    // The class is what is checked here, so the pass gets longer than the
+    // app's five seconds: on a loaded host it was cut short before it finished.
     let deadline = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(60));
     let out = with_empty_transcripts(|| catch_up_through(&eager_gate(), &anchor, deadline));
     assert!(out.error.is_empty(), "{out:?}");
