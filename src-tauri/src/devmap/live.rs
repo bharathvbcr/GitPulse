@@ -467,13 +467,25 @@ pub(crate) const MAX_FINISHED_BUILDS: usize = 256;
 /// parked entry (LRU/FIFO). Dropping one is safe: an ask that finds nothing
 /// parked probes `devmap status` and decides from that, exactly as it does for
 /// a repository no background build ever ran for, so the cost is one extra probe.
-fn park_finished_build(repo_path: &str, outcome: LiveRefreshOutcome) {
-    park_bounded(
-        &mut lock_finished_builds(),
-        repo_path,
-        outcome,
-        MAX_FINISHED_BUILDS,
-    );
+///
+/// An outcome still parked when a second build ends is replaced by it. If the
+/// first published a new index and the second only echoed it, the ask that
+/// collects the second is still told to read again.
+fn park_finished_build(repo_path: &str, mut outcome: LiveRefreshOutcome) {
+    let mut parked = lock_finished_builds();
+    let published = |outcome: &LiveRefreshOutcome| {
+        outcome.artifacts_restored
+            || outcome
+                .build
+                .as_ref()
+                .is_some_and(|build| !build_is_echo_or_failure(build))
+    };
+    if parked.entries.get(repo_path).is_some_and(published)
+        && outcome.build.as_ref().is_some_and(|build| build.ok)
+    {
+        outcome.artifacts_restored = true;
+    }
+    park_bounded(&mut parked, repo_path, outcome, MAX_FINISHED_BUILDS);
 }
 
 /// [`park_finished_build`]'s rule over any [`ParkedBuilds`] and cap, so it is
@@ -514,6 +526,10 @@ fn park_bounded<V>(parked: &mut ParkedBuilds<V>, repo_path: &str, value: V, cap:
 /// enough that a hung one costs the command this and not its 30 s deadline.
 pub(crate) const PROBE_GRACE: Duration = Duration::from_secs(1);
 
+/// How long [`follow_up_refresh`] keeps asking a busy repository. An ask that
+/// is not building holds it for [`PROBE_GRACE`] at most.
+const FOLLOW_UP_BUSY: Duration = Duration::from_secs(3);
+
 /// How long an available probe answer stands in for a new probe: long enough
 /// that the ask which collected it and a watcher tick right behind it share one
 /// child, short enough that a `devmap build` run from a terminal is not masked.
@@ -527,8 +543,13 @@ pub(crate) const PROBE_LIMIT: usize = 4;
 /// What [`start_refresh`] knows about the `devmap status` probe of one repository.
 enum ProbeSlot {
     /// Running on its own thread. `last` is the answer before it, kept only to
-    /// describe what the pending ask could not learn.
-    Pending { id: u64, last: Option<CliStatus> },
+    /// describe what the pending ask could not learn. `follow_up` says nobody
+    /// will ask again (see [`follow_pending_probe`]), so the probe's thread does.
+    Pending {
+        id: u64,
+        last: Option<CliStatus>,
+        follow_up: bool,
+    },
     /// Answered. The first ask after it takes the result whatever its age (the
     /// ask that started the probe may have given up waiting); after that an
     /// available result is reused for [`PROBE_FRESH`] and an unavailable one
@@ -606,6 +627,7 @@ fn probe_status(repo_path: &str, now: Instant) -> ProbeAnswer {
             ProbeSlot::Pending {
                 id,
                 last: last.clone(),
+                follow_up: false,
             },
         );
         (id, last)
@@ -660,25 +682,109 @@ fn run_probe(repo_path: &str, id: u64, answer: &mpsc::Sender<CliStatus>) {
             resume_unwind(payload);
         }
     };
-    finish_probe(repo_path, id, status.clone());
+    let follow_up = finish_probe(repo_path, id, status.clone());
     // The ask may have stopped waiting; the result is in the slot either way.
     let _ = answer.send(status);
+    if follow_up {
+        log_follow_up(repo_path);
+    }
+}
+
+fn log_follow_up(repo_path: &str) {
+    let outcome = follow_up_refresh(repo_path);
+    log::info!(
+        target: "devmap",
+        "seeded worktree {repo_path}: index refresh {:?} on asking again",
+        outcome.decision
+    );
+}
+
+/// [`follow_up_refresh`] on a thread of its own, for a caller that was turned
+/// away and has no running probe to leave its request with.
+fn follow_up_detached(repo_path: &str) {
+    let repo = repo_path.to_string();
+    let started = crate::supervisor::spawn_once(
+        "devmap-live-follow-up",
+        "devmap-live-follow-up",
+        move || {
+            crate::engine::process::with_background_processes(|| log_follow_up(&repo));
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(
+            target: "devmap",
+            "seeded worktree {repo_path}: could not start the thread that asks for its index refresh again: {error}"
+        );
+    }
+}
+
+/// [`start_refresh`] for a caller nobody hears the answer of. A build that
+/// finished meanwhile stays parked for the ask that started it, which is how
+/// the app learns to read the index again.
+///
+/// A busy repository is asked again for [`FOLLOW_UP_BUSY`]: whoever holds it
+/// may be an ask that found the probe pending and is about to answer that,
+/// without a build. One that holds it longer is building. A probe this starts
+/// that is slower than [`PROBE_GRACE`] asks again itself.
+fn follow_up_refresh(repo_path: &str) -> LiveRefreshOutcome {
+    let give_up = Instant::now() + FOLLOW_UP_BUSY;
+    loop {
+        let outcome = live_refresh_uncollected(
+            repo_path,
+            false,
+            Instant::now(),
+            LiveBuildRun::Detached,
+            crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        );
+        let again = if outcome.probe_pending {
+            !follow_pending_probe(repo_path)
+        } else {
+            outcome.decision == LiveRefreshDecision::SkipBuilding
+        };
+        if !again || Instant::now() >= give_up {
+            return outcome;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Has the running probe of `repo_path` ask the gate again once it has
+/// answered, for a caller that asks only once. False when no probe is running
+/// any more, so the caller can ask again itself: the check and the mark are one
+/// step under the lock [`finish_probe`] takes.
+fn follow_pending_probe(repo_path: &str) -> bool {
+    match lock_live_probes().get_mut(repo_path) {
+        Some(ProbeSlot::Pending { follow_up, .. }) => {
+            *follow_up = true;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Record a finished probe, unless [`forget_probe`] has dropped it since: a
-/// build that ran meanwhile made its reading stale before anyone saw it.
-fn finish_probe(repo_path: &str, id: u64, status: CliStatus) {
+/// build that ran meanwhile made its reading stale before anyone saw it. True
+/// when it was recorded and the thread is to ask the gate again
+/// ([`follow_pending_probe`]).
+fn finish_probe(repo_path: &str, id: u64, status: CliStatus) -> bool {
     let mut probes = lock_live_probes();
-    if matches!(probes.get(repo_path), Some(ProbeSlot::Pending { id: held, .. }) if *held == id) {
-        probes.insert(
-            repo_path.to_string(),
-            ProbeSlot::Done {
-                status,
-                finished: Instant::now(),
-                served: false,
-            },
-        );
-    }
+    let follow_up = match probes.get(repo_path) {
+        Some(ProbeSlot::Pending {
+            id: held,
+            follow_up,
+            ..
+        }) if *held == id => *follow_up,
+        _ => return false,
+    };
+    probes.insert(
+        repo_path.to_string(),
+        ProbeSlot::Done {
+            status,
+            finished: Instant::now(),
+            served: false,
+        },
+    );
+    follow_up
 }
 
 /// The answer to an ask whose status probe has not finished. Carries what the
@@ -1012,7 +1118,9 @@ pub struct LiveRefreshOutcome {
     /// is collected. Absent from the JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_pending: bool,
-    /// This build wrote consumer artifacts that were absent before it ran.
+    /// This build wrote consumer artifacts that were absent before it ran, or
+    /// an earlier one whose outcome nobody collected published a new index
+    /// ([`park_finished_build`]).
     ///
     /// Needed because such a build reports `unchanged: true` whenever the
     /// store itself was already current — the artifacts are rewritten from the
@@ -1304,7 +1412,24 @@ pub fn refresh_seeded_worktree(path: &str, run: SeededRefresh) -> LiveRefreshOut
 /// states it without flipping a flag every other test in the process reads.
 fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefreshOutcome {
     let outcome = match effective_seeded_run(run, short_lived) {
-        SeededRefresh::Background => start_refresh(path, false),
+        // A seeding caller asks once. A probe slower than [`PROBE_GRACE`] is
+        // answered "ask again", so its thread is told to, or the worktree would
+        // keep serving the main checkout's generation.
+        SeededRefresh::Background => loop {
+            let asked = start_refresh(path, false);
+            // Turned away by an ask that may itself only have been waiting for
+            // the probe: that probe's thread is told, or, where it has just
+            // answered, a thread that asks again.
+            if asked.decision == LiveRefreshDecision::SkipBuilding {
+                if !follow_pending_probe(path) {
+                    follow_up_detached(path);
+                }
+                break asked;
+            }
+            if !asked.probe_pending || follow_pending_probe(path) {
+                break asked;
+            }
+        },
         SeededRefresh::Inline => maybe_refresh(path, false),
     };
     log::info!(
@@ -1529,6 +1654,18 @@ fn live_refresh_gated(
             live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
         return finished;
     }
+    live_refresh_uncollected(repo_path, repo_changed, now, run, edits_refresh)
+}
+
+/// [`live_refresh_gated`] past the collecting: an outcome that is parked for
+/// `repo_path` stays parked.
+fn live_refresh_uncollected(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // Held from the first question to the last answer: the probe and the build
     // are one operation per repository, so a concurrent caller is turned away
     // here rather than running a status child of its own and then, if it
@@ -2823,6 +2960,46 @@ exit 2
         );
     }
 
+    /// The app reads the index again only for an outcome that published one, so
+    /// an echo must not hide the build it replaces.
+    #[test]
+    fn an_echo_parked_over_an_uncollected_build_still_says_to_read_again() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let ended = |ok: bool, unchanged: bool| LiveRefreshOutcome {
+            build: Some(BuildOutcome {
+                ok,
+                binary: "/bin/devmap".into(),
+                lookup: cli::DevmapLookup::PathSearch,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                report: Some(json!({"ok": ok, "unchanged": unchanged})),
+            }),
+            ..skip_deferred_outcome(UNEXAMINED, String::new())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, first, second, again) in [
+            ("published", ended(true, false), ended(true, true), true),
+            ("echo", ended(true, true), ended(true, true), false),
+            ("failed", ended(false, false), ended(true, true), false),
+            (
+                "then failed",
+                ended(true, false),
+                ended(false, false),
+                false,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let path = path.to_str().unwrap();
+            park_finished_build(path, first);
+            park_finished_build(path, second);
+            let kept = lock_finished_builds().remove(path).unwrap();
+            assert_eq!(kept.artifacts_restored, again, "{name}");
+        }
+    }
+
     #[test]
     fn build_is_echo_or_failure_reads_unchanged_and_ok() {
         let echo = BuildOutcome {
@@ -3515,6 +3692,163 @@ exit 2
             cli::test_status_calls() - probes_before,
             1,
             "the next ask collects the finished probe instead of asking again"
+        );
+    }
+
+    /// A worktree is seeded once and nobody has to ask about it again, so a
+    /// status probe slower than [`PROBE_GRACE`] must not lose its build: a 1.1 s
+    /// probe on a loaded macOS runner did, and the worktree kept the main
+    /// checkout's index.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_builds_after_a_probe_slower_than_the_grace() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(
+            r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  : > build-ran
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+        );
+        let release_probe = bound.set_status_delayed(
+            cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#),
+            Duration::from_secs(60),
+        );
+        let path = repo.path().to_string_lossy().into_owned();
+        let _release = ReleaseStub(repo.path().to_path_buf());
+
+        let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+        assert!(asked.probe_pending, "{asked:?}");
+        let ran = repo.path().join("build-ran");
+        assert!(!ran.exists(), "built before the probe answered");
+
+        // The probe answers; nothing here asks again.
+        release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
+            "the seeded worktree was never built"
+        );
+    }
+
+    /// An ask that finds the probe pending holds the repository until it has
+    /// said so, and builds nothing. A seeded worktree's one refresh must not be
+    /// lost to it, whether it meets the seeding caller or the probe's thread.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_outlasts_an_ask_that_holds_the_repository_and_builds_nothing() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for case in [
+            "probe thread",
+            "caller, probe running",
+            "caller, probe done",
+        ] {
+            clear_all_live_echo_cooldowns();
+            let _reset = std::mem::DropGuard::new((), |()| {
+                clear_all_live_echo_cooldowns();
+            });
+            let (repo, bound) = stub_repository(
+                r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  : > build-ran
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+            );
+            let release_probe = bound.set_status_delayed(
+                cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#),
+                Duration::from_secs(60),
+            );
+            let path = repo.path().to_string_lossy().into_owned();
+            let _release = ReleaseStub(repo.path().to_path_buf());
+
+            // The other ask, which started the probe or found it running.
+            let hold = || match cli::claim_build(&path) {
+                Ok(permit) => permit,
+                Err(_) => panic!("nothing else holds the stub repository"),
+            };
+            let turned_away = || {
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert_eq!(asked.decision, LiveRefreshDecision::SkipBuilding, "{case}");
+            };
+            let answer = || {
+                release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(30), || matches!(
+                        lock_live_probes().get(&path),
+                        Some(ProbeSlot::Done { .. })
+                    )),
+                    "the probe never answered ({case})"
+                );
+            };
+            let held = if case == "probe thread" {
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert!(asked.probe_pending, "{asked:?}");
+                let held = hold();
+                answer();
+                held
+            } else {
+                assert!(start_refresh(&path, false).probe_pending);
+                let held = hold();
+                if case == "caller, probe running" {
+                    turned_away();
+                    answer();
+                } else {
+                    answer();
+                    turned_away();
+                }
+                held
+            };
+            // Long enough for the thread that asks again to be turned away too.
+            std::thread::sleep(Duration::from_millis(300));
+            let ran = repo.path().join("build-ran");
+            assert!(!ran.exists(), "built while another ask held the repository");
+            drop(held);
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
+                "never built (turned away: {case})"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_follow_up_refresh_leaves_a_finished_build_for_the_ask_that_started_it() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository("#!/bin/sh\nexit 2\n");
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":true,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+        park_finished_build(
+            &path,
+            LiveRefreshOutcome {
+                reason: Some("the build another ask started".into()),
+                ..skip_deferred_outcome(UNEXAMINED, String::new())
+            },
+        );
+
+        let followed = follow_up_refresh(&path);
+        assert_ne!(
+            followed.reason.as_deref(),
+            Some("the build another ask started")
+        );
+        let collected = start_refresh(&path, false);
+        assert_eq!(
+            collected.reason.as_deref(),
+            Some("the build another ask started")
         );
     }
 

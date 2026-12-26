@@ -57,7 +57,8 @@ impl EarlierHost {
 
     fn start_on(protocol: u32, dir: &Path, manner: Manner) -> Self {
         let socket = dir.join(crate::terminal::host::socket_name(protocol));
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener =
+            crate::procguard::with_inheritance_lock(|| UnixListener::bind(&socket)).unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let manner = Arc::new(Mutex::new(manner));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -93,7 +94,36 @@ impl Drop for EarlierHost {
         self.gone.store(true, Ordering::Release);
         let _ = UnixStream::connect(&self.socket);
         let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        // A child another test has forked keeps a copy of the listener until
+        // its exec, and the socket answers until then.
+        for _ in 0..100 {
+            if crate::test_support::nobody_listens(&self.socket) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
+}
+
+/// macOS refuses a connect to a full queue instead of making it wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_queue_nobody_accepts_from_does_not_hold_up_the_probe() {
+    use std::os::fd::AsRawFd as _;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = crate::procguard::with_inheritance_lock(|| UnixListener::bind(&socket)).unwrap();
+    // SAFETY: `listener` is open; this only shortens its queue.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    for _ in 0..10 {
+        assert!(!crate::test_support::nobody_listens(&socket));
+    }
+    drop(listener);
+    // Another test's child may hold a copy until its exec.
+    assert!(crate::test_support::wait_until(
+        std::time::Duration::from_secs(30),
+        || crate::test_support::nobody_listens(&socket)
+    ));
 }
 
 /// Answers one connection until the app closes it.

@@ -466,12 +466,20 @@ impl Drop for TestBinaryOverrideGuard {
     }
 }
 
+/// Waits until no test has a binary bound for a landing worker, and keeps it so
+/// until the guard is dropped. It binds nothing: for a test whose landings must
+/// not run another test's stand-in, which can also write into the repository it
+/// is run in.
+#[cfg(all(test, unix))]
+pub(crate) fn hold_worker_binary() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn bind_test_binary_for_worker(path: impl Into<String>) -> TestBinaryOverrideGuard {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let lock = LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = hold_worker_binary();
     set_test_binary(Some(path.into()));
     TestBinaryOverrideGuard { _lock: lock }
 }
