@@ -837,7 +837,30 @@ pub trait LockedSpawn {
 /// caller that builds its own Windows flags word spawns through
 /// [`spawn_locked_with_flags`], because `hide_console` would replace it.
 fn spawn_under_lock(cmd: &mut Command) -> io::Result<Child> {
-    spawn_handing_over(cmd, &mut (), |_| Ok(()), |_| ())
+    #[cfg(test)]
+    let git = cmd.get_program() == "git";
+    let mut spawn = || spawn_handing_over(cmd, &mut (), |_| Ok(()), |_| ());
+    // The tests of what the app finds on `PATH` empty it for a moment, and it
+    // belongs to the whole process: a fixture that starts `git` just then
+    // finds none. The lock is free between two tries.
+    #[cfg(test)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match spawn() {
+                Err(error)
+                    if git
+                        && error.kind() == io::ErrorKind::NotFound
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                answer => return answer,
+            }
+        }
+    }
+    #[cfg(not(test))]
+    spawn()
 }
 
 /// `Command::spawn` under the lock for a child that is given descriptors by
