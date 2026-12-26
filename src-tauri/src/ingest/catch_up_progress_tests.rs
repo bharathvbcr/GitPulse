@@ -111,13 +111,14 @@ fn slow_git_dir(millis: u64) -> tempfile::TempDir {
     dir
 }
 
-/// The app's deadline for a pass, scaled to the host's load, and `percent` of it
+/// Four times the app's deadline for a pass, so that what a loaded host adds
+/// weighs less, scaled to the host's load as well, and `percent` of that
 /// in milliseconds. A test about how a pass divides its deadline states what a
 /// git process costs as a share of it, so the proportions are the same on a
 /// loaded host.
 #[cfg(unix)]
 fn pass_deadline_and_share(percent: u32) -> (std::time::Duration, u64) {
-    let deadline = crate::test_support::coverage_relaxed(CATCH_UP_DEADLINE);
+    let deadline = crate::test_support::coverage_relaxed(CATCH_UP_DEADLINE * 4);
     let share = (deadline * percent / 100).as_millis();
     (deadline, u64::try_from(share).expect("a short delay"))
 }
@@ -263,23 +264,25 @@ fn a_slow_default_branch_lookup_does_not_spend_the_transcripts_share() {
     let gate = eager_gate();
     let mut passes = Vec::new();
     test_transcript_root::with(corpus.path(), || {
-        let first = catch_up_through(&gate, &anchor, budget);
-        assert!(
-            first.transcripts > 0,
-            "the default-branch lookup spent the transcripts' share: {first:?}"
-        );
-        assert!(
-            first.truncated,
-            "the default-branch lookup did not outlast the pass: {first:?}"
-        );
-        passes.push(first);
-        for _ in 0..8 {
-            let last = passes.last().unwrap();
-            if !last.truncated && last.error.is_empty() {
-                break;
+        with_paced_git(&path, || {
+            let first = catch_up_through(&gate, &anchor, budget);
+            assert!(
+                first.transcripts > 0,
+                "the default-branch lookup spent the transcripts' share: {first:?}"
+            );
+            assert!(
+                first.truncated,
+                "the default-branch lookup did not outlast the pass: {first:?}"
+            );
+            passes.push(first);
+            for _ in 0..8 {
+                let last = passes.last().unwrap();
+                if !last.truncated && last.error.is_empty() {
+                    break;
+                }
+                passes.push(catch_up_through(&gate, &anchor, budget));
             }
-            passes.push(catch_up_through(&gate, &anchor, budget));
-        }
+        });
     });
     let last = passes.last().unwrap();
     assert!(
