@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version 0.68.0
+          cargo install --locked kani-verifier --version 0.69.0
           cargo kani setup
 
       - name: Kani bounded model checking (waylode-worktree)

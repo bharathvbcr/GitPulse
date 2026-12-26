@@ -7,12 +7,17 @@
 //! The repositories here are written as the files Git makes, so nothing is started to
 //! prepare them and no hook is written.
 
+// Used only by the Unix cases below.
+#[cfg(unix)]
+use super::env::default_child_path_with_env;
 use super::env::{
-    build_capture_command_in, default_child_path_with_env, find_external_tool_with, not_startable,
-    program_outside, program_to_start, refused_program_message, PathSource,
+    build_capture_command_in, find_external_tool_with, not_startable, program_outside,
+    program_to_start, refused_program_message, PathSource,
 };
+#[cfg(unix)]
+use super::outside::disk;
 use super::outside::{
-    disk, is_outside, note_repository, search, with_working_folder, NotFound, Searched,
+    is_outside, note_repository, search, with_working_folder, NotFound, Searched,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
