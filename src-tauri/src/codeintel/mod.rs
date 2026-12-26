@@ -10,8 +10,8 @@
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
-    model::RecoveryKind, Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung,
-    RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine,
+    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
+    ScopeReport, SourceFreshness, StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
@@ -2290,7 +2290,7 @@ fn trace_whole_path_at_rung(
             let hit_a_limit = any
                 .recovery
                 .as_ref()
-                .is_some_and(|hint| hint.kind == RecoveryKind::PathExhausted);
+                .is_some_and(|hint| hint.kind == devmap_query::model::RecoveryKind::PathExhausted);
             if !hit_a_limit {
                 return Ok(any);
             }
