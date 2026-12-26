@@ -873,16 +873,28 @@ fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
 /// (Cygwin as `/cygdrive/c/repo`) and rewrites it for a native program such as
 /// git; read as it stands it is a folder that does not exist.
 fn shell_dir(dir: &str, windows: bool) -> std::borrow::Cow<'_, str> {
-    if windows {
-        let rest = dir.strip_prefix("/cygdrive").unwrap_or(dir);
-        let mut parts = rest.splitn(3, '/');
-        if let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) {
-            if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
-                return format!("{drive}:/{}", path.unwrap_or_default()).into();
-            }
-        }
-    }
-    dir.into()
+    windows
+        .then(|| drive_path(dir.strip_prefix("/cygdrive").unwrap_or(dir)))
+        .flatten()
+        .map_or(dir.into(), Into::into)
+}
+
+/// `/c/repo` as `c:/repo`.
+fn drive_path(path: &str) -> Option<String> {
+    let mut parts = path.splitn(3, '/');
+    let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    (drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+        .then(|| format!("{drive}:/{}", path.unwrap_or_default()))
+}
+
+/// The paths below a drive that `path` names in one of the shells of Windows:
+/// Git Bash writes `/c`, Cygwin `/cygdrive/c` and WSL `/mnt/c`.
+fn drive_readings(path: &str) -> impl Iterator<Item = String> + '_ {
+    ["", "/cygdrive", "/mnt"]
+        .into_iter()
+        .filter_map(move |mount| drive_path(path.strip_prefix(mount)?))
 }
 
 /// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
@@ -2756,13 +2768,15 @@ fn protected_target_by(repo_path: &str, file_path: &str, judge: Judge) -> Option
 /// [`protected_target_by`] for one word whose braces, if any, are literal.
 fn protected_word_by(repo_path: &str, trimmed: &str, judge: Judge) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
-    // Git Bash on Windows spells a drive as `/c`. Read as it is written it names
-    // another place, which is judged as well.
-    match shell_dir(&normalized_raw, cfg!(windows)) {
-        std::borrow::Cow::Owned(meant) => protected_path_by(repo_path, &meant, judge)
-            .or_else(|| protected_path_by(repo_path, &normalized_raw, judge)),
-        std::borrow::Cow::Borrowed(written) => protected_path_by(repo_path, written, judge),
-    }
+    // Which shell reads the word is not known, and as it is written it can name
+    // a folder too. Every place it may mean is judged.
+    cfg!(windows)
+        .then(|| {
+            drive_readings(&normalized_raw)
+                .find_map(|meant| protected_path_by(repo_path, &meant, judge))
+        })
+        .flatten()
+        .or_else(|| protected_path_by(repo_path, &normalized_raw, judge))
 }
 
 /// [`protected_word_by`] for a path with forward slashes only.
@@ -5989,6 +6003,17 @@ mod security_hardening_tests {
             is_protected_agent_write_path(root_str, "/h/.codex/worktrees/a/src/main.rs").is_none()
         );
         assert!(is_protected_agent_write_path(root_str, "/h/.codex/config.toml").is_some());
+        for (written, meant) in [
+            ("/c/repo/x", "c:/repo/x"),
+            ("/cygdrive/c/repo/x", "c:/repo/x"),
+            ("/mnt/c/repo/x", "c:/repo/x"),
+            ("/mnt/disk/x", ""),
+            ("/tmp/x", ""),
+            ("src/c/x", ""),
+        ] {
+            let meant = (!meant.is_empty()).then(|| meant.to_owned());
+            assert!(drive_readings(written).eq(meant), "{written}");
+        }
         // However Windows and the shells there spell it.
         #[cfg(windows)]
         {
@@ -5999,6 +6024,7 @@ mod security_hardening_tests {
                 "/Users/x/.codex",
                 "/c/Users/x/.codex",
                 "/cygdrive/c/Users/x/.codex",
+                "/mnt/c/Users/x/.codex",
             ] {
                 let judged =
                     |rest: &str| is_protected_agent_write_path(root_str, &format!("{below}{rest}"));
@@ -6007,9 +6033,18 @@ mod security_hardening_tests {
                 }
                 assert!(judged("/config.toml").is_some(), "{below}");
             }
+            // A folder that has such a name is judged as it is written.
+            assert!(
+                is_protected_agent_write_path(r"C:\mnt\c\repo", "/mnt/c/repo/.mcp.json").is_some()
+            );
             // The repository's own files.
             let (drive, path) = root_str.split_once(':').unwrap();
-            for root in [path.to_owned(), format!("/{drive}{path}")] {
+            for root in [
+                path.to_owned(),
+                format!("/{drive}{path}"),
+                format!("/cygdrive/{drive}{path}"),
+                format!("/mnt/{drive}{path}"),
+            ] {
                 for file in [".mcp.json", ".codex/agents/a.md"] {
                     let path = format!("{root}/{file}");
                     assert!(
