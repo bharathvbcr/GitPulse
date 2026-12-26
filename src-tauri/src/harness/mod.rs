@@ -324,12 +324,16 @@ fn command_in_scope(
     command: &str,
     agent: bool,
 ) -> ScopedVerdict {
-    if let Some(protected) = command_protected_write_target(repo_path, command) {
+    if let Some(found) = command_protected_write_target(repo_path, command) {
+        // A file that was found says more than that not all could be checked.
+        let kind = match command_write_target(repo_path, command, &OWN_SETTINGS) {
+            Some(Found::File(_)) => WAYLODE_SETTINGS,
+            _ => found.kind(),
+        };
         return ScopedVerdict {
             bound: false,
             unscoped: None,
-            verdict: waylode_settings_command(repo_path, command)
-                .unwrap_or_else(|| protected_agent_write_verdict(command, &protected)),
+            verdict: protected_agent_write_verdict(command, kind),
         };
     }
     if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
@@ -2012,6 +2016,11 @@ const BRACE_EXPANSION_MAX_WORDS: usize = 256;
 const PROTECTED_KIND_UNCHECKABLE_BRACES: &str =
     "a brace pattern too large to check against the protected paths";
 
+/// The reason given for a command past [`MAX_ARRIVALS`] or [`MAX_FOLDER_BYTES`].
+const PROTECTED_KIND_TOO_MANY_ARRIVALS: &str =
+    "more copied or moved files, or a longer folder path, than can be checked against the \
+     protected paths";
+
 /// The words the shell's brace expansion makes of `word`, done on the whole word so that a
 /// group spanning a `/` (`.git/{hooks/pre-commit,y}`, `{.git/hooks,foo}/x`) is read as the
 /// paths it becomes. A sequence group (`{a..c}`, `{1..3}`) becomes `*`, which covers every
@@ -2353,12 +2362,28 @@ pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<Polic
 /// one of them, whatever else it writes. A line past the bounds on the check is
 /// refused.
 pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<PolicyVerdict> {
-    let hit = command_write_target(cwd, command, &OWN_SETTINGS)?;
-    let kind = match protected_target_by(cwd, &hit, OWN_SETTINGS.in_command) {
-        Some(WAYLODE_SETTINGS) => WAYLODE_SETTINGS,
-        _ => hit.as_str(),
+    let kind = match command_write_target(cwd, command, &OWN_SETTINGS)? {
+        Found::File(_) => WAYLODE_SETTINGS,
+        Found::Unchecked(why) => why,
     };
     Some(protected_agent_write_verdict(command, kind))
+}
+
+/// Why a command line is refused.
+enum Found {
+    /// It writes this protected file, or takes it away.
+    File(String),
+    /// It is past a bound on the check.
+    Unchecked(&'static str),
+}
+
+impl Found {
+    fn kind(&self) -> &str {
+        match self {
+            Self::File(word) => word,
+            Self::Unchecked(why) => why,
+        }
+    }
 }
 
 /// Names what a path, as components, is protected as. The flag says that they
@@ -2387,12 +2412,19 @@ const OWN_SETTINGS: Protected = Protected {
 };
 
 impl Protected {
-    fn is_written(&self, repo_path: &str, word: &str) -> bool {
-        protected_target_by(repo_path, word, self.written).is_some()
+    fn find_written(&self, repo_path: &str, word: &str) -> Option<Found> {
+        Self::find(repo_path, word, self.written)
     }
 
-    fn is_reached(&self, repo_path: &str, word: &str) -> bool {
-        protected_target_by(repo_path, word, self.in_command).is_some()
+    fn find_in_command(&self, repo_path: &str, word: &str) -> Option<Found> {
+        Self::find(repo_path, word, self.in_command)
+    }
+
+    fn find(repo_path: &str, word: &str, judge: Judge) -> Option<Found> {
+        Some(match protected_target_by(repo_path, word, judge)? {
+            why @ PROTECTED_KIND_UNCHECKABLE_BRACES => Found::Unchecked(why),
+            _ => Found::File(word.to_string()),
+        })
     }
 }
 
@@ -2789,24 +2821,41 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
     } else {
         ""
     };
+    let instead = match kind {
+        PROTECTED_KIND_UNCHECKABLE_BRACES => Some("Write the names out"),
+        PROTECTED_KIND_TOO_MANY_ARRIVALS => Some("Split the command"),
+        _ => None,
+    };
+    let (reason, detail) = match instead {
+        Some(instead) => (
+            format!("Refusing agent write that has {kind}. {instead}: `{target}`"),
+            "Waylode refuses an automated write that it cannot check in full.".to_string(),
+        ),
+        None => (
+            format!(
+                "Refusing agent write to protected configuration/hook surface ({kind}): \
+                 `{target}`{who}"
+            ),
+            format!(
+                "GitPulse blocks automated writes to `{kind}` to prevent hook or MCP/settings \
+                 escalation."
+            ),
+        ),
+    };
     PolicyVerdict {
         status: PolicyStatus::Blocked,
         checked: true,
         target: target.to_string(),
         rule: SECURITY_PROTECTED_PATH.to_string(),
         severity: "hard".to_string(),
-        reason: format!(
-            "Refusing agent write to protected configuration/hook surface ({kind}): `{target}`{who}"
-        ),
+        reason,
         demoted: String::new(),
         grant_id: String::new(),
         granted_by: String::new(),
         widened: String::new(),
         degraded: Vec::new(),
         task_id: String::new(),
-        detail: format!(
-            "GitPulse blocks automated writes to `{kind}` to prevent hook or MCP/settings escalation."
-        ),
+        detail,
         detail_code: "protected_path".to_string(),
     }
 }
@@ -2852,14 +2901,14 @@ fn sed_file_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     files
 }
 
-/// The first file `clause` writes that is one of `files`.
+/// The first file `clause` writes or takes away that is one of `files`.
 fn clause_protected_write_target(
     repo_path: &str,
     clause: &str,
     depth: usize,
     arrivals: &mut usize,
     files: &Protected,
-) -> Option<String> {
+) -> Option<Found> {
     let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
 
     // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `>&`, `1>`, `2>`, ...). What
@@ -2869,8 +2918,9 @@ fn clause_protected_write_target(
         let tok = &tokens[idx];
         if tok.is_redirect && tok.text.contains('>') {
             if let Some(next) = tokens.get(idx + 1) {
-                if files.is_reached(repo_path, next.word()) {
-                    return Some(next.word().to_string());
+                let found = files.find_in_command(repo_path, next.word());
+                if found.is_some() {
+                    return found;
                 }
             }
         }
@@ -2893,19 +2943,17 @@ fn clause_protected_write_target(
             .unwrap_or("")
             .to_ascii_lowercase();
         let args = words_of(&tokens[at + 1..]);
+        let find = |word: &str| files.find_in_command(repo_path, word);
         let candidate = match cmd_name.as_str() {
             "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
                 .iter()
-                .copied()
-                .find(|a| !a.starts_with('-') && files.is_reached(repo_path, a))
-                .map(str::to_string),
+                .filter(|a| !a.starts_with('-'))
+                .find_map(|a| find(a)),
             "chmod" | "chown" => args
                 .iter()
-                .copied()
                 .filter(|a| !a.starts_with('-'))
                 .skip(1)
-                .find(|a| files.is_reached(repo_path, a))
-                .map(str::to_string),
+                .find_map(|a| find(a)),
             "cp" | "mv" | "ln" | "install" => {
                 // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
                 // such as `-rt<dir>`, or `--target-directory=<dir>`.
@@ -2948,7 +2996,7 @@ fn clause_protected_write_target(
                     }
                     *arrivals = arrivals.saturating_add(sources.len());
                     if *arrivals > MAX_ARRIVALS || dir.len() > MAX_FOLDER_BYTES {
-                        return Some(dir.to_string());
+                        return Some(Found::Unchecked(PROTECTED_KIND_TOO_MANY_ARRIVALS));
                     }
                     sources
                         .iter()
@@ -2957,25 +3005,27 @@ fn clause_protected_write_target(
                             let name = Path::new(&src).file_name()?;
                             Some(Path::new(dir).join(name).to_string_lossy().into_owned())
                         })
-                        .find(|dest| files.is_reached(repo_path, dest))
+                        .find_map(|dest| find(&dest))
                 };
-                if let Some(dir) = target_dir {
-                    arrives_protected(dir, &pos_args)
-                } else {
-                    pos_args.split_last().and_then(|(dest, sources)| {
-                        if files.is_reached(repo_path, dest) {
-                            Some((*dest).to_string())
-                        } else {
-                            arrives_protected(dest, sources)
-                        }
-                    })
-                }
+                let (written, sources) = match (target_dir, pos_args.split_last()) {
+                    (Some(dir), _) => (arrives_protected(dir, &pos_args), &pos_args[..]),
+                    (None, Some((dest, sources))) => (
+                        find(dest).or_else(|| arrives_protected(dest, sources)),
+                        sources,
+                    ),
+                    (None, None) => (None, &[][..]),
+                };
+                // A move takes its sources away, as `rm` does.
+                written.or_else(|| {
+                    (cmd_name == "mv")
+                        .then(|| sources.iter().find_map(|src| find(src)))
+                        .flatten()
+                })
             }
             "dd" => args
                 .iter()
                 .filter_map(|a| a.strip_prefix("of="))
-                .find(|dest| files.is_reached(repo_path, dest))
-                .map(str::to_string),
+                .find_map(find),
             "sed"
                 if args.iter().any(|a| {
                     *a == "-i"
@@ -2987,14 +3037,9 @@ fn clause_protected_write_target(
                 // Every word as written, and the files as patterns too: the
                 // script is full of characters that are not one.
                 args.iter()
-                    .copied()
-                    .find(|a| !a.starts_with('-') && files.is_written(repo_path, a))
-                    .or_else(|| {
-                        sed_file_args(&args)
-                            .into_iter()
-                            .find(|a| files.is_reached(repo_path, a))
-                    })
-                    .map(str::to_string)
+                    .filter(|a| !a.starts_with('-'))
+                    .find_map(|a| files.find_written(repo_path, a))
+                    .or_else(|| sed_file_args(&args).into_iter().find_map(find))
             }
             _ => None,
         };
@@ -3020,15 +3065,15 @@ fn clause_protected_write_target(
     None
 }
 
-/// The first file `command` writes that is one of `files`.
-fn command_write_target(repo_path: &str, command: &str, files: &Protected) -> Option<String> {
+/// The first file `command` writes or takes away that is one of `files`.
+fn command_write_target(repo_path: &str, command: &str, files: &Protected) -> Option<Found> {
     let mut arrivals = 0usize;
     split_shell_clauses(command).into_iter().find_map(|clause| {
         clause_protected_write_target(repo_path, clause, 0, &mut arrivals, files)
     })
 }
 
-fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+fn command_protected_write_target(repo_path: &str, command: &str) -> Option<Found> {
     command_write_target(repo_path, command, &EVERY_PROTECTED)
 }
 
@@ -6230,6 +6275,112 @@ mod security_hardening_tests {
                 "{command}"
             );
         }
+    }
+
+    /// Moving a protected file elsewhere takes it away, as removing it does.
+    #[test]
+    fn a_protected_file_cannot_be_moved_away() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let refused = |command: &str| command_protected_write_target(cwd, command).is_some();
+        for (file, own) in [
+            ("~/.config/waylode/tools.json", true),
+            ("~/.config/way*/tools.json", true),
+            ("~/.config/waylode/repository-trust-v1", true),
+            (".claude/settings.json", false),
+            (".git/hooks/pre-commit", false),
+        ] {
+            for command in [
+                format!("mv {file} elsewhere"),
+                format!("mv -f notes.txt {file} elsewhere/"),
+                format!("mv -t elsewhere {file}"),
+                format!("mv --target-directory=elsewhere notes.txt {file}"),
+                format!("sh -c 'mv {file} elsewhere'"),
+            ] {
+                assert!(refused(&command), "{command}");
+                assert_eq!(
+                    waylode_settings_command(cwd, &command).is_some(),
+                    own,
+                    "{command}"
+                );
+            }
+            // A copy leaves it where it is.
+            for command in [
+                format!("cp {file} elsewhere"),
+                format!("cp -t elsewhere {file}"),
+            ] {
+                assert!(!refused(&command), "{command}");
+            }
+        }
+        // The same rule for a folder as `rm` has.
+        for folder in ["~/.config/waylode", ".git/hooks", ".codex", "src"] {
+            assert_eq!(
+                refused(&format!("mv {folder} elsewhere")),
+                refused(&format!("rm -r {folder}")),
+                "{folder}"
+            );
+        }
+        for command in ["mv a.txt b.txt", "mv * other/", "mv src/*.json other/"] {
+            assert!(!refused(command), "{command}");
+        }
+    }
+
+    /// A command past a bound on the check is refused and told which one, unless
+    /// a protected file was found in it.
+    #[test]
+    fn a_command_too_large_to_check_is_told_so() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let outside = |command: &str| waylode_settings_command(cwd, command).map(|v| v.reason);
+        let inside = |command: &str| {
+            check_command_in_scope(Lane::Shared, cwd, command)
+                .verdict
+                .reason
+        };
+        let too_many = format!("cp {}other/", "a ".repeat(MAX_ARRIVALS + 1));
+        let group = format!("{{{}}}", vec!["a"; 60].join(","));
+        for (command, why) in [
+            (too_many.clone(), PROTECTED_KIND_TOO_MANY_ARRIVALS),
+            (
+                "mv a b; ".repeat(MAX_ARRIVALS + 1),
+                PROTECTED_KIND_TOO_MANY_ARRIVALS,
+            ),
+            (
+                format!("cp a {}", "d/".repeat(MAX_FOLDER_BYTES)),
+                PROTECTED_KIND_TOO_MANY_ARRIVALS,
+            ),
+            (
+                format!("touch {}", group.repeat(4)),
+                PROTECTED_KIND_UNCHECKABLE_BRACES,
+            ),
+        ] {
+            for reason in [outside(&command).unwrap(), inside(&command)] {
+                assert!(
+                    reason.starts_with(&format!("Refusing agent write that has {why}. ")),
+                    "{reason}"
+                );
+            }
+        }
+        for command in [
+            format!("cp {}other/", "a ".repeat(MAX_ARRIVALS)),
+            "cp dir/* other/".to_owned(),
+        ] {
+            assert_eq!(outside(&command), None);
+            assert!(command_protected_write_target(cwd, &command).is_none());
+        }
+        let reason = inside(&format!("rm -f .claude/settings.json; {too_many}"));
+        assert!(
+            reason.contains("surface (.claude/settings.json)"),
+            "{reason}"
+        );
     }
 
     /// A protected file is refused as a pattern and as what a copy or move into
