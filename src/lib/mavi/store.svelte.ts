@@ -10,7 +10,7 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
-import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { applyLine, carryScratch, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import {
@@ -859,9 +859,15 @@ class MaviStore {
       const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
       // Forgotten while the replay was on its way: nothing to fill.
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      const live = this.timelines[record.key]!;
-      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      // A thread's first replay can be thousands of lines, and each write
+      // through `$state` costs: they go into a plain copy, shown once. Items
+      // already on screen stay the same objects and get the few lines a new
+      // session starts with in place.
+      const next = timeline.items.length > 0 ? timeline : ($state.snapshot(timeline) as ThreadState);
+      if (next !== timeline) carryScratch(timeline, next);
+      for (const entry of replay.entries) applyLine(next, entry.line, entry.seq, entry.at_ms ?? null);
+      this.timelines[record.key] = next;
+      if (next !== timeline) carryScratch(next, this.timelines[record.key]!);
       delete this.replayErrors[record.key];
       filled = true;
       this.#onSummary(replay.summary);

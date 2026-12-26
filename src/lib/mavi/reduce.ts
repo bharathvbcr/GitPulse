@@ -137,6 +137,18 @@ function scratchOf(state: ThreadState): Scratch {
   return s;
 }
 
+/**
+ * Gives `to`, the same thread in another object (a copy of `from`, or the
+ * `$state` proxy made from it), the scratch `from` was reduced with. Without
+ * it a message half streamed would lose the rest of its text. Scratch names
+ * items by id and never holds one, so it fits either object.
+ */
+export function carryScratch(from: ThreadState, to: ThreadState): void {
+  const s = scratchOf(from);
+  const streams = new Map([...s.streams].map(([key, stream]) => [key, { ...stream, blocks: new Map(stream.blocks) }]));
+  scratch.set(to, { ...s, streams });
+}
+
 /** Items dropped at once past the cap, so a long thread does not reindex per line. */
 const TRIM_CHUNK = 200;
 
