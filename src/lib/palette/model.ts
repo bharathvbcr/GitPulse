@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type Search from "@lucide/svelte/icons/search";
-import { fuzzyMatch } from "../branches/groupBranches";
 import { isRecord } from "../record";
-import { MAX_QUERY_LENGTH } from "./modes";
+import { ABBREVIATION, DETAIL, fold, LABEL_EXACT, LABEL_PREFIX, SCATTERED_CEILING, SCATTERED_NOISE, scoreWord, SURE_ABBREVIATION, TIER } from "./match";
+import { MAX_QUERY_LENGTH, type PaletteMode } from "./modes";
+import { alternatives, goesPast, repairWords, vocabularyOf, withoutFiller } from "./wording";
 
 export { MAX_QUERY_LENGTH, PALETTE_MODES, modeLandsOnRepositoryPage, parsePaletteQuery, type PaletteMode } from "./modes";
 
@@ -22,6 +23,17 @@ export interface PaletteItem {
   /** A mode change stays open; a dialog handoff closes before taking focus. */
   keepOpen?: boolean;
   closeBefore?: boolean;
+  /** The mode this row came from, when it is shown in a list of another. */
+  source?: PaletteMode;
+  /** The heading this row is listed under, in a list that has headings. */
+  group?: string;
+  /** UTF-16 offsets to emphasise, when the row's own search says which matched. */
+  labelMarks?: readonly number[];
+  descriptionMarks?: readonly number[];
+  /** What ⇧↵ copies. */
+  copy?: { text: string; what: string };
+  /** What ⌘↵ does: opens the row in the external editor. */
+  openInEditor?: () => Promise<unknown>;
   action: () => unknown | Promise<unknown>;
 }
 
@@ -67,36 +79,124 @@ function usageScore(usage: Usage | undefined, now: number): number {
   return Math.log2(usage.count + 1) + 12 / (1 + days);
 }
 
-/** Match all tokens, weight labels above metadata, and never let usage beat relevance. */
-export function rankItems<T extends Pick<PaletteItem, "id" | "label" | "description" | "keywords" | "category" | "badge" | "disabledReason">>(
-  items: readonly T[], query: string, history: Frecency = new Map(), now = Date.now(),
-): T[] {
-  const text = query.trim().toLowerCase().slice(0, MAX_QUERY_LENGTH);
-  const tokens = text.split(/\s+/).filter(Boolean);
+type Rankable = Pick<PaletteItem, "id" | "label" | "description" | "keywords" | "category" | "badge" | "disabledReason">;
+
+export interface RankOptions {
+  /** Whether a synonym, a dropped filler word or a repaired spelling may match (commands), or only what was typed (names). */
+  meaning?: boolean;
+  /** Whether letters off word starts match. Off for long lists searched along with others. */
+  scatter?: boolean;
+  now?: number;
+}
+
+export interface Ranking<T> {
+  rows: Array<{ item: T; score: number }>;
+  /** The spelling the first rows are for, when nothing has what was typed in one piece. */
+  corrected: string | null;
+}
+
+/** The category of the commands that act on the repository rather than show it. */
+export const CHANGES_REPOSITORY = "Git actions";
+
+/** The most a row's own use adds: under one tier, so usage never beats relevance. */
+const MAX_USAGE = 0.6 * TIER;
+/** Synonyms sit below every literal match and above scattered letters. */
+const MEANT_LABEL = DETAIL - 0.5 * TIER;
+const MEANT_DETAIL = DETAIL - 0.9 * TIER;
+
+/** Lists are rebuilt far less often than they are searched, so folding is kept per row. */
+const foldedText = new WeakMap<Rankable, { label: string; detail: string }>();
+function folded(item: Rankable) {
+  let held = foldedText.get(item);
+  if (!held) {
+    held = { label: fold(item.label), detail: fold(`${item.description ?? ""} ${item.keywords ?? ""} ${item.category} ${item.badge ?? ""}`) };
+    foldedText.set(item, held);
+  }
+  return held;
+}
+
+function scoreMeant(others: readonly string[], text: { label: string; detail: string }): number | null {
+  let best: number | null = null;
+  for (const other of others) {
+    if (text.label.includes(other)) return MEANT_LABEL;
+    if (text.detail.includes(other)) best = MEANT_DETAIL;
+  }
+  return best;
+}
+
+/** Every item matching all of `query`'s words, best first, with how well. Nothing typed ranks by use. */
+export function rankScored<T extends Rankable>(
+  items: readonly T[], query: string, history: Frecency = new Map(), { meaning = false, scatter = true, now = Date.now() }: RankOptions = {},
+): Ranking<T> {
+  const text = fold(query.trim().slice(0, MAX_QUERY_LENGTH));
+  const typed = text.split(/\s+/).filter(Boolean);
   const seen = new Set<string>();
-  const ranked: Array<{ item: T; score: number; order: number }> = [];
-  items.forEach((item, order) => {
-    if (seen.has(item.id)) return;
-    seen.add(item.id);
-    const label = item.label.toLowerCase();
-    const metadata = `${item.description ?? ""} ${item.keywords ?? ""} ${item.category} ${item.badge ?? ""}`.toLowerCase();
-    let score = 0;
-    for (const token of tokens) {
-      if (label === token) score += 120;
-      else if (label.startsWith(token)) score += 100;
-      else if (label.includes(token)) score += 80 + 15 / (1 + label.indexOf(token));
-      else if (metadata.includes(token)) score += 50;
-      else if (fuzzyMatch(token, label)) score += 20;
-      else return;
+  const unique = items.filter((item) => !seen.has(item.id) && seen.add(item.id));
+
+  const whole = ({ weakest }: { weakest: number }) => weakest >= SCATTERED_CEILING;
+  const attempt = (words: readonly string[]) => {
+    const phrase = words.join(" ");
+    const others = meaning ? words.map(alternatives) : [];
+    const ranked: Array<{ item: T; score: number; order: number; weakest: number }> = [];
+    unique.forEach((item, order) => {
+      const usage = usageScore(history.get(item.id), now);
+      if (words.length === 0) {
+        // Suggestions prefer what can run. Search keeps the rest findable, so
+        // the reason they cannot run can be read.
+        ranked.push({ item, score: usage - (item.disabledReason ? 1000 : 0), order, weakest: Infinity });
+        return;
+      }
+      const own = folded(item);
+      let sum = 0;
+      let weakest = Infinity;
+      for (let i = 0; i < words.length; i++) {
+        let literal = scoreWord(words[i], item.label, own.label, own.detail, scatter);
+        // `pusher` is not an abbreviation of "Push current branch".
+        if (meaning && literal !== null && literal < SCATTERED_NOISE && goesPast(words[i], own.label.split(/[^\p{L}\p{N}]+/u))) literal = null;
+        const meant = meaning && (literal === null || literal < MEANT_LABEL) ? scoreMeant(others[i], own) : null;
+        if (literal === null && meant === null) return;
+        const best = Math.max(literal ?? 0, meant ?? 0);
+        weakest = Math.min(weakest, best);
+        sum += best;
+      }
+      let score = sum / words.length;
+      if (own.label === phrase) score = LABEL_EXACT;
+      else if (words.length > 1 && own.label.includes(phrase)) score += TIER;
+      // What changes the repository is named by its verb: "changes" asks to
+      // see them before it asks to stage them.
+      if (meaning && item.category === CHANGES_REPOSITORY && score < LABEL_PREFIX) score -= TIER / 10;
+      ranked.push({ item, score: score + Math.min(MAX_USAGE, usage * 4), order, weakest });
+    });
+    const kept = ranked.some(whole) ? ranked.filter(({ weakest }) => weakest >= SCATTERED_NOISE) : ranked;
+    return kept.sort((a, b) => b.score - a.score || a.order - b.order);
+  };
+
+  let ranked = attempt(typed);
+  let corrected: string | null = null;
+  // Letters scattered over a long label are the weakest evidence there is: the
+  // words without their filler, or spelt right, come first where they match.
+  if (meaning && typed.length > 0 && !ranked.some(whole)) {
+    const bare = withoutFiller(typed);
+    if (bare) ranked = attempt(bare);
+    if (!ranked.some(({ weakest }) => weakest >= SURE_ABBREVIATION)) {
+      const repaired = repairWords(bare ?? typed, vocabularyOf(unique.map((item) => `${item.label} ${item.keywords ?? ""}`)), ranked.some(({ weakest }) => weakest >= ABBREVIATION));
+      if (repaired) {
+        // A guess scores under what was typed outright, wherever lists are mixed.
+        const found = attempt(repaired).filter(whole).map((row) => ({ ...row, score: row.score / 2 }));
+        if (found.length > 0) {
+          const named = new Set(found.map(({ item }) => item.id));
+          ranked = [...found, ...ranked.filter(({ item, weakest }) => !named.has(item.id) && weakest >= ABBREVIATION)];
+          corrected = repaired.join(" ");
+        }
+      }
     }
-    if (text && label === text) score += 200;
-    // Empty-query suggestions prefer executable actions. Search keeps unavailable
-    // commands discoverable so their explanation can be read.
-    if (!text && item.disabledReason) score -= 1000;
-    ranked.push({ item, score, order });
-  });
-  return ranked.sort((a, b) => b.score - a.score ||
-    usageScore(history.get(b.item.id), now) - usageScore(history.get(a.item.id), now) || a.order - b.order).map(row => row.item);
+  }
+  return { rows: ranked.map(({ item, score }) => ({ item, score })), corrected };
+}
+
+/** The items of {@link rankScored}, for a list that only needs the order. */
+export function rankItems<T extends Rankable>(items: readonly T[], query: string, history: Frecency = new Map(), now = Date.now()): T[] {
+  return rankScored(items, query, history, { now }).rows.map(({ item }) => item);
 }
 
 export function actionFailure(result: unknown): string | null {

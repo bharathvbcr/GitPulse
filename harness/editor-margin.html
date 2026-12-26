@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Editor margin, language checks and file history</title>
+<style>body{margin:0}#host{display:flex;height:700px;width:1380px}#result{position:fixed;bottom:8px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100;white-space:pre}</style></head>
+<body><div id="host"></div><pre id="result"></pre>
+<script type="module">
+/**
+ * What stands around the open file on the Code page, rendered: the change marks
+ * or blame on its left, the overview on its right, the language checks under
+ * the editor, and the file's own history with its old versions read in place.
+ *
+ * The fixture host answers slowly, late or not at all where a check says so.
+ * Nothing executes git. `#shot` stops after opening the file, for looking.
+ */
+import "../src/app.css";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { createChecks } from "./checks.ts";
+
+const errors = [], unexpected = [], calls = [];
+addEventListener("error", event => errors.push(event.message));
+addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
+const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+const root = "/fixture/GitPulse", file = "cmd/main.go", oldName = "cmd/old.go", other = "cmd/other.go", windows = "cmd/windows.go";
+const DAY = 86400, NOW = Math.floor(Date.now() / 1000), VERSIONS = 60, RENAME = 40;
+const id = n => n.toString(16).padStart(40, "0");
+
+/** The committed text: many small functions, one line of which each version changes. */
+const committed = n => ["package main", "", ...Array.from({ length: 80 }, (_, i) => [
+  `func f${i}() int {`, `\tv := ${i === n % 80 ? 1000 + n : i}`, "\treturn v", "}",
+]).flat(), ""].join("\n");
+const HEAD_TEXT = committed(VERSIONS);
+/** On disk: a changed line, two added ones, two deleted ones, and Go's brace on a line of its own. */
+const lines = HEAD_TEXT.split("\n");
+lines[3] = "\tv := 42";
+lines.splice(12, 0, "// added one", "// added two");
+lines.splice(24, 2);
+lines.splice(lines.length - 1, 0, "func main()", "{", "\tf0()", "}");
+const DISK_TEXT = lines.join("\n");
+
+const state = { readFails: false, readGate: null, versionDelay: {}, versionFails: null, pageFails: false, tip: "a".repeat(40) };
+const history = Array.from({ length: VERSIONS }, (_, i) => VERSIONS - i).map(n => ({
+  commit_id: id(n), author: n % 2 ? "Ada Lovelace" : "Bob", timestamp: NOW - (VERSIONS - n) * 9000 - 600,
+  summary: `Change number ${n}`, path: n < RENAME ? oldName : file, previous_path: n === RENAME ? oldName : null,
+  change: n === 1 ? "added" : n === RENAME ? "renamed" : "modified", additions: 1, deletions: 1,
+}));
+const blob = (path, text, disk_base = null) => ({ path, is_binary: false, is_image: false, mime: "text/plain", text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base });
+const status = path => ({ path, is_staged: false, status_code: "M", is_conflicted: false, additions: 1, deletions: 0 });
+/** One rule of the real checker (`go-brace-same-line`), enough to give a finding with a fix. */
+const guards = text => {
+  const at = text.search(/\)\n\{/);
+  if (at < 0) return [];
+  return [{ rule: "go-brace-same-line", severity: "error", message: "Go needs { on the same line as the func.", line: text.slice(0, at + 2).split("\n").length, start: at + 2, end: at + 3, fix: { label: "Move { up", start: at + 1, end: at + 3, text: " {" } }];
+};
+
+mockIPC(async (cmd, args) => {
+  calls.push([cmd, args]);
+  switch (cmd) {
+    case "cmd_mavi_list": case "cmd_syntax_highlight": case "cmd_list_remotes": case "cmd_list_submodules": case "cmd_docs_backlinks": return [];
+    case "cmd_resolve_repo": return { path: args.repoPath, name: "GitPulse", is_bare: false };
+    case "cmd_list_repo_files": return [file, other, windows];
+    case "cmd_get_status": return [status(file)];
+    case "cmd_detect_language": return { name: "Go", color_hex: "#00add8", category: "Programming" };
+    case "cmd_get_head_id": return state.tip;
+    case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
+    case "cmd_list_branches": return [{ name: "main", is_current: true, tip_commit_id: state.tip, is_remote: false, upstream: null, ahead: 0, behind: 0 }];
+    case "cmd_stash_list": return { entries: [], truncated: false };
+    case "cmd_list_tags": return { tags: [], truncated: false };
+    case "cmd_branch_stats": return {};
+    case "cmd_repo_operation": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
+    case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+    case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
+    case "cmd_get_commit_graph": return { rows: [], head_id: null, refs: [], has_more: false };
+    case "cmd_get_file_coverage": return { path: args.filePath, language: "Go", color_hex: "#00add8", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false };
+    case "cmd_check_language_guards": return { findings: guards(args.text), truncated: false, skipped: null };
+    case "cmd_get_commit_details": return { summary: `Change number ${parseInt(args.commitId, 16)}` };
+    case "cmd_get_commit_file_diff": return { text: `@@ -1,2 +1,2 @@\n package main\n-before\n+after ${parseInt(args.commitId, 16)}\n`, truncated: false, truncation_reason: null };
+    case "cmd_get_file_blob": {
+      if (args.filePath === windows) return { ...blob(windows, HEAD_TEXT.replaceAll("\n", "\r\n"), args.commitId ? null : "1:windows"), eol: "crlf" };
+      if (!args.commitId) return args.filePath === file ? blob(file, DISK_TEXT, "1:disk") : blob(args.filePath, "package other\n", "1:other");
+      if (args.commitId === "HEAD") {
+        // Taken before the wait, as a read under way is not changed by what is set after it began.
+        const { readFails, readGate } = state;
+        await readGate;
+        if (readFails) throw { kind: "unclassified", message: "git was stopped (fixture)" };
+        return blob(args.filePath, args.filePath === file ? HEAD_TEXT : "package other\n");
+      }
+      // `<id>^` is the version before that commit.
+      const n = parseInt(args.commitId, 16) - (args.commitId.endsWith("^") ? 1 : 0);
+      const fails = state.versionFails === n;
+      await wait(state.versionDelay[n] ?? 10);
+      if (fails) throw { kind: "unclassified", message: "that object is missing (fixture)" };
+      return blob(args.filePath, committed(n));
+    }
+    case "cmd_get_file_blame": return (args.filePath === other ? "package other\n" : HEAD_TEXT).split("\n").slice(0, -1).map((content, i) => {
+      const n = [59, 45, 20][Math.floor(i / 6) % 3];
+      return { line_no: i + 1, commit_id: id(n), author_name: { 59: "Ada Lovelace", 45: "Bob", 20: "Chandrasekhar Venkataraman" }[n], author_email: "x@example.invalid", timestamp: NOW - { 59: 1, 45: 40, 20: 700 }[n] * DAY, content, previous_commit: id(n - 1), previous_path: n - 1 < RENAME ? oldName : file };
+    });
+    case "cmd_get_file_history": {
+      if (state.pageFails) throw { kind: "unclassified", message: "the log was cut short (fixture)" };
+      const from = history.findIndex(entry => entry.commit_id === args.revision);
+      const list = from < 0 ? history : history.slice(from);
+      if (args.filePath === windows) return { entries: [{ ...list[0], path: windows }], has_more: false, revision: args.revision ?? state.tip };
+      const skip = args.skip ?? 0, limit = args.limit ?? 50;
+      return { entries: list.slice(skip, skip + limit), has_more: skip + limit < list.length, revision: args.revision ?? state.tip };
+    }
+    default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
+  }
+}, { shouldMockEvents: true });
+
+for (const key of ["gitpulse_editor_tabs_v1", "waylode.editor.margin", "waylode.editor.languageGuards"]) localStorage.removeItem(key);
+localStorage.setItem("gitpulse.explorer.livePulse", '{"visible":false}');
+const { mount, tick } = await import("svelte");
+const { repoStore } = await import("../src/lib/stores/repoStore");
+const { requestReveal } = await import("../src/lib/files/revealRequests");
+const Viewer = (await import("../src/lib/components/FileViewer.svelte")).default;
+const { results, check, stopped } = createChecks();
+const host = document.getElementById("host");
+const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(30); if (!test()) throw new Error("Timed out: " + label); };
+const all = (selector, from = host) => [...from.querySelectorAll(selector)];
+const group = (n = 0) => all("[data-editor-group]")[n];
+const editor = (n = 0) => group(n).querySelector("[data-editor-current]");
+const button = (label, from = host) => all("button", from).find(el => el.textContent.trim().replace(/\s+/g, " ") === label);
+const press = (el, key, more = {}) => el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }));
+const marks = (from = editor()) => all("[data-margin-mark]", from);
+const names = from => marks(from).map(mark => mark.getAttribute("aria-label"));
+const mark = (name, from) => marks(from).find(el => el.getAttribute("aria-label").startsWith(name));
+const card = () => document.querySelector('[data-testid="margin-card"]');
+const margin = (from = editor()) => from.querySelector('[data-testid="code-margin"]');
+const area = (n = 0) => editor(n).querySelector("textarea");
+const panel = () => host.querySelector('[data-testid="file-history-panel"]');
+const shown = () => { const el = host.querySelector("[data-file-version]"); return el?.dataset.fileVersion ? parseInt(el.dataset.fileVersion, 16) : null; };
+const label = () => panel().querySelector("[data-version-label]").textContent.trim();
+const pageKey = code => { const el = host.querySelector("[data-file-history-toggle]"); el.focus(); press(el, "", { code, altKey: true, shiftKey: true }); };
+/** Opens the margin's menu, runs `use` on it, and closes it again. */
+const inMenu = async use => {
+  const opener = editor().querySelector("[data-margin-menu-trigger]") ?? host.querySelector("[data-margin-menu-trigger]");
+  opener.click();
+  await until(() => document.querySelector("[data-margin-menu]"), "the margin menu");
+  const menu = document.querySelector("[data-margin-menu]");
+  const result = await use(menu);
+  await tick(); await wait(80);
+  if (document.querySelector("[data-margin-menu]")) opener.click();
+  await until(() => !document.querySelector("[data-margin-menu]"), "the margin menu closes");
+  return result;
+};
+const choose = name => inMenu(async menu => all('[role="menuitemradio"]', menu).find(el => el.textContent.trim() === name).click());
+/** The height a line's number is drawn at, in the read view or the editor's gutter. */
+const numberTop = (line, from = editor()) => {
+  const cells = area() ? all('[data-testid="code-editor-gutter"] div', from) : all("button", from).filter(el => /^\d+$/.test(el.textContent.trim()));
+  return cells.filter(el => el.textContent.trim() === String(line)).at(-1).getBoundingClientRect().top;
+};
+const inCard = label => all("button", card()).find(el => el.textContent.trim().startsWith(label));
+const near = (a, b, by = 1.5) => Math.abs(a - b) <= by;
+const guardPanel = (n = 0) => editor(n).querySelector('[data-testid="language-guards"]');
+const scrollerOf = from => all(".gp-scroll, textarea", from).filter(el => el.scrollHeight > el.clientHeight + 1).sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at); document.execCommand("insertText", false, text); await tick(); await wait(80); };
+
+(async () => { try {
+  await repoStore.openRepo(root);
+  mount(Viewer, { target: host });
+  repoStore.selectFilePath(file);
+  await until(() => marks().length > 0, "change marks");
+  if (location.hash === "#shot") return;
+
+  // --- changes beside the code --------------------------------------------
+  check("an edited file opens with its changes marked, nothing to turn on", () => margin().dataset.marginSide === "changes" && names().join("; ").startsWith("Changed line 4; Added lines 13 to 14; 2 lines deleted after line 24"), names);
+  check("each kind of change has a shape of its own, so colour is not needed", () => new Set(["Changed", "Added", "2 lines"].map(name => { const css = getComputedStyle(mark(name).firstElementChild); return [css.backgroundImage === "none", css.clipPath === "none"].join(); })).size === 3);
+  check("a mark stands level with its line", () => near(mark("Added lines 13").getBoundingClientRect().top, numberTop(13)));
+  check("the overview shows the whole file's changes at the other edge", () => { const ruler = editor().querySelector('[data-testid="code-overview"]'); return ruler && ruler.childElementCount > 1 && ruler.getBoundingClientRect().left > margin().getBoundingClientRect().right + 300; });
+  for (const theme of ["light", "dark"]) {
+    document.documentElement.className = theme; await wait(80);
+    check(`marks stand out from the page in ${theme}`, () => { const dot = getComputedStyle(mark("Added").firstElementChild).backgroundColor; return dot !== getComputedStyle(group()).backgroundColor && !/, 0\)$/.test(dot); });
+  }
+  mark("Changed line 4").click();
+  await until(card, "the change card");
+  check("pressing a mark shows what was there before", () => card().querySelector('[data-testid="margin-previous"]').textContent.includes("v := 0"));
+  press(document.body, "Escape"); await until(() => !card(), "the card closes");
+  const viewer = () => editor().querySelector('[aria-label="Code viewer"]');
+  viewer().focus(); press(viewer(), "F5", { altKey: true }); await wait(80);
+  press(viewer(), "F5", { altKey: true }); await wait(80);
+  check("Alt+F5 steps through the changes and says where it is", () => /Ln 13,/.test(editor().textContent) && /Change 2 of \d/.test(editor().textContent));
+  press(viewer(), "F5", { altKey: true, shiftKey: true }); await wait(80);
+  check("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
+  // `click()` is a click without a pointer, as Enter makes it, so the card takes the keyboard.
+  mark("2 lines deleted").click(); await until(card, "the card of the third change"); await wait(60);
+  check("a mark opened from the keyboard puts the keyboard in its card", () => card().contains(document.activeElement));
+  inCard("Next change").click(); await wait(120);
+  check("Next change on a card goes on from its own change, wherever the caret is", () => /Change 4 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
+  check("and the keyboard is back in the code, not lost with the card", () => document.activeElement === viewer());
+  // Steps until the second change is in view: only marks near the view are drawn.
+  const toSecond = async () => {
+    for (let i = 0; i < 4 && !mark("Added lines 13"); i++) { press(viewer(), "F5", { altKey: true }); await wait(100); }
+    return mark("Added lines 13");
+  };
+  (await toSecond()).click(); await until(card, "the card of the second change"); await wait(60);
+  press(document.activeElement, "F5", { altKey: true }); await wait(120);
+  check("Alt+F5 works inside a card too", () => !card() && /Change 3 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
+  (await toSecond()).click(); await until(card, "the card again"); await wait(60);
+  inCard("Next change").focus(); press(document.activeElement, "Tab"); await wait(120);
+  check("Tab past the card's last button closes it and goes back to its mark", () => !card() && document.activeElement === mark("Added lines 13"));
+
+  all('[data-testid="code-fold"]', editor())[0].click(); await wait(100);
+  check("a change inside folded lines is marked on the line that folds them", () => names().includes("Changed line 4, inside folded lines"), names);
+  check("and the marks below move up with their lines", () => near(mark("Added lines 13").getBoundingClientRect().top, numberTop(13)));
+  all('[data-testid="code-fold"]', editor())[0].click(); await wait(100);
+  for (let n = 0; n < 3; n += 1) editor().querySelector('[aria-label="Zoom in"]').click();
+  await wait(120);
+  check("zoomed in, marks and lines stay level", () => near(mark("Added lines 13").getBoundingClientRect().top, numberTop(13)));
+  for (let n = 0; n < 3; n += 1) editor().querySelector('[aria-label="Zoom out"]').click();
+
+  // --- blame beside the code ------------------------------------------------
+  await choose("Blame, colour strip"); await until(() => mark("Ada Lovelace"), "blame");
+  check("blame can stand there as a slim strip of ages", () => margin().offsetWidth <= 12 && mark("Bob") && mark("Not committed yet"), names);
+  check("newer lines are drawn wider, not only in another colour", () => { const width = name => mark(name).firstElementChild.getBoundingClientRect().width; return width("Ada") > width("Bob"); });
+  await choose("Blame, author and age");
+  check("or with the author and age written out", () => /Ada Lovelace\s*1 d/.test(mark("Ada Lovelace").textContent) && /1 y/.test(mark("Chandrasekhar").textContent));
+  check("the choice is remembered", () => /blame-names/.test(localStorage.getItem("waylode.editor.margin")));
+  mark("Chandrasekhar").click();
+  await until(() => card()?.querySelector('[data-testid="margin-summary"]')?.textContent.includes("Change number 20"), "the blame card");
+  button("Show file before this change", card()).click();
+  await until(() => shown() === 19, "the version before the blamed change");
+  check("a blamed line leads to the file before that change, in the file's history", () => Boolean(panel()) && /^Version 42 of/.test(label()), label);
+  await until(() => !card(), "the card goes"); await wait(150);
+  check("the keyboard goes with it, to the commits", () => Boolean(document.activeElement.closest("[data-history-stop]")), () => document.activeElement.outerHTML.slice(0, 120));
+  check("and the card does not stay over it", () => !card());
+  check("read under the name the file had then", () => calls.filter(([cmd, args]) => cmd === "cmd_get_file_blob" && args.commitId === id(19)).every(([, args]) => args.filePath === oldName));
+  press(panel(), "Escape"); await until(() => !panel(), "the panel closes");
+  await choose("Nothing");
+  check("and the left can be left empty", () => !margin());
+  await choose("Changes"); await until(() => mark("Added lines 13"), "changes again");
+
+  // --- a read that fails, and one that comes too late ------------------------
+  state.readFails = true; state.tip = "b".repeat(40);
+  repoStore.selectFilePath(other); await wait(300);
+  const notes = await inMenu(async menu => menu.textContent);
+  check("a committed version that can't be read says so, and offers to try again", () => /Couldn't read the committed version: git was stopped/.test(notes) && /Try again/.test(notes), () => notes);
+  state.readFails = false;
+  await inMenu(async menu => button("Try again", menu).click()); await wait(200);
+  const after = await inMenu(async menu => menu.textContent);
+  check("Try again reads it", () => !/Couldn't read/.test(after), () => after);
+  let release; state.readGate = new Promise(done => (release = done));
+  repoStore.selectFilePath(file); await wait(200);
+  state.readGate = null;
+  repoStore.selectFilePath(other); await wait(100); release(); await wait(250);
+  check("an answer for the file before does not mark this one", () => marks().length === 0, names);
+  repoStore.selectFilePath(file); await until(() => mark("Added lines 13"), "back on the first file");
+
+  // --- language checks while editing -----------------------------------------
+  check("no checks run while only reading", () => !guardPanel() && !calls.some(([cmd]) => cmd === "cmd_check_language_guards"));
+  all("[role=tab]").find(tab => tab.dataset.editorTab === file).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  button("Edit", editor()).click();
+  await until(() => /1 error/.test(guardPanel()?.textContent ?? ""), "the language checks");
+  check("editing Go with the brace on its own line is reported under the editor", () => Boolean(area()));
+  const guardLine = () => DISK_TEXT.split("\n").indexOf("{") + 1;
+  button("Show", guardPanel()).click(); await wait(60);
+  check("each finding names its line and says what is wrong", () => new RegExp(`Error\\s*Line ${guardLine()}\\s*Go needs \\{ on the same line`).test(guardPanel().textContent));
+  all("li button", guardPanel())[0].click(); await wait(150);
+  check("choosing it selects the place in the editor and brings it into view", () => area().value.slice(area().selectionStart, area().selectionEnd) === "{" && area().scrollTop > 500);
+  host.style.width = "1100px"; await wait(250);
+  check("Save and Cancel stay in reach when the toolbar has no room for everything", () => ["Cancel", "Save"].every(name => { const el = all("button", editor()).find(b => b.textContent.trim().startsWith(name)), r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) && r.right <= group().getBoundingClientRect().right; }) && editor().querySelector(".gp-header-scroll").scrollWidth > editor().querySelector(".gp-header-scroll").clientWidth);
+  host.style.width = ""; await wait(250);
+  check("where the line number carries a mark", () => all('[data-testid="code-guard-mark"]', editor()).length === 1);
+  button("Move { up", guardPanel()).click(); await wait(150);
+  check("the fix moves the brace up", () => area().value.includes("func main() {\n\tf0()"));
+  await until(() => /No layout problems/.test(guardPanel().textContent), "a second check");
+  check("and the checks run again and find nothing", () => all('[data-testid="code-guard-mark"]', editor()).length === 0);
+  area().focus(); document.execCommand("undo"); await wait(120);
+  check("one undo takes the whole fix back", () => area().value === DISK_TEXT);
+  await until(() => /1 error/.test(guardPanel().textContent) && !button("Move { up", guardPanel()).disabled, "the finding returns");
+  await typeAt(area(), 0, "// top\n");
+  check("a fix made for older text can't be pressed", () => button("Move { up", guardPanel()).disabled);
+  area().scrollTop = 0; await wait(80);
+  check("marks follow the text as it is typed", () => names().some(name => name.startsWith("Added line 1")), names);
+  await until(() => !button("Move { up", guardPanel()).disabled, "checked again");
+  button("Turn checks off", guardPanel()).click(); await wait(80);
+  check("the checks can be turned off, and say so", () => /Language checks are off/.test(guardPanel().textContent) && localStorage.getItem("waylode.editor.languageGuards") === "off");
+  button("Turn checks on", guardPanel()).click();
+  area().scrollTop = 0;
+  await typeAt(area(), 6, " a long comment that has to wrap".repeat(12));
+  editor().querySelector('[aria-label="Word wrap (edit mode)"]').click(); await wait(250);
+  check("marks stay level with their lines when a line above wraps", () => { const at = mark("Added lines 14").getBoundingClientRect().top; return near(at, numberTop(14)) && at - margin().getBoundingClientRect().top > 14 * 20; }, () => names().join("; "));
+  editor().querySelector('[aria-label="Word wrap (edit mode)"]').click(); await wait(100);
+
+  // --- the same file in two groups ------------------------------------------
+  host.querySelector("[data-editor-split]").click();
+  await until(() => all("[data-editor-group]").length === 2 && guardPanel(1), "a second group");
+  await until(() => /1 error/.test(guardPanel(1).textContent), "checks in the second group");
+  button("Show", guardPanel(1)).click(); await wait(60);
+  button("Move { up", guardPanel(1)).click(); await wait(200);
+  check("a fix made in one group is in the other, for they share one draft", () => area(0).value === area(1).value && area(0).value.includes("func main() {"));
+  check("both have their own marks", () => marks(editor(0)).length > 0 && marks(editor(1)).length > 0);
+  all("[role=tab]", group(1))[0].querySelector("button").click();
+  await until(() => all("[data-editor-group]").length === 1, "one group again");
+
+  // --- the file's history ----------------------------------------------------
+  await typeAt(area(), 0, "// typed before looking back\n");
+  const draft = area().value;
+  area().focus(); press(area(), "", { code: "BracketLeft", altKey: true, shiftKey: true }); await wait(80);
+  check("Alt+Shift+[ types nothing and opens nothing while the text has the keyboard", () => !panel());
+  area().scrollTop = 1200; await wait(80);
+  pageKey("BracketLeft"); await until(() => shown() === VERSIONS, "the newest version"); await wait(150);
+  check("from the page it opens the file's history on the newest commit", () => label().startsWith("Version 1 of"), label);
+  check("the old version is read-only, with no way to edit or save it", () => { const version = host.querySelector("[data-file-version]"); return /read-only/.test(version.textContent) && !version.querySelector("textarea") && !button("Edit", version); });
+  check("it opens at the place the editor was at", () => near(scrollerOf(host.querySelector("[data-file-version]")).scrollTop, 1200, 80), () => scrollerOf(host.querySelector("[data-file-version]")).scrollTop);
+  check("and marks what that commit changed", () => /Margin: changes \(2\)/.test(host.querySelector("[data-file-version]").textContent));
+  state.versionDelay = { 59: 500, 58: 250, 57: 10 };
+  for (let n = 0; n < 3; n += 1) panel().querySelector("[data-history-older]").click();
+  await wait(800);
+  check("of three quick steps the last one asked for is shown, whichever answers last", () => shown() === 57 && label().startsWith("Version 4 of"), () => `${shown()} ${label()}`);
+  panel().querySelector("[data-history-newer]").click(); await until(() => shown() === 58, "newer");
+  check("Newer goes forward again", () => label().startsWith("Version 3 of"));
+  host.querySelector("[data-version-view=compare]").click();
+  await until(() => host.querySelector("[data-file-version] [data-diff-row]"), "the comparison");
+  check("it can be compared with the file as it is now, draft included", () => /unsaved edits included/.test(host.querySelector("[data-file-version]").textContent));
+  host.querySelector("[data-version-view=file]").click();
+  state.versionFails = 55; panel().querySelector(`[data-file-history-commit="${id(55)}"]`).click();
+  await until(() => /Couldn't read this version/.test(host.querySelector("[data-file-version]").textContent), "the failed version");
+  check("a version that can't be read says so and offers to try again", () => /that object is missing/.test(host.querySelector("[data-file-version]").textContent) && button("Try again"));
+  state.versionFails = null;
+  const filter = panel().querySelector('input[type="search"]');
+  filter.value = "number 40"; filter.dispatchEvent(new Event("input", { bubbles: true })); await wait(120);
+  check("the list can be filtered, and says what the filter covers", () => all("[data-file-history-commit]", panel()).length === 1 && /1 of the 60 loaded commits/.test(panel().textContent));
+  check("a rename is told in the list", () => panel().querySelector("[data-history-rename]").textContent.includes(oldName));
+  panel().querySelector("[data-file-history-commit]").click(); await until(() => shown() === 40, "version 40");
+  filter.value = ""; filter.dispatchEvent(new Event("input", { bubbles: true })); await wait(80);
+  pageKey("BracketLeft"); await until(() => shown() === 39, "past the rename");
+  check("stepping goes on past the rename", () => calls.findLast(([cmd, args]) => cmd === "cmd_get_file_blob" && args.commitId === id(39))[1].filePath === oldName);
+  const more = all('button[aria-haspopup="menu"]', panel()).at(-1);
+  more.click(); await wait(100);
+  check("a commit's menu button says its menu is open", () => more.getAttribute("aria-expanded") === "true" && document.querySelector('[role="menu"]'));
+  press(document.activeElement, "Escape"); await wait(100);
+  check("and closed after Escape, with the panel still there", () => more.getAttribute("aria-expanded") === "false" && Boolean(panel()));
+  host.style.width = "820px"; await wait(300);
+  check("with no room beside the editor the list goes below it", () => panel().dataset.docked === "below" && panel().getBoundingClientRect().right <= host.getBoundingClientRect().right + 1);
+  host.style.width = ""; await wait(300);
+  check("and back beside it", () => panel().dataset.docked === "beside");
+  requestReveal(file, 40, 1); await until(() => shown() === null, "back on the current file");
+  check("a line asked for from outside goes to the file as it is now", () => !editor().inert);
+  pageKey("BracketLeft"); await until(() => shown() !== null, "an old version again");
+  const back = host.querySelector("[data-version-back]"); back.focus(); back.click(); await wait(150);
+  check("going back to the current file leaves the keyboard on the list", () => Boolean(document.activeElement.closest("[data-history-stop]")), () => document.activeElement.tagName);
+  panel().querySelector("[data-history-older]").click(); await until(() => shown() !== null, "the newest version");
+  const newer = panel().querySelector("[data-history-newer]"); newer.focus(); newer.click(); await wait(150);
+  check("Newer keeps the keyboard when there is nothing newer left", () => shown() === null && document.activeElement === newer && newer.getAttribute("aria-disabled") === "true");
+  check("the unsaved draft came through all of it", () => area().value === draft && !area().closest("[inert]"));
+  area().focus(); document.execCommand("undo"); await wait(100);
+  check("and so did its undo", () => area().value === draft.slice(draft.indexOf("\n") + 1), () => area().value.slice(0, 80));
+  pageKey("KeyH"); await until(() => !panel(), "the panel closes");
+  state.pageFails = true; pageKey("KeyH");
+  await until(() => /Couldn't read this file's history/.test(panel()?.textContent ?? ""), "the failed list");
+  check("a history that can't be read is not shown as a file without one", () => !/No commits have changed/.test(panel().textContent));
+  state.pageFails = false;
+
+  // --- a file with Windows line endings ----------------------------------------
+  repoStore.selectFilePath(windows); await until(() => button("Edit", editor()) && !area(), "the third file");
+  button("Edit", editor()).click(); await until(area, "its editor");
+  await typeAt(area(), 0, "X");
+  await until(() => panel()?.querySelector("[data-file-history-commit]"), "its history");
+  panel().querySelector("[data-file-history-commit]").click(); await until(() => shown() === VERSIONS, "its newest version");
+  host.querySelector("[data-version-view=compare]").click();
+  await until(() => host.querySelector("[data-file-version] [data-diff-row]"), "its comparison");
+  check("one letter typed in it compares as one changed line, not as every line", () => all('[data-file-version] [data-diff-row]').length < 12 && /line endings not compared/.test(host.querySelector("[data-file-version]").textContent), () => host.querySelector("[data-file-version]").textContent.replace(/\s+/g, " ").slice(0, 900));
+} catch (error) { stopped(error); }
+  try {
+    check("No unexpected commands", () => unexpected.length === 0, () => unexpected.join(", "));
+    check("No unhandled runtime errors", () => errors.length === 0, () => errors.join(" | "));
+  } catch { /* the row is written */ }
+  document.getElementById("result").textContent = results.map(r => (r.pass ? "ok   " : "FAIL ") + r.name).join("\n");
+  document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, unexpected }));
+  const reportPath = new URLSearchParams(location.search).get("report");
+  if (reportPath?.startsWith("/__gp_result/")) await fetch(reportPath, { method: "POST", body: document.documentElement.outerHTML });
+})();
+</script></body></html>

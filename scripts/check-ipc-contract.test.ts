@@ -502,7 +502,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 586 with cmd_github_review_requests (pull requests waiting for your review).
     // 587 with cmd_get_range_files (the files a branch comparison changes).
     // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
-    // 590 with cmd_get_file_history (one file's commits, followed through renames).
+    // 590 with cmd_get_file_history (one file's commits, followed through renames, page by page).
     // 596 with work a Mavi thread hands to other threads (cmd_mavi_delegate,
     // cmd_mavi_delegations, cmd_mavi_delegation_message, cmd_mavi_delegation_stop,
     // cmd_mavi_delegation_deliver and cmd_mavi_delegations_forget).
@@ -511,9 +511,15 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 600 with cmd_enterprise_policy_status and cmd_isolation_signing_log (what an
     // organization's policy decides, and what the signer was asked to sign).
     // 601 with cmd_enterprise_console_open (the policy console, in the browser).
-    expect(found.size).toBe(601);
+    // 606 with cmd_get_file_preview (tables, notebooks and archive listings) and the four
+    // cmd_vscode_extensions_* commands (declarative VS Code extensions).
+    // 607 with cmd_check_language_guards (layout checks in the file editor).
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
+    // 611 with the asset viewer's cmd_inspect_asset, cmd_read_asset_bytes,
+    // cmd_read_asset_texture and cmd_read_asset_model.
+    // 613 with cmd_palette_files and cmd_palette_warm (the palette's file index).
+    expect(found.size).toBe(613);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

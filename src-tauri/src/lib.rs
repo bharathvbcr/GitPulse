@@ -22,6 +22,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod asset;
 pub mod browser;
 pub mod build_cache;
 pub mod campaigns;
@@ -96,6 +97,7 @@ pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
+pub mod palette;
 mod pools;
 pub mod portable_repo_id;
 pub mod preflight_policy;
@@ -140,6 +142,10 @@ pub mod work_snapshot;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
+
+// Declarative VS Code extensions share mods' safe mode, folder and audience.
+#[cfg(feature = "gui")]
+pub mod vscode_ext;
 
 #[cfg(feature = "gui")]
 use commands::*;
@@ -1083,9 +1089,17 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_file_blame,
             cmd_get_file_history,
             cmd_list_repo_files,
+            cmd_palette_warm,
+            cmd_palette_files,
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_get_file_preview,
+            cmd_check_language_guards,
+            cmd_inspect_asset,
+            cmd_read_asset_bytes,
+            cmd_read_asset_texture,
+            cmd_read_asset_model,
             cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
@@ -1485,6 +1499,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_mods_uninstall,
             cmd_mods_approve_consent,
             cmd_mods_safe_mode,
+            cmd_vscode_extensions_list,
+            cmd_vscode_extensions_install,
+            cmd_vscode_extensions_set_enabled,
+            cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
             cmd_keybindings_read,

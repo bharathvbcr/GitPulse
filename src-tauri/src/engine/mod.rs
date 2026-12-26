@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent_bus;
+pub mod asset_read;
 pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;
@@ -14,6 +15,8 @@ pub mod dcgrep;
 pub mod deadbranch;
 pub mod discard;
 pub mod discard_lines;
+pub mod file_commits;
+pub mod file_save;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;

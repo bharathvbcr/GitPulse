@@ -1035,6 +1035,125 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(state.trustRequired).toBe(true);
   });
 
+  describe("openRepos", () => {
+    async function importHarness(answers: Record<string, "ok" | "untrusted" | "gone">, aliases: Record<string, string> = {}, reads: Promise<void> = Promise.resolve()) {
+      const { get, writable } = await import("svelte/store");
+      const { createRepoStore } = await import("../stores/repoStore");
+      const { memoryStorage } = await import("./persist");
+      const hydrated: string[] = [];
+      const calls: string[] = [];
+      const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+        const repoPath = String(args?.repoPath ?? "");
+        calls.push(cmd);
+        switch (cmd) {
+          case "cmd_resolve_repo":
+            if (answers[repoPath] === "untrusted") throw { kind: "repository_trust_required", message: "Trust required" };
+            if (answers[repoPath] === "gone") throw new Error(`Not a Git repository: ${repoPath}`);
+            return { path: aliases[repoPath] ?? repoPath, name: repoPath.split("/").pop(), is_bare: false, common_dir: `${repoPath}/.git` };
+          case "cmd_watch_repo":
+            return repoPath;
+          case "cmd_get_status":
+            await reads;
+            hydrated.push(repoPath);
+            return [];
+          case "cmd_list_branches":
+            return [];
+          case "cmd_list_tags":
+            return { tags: [], truncated: false };
+          case "cmd_stash_list":
+            return { entries: [], truncated: false };
+          default:
+            return null;
+        }
+      };
+      const store = createRepoStore({
+        invoke: invoke as never,
+        storage: memoryStorage(),
+        caseInsensitive: false,
+        graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+        filter: {
+          subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+          setSearch: () => {},
+          selectBranch: () => {},
+          clear: () => {},
+        },
+      });
+      return { store, state: () => get(store), hydrated, calls };
+    }
+
+    it("opens the chosen repositories together, names the one it could not, and asks for no trust", async () => {
+      const h = await importHarness({ "/code/locked": "untrusted", "/code/gone": "gone" });
+      const progress: string[] = [];
+      const result = await h.store.openRepos(
+        [
+          { path: "/code/locked", group: "backend" },
+          { path: "/code/gone", group: "backend" },
+          { path: "/code/api", group: "backend" },
+          { path: "/code/web" },
+        ],
+        (done, total) => progress.push(`${done}/${total}`),
+      );
+
+      expect(result.opened).toEqual([
+        { path: "/code/locked", needsTrust: true },
+        { path: "/code/api", needsTrust: false },
+        { path: "/code/web", needsTrust: false },
+      ]);
+      expect(result.failed).toEqual([{ path: "/code/gone", error: expect.stringContaining("Not a Git repository") }]);
+      expect(progress).toEqual(["1/4", "2/4", "3/4", "4/4"]);
+      const tabs = h.state().openTabs;
+      expect(tabs.map((tab) => [tab.path, tab.group ?? null])).toEqual([
+        ["/code/locked", "backend"],
+        ["/code/api", "backend"],
+        ["/code/web", null],
+      ]);
+      expect(h.calls.filter((cmd) => cmd.includes("trust"))).toEqual([]);
+      // The first one that can be read is shown; the failure is only in the result.
+      expect(tabs.find((tab) => tab.id === h.state().activeTabId)?.path).toBe("/code/api");
+      expect(h.state().error).toBeNull();
+      await vi.waitFor(() => expect(h.hydrated).toContain("/code/web"));
+      expect(h.hydrated).not.toContain("/code/locked");
+      expect(h.state().openTabs.every((tab) => !tab.isLoading)).toBe(true);
+    });
+
+    it("leaves a tab that is already open, and its group, as they are", async () => {
+      const h = await importHarness({});
+      await h.store.openRepo("/code/api", { group: "mine" });
+      const result = await h.store.openRepos([{ path: "/code/api", group: "backend" }]);
+      expect(result).toEqual({ opened: [], alreadyOpen: ["/code/api"], failed: [] });
+      expect(h.state().openTabs.map((tab) => tab.group)).toEqual(["mine"]);
+    });
+
+    it("does not disturb the first read of a tab that is already open", async () => {
+      let finishRead = () => {};
+      const h = await importHarness({}, {}, new Promise((resolve) => (finishRead = resolve)));
+      const opening = h.store.openRepo("/code/api");
+      await vi.waitFor(() => expect(h.calls).toContain("cmd_get_status"));
+      expect(h.state().isLoading).toBe(true);
+      await h.store.openRepos([{ path: "/code/api" }]);
+      finishRead();
+      await opening;
+      expect(h.state().openTabs[0]!.isLoading).toBe(false);
+      expect(h.state().isLoading).toBe(false);
+    });
+
+    it("counts two spellings of one folder once and still groups it", async () => {
+      const h = await importHarness({}, { "/link/api": "/code/api" });
+      const result = await h.store.openRepos([{ path: "/link/api" }, { path: "/code/api", group: "backend" }]);
+      expect(result).toEqual({ opened: [{ path: "/link/api", needsTrust: false }], alreadyOpen: [], failed: [] });
+      expect(h.state().openTabs.map((tab) => [tab.path, tab.group])).toEqual([["/code/api", "backend"]]);
+    });
+
+    it("does not pull someone back who opened another repository meanwhile", async () => {
+      const h = await importHarness({});
+      const run = h.store.openRepos([{ path: "/code/a" }, { path: "/code/b" }]);
+      await h.store.openRepo("/code/mine");
+      await run;
+      const active = h.state().openTabs.find((tab) => tab.id === h.state().activeTabId);
+      expect(active?.path).toBe("/code/mine");
+    });
+  });
+
   it("reads a restored background tab's branches on first activation, though it was fully loaded just before the restore", async () => {
     const { get, writable } = await import("svelte/store");
     const { createRepoStore } = await import("../stores/repoStore");

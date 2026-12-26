@@ -117,6 +117,8 @@ So that I can customize Waylode without running anyone's code. On 2026-11-29 the
   - **Then** none of its CSS, palette commands or slots apply until the user enables it again from a card showing the full CSS, commands and slots, and an enable carrying a stale content hash is refused.
 
 
+**Note (2026-12-25), VS Code extensions.** A local `.vsix` file can be installed in Settings → VS Code extensions under the rules of this story: off until enabled, consent bound to the file's SHA-256, off again when it changes, and off in safe mode. Only its declared themes, snippets and language settings are read. Its code never runs, so this does not change US6: an extension that needs code still waits for that security review. Extensions are a separate store (`src-tauri/src/vscode_ext/`), not mod content, and a mod manifest naming a theme is still refused.
+
 ### US6: Sandboxed And Executable Mods (Priority: P3, Phase 4, not built)
 As an advanced user,
 I want panels contributed by a mod,

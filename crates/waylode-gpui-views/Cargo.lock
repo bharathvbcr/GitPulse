@@ -8748,6 +8748,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-core-lib",
+ "waylode-explorer",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "zeroize",
@@ -8758,6 +8759,15 @@ name = "waylode-core-lib"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "waylode-explorer"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8772,6 +8782,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "waylode",
+ "waylode-explorer",
 ]
 
 [[package]]

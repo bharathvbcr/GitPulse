@@ -101,7 +101,7 @@ describe("ViewBar", () => {
       expect(body).toContain('data-page-search="palette"');
       expect(body.indexOf("data-viewbar-repo-only")).toBeLessThan(body.indexOf('id="gitpulse-page-search"'));
       // It names the repository it searches.
-      expect(body).toContain("Search view-bar: commands, / files, @ branches, # commits");
+      expect(body).toContain("Search view-bar: commands, files, branches, text");
       expect(body).toContain('aria-label="Search view-bar"');
     }
   });

@@ -46,6 +46,7 @@
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import X from "@lucide/svelte/icons/x";
   import Puzzle from "@lucide/svelte/icons/puzzle";
+  import Blocks from "@lucide/svelte/icons/blocks";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Sliders from "@lucide/svelte/icons/sliders";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
@@ -54,6 +55,7 @@
   import Moon from "@lucide/svelte/icons/moon";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
+  const loadExtensionsSection = () => import("./settings/ExtensionsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
@@ -1057,6 +1059,7 @@
     views: Eye,
     features: ToggleRight,
     mods: Puzzle,
+    extensions: Blocks,
     terminal: SquareTerminal,
     profiles: Sliders,
     graph: GitBranch,
@@ -1797,6 +1800,12 @@
                 <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
                   {#if isOpen && activeSection === "mods"}
                     <LazyMount load={loadModsSection} name="Mods manager" />
+                  {/if}
+                </div>
+              {:else if entry.id === "extensions"}
+                <div data-setting="extensions-manager" hidden={!shown("extensions-manager")}>
+                  {#if isOpen && activeSection === "extensions"}
+                    <LazyMount load={loadExtensionsSection} name="VS Code extensions" />
                   {/if}
                 </div>
               {:else if entry.id === "terminal"}

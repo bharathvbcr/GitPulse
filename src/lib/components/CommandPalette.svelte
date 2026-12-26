@@ -1,24 +1,35 @@
 <!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
+<script module lang="ts">
+  /** Queries that led somewhere, this session, shared by the dialog and the inline card. */
+  const recentQueries: string[] = [];
+  const MAX_RECENT_QUERIES = 20;
+  function rememberQuery(query: string) {
+    const text = query.trim();
+    if (!text) return;
+    const held = recentQueries.indexOf(text);
+    if (held >= 0) recentQueries.splice(held, 1);
+    recentQueries.unshift(text);
+    recentQueries.length = Math.min(recentQueries.length, MAX_RECENT_QUERIES);
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
-  import FileCode from "@lucide/svelte/icons/file-code";
   import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
-  import GitBranch from "@lucide/svelte/icons/git-branch";
-  import GitCommit from "@lucide/svelte/icons/git-commit";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import Info from "@lucide/svelte/icons/info";
-  import { currentRepoPath, repoStore, type BranchInfo } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { isPromptOpen } from "../stores/modalStore";
-  import { sameRepo, isCaseInsensitiveFs, displayName } from "../repos/paths";
+  import { displayName } from "../repos/paths";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
@@ -28,20 +39,24 @@
   import { isMacOS } from "../platform";
   import { keymapStore } from "../stores/keymapStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
-  import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import MissingToolNotice from "./MissingToolNotice.svelte";
-  import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable, type PaletteHostActions } from "../palette/catalog";
+  import { buildCommands, copyFromPalette, helpCommands, repoUnavailable, type PaletteHostActions } from "../palette/catalog";
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
-  import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
+  import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, rankScored, readFrecency, recordFrecency, actionFailure, CHANGES_REPOSITORY, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { isPullRequestNumberQuery, pullRequestItems, pullRequestNumberNote, pullRequestsNumbered, unlistedPullRequestItem, withPullRequests } from "../palette/pullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import { openPullRequest } from "../github/openPullRequest";
   import { branchNames, pullRequestForBranch } from "../github/pullRequestMatch";
-  import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { emptySearch, scheduleSearch, type SearchResult } from "../palette/search";
+  import { createFileSearch, NO_FILES, type FileAnswer } from "../palette/files";
+  import { LABEL_PREFIX, markedChunks, matchPositions } from "../palette/match";
+  import { recentFiles } from "../palette/recentFiles";
+  import { branchItems, commitItems, composeMixed, composeStart, fileItems, filesFromHistory, looksLikeSymbol, MIXED_LIMITS, namesSomething, parseFileTarget, symbolItems, textItems, workspaceItems } from "../palette/results";
+  import { suggestionRows } from "../palette/suggest";
   import { consumePaletteOpenSignal } from "../palette/openRequest";
 
   /**
@@ -88,8 +103,16 @@
   let actionError = $state<string | null>(null);
   let actionNotice = $state<string | null>(null);
   let retrySignal = $state(0);
-  let searchResult = $state(emptySearch());
-  let history = $state<Frecency>(new Map());
+  /** The row the arrows or pointer moved to, if any. */
+  let chosenId = $state<string | null>(null);
+  /** A command that changes the repository, found by guessing at a misspelling: it takes a second Enter. */
+  let armedId = $state<string | null>(null);
+  /** An Enter waiting for the files, with the row it was pressed on. */
+  let runWhenReady = $state<{ id: string | undefined } | null>(null);
+  /** Earlier queries, newest first; ↑ in an empty field brings them back. */
+  let recalled = -1;
+  let searchResult = $state.raw(emptySearch());
+  let history = $state.raw<Frecency>(readFrecency(storage()));
   let inputEl: HTMLInputElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
 
@@ -102,120 +125,213 @@
   let effectiveSearchText = $derived(parsed.text);
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
   let repoPath = $derived($currentRepoPath);
-  let commands = $derived([
+  // Everything below is derived only while the palette is open. It stays
+  // mounted once used, and the stores it reads publish all day.
+  let commands = $derived(isOpen ? [
     ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
     ...buildModPaletteItems(
       activeModPaletteCommands($modStore),
       $featureStore.disabled,
     ),
-  ]);
-  let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
+  ] : []);
+  const mixed = $derived(mode === "everything");
+  let isRemoteSearch = $derived(mode === "symbols" || mode === "workspace" || mode === "text");
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);
 
-  // Query text does not reload the file list; filtering operates on the current
-  // snapshot. The opening epoch, repository generation and Retry refresh it.
   const repoGeneration = $derived($repoStore.generation);
+  const searchable = $derived(isOpen && repoPath && !repoUnavailable($repoStore) ? repoPath : null);
+
+  // Files: asked at every keystroke, answered by the native index. The last
+  // answer stays on screen until the next one, so the list never blinks.
+  let fileAnswer = $state.raw<FileAnswer>(NO_FILES);
+  const fileSearch = createFileSearch((answer) => { fileAnswer = answer; });
+  const fileTarget = $derived(parseFileTarget(effectiveSearchText));
+  const wantsFiles = $derived(mode === "files" || mixed);
+  const fileLimit = $derived(mode === "files" ? PAGE_SIZE : MIXED_LIMITS.files);
+  const filePage = $derived(mode === "files" ? page : 0);
   $effect(() => {
-    const open = isOpen;
-    const searchMode = mode;
-    const path = repoPath;
-    const generation = repoGeneration;
-    const searchText = searchMode === "files" ? "" : effectiveSearchText;
-    const semantic = searchMode === "workspace" ? parsed.semantic : false;
-    void generation; void retrySignal;
-    if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
+    const path = searchable;
+    void repoGeneration; void retrySignal;
+    const text = fileTarget.text;
+    const offset = filePage * PAGE_SIZE;
+    const limit = fileLimit;
+    if (!path || !wantsFiles) {
+      fileSearch.cancel();
+      fileAnswer = NO_FILES;
+      return;
+    }
+    untrack(() => {
+      if (fileAnswer.request?.repoPath !== path) fileAnswer = NO_FILES;
+      const { selectedFilePath, statuses } = get(repoStore);
+      fileSearch.ask({
+        repoPath: path, text, offset, limit,
+        context: {
+          open_file: selectedFilePath,
+          recent: [...new Set([...recentFiles(path), ...filesFromHistory(history, path)])].slice(0, 40),
+          changed: statuses.slice(0, 100).map((status) => status.path),
+        },
+      });
+    });
+  });
+  $effect(() => () => fileSearch.cancel());
+  /** The file rows on screen answer an older query. Enter waits rather than open the wrong file. */
+  const filesPending = $derived(Boolean(searchable) && wantsFiles && !(
+    fileAnswer.request?.repoPath === searchable && fileAnswer.request.text === fileTarget.text && fileAnswer.request.offset === filePage * PAGE_SIZE
+      && fileAnswer.request.limit >= fileLimit));
+
+  // The slower searches, each with its own lifecycle. The mixed list asks for
+  // a few rows of each, once there is enough typed to be worth a process.
+  $effect(() => {
+    void repoGeneration; void retrySignal;
+    const text = effectiveSearchText;
+    if (!searchable || !isRemoteSearch || !text) {
       searchResult = emptySearch();
       return;
     }
-    return scheduleSearch({ mode: searchMode, repoPath: path, text: searchText, semantic }, result => { searchResult = result; });
+    return scheduleSearch({ mode, repoPath: searchable, text, semantic: parsed.semantic }, result => { searchResult = result; });
+  });
+  let mixedSymbols = $state.raw<SearchResult>(emptySearch());
+  let mixedText = $state.raw<SearchResult>(emptySearch());
+  $effect(() => {
+    void repoGeneration;
+    const text = effectiveSearchText;
+    mixedSymbols = emptySearch();
+    if (!searchable || !mixed || !looksLikeSymbol(text)) return;
+    return scheduleSearch({ mode: "symbols", repoPath: searchable, text, semantic: false }, result => { mixedSymbols = result; });
+  });
+  $effect(() => {
+    void repoGeneration;
+    const text = effectiveSearchText;
+    mixedText = emptySearch();
+    if (!searchable || !mixed || text.length < 3 || fileTarget.line !== null) return;
+    return scheduleSearch({ mode: "text", repoPath: searchable, text, semantic: false, limit: MIXED_LIMITS.text }, result => { mixedText = result; });
   });
 
-  function changeMode(next: PaletteMode) {
-    setQuery(PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ">");
+  /** Switches mode, keeping what was typed: the words are usually still the question. */
+  function changeMode(next: PaletteMode, keep = "") {
+    setQuery(`${PALETTE_MODES.find(entry => entry.mode === next)?.prefix ?? ""}${keep}`);
     actionError = null;
     actionNotice = null;
     focusInput();
   }
 
-  function selectFile(path: string) {
-    repoStore.selectFilePath(path);
-    repoStore.setActiveTab("code", "explorer");
-  }
-
-  async function openWorkspaceHit(root: string, filePath: string) {
-    const opened = await repoStore.openRepo(root);
-    const current = get(repoStore);
-    if (!opened || !current.currentPath || !sameRepo(root, current.currentPath, { caseInsensitive: isCaseInsensitiveFs() })) {
-      throw Error(current.error || "The target repository couldn't be opened. No file was selected.");
-    }
-    selectFile(filePath);
-  }
-
-  let pullRequests = $derived(mode === "branches" || mode === "commits"
+  const files = $derived(searchable ? fileItems(searchable, fileAnswer.report, fileTarget) : []);
+  const pullRequests = $derived(isOpen && (mode === "branches" || mode === "commits")
     ? pullRequestItems($currentPullRequests.read, repoPath, pr => openPullRequest(pr.number, { repoPath, url: pr.url }))
     : []);
-
-  const pullRequestScope = $derived({
+  const listsBranches = $derived(Boolean(searchable) && (mode === "branches" || mixed));
+  const pullRequestScope = $derived(listsBranches ? {
     defaultBranch: $repoStore.defaultBranch,
     remote: $currentPullRequests.read?.remote,
     branchNames: branchNames($repoStore.branches),
-  });
+  } : null);
+  const branches = $derived(listsBranches && pullRequestScope
+    ? branchItems($repoStore, branch => pullRequestForBranch($currentPullRequests.byHead, branch, pullRequestScope))
+    : []);
+  const commits = $derived(searchable && (mode === "commits" || mixed) && $graphStore.visiblePath === searchable ? commitItems(searchable, $graphStore.commits) : []);
+  const NOTHING = { rows: [], corrected: null };
+  // Ranked apart from the slow answers, which arrive without a new query.
+  const rankedCommands = $derived(mode === "commands" || mode === "repositories" || (mixed && effectiveSearchText)
+    ? rankScored(mode === "repositories" ? commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category)) : commands, effectiveSearchText, history, { meaning: true })
+    : NOTHING);
+  const rankedBranches = $derived(mixed && effectiveSearchText.length > 1 ? rankScored(branches, effectiveSearchText, history, { scatter: false }) : NOTHING);
+  const rankedCommits = $derived(mixed && effectiveSearchText.length > 2 ? rankScored(commits, effectiveSearchText, history, { scatter: false }) : NOTHING);
 
-  /** A branch says which pull request it is the head of, and is found by that title too. */
-  function branchDetail(branch: BranchInfo) {
-    const pr = pullRequestForBranch($currentPullRequests.byHead, branch, pullRequestScope);
-    const detail = branch.is_current ? "Current branch" : `${branch.last_author} · ${branch.last_summary}`;
-    return pr ? { description: `#${pr.number} · ${detail}`, keywords: pr.title } : { description: detail };
-  }
-
-  let allAvailableItems = $derived.by<PaletteItem[]>(() => {
-    if (mode === "help") return helpCommands(changeMode);
-    if (mode === "repositories") return commands.filter(command => ["Repositories", "Open repositories", "Recent repositories"].includes(command.category));
-    if (mode === "files") return searchResult.files.map(path => ({ id: `file:${repoPath}:${path}`, label: path.split("/").pop() ?? path, description: path, filePath: path, category: "Repository files", icon: FileCode, action: () => selectFile(path) }));
-    if (mode === "symbols") return searchResult.symbols.map(hit => ({ id: `symbol:${repoPath}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Code Intelligence", icon: FileCode, action: () => selectFile(hit.file_path) }));
-    if (mode === "workspace") return searchResult.workspace.map(hit => {
-      const root = workspaceRoot(hit.repo, searchResult.repos);
-      return { id: `ws:${hit.repo}:${hit.file_path}:${hit.symbol_name}:${hit.span_start_line}`, label: hit.symbol_name, description: `${hit.repo} · ${hit.kind} · ${hit.file_path}:${hit.span_start_line}`, filePath: hit.file_path, category: "Cross-repo symbols", icon: FileCode, disabledReason: root ? undefined : `The workspace registry cannot uniquely resolve ${hit.repo}. Open Map to repair its registration.`, action: () => { if (root) return openWorkspaceHit(root, hit.file_path); } };
-    });
-    if (mode === "branches") return $repoStore.branches.map(branch => ({ id: `branch:${repoPath}:${branch.name}`, label: branch.name, ...branchDetail(branch), category: branch.is_remote ? "Remote branches" : "Local branches", icon: GitBranch, disabledReason: branch.is_current ? "This branch is already checked out." : worktreeUnavailable($repoStore), action: () => repoStore.checkoutBranch(checkoutNameFor(branch)) }));
-    if (mode === "commits") {
-      if ($graphStore.visiblePath !== repoPath) return [];
-      return $graphStore.commits.map(commit => ({ id: `commit:${repoPath}:${commit.id}`, label: commit.summary, description: `${commit.id.slice(0, 8)} · ${commit.author_name}`, keywords: `${commit.id} ${commit.author_email}`, category: "Loaded commits", icon: GitCommit, action: async () => { await repoStore.selectCommitDiff(commit.id); repoStore.setActiveTab("history", "diff"); } }));
-    }
-    return commands;
-  });
+  /** A repaired spelling is a guess, and counts for half beside what was typed. */
+  const filesBest = $derived((fileAnswer.report?.hits[0]?.score ?? -1) / (fileAnswer.report?.corrected ? 2 : 1));
+  const named = $derived(namesSomething({ files: { best: filesBest }, branches: rankedBranches, commits: rankedCommits }));
 
   // Remote providers own relevance (including TF-IDF); do not refilter their
   // results by the literal query or reorder them by local usage counts.
-  let matchedItems = $derived(mode === "symbols" || mode === "workspace"
-    ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
-    : mode === "branches"
-      ? withPullRequests(rankItems(allAvailableItems, effectiveSearchText, history), rankItems(pullRequests, effectiveSearchText, history), effectiveSearchText)
-      : mode === "commits"
-        ? [...pullRequestsNumbered(pullRequests, effectiveSearchText), ...rankItems(allAvailableItems, effectiveSearchText, history),
-          ...unlistedPullRequestItem($currentPullRequests.read, repoPath, effectiveSearchText, (number, url) => openPullRequest(number, { repoPath, url }))]
-        : rankItems(allAvailableItems, effectiveSearchText, history));
-  let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));
-  let filteredCommands = $derived(matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
+  const distinct = (items: PaletteItem[]) => {
+    const seen = new Set<string>();
+    return items.filter(({ id }) => !seen.has(id) && seen.add(id));
+  };
+  let matchedItems = $derived.by<PaletteItem[]>(() => {
+    switch (mode) {
+      case "help": return rankItems(helpCommands(changeMode), effectiveSearchText, history);
+      case "commands":
+      case "repositories": return rankedCommands.rows.map(({ item }) => item);
+      case "files": return files;
+      case "branches": return withPullRequests(rankItems(branches, effectiveSearchText, history), rankItems(pullRequests, effectiveSearchText, history), effectiveSearchText);
+      case "commits": return [...pullRequestsNumbered(pullRequests, effectiveSearchText), ...rankItems(commits, effectiveSearchText, history),
+        ...unlistedPullRequestItem($currentPullRequests.read, repoPath, effectiveSearchText, (number, url) => openPullRequest(number, { repoPath, url }))];
+      case "symbols": return searchable ? distinct(symbolItems(searchable, searchResult.symbols)) : [];
+      case "text": return searchable ? distinct(textItems(searchable, searchResult.text)) : [];
+      case "workspace": return distinct(workspaceItems(searchResult));
+      case "everything":
+        if (!effectiveSearchText) return composeStart(suggestionRows(commands, $repoStore), files.filter(({ category }) => category !== "File"), commands, history);
+        return composeMixed({
+          text: effectiveSearchText,
+          commands: rankedCommands,
+          files: { items: files, total: fileAnswer.report?.total ?? 0, best: filesBest },
+          branches: rankedBranches,
+          commits: rankedCommits,
+          symbols: searchable ? distinct(symbolItems(searchable, mixedSymbols.symbols)) : [],
+          matches: searchable ? distinct(textItems(searchable, mixedText.text)) : [],
+          more: (next) => changeMode(next, effectiveSearchText),
+        });
+    }
+  });
+  // Files arrive a page at a time; every other list is whole and paged here.
+  let resultCount = $derived(mode === "files" ? (fileAnswer.report?.total ?? 0) : matchedItems.length);
+  let pageCount = $derived(Math.max(1, Math.ceil(resultCount / PAGE_SIZE)));
+  let filteredCommands = $derived(mode === "files" ? matchedItems : matchedItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE));
   let activeCommand = $derived(filteredCommands[highlighted]);
-  let requiresRepo = $derived(!["commands", "help", "repositories"].includes(mode));
+  const corrected = $derived(mode === "files" ? fileAnswer.report?.corrected : mode === "commands" || mode === "repositories" ? rankedCommands.corrected
+    : mixed && !named ? rankedCommands.corrected ?? (rankedCommands.rows.length ? null : fileAnswer.report?.corrected) : null);
+  /** Why part of the mixed list is missing. Said quietly: the rest of it is still an answer. */
+  const missingSources = $derived(!mixed || !effectiveSearchText ? null : [
+    fileAnswer.error,
+    mixedSymbols.failed ? `Symbols weren't searched: ${mixedSymbols.note}` : null,
+    mixedText.failed ? `Text in files wasn't searched: ${mixedText.note}` : null,
+  ].filter(Boolean).join(" · ") || null);
+  /** Nothing found so far, and a newer listing is still to be looked in. */
+  const filesUnsettled = $derived(filesPending || (fileAnswer.refreshing && !fileAnswer.report?.total));
+  const stillSearching = $derived(mode === "files" ? filesUnsettled : mixed ? filesUnsettled || mixedSymbols.loading || mixedText.loading : searchResult.loading);
+  let requiresRepo = $derived(!["everything", "commands", "help", "repositories"].includes(mode));
   let unavailable = $derived(requiresRepo ? repoUnavailable($repoStore) : undefined);
-  let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? searchResult.note : null));
+  let searchNote = $derived(symbolSearchNote ?? workspaceSearchNote ?? (mode === "files" ? fileAnswer.error : mode === "text" ? searchResult.note : null));
   let numberNote = $derived(mode === "commits" && repoPath && isPullRequestNumberQuery(effectiveSearchText)
     ? pullRequestNumberNote($currentPullRequests.read) : null);
   let historyNote = $derived(mode === "commits" ?
     ($graphStore.visiblePath !== repoPath ? "History has not loaded for this repository. Open History to load commits." :
       $graphStore.error ? `History unavailable: ${$graphStore.error}` :
       `${$graphStore.commits.length} loaded commits${$graphStore.hasMore ? "; older commits are available in History" : ""}. ${$graphStore.notices.join(" ")}`) : null);
-  let resultSummary = $derived(searchResult.loading && isRemoteSearch ? "Searching…" :
-    `${matchedItems.length ? page * PAGE_SIZE + 1 : 0}–${Math.min((page + 1) * PAGE_SIZE, matchedItems.length)} of ${matchedItems.length} results`);
+  const searchFailed = $derived(mode === "files" ? Boolean(fileAnswer.error && !fileAnswer.report) : searchResult.failed);
+  let resultSummary = $derived(stillSearching && !matchedItems.length ? "Searching…" :
+    mixed ? `${matchedItems.length} results${stillSearching ? ", still searching…" : ""}` :
+    `${resultCount ? (page * PAGE_SIZE + 1).toLocaleString("en-US") : 0}–${Math.min((page + 1) * PAGE_SIZE, resultCount).toLocaleString("en-US")} of ${resultCount.toLocaleString("en-US")} results`);
 
   $effect(() => {
     void query; void repoPath;
-    untrack(() => { page = 0; highlighted = 0; actionError = null; actionNotice = null; });
+    untrack(() => { page = 0; highlighted = 0; actionError = null; actionNotice = null; runWhenReady = null; chosenId = null; armedId = null; });
+  });
+  // Rows can be added above the one that was moved to; the highlight stays on
+  // that row, not on its old place.
+  $effect(() => {
+    const at = chosenId ? filteredCommands.findIndex(({ id }) => id === chosenId) : -1;
+    if (at >= 0) untrack(() => { highlighted = at; });
+  });
+  // The Enter pressed while the answer was on its way.
+  $effect(() => {
+    if (!runWhenReady || filesPending) return;
+    // An older listing that has nothing may only be missing a new file.
+    if (fileAnswer.refreshing && !fileAnswer.report?.total) return;
+    untrack(() => {
+      const pressed = runWhenReady;
+      runWhenReady = null;
+      const at = chosenId ? filteredCommands.findIndex(({ id }) => id === chosenId) : 0;
+      const row = filteredCommands[at];
+      // Enter ran ahead of the list, so it may open a file but never run a
+      // command that was not under it when it was pressed.
+      if (row && (row.source === "files" || row.id === pressed?.id)) void run(at);
+      else actionNotice = chosenId ? "The result you chose no longer matches." : row ? `Press Enter again to run “${row.label}”.` : "No file matched.";
+    });
   });
   $effect(() => {
+    if (filesPending) return;
     if (page >= pageCount) untrack(() => { page = pageCount - 1; });
     if (highlighted >= filteredCommands.length) untrack(() => { highlighted = Math.max(0, filteredCommands.length - 1); });
   });
@@ -239,6 +355,44 @@
   /** A file, branch, commit or symbol lives on the repository page: bring it back from Fleet, Agents or Tasks. */
   function showRepositoryPage() { interfaceStore.setGlobalSurface("repository"); }
 
+  /** Whether the first row can be run before the files have answered: a command named outright. */
+  function certain(index: number): boolean {
+    const row = filteredCommands[index];
+    return Boolean(row && mixed && row.source !== "files" && !rankedCommands.corrected && (chosenId || (rankedCommands.rows[0]?.item.id === row.id && rankedCommands.rows[0].score >= LABEL_PREFIX)));
+  }
+
+  /** Enter: runs the row, or waits for the answer to what was just typed. */
+  function submit() {
+    const row = filteredCommands[highlighted];
+    if (row ? filesPending && (mode === "files" || effectiveSearchText) && !certain(highlighted) : filesUnsettled) {
+      runWhenReady = { id: row?.source === "files" ? undefined : row?.id };
+    }
+    else void run(highlighted);
+  }
+
+  /** ⌘↵ and ⇧↵: the row's other uses. The palette closes only once one worked. */
+  async function runOther(kind: "editor" | "copy") {
+    const command = filteredCommands[highlighted];
+    if (!command || pendingAction || filesPending) return;
+    const other = kind === "copy" ? command.copy && (() => copyFromPalette(command.copy!.text, command.copy!.what)) : command.openInEditor;
+    actionError = null;
+    actionNotice = other ? null : kind === "copy" ? "This result has nothing to copy." : "Only files, symbols and text open in the editor.";
+    if (!other) return;
+    const epoch = openEpoch;
+    pendingAction = command.id;
+    try {
+      const failure = actionFailure(await other());
+      if (openEpoch !== epoch) { if (failure) repoStore.setError(failure); return; }
+      if (failure) { actionError = failure; return; }
+      if (command.source === "files") history = recordFrecency(history, command.id, storage());
+      close();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (isOpen && openEpoch === epoch) actionError = message;
+      else repoStore.setError(message);
+    } finally { pendingAction = null; }
+  }
+
   async function run(index: number) {
     const command = filteredCommands[index];
     if (!command || pendingAction) return;
@@ -249,9 +403,15 @@
       focusInput();
       return;
     }
-    // The mode the result was listed under; typing during the action may change it.
-    const lands = modeLandsOnRepositoryPage(mode);
+    if (rankedCommands.corrected && command.category === CHANGES_REPOSITORY && !command.closeBefore && !chosenId && armedId !== command.id) {
+      armedId = command.id;
+      actionNotice = `“${rankedCommands.corrected}” is a guess. Press Enter again to run “${command.label}”.`;
+      return;
+    }
+    // The mode the result came from; typing during the action may change it.
+    const lands = modeLandsOnRepositoryPage(command.source ?? mode);
     const epoch = openEpoch;
+    const ranQuery = query;
     pendingAction = command.id;
     actionError = null;
     actionNotice = null;
@@ -264,7 +424,10 @@
         return;
       }
       if (lands) showRepositoryPage();
-      if (!command.keepOpen) history = recordFrecency(history, command.id, storage());
+      if (!command.keepOpen) {
+        history = recordFrecency(history, command.id, storage());
+        rememberQuery(ranQuery);
+      }
       if (!command.keepOpen && openEpoch === epoch) close();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -287,7 +450,7 @@
         : typeof (eventOrQuery as CustomEvent<{ initialQuery?: string }> | undefined)?.detail?.initialQuery === "string"
           ? (eventOrQuery as CustomEvent<{ initialQuery?: string }>).detail.initialQuery!
           : "";
-    dialogQuery = initial; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    dialogQuery = initial; page = 0; highlighted = 0; chosenId = null; recalled = -1; actionError = null; actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
   }
@@ -295,11 +458,15 @@
   function changePage(next: number) {
     page = Math.max(0, Math.min(next, pageCount - 1));
     highlighted = 0;
+    chosenId = null;
+    runWhenReady = null;
     actionNotice = null;
     focusInput();
   }
 
   function setHighlight(next: number) {
+    chosenId = filteredCommands[next]?.id ?? null;
+    runWhenReady = null;
     if (next !== highlighted) {
       highlighted = next;
       actionNotice = null;
@@ -327,7 +494,29 @@
       event.preventDefault(); event.stopImmediatePropagation(); close(); return;
     }
     // Buttons (mode chips, Retry, paging) keep native Enter/Space behavior.
-    if (event.target !== (dropdown ? dropdown.input : inputEl) || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.target !== (dropdown ? dropdown.input : inputEl) || event.altKey) return;
+    if (event.key === "Enter" && (event.shiftKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      void runOther(event.shiftKey ? "copy" : "editor");
+      return;
+    }
+    // Ctrl+N and Ctrl+P step the list, as they do in a shell or an editor.
+    const step = event.ctrlKey && !event.metaKey && !event.shiftKey ? { n: 1, p: -1 }[event.key.toLowerCase()] : undefined;
+    if (step) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      setHighlight(Math.max(0, Math.min(highlighted + step, filteredCommands.length - 1)));
+      return;
+    }
+    if (event.metaKey || event.ctrlKey) return;
+    // Recalling goes on only while the field holds the query it brought back.
+    const recalling = recalled >= 0 && query === recentQueries[recalled];
+    const older = recalling ? recalled + 1 : 0;
+    if (event.key === "ArrowUp" && highlighted === 0 && (!query || recalling) && recentQueries[older]) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      recalled = older;
+      setQuery(recentQueries[recalled]);
+      return;
+    }
     if (!["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp", "Enter"].includes(event.key)) return;
     event.preventDefault(); event.stopImmediatePropagation();
     if (event.key === "ArrowDown") setHighlight(Math.min(highlighted + 1, Math.max(0, filteredCommands.length - 1)));
@@ -336,7 +525,7 @@
     else if (event.key === "End") setHighlight(Math.max(0, filteredCommands.length - 1));
     else if (event.key === "PageDown") changePage(page + 1);
     else if (event.key === "PageUp") changePage(page - 1);
-    else void run(highlighted);
+    else submit();
   }
 
   $effect(() => {
@@ -349,12 +538,13 @@
   // Inline, each opening is a fresh session, as `requestOpen` is for the
   // dialog: a new epoch (a late action result from the last one is dropped),
   // the current frecency, the first page.
+  const inlineOpen = $derived(Boolean(dropdown?.open));
   $effect(() => {
-    if (!dropdown?.open) return;
+    if (!inlineOpen) return;
     untrack(() => {
       openEpoch += 1;
       history = readFrecency(storage());
-      page = 0; highlighted = 0; actionError = null; actionNotice = null;
+      page = 0; highlighted = 0; chosenId = null; recalled = -1; actionError = null; actionNotice = null;
     });
   });
   // The field carries the combobox; it names the highlighted option.
@@ -387,15 +577,17 @@
   });
 </script>
 
+{#snippet marked(text: string, marks: readonly number[])}{#each markedChunks(text, marks) as part}{#if part.matched}<b>{part.text}</b>{:else}{part.text}{/if}{/each}{/snippet}
+
 {#snippet modesNav()}
   <nav class="palette-modes" aria-label="Search mode">
-    {#each PALETTE_MODES as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode)}><span>{entry.label}</span><kbd>{entry.prefix}</kbd></button>{/each}
+    {#each PALETTE_MODES as entry}<button type="button" aria-pressed={mode === entry.mode} title={entry.hint} onclick={() => changeMode(entry.mode, mode === "help" ? "" : effectiveSearchText)}><span>{entry.label}</span>{#if entry.prefix}<kbd>{entry.prefix}</kbd>{/if}</button>{/each}
   </nav>
 {/snippet}
 
 <!-- Everything under the header, shared by the dialog and the inline card. -->
 {#snippet cardBody()}
-  <div class="palette-meta"><span>{mode === "commands" && !effectiveSearchText && history.size ? "Suggested & recent" : currentMode.label}</span><span id="{idp}-status" role="status" aria-live="polite">{resultSummary}</span></div>
+  <div class="palette-meta"><span>{#if corrected}Showing <b>{corrected}</b> for “{effectiveSearchText}”{:else}{currentMode.label}{/if}</span><span id="{idp}-status" role="status" aria-live="polite">{resultSummary}</span></div>
   {#if unavailable}<div class="palette-notice" role="status">{unavailable}<button type="button" class="gp-btn" onclick={() => changeMode("repositories")}>Choose a repository</button></div>{/if}
   {#if mode === "symbols" && searchResult.failed}
     <!-- Only a missing CLI or index earns the Set up / Build button; a timeout
@@ -407,32 +599,34 @@
     </MissingToolNotice>
   {/if}
   {#if (searchNote || historyNote) && !(mode === "symbols" && searchResult.failed)}
-    <div class="palette-notice" class:palette-warning={searchResult.failed} role="status">
+    <div class="palette-notice" class:palette-warning={searchFailed} role="status">
       <p>{searchNote ?? historyNote}{#if numberNote}{" "}{numberNote}{/if}</p>
-      {#if isRemoteSearch}
+      {#if isRemoteSearch || mode === "files"}
         <button type="button" class="gp-btn" onclick={() => retrySignal += 1} disabled={searchResult.loading}>Try search again</button>
       {/if}
       {#if mode === "workspace" || mode === "commits"}<button type="button" class="gp-btn" disabled={!repoPath} onclick={() => { showRepositoryPage(); repoStore.setActiveTab(mode === "workspace" ? "code" : "history", mode === "workspace" ? "map" : "graph"); close(); }}>Open {mode === "workspace" ? "Map" : "History"}</button>{/if}
     </div>
   {/if}
-  <div bind:this={listEl} id={listboxId} class="palette-results scroll-py-8" use:scrollEdgeFade role="listbox" aria-label={currentMode.label} aria-busy={searchResult.loading || Boolean(pendingAction)}>
-    {#if searchResult.loading && isRemoteSearch}
+  <div bind:this={listEl} id={listboxId} class="palette-results scroll-py-8" use:scrollEdgeFade role="listbox" aria-label={currentMode.label} aria-busy={stillSearching || Boolean(pendingAction)}>
+    {#if stillSearching && !filteredCommands.length}
       <div class="palette-empty" role="status"><LoaderCircle size={22} class="palette-spinner" /><strong>Searching {currentMode.label.toLowerCase()}…</strong><span>Results will appear here.</span></div>
     {:else}
       {#each filteredCommands as cmd, i (cmd.id)}
+        {#if cmd.group && cmd.group !== filteredCommands[i - 1]?.group}<div class="palette-group" role="presentation">{cmd.group}</div>{/if}
         <button id={`${idp}-option-${i}`} type="button" role="option" aria-selected={i === highlighted} aria-disabled={Boolean(cmd.disabledReason) || Boolean(pendingAction)} aria-label={cmd.label} aria-describedby={`${idp}-description-${i}`}
           tabindex="-1" data-highlighted={i === highlighted ? "true" : "false"} class="palette-option" class:palette-disabled={Boolean(cmd.disabledReason)}
           onclick={() => void run(i)} onpointermove={() => setHighlight(i)}>
           <span class="palette-icon">{#if pendingAction === cmd.id}<LoaderCircle size={17} class="palette-spinner" />{:else if cmd.filePath}<LanguageLogo filePath={cmd.filePath} size={17} />{:else}<cmd.icon size={17} />{/if}</span>
-          <span class="palette-copy"><span class="palette-label">{#each highlightMatches(cmd.label, effectiveSearchText) as part}{#if part.matched}<b>{part.text}</b>{:else}{part.text}{/if}{/each}</span><span class="palette-description" id={`${idp}-description-${i}`}>{cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category) : (cmd.disabledReason ?? cmd.description ?? cmd.category)}</span></span>
+          <span class="palette-copy"><span class="palette-label">{@render marked(cmd.label, cmd.labelMarks ?? matchPositions(cmd.label, corrected ?? effectiveSearchText))}</span><span class="palette-description" id={`${idp}-description-${i}`}>{#if cmd.descriptionMarks && cmd.description}{@render marked(cmd.description, cmd.descriptionMarks)}{:else}{cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category) : (cmd.disabledReason ?? cmd.description ?? cmd.category)}{/if}</span></span>
           <span class="palette-trailing">{#if cmd.badge}<span class="gp-chip shrink-0" data-kind="label" data-tone="accent" data-palette-badge="">{cmd.badge}</span>{/if}{#if cmd.shortcut}<kbd class="gp-keycap">{shortcutTextLabel(cmd.shortcut, $hostPlatform.os)}</kbd>{:else}<span class="palette-category">{cmd.category}</span>{/if}{#if i === highlighted && !cmd.disabledReason}<ArrowRight size={13} />{/if}</span>
         </button>
       {/each}
       {#if filteredCommands.length === 0}
-        <div class="palette-empty"><Search size={24} /><strong>{unavailable ? "Choose a repository to start" : !effectiveSearchText && (mode === "symbols" || mode === "workspace") ? "Start with a symbol name" : searchResult.failed ? "Search needs attention" : "No matching results"}</strong><span>{searchResult.failed ? "Use the recovery actions above to try again." : "Try another search or choose a mode above."}</span></div>
+        <div class="palette-empty"><Search size={24} /><strong>{unavailable ? "Choose a repository to start" : !effectiveSearchText && (mode === "symbols" || mode === "workspace") ? "Start with a symbol name" : !effectiveSearchText && mode === "text" ? "Type the text to find" : searchFailed ? "Search needs attention" : "No matching results"}</strong><span>{searchFailed ? "Use the recovery actions above to try again." : "Try another search or choose a mode above."}</span></div>
       {/if}
     {/if}
   </div>
+  {#if missingSources}<div class="palette-missing" title={missingSources}>{missingSources}</div>{/if}
   {#if actionError}<div role="alert" class="palette-notice palette-warning">{actionError}</div>{/if}
   {#if actionNotice}
     <div class="palette-feedback">
@@ -442,8 +636,8 @@
       </div>
     </div>
   {/if}
-  <div id="{idp}-detail" class="palette-detail" title={activeCommand?.description ?? ""}>{pendingAction ? "Action in progress…" : activeCommand?.disabledReason ?? activeCommand?.description ?? currentMode.hint}</div>
-  <footer class="palette-footer"><span><kbd>↑↓</kbd> Navigate <kbd>↵</kbd> {activeCommand?.keepOpen ? "Explore" : "Run"} <kbd>Esc</kbd> Close</span>
+  <div id="{idp}-detail" class="palette-detail" title={activeCommand?.description ?? ""}>{pendingAction ? "Action in progress…" : runWhenReady ? "Opening the best match when the files are listed…" : activeCommand?.disabledReason ?? activeCommand?.description ?? currentMode.hint}</div>
+  <footer class="palette-footer"><span><kbd>↑↓</kbd> Navigate <kbd>↵</kbd> {activeCommand?.keepOpen ? "Explore" : activeCommand?.filePath ? "Open" : "Run"}{#if activeCommand?.openInEditor}<kbd>{platformChord("⌘↵", "Ctrl+Enter", $hostPlatform.os)}</kbd> Editor{/if}{#if activeCommand?.copy}<kbd>{platformChord("⇧↵", "Shift+Enter", $hostPlatform.os)}</kbd> Copy {activeCommand.copy.what}{/if} <kbd>Esc</kbd> Close</span>
     {#if pageCount > 1}<span class="palette-pages"><button type="button" aria-label="Previous results" disabled={page === 0} onclick={() => changePage(page - 1)}>←</button><span>{page + 1} / {pageCount}</span><button type="button" aria-label="Next results" disabled={page + 1 >= pageCount} onclick={() => changePage(page + 1)}>→</button></span>{:else}<kbd>{platformChord("⌘K", "Ctrl+K", $hostPlatform.os)}</kbd>{/if}
   </footer>
 {/snippet}
@@ -504,19 +698,22 @@
   .palette-search { gap:12px; padding:19px 0 17px; }
   input { min-width:0; width:100%; background:transparent; border:0; border-radius: var(--gp-r-xs); font-size: var(--text-lg); color:var(--color-textPrimary); }
   input::placeholder { color:var(--color-textMuted); font-size: var(--text-sm); }
-  .palette-modes { display:flex; gap:3px; overflow-x:auto; padding-bottom:12px; }
-  .palette-modes button { display:flex; align-items:center; gap:5px; padding:5px 7px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
+  .palette-modes { display:flex; gap:1px; overflow-x:auto; padding-bottom:12px; }
+  .palette-modes button { display:flex; align-items:center; gap:4px; padding:5px 6px; font-size:var(--text-micro); white-space:nowrap; border-radius: var(--gp-r-full); color:var(--color-textMuted); }
   .palette-modes button[aria-pressed="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); color:var(--color-accent); }
   .palette-modes kbd { opacity:.65; font-size:var(--text-micro); }
   .palette-meta { justify-content:space-between; padding:10px 18px 7px; border-top:1px solid var(--color-border); font-size:var(--text-micro); color:var(--color-textMuted); }
   .palette-results { min-height:130px; max-height:390px; overflow-y:auto; overscroll-behavior:contain; padding:0 8px 8px; }
-  .palette-option { display:flex; align-items:center; gap:11px; text-align:left; width:100%; padding:10px; border-radius: var(--gp-r-sm); color:var(--color-textPrimary); }
+  .palette-group { padding:9px 10px 4px; font-size:var(--text-micro); font-weight:600; color:var(--color-textMuted); }
+  .palette-missing { padding:6px 18px; font-size:var(--text-micro); color:var(--color-textMuted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; flex-shrink:0; }
+  .palette-meta b { color:var(--color-textPrimary); font-weight:600; }
+  .palette-option { display:flex; align-items:center; gap:11px; text-align:left; width:100%; padding:7px 10px; border-radius: var(--gp-r-sm); color:var(--color-textPrimary); }
   .palette-option[data-highlighted="true"] { background:var(--mac-fill-surface-hover, rgb(var(--c-surface-hover))); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--color-accent) 24%, transparent); }
   .palette-icon { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:29px; height:29px; border-radius: var(--gp-r-sm); background:var(--mac-fill-bg, rgb(var(--c-bg))); color:var(--color-textMuted); }
   .palette-option[data-highlighted="true"] .palette-icon { color:var(--color-accent); }
-  .palette-copy { display:flex; flex:1; min-width:0; flex-direction:column; gap:3px; }
+  .palette-copy { display:flex; flex:1; min-width:0; flex-direction:column; gap:2px; }
   .palette-label { font-size: var(--text-xs); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-  .palette-label b { color:var(--color-accent); font-weight:600; }
+  .palette-label b,.palette-description b { color:var(--color-accent); font-weight:600; }
   .palette-description { font-size:var(--text-micro); color:var(--color-textMuted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .palette-disabled .palette-label,.palette-disabled .palette-icon { color:var(--color-textMuted); }
   .palette-trailing { display:flex; align-items:center; gap:10px; color:var(--color-textMuted); font-size:var(--text-micro); }

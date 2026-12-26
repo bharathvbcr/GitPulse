@@ -873,6 +873,41 @@ fn extension_language(ext: &str) -> LanguageInfo {
             color_hex: "#355570",
             category: "programming",
         },
+        "gdshader" | "gdshaderinc" => LanguageInfo {
+            name: "Godot Shader",
+            color_hex: "#478cbf",
+            category: "programming",
+        },
+        "tscn" | "tres" | "godot" => LanguageInfo {
+            name: "Godot Resource",
+            color_hex: "#355570",
+            category: "data",
+        },
+        "unity" | "prefab" => LanguageInfo {
+            name: "Unity Asset",
+            color_hex: "#222c37",
+            category: "data",
+        },
+        "shader" => LanguageInfo {
+            name: "ShaderLab",
+            color_hex: "#222c37",
+            category: "programming",
+        },
+        "hlsl" | "hlsli" | "cginc" | "usf" | "ush" => LanguageInfo {
+            name: "HLSL",
+            color_hex: "#aace60",
+            category: "programming",
+        },
+        "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese" => LanguageInfo {
+            name: "GLSL",
+            color_hex: "#5686a5",
+            category: "programming",
+        },
+        "wgsl" => LanguageInfo {
+            name: "WGSL",
+            color_hex: "#1a5e9a",
+            category: "programming",
+        },
         "v" | "vh" => LanguageInfo {
             name: "Verilog",
             color_hex: "#b2b7f8",
@@ -928,13 +963,12 @@ fn extension_language(ext: &str) -> LanguageInfo {
             color_hex: "#0060ac",
             category: "data",
         },
-        "json" | "jsonc" | "json5" | "geojson" | "topojson" | "jsonld" | "webmanifest" => {
-            LanguageInfo {
-                name: "JSON",
-                color_hex: "#292929",
-                category: "data",
-            }
-        }
+        "json" | "jsonc" | "json5" | "geojson" | "topojson" | "jsonld" | "webmanifest" | "gltf"
+        | "uproject" | "uplugin" => LanguageInfo {
+            name: "JSON",
+            color_hex: "#292929",
+            category: "data",
+        },
         "toml" => LanguageInfo {
             name: "TOML",
             color_hex: "#9c4221",
@@ -1426,6 +1460,28 @@ mod tests {
             "Swift"
         );
         assert_eq!(LanguageDetector::detect_from_path("go.mod").name, "Go");
+    }
+
+    #[test]
+    fn game_project_files_have_languages() {
+        for (path, want) in [
+            ("shaders/water.gdshader", "Godot Shader"),
+            ("levels/one.tscn", "Godot Resource"),
+            ("project.godot", "Godot Resource"),
+            ("Assets/Main.unity", "Unity Asset"),
+            ("Assets/Toon.shader", "ShaderLab"),
+            ("Shaders/Common.ush", "HLSL"),
+            ("shaders/sky.frag", "GLSL"),
+            ("shaders/sky.wgsl", "WGSL"),
+            ("models/ship.gltf", "JSON"),
+            ("Game.uproject", "JSON"),
+        ] {
+            assert_eq!(
+                LanguageDetector::detect_from_path(path).name,
+                want,
+                "{path}"
+            );
+        }
     }
 
     #[test]

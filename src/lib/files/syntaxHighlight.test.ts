@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { detectLanguageFromPath, detectLanguageHintFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
+import { detectLanguageFromPath, detectLanguageHintFromPath, tokenizeLine, tokenizeLineWithCarry, tokenClass } from "./syntaxHighlight";
+import { EXTRA_LANGUAGES, type ExtraLanguage } from "./languageRules";
 
 describe("syntaxHighlight", () => {
   it("detects languages accurately from file extensions", () => {
@@ -21,7 +22,7 @@ describe("syntaxHighlight", () => {
     expect(detectLanguageFromPath("unknown.xyz")).toBe("plaintext");
   });
 
-  it("names languages only the Rust highlighter knows, and changes no answer there already was", () => {
+  it("asks the Rust highlighter by the name it knows, and changes no answer there already was", () => {
     const hints: Record<string, string> = {
       "src/Main.java": "java",
       "src/App.kt": "kotlin",
@@ -35,12 +36,57 @@ describe("syntaxHighlight", () => {
       "Dockerfile": "shell",
       "src/app.tsx": "typescript",
       "fix.patch": "diff",
+      "src/App.scala": "scala",
+      "lib/x.pl": "perl",
+      "src/view.m": "objective-c",
+      "src/view.MM": "objective-c++",
     };
     for (const [path, hint] of Object.entries(hints)) {
       expect(detectLanguageHintFromPath(path), path).toBe(hint);
     }
     for (const path of ["", "LICENSE", "notes.txt", "server.log", "data.csv", "pkg.java/README", "bin/php", "r"]) {
       expect(detectLanguageHintFromPath(path), path).toBe("plaintext");
+    }
+  });
+
+  it("recognises more files by extension, whole name and compound name", () => {
+    const table: Record<string, string> = {
+      "src/Main.java": "java", "app.kt": "kotlin", "View.swift": "swift", "a/b.CS": "csharp", "index.php": "php",
+      "lib/x.rb": "ruby", "init.lua": "lua", "main.tf": "hcl", "a.proto": "protobuf", "App.vue": "vue", "x.ps1": "powershell",
+      "Gemfile": "ruby", "Jenkinsfile": "groovy", "CMakeLists.txt": "cmake", "go.mod": "go", "Cargo.lock": "toml",
+      ".bashrc": "shell", ".gitignore": "ignore", ".prettierrc": "json", ".env.local": "toml", "Dockerfile.dev": "shell",
+      "BUILD": "python", "x.ipynb": "json", "x.csproj": "xml", "types.pyi": "python", "rules.mk": "makefile",
+    };
+    for (const [path, language] of Object.entries(table)) expect(detectLanguageFromPath(path), path).toBe(language);
+  });
+
+  it("still answers as before for every name it already knew, and plain text for the rest", () => {
+    for (const path of ["notes.txt", "build", "bin/build", "LICENSE", "a.b/file", "x.log", "", "photo.png"]) {
+      expect(detectLanguageFromPath(path), path).toBe("plaintext");
+    }
+    expect(detectLanguageFromPath("Makefile")).toBe("shell");
+    expect(detectLanguageFromPath("a.env")).toBe("toml");
+    expect(detectLanguageFromPath("x.scss")).toBe("css");
+  });
+
+  it("colours a listed language by its own comment, string and keyword rules", () => {
+    const kinds = (line: string, language: Parameters<typeof tokenizeLine>[1]) =>
+      tokenizeLine(line, language).filter((t) => t.type !== "text").map((t) => [t.text, t.type]);
+    expect(kinds("local x = 1 -- note", "lua")).toEqual([["local", "keyword"], ["=", "operator"], ["1", "number"], ["-- note", "comment"]]);
+    expect(kinds("def a # b", "ruby")).toEqual([["def", "keyword"], ["# b", "comment"]]);
+    // `//` is an operator here, not a comment, and `'` is not a string.
+    expect(kinds("x // y", "julia")).toEqual([["//", "operator"]]);
+    expect(kinds("(quote 'a)", "lisp").some(([, type]) => type === "string")).toBe(false);
+    expect(kinds("SET x=1", "bat")[0]).toEqual(["SET", "keyword"]);
+    const opened = tokenizeLineWithCarry("--[[ block", "lua");
+    expect(opened.carry).toMatchObject({ close: "]]", type: "comment" });
+    expect(tokenizeLineWithCarry("still ]] x", "lua", opened.carry).tokens[0]).toEqual({ text: "still ]]", type: "comment" });
+  });
+
+  it("reproduces every line exactly in every listed language, whatever is in it", () => {
+    const hostile = ["", "@#$%^&*()", "\"'`", "/* -- # ; % REM", "<a b='c'> <!-- --[[ {{!-- \\begin{comment}", "caf\u00e9 \u{1F600}\t0x1F 1.2e5"];
+    for (const language of Object.keys(EXTRA_LANGUAGES) as ExtraLanguage[]) {
+      for (const line of hostile) expect(tokenizeLine(line, language).map((t) => t.text).join(""), language).toBe(line);
     }
   });
 

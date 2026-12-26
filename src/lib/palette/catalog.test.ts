@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 import { buildCommands, helpCommands, repoUnavailable, worktreeUnavailable } from "./catalog";
-import { PALETTE_MODES, rankItems } from "./model";
+import { PALETTE_MODES, rankItems, rankScored } from "./model";
 import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
 import { completePrompt, cancelPrompt, promptState } from "../stores/modalStore";
@@ -18,6 +18,7 @@ import { promptQuickCommit } from "../commit/quickCommit";
 import { LAUNCHERS } from "../terminal/tabs";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
 import { explorerLens, resetExplorerLens } from "../files/explorerLens";
+import { marginPref } from "../files/margin/marginPref";
 import { takeManviFocus } from "../ui/manviFocus";
 import { harnessStore } from "../stores/harnessStore";
 
@@ -86,6 +87,12 @@ describe("command catalog and context", () => {
     await blame?.action();
     expect(navigate).toHaveBeenLastCalledWith("code", "explorer");
     expect(get(explorerLens).lens).toBe("blame");
+    const strip = commands.find(command => command.id === "code:margin:blame-strip");
+    expect(strip?.label).toBe("Beside the code: blame, colour strip");
+    await strip?.action();
+    expect(get(explorerLens).lens).toBe("edit");
+    expect(get(marginPref).side).toBe("blame-strip");
+    marginPref.change({ side: "changes" });
     expect(buildCommands(snapshot({ currentPath: null }), () => {}).find(command => command.id === "code:search")?.disabledReason).toBeTruthy();
     // Ids stay unique now that two are hand-written beside the generated ones.
     const ids = commands.map(command => command.id);
@@ -484,6 +491,42 @@ describe("palette labels agree with the native menu", () => {
     expect(bare(command?.label ?? "").startsWith(bare(menuLabel(menuAction)))).toBe(true);
   });
 
+  it("copies, stages, returns to the default branch and shows a file's history in one step", async () => {
+    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    const branches = [{ name: "main", is_remote: false }] as never;
+    const partly = [{ path: "a.ts", is_staged: true, status_code: "MM" }] as never;
+    const state = { ...ready(), selectedFilePath: "src/a.ts", branches, defaultBranch: "main", currentBranch: "topic", statuses: partly, stagedCount: 1 };
+    const command = (id: string, extra = {}) => buildCommands({ ...state, ...extra }, () => {}).find(entry => entry.id === id);
+    await expect(command("copy_file_path")?.action()).resolves.toEqual({ ok: true });
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("src/a.ts");
+    // A partly staged file still has something to stage.
+    expect(command("stage_all")?.disabledReason).toBeUndefined();
+    expect(command("stage_all", { statuses: [{ path: "a.ts", is_staged: true, status_code: "M" }] })?.disabledReason).toBe("Nothing left to stage.");
+    expect(command("unstage_all", { stagedCount: 0 })?.disabledReason).toBe("Nothing is staged.");
+    expect(command("checkout_default")).toMatchObject({ label: "Check out main", disabledReason: undefined });
+    expect(command("checkout_default", { currentBranch: "main" })?.disabledReason).toBe("Already on main.");
+    expect(command("checkout_default", { branches: [] })?.disabledReason).toContain("no local copy");
+    expect(command("history:file", { selectedFilePath: null })?.disabledReason).toBe("Open a file in Explorer first.");
+    expect(command("copy_branch", { currentBranch: null })?.disabledReason).toBe("HEAD is not on a branch.");
+  });
+  it("never lets a guess at a word reach a command that changes the repository", () => {
+    const commands = buildCommands({ ...ready(), currentBranch: "topic" }, () => {});
+    const first = (query: string) => rankScored(commands, query, undefined, { meaning: true });
+    for (const query of ["pusher", "pushd", "puller", "stager", "stasher", "deploy", "indexer", "git revert"]) {
+      const top = first(query).rows[0]?.item.id;
+      expect(["push", "pull", "pull-rebase", "stage_all", "unstage_all", "stash"], `${query} → ${top}`).not.toContain(top);
+    }
+    for (const query of ["squash", "reorder", "squash commits"]) expect(first(query).rows[0].item.id, query).toBe("rebase");
+    const dirty = buildCommands({ ...ready(), statuses: [{ path: "a", is_staged: false, status_code: "M" }] as never }, () => {});
+    expect(rankScored(dirty, "changes", undefined, { meaning: true }).rows[0].item.id).toBe("history:diff");
+    expect(rankScored(dirty, "stage", undefined, { meaning: true }).rows[0].item.id).toBe("stage_all");
+    // Every letter on a word start is an abbreviation, not a slip.
+    expect(first("sdas").corrected).toBeNull();
+    // A slip is still repaired, and ranks under anything typed outright.
+    expect(first("psuh").corrected).toBe("push");
+    expect(first("psuh").rows[0].item.id).toBe("push");
+    expect(first("psuh").rows[0].score).toBeLessThan(600);
+  });
   it("is sentence case outside surface names, while the menu stays title case", () => {
     const commands = buildCommands(ready(), () => {});
     expect(commands.find(item => item.id === "fetch")?.label).toBe("Fetch all remotes");

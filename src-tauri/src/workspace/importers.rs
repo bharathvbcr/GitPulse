@@ -11,7 +11,7 @@
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +31,8 @@ pub struct ImportedRepoEntry {
     pub name: String,
     pub source: String,
     pub group: Option<String>,
+    /// The file that defines the group. Two files can use one name.
+    pub group_id: Option<String>,
     pub exists: bool,
 }
 
@@ -178,7 +180,8 @@ pub fn preview_workspace_imports_with_roots(
 #[derive(Default)]
 struct Accumulator {
     scanned_sources: BTreeSet<String>,
-    seen_repos: BTreeSet<(String, String)>,
+    /// Rows already listed for one `(source, path)`: one per group.
+    seen_repos: BTreeMap<(String, String), Vec<usize>>,
     repositories: Vec<ImportedRepoEntry>,
     seen_mcps: BTreeSet<(String, String, String)>,
     mcp_servers: Vec<ImportedMcpEntry>,
@@ -190,7 +193,13 @@ impl Accumulator {
         self.scanned_sources.insert(path.display().to_string());
     }
 
-    fn push_repo(&mut self, raw_path: &str, name: Option<&str>, source: &str, group: Option<&str>) {
+    fn push_repo(
+        &mut self,
+        raw_path: &str,
+        name: Option<&str>,
+        source: &str,
+        group: Option<(&str, &Path)>,
+    ) {
         let Some(resolved) = normalize_repo_path(raw_path, None) else {
             return;
         };
@@ -202,18 +211,40 @@ impl Accumulator {
         path: &Path,
         name: Option<&str>,
         source: &str,
-        group: Option<&str>,
+        group: Option<(&str, &Path)>,
     ) {
         let path_str = path.to_string_lossy().into_owned();
         if path_str.trim().is_empty() {
             return;
         }
-        if !self
+        let (group, group_id) = group
+            .map(|(name, file)| (name.trim(), file))
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, file)| (name.to_owned(), file.to_string_lossy().into_owned()))
+            .unzip();
+        // An editor lists a folder on its own and again inside each workspace
+        // that holds it. Each group is kept, and a row without one gives way.
+        let rows = self
             .seen_repos
-            .insert((source.to_owned(), path_str.clone()))
-        {
-            return;
+            .entry((source.to_owned(), path_str.clone()))
+            .or_default();
+        if let Some(&first) = rows.first() {
+            if group.is_none() {
+                return;
+            }
+            if self.repositories[first].group.is_none() {
+                self.repositories[first].group = group;
+                self.repositories[first].group_id = group_id;
+                return;
+            }
+            if rows
+                .iter()
+                .any(|&row| self.repositories[row].group_id == group_id)
+            {
+                return;
+            }
         }
+        rows.push(self.repositories.len());
         let derived_name = name
             .map(str::trim)
             .filter(|n| !n.is_empty())
@@ -225,10 +256,8 @@ impl Accumulator {
             path: path_str,
             name: derived_name,
             source: source.to_owned(),
-            group: group
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(str::to_owned),
+            group,
+            group_id,
         });
     }
 
@@ -262,6 +291,7 @@ impl Accumulator {
             a.source
                 .cmp(&b.source)
                 .then_with(|| a.group.cmp(&b.group))
+                .then_with(|| a.group_id.cmp(&b.group_id))
                 .then_with(|| a.path.cmp(&b.path))
         });
         let mut mcp_servers = self.mcp_servers;
@@ -346,7 +376,7 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         };
         scan_mcp_json_file(path, source, acc);
     } else {
-        scan_gitkraken_config(path, None, acc);
+        scan_gitkraken_config(path, acc);
     }
 }
 
@@ -474,7 +504,7 @@ fn scan_code_workspace_file(path: &Path, source: &str, acc: &mut Accumulator) {
                     Path::new(&repo.path),
                     Some(&repo.name),
                     &repo.source,
-                    repo.group.as_deref(),
+                    repo.group.as_deref().map(|name| (name, path)),
                 );
             }
         }
@@ -532,6 +562,9 @@ pub fn parse_code_workspace_jsonc(
             path: resolved.to_string_lossy().into_owned(),
             name,
             source: source.to_owned(),
+            group_id: group
+                .is_some()
+                .then(|| workspace_file.to_string_lossy().into_owned()),
             group: group.clone(),
         });
     }
@@ -619,7 +652,7 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
     for root in roots {
         let root_cfg = root.join("config");
         if root_cfg.is_file() {
-            scan_gitkraken_config(&root_cfg, Some("default"), acc);
+            scan_gitkraken_config(&root_cfg, acc);
         }
         let profiles_dir = root.join("profiles");
         if profiles_dir.is_dir() {
@@ -631,9 +664,7 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
                     }
                     let cfg = p.join("config");
                     if cfg.is_file() {
-                        let profile_group =
-                            p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
-                        scan_gitkraken_config(&cfg, profile_group.as_deref(), acc);
+                        scan_gitkraken_config(&cfg, acc);
                     }
                 }
             }
@@ -641,7 +672,7 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
     }
 }
 
-fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Accumulator) {
+fn scan_gitkraken_config(path: &Path, acc: &mut Accumulator) {
     acc.record_source(path);
     let text = match read_bounded(path) {
         Ok(t) => t,
@@ -658,11 +689,13 @@ fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Acc
             return;
         }
     };
+    // Only a name the person gave the profile makes a group. Its folder name is
+    // an identifier.
     let profile_name = val
         .get("profileName")
         .or_else(|| val.get("name"))
         .and_then(Value::as_str)
-        .or(default_group);
+        .map(|name| (name, path));
 
     for key in ["recentRepos", "repositories", "projects", "recentProjects"] {
         if let Some(arr) = val.get(key).and_then(Value::as_array) {
@@ -1166,6 +1199,83 @@ mod tests {
             std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap(),
             codex_cfg
         );
+    }
+
+    #[test]
+    fn a_folder_keeps_every_group_that_lists_it() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("api");
+        std::fs::create_dir(&repo).unwrap();
+        let mut entries =
+            vec![serde_json::json!({ "folderUri": format!("file://{}", repo.display()) })];
+        for name in ["backend", "everything", "backend"] {
+            let ws = home.path().join(format!("{name}.code-workspace"));
+            std::fs::write(&ws, r#"{ "folders": [{ "path": "api" }] }"#).unwrap();
+            entries.push(serde_json::json!({
+                "workspace": { "configPath": format!("file://{}", ws.display()) }
+            }));
+        }
+        let storage = home.path().join(".config/Code/User/globalStorage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(
+            storage.join("storage.json"),
+            serde_json::json!({ "openedPathsList": { "entries": entries } }).to_string(),
+        )
+        .unwrap();
+
+        let preview = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::Vscode,
+            None,
+        )
+        .unwrap();
+        let groups: Vec<_> = preview
+            .repositories
+            .iter()
+            .map(|r| r.group.as_deref())
+            .collect();
+        assert_eq!(groups, [Some("backend"), Some("everything")]);
+    }
+
+    #[test]
+    fn two_workspace_files_with_one_name_stay_two_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut acc = Accumulator::default();
+        for owner in ["a", "b"] {
+            let folder = dir.path().join(owner);
+            std::fs::create_dir(&folder).unwrap();
+            let ws = folder.join("project.code-workspace");
+            std::fs::write(&ws, r#"{ "folders": [{ "path": "../shared" }] }"#).unwrap();
+            scan_code_workspace_file(&ws, "vscode", &mut acc);
+        }
+        let found = acc.finish().repositories;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|r| r.group.as_deref() == Some("project")));
+        assert_ne!(found[0].group_id, found[1].group_id);
+    }
+
+    #[test]
+    fn a_gitkraken_profile_without_a_name_is_not_a_group() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = home
+            .path()
+            .join(".gitkraken/profiles/d6e5a8ca26e14325a4275fc33b17e16f");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("config"),
+            r#"{ "recentRepos": ["/code/api"] }"#,
+        )
+        .unwrap();
+        let preview = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::GitKraken,
+            None,
+        )
+        .unwrap();
+        assert_eq!(preview.repositories.len(), 1);
+        assert_eq!(preview.repositories[0].group, None);
     }
 
     #[test]

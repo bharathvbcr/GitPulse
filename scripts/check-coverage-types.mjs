@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 227 contracts over
- * 617 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 231 contracts over
+ * 630 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -121,6 +121,17 @@ export const CONTRACTS = Object.freeze([
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
   { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
+  // Structured file previews (`cmd_get_file_preview`): the variants of the
+  // tagged `FilePreview`, whose Rust side is the headless explorer crate.
+  { label: "file-preview", rustPath: rust("..", "crates", "waylode-explorer", "src", "formats", "mod.rs"), tsPath: ts("files", "preview", "types.ts"), structs: ["TablePreview", "NotebookPreview", "NotebookCell", "NotebookOutput", "ArchivePreview", "ArchiveEntry"] },
+  // Language guards (`cmd_check_language_guards`): offsets drive the one-step fix.
+  { label: "language-guards", rustPath: rust("..", "crates", "waylode-explorer", "src", "guards.rs"), tsPath: ts("files", "guards", "types.ts"), structs: ["GuardReport", "GuardFinding", "GuardFix"] },
+  // One file's commits (`cmd_get_file_history`): paths and revisions a version is opened by.
+  { label: "file-history", rustPath: rust("engine", "file_commits.rs"), tsPath: ts("files", "history", "types.ts"), structs: ["FileHistoryEntry", "FileHistoryPage"] },
+  // Declarative VS Code extensions (`cmd_vscode_extensions_*`): what one
+  // contributes, and the consent state the person enables it by.
+  { label: "vscode-contributions", rustPath: rust("..", "crates", "waylode-explorer", "src", "vscode", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionContributions", "ExtensionTheme", "ExtensionSnippet", "ExtensionLanguage"] },
+  { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
@@ -197,7 +208,8 @@ export const CONTRACTS = Object.freeze([
   { label: "refs", rustPath: rust("graph", "refs.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["RefDecoration"] },
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
   { label: "status", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["FileStatus", "BranchStatsReport", "DiffPayload"] },
-  { label: "file-content", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("files", "types.ts"), structs: ["BlameLine", "FileHistoryEntry", "FileHistoryPage", "FileBlob"] },
+  { label: "file-content", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("files", "types.ts"), structs: ["BlameLine", "FileBlob"] },
+  { label: "asset", rustPath: rust("asset", "mod.rs"), tsPath: ts("files", "assets.ts"), structs: ["AssetFact", "AssetEntry", "AssetListing", "AssetInspection"] },
   { label: "folder-browse", rustPath: rust("engine", "folder_browse.rs"), tsPath: ts("files", "explorerFolder.ts"), structs: ["ResolvedPathTarget", "FolderFileListing"] },
   { label: "file-write", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("files", "types.ts"), structs: ["SavedFile"] },
   { label: "markdown-render", rustPath: rust("markdown", "mod.rs"), tsPath: ts("files", "markdevRender.ts"), structs: ["RenderedMarkdown", "MarkdownHeading", "FrontmatterField"] },
@@ -385,6 +397,7 @@ export const CONTRACTS = Object.freeze([
   { label: "restore-loss", rustPath: rust("engine", "restore_loss.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["RestoreLoss"] },
   { label: "rebase-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseRangeCommit"] },
   { label: "content-search", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentMatch", "ContentSearchReport", "ContentSearchOptions"] },
+  { label: "palette-files", rustPath: rust("palette", "index.rs"), tsPath: ts("palette", "files.ts"), structs: ["PaletteContext", "PaletteFileHit", "PaletteFileReport"] },
   { label: "stash-clear", rustPath: rust("engine", "stash_clear.rs"), tsPath: ts("repos", "stashBackup.ts"), structs: ["StashBackup", "StashBackups", "StashesCleared", "StashesBroughtBack"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList", "PruneTagsPreview"] },
@@ -662,6 +675,15 @@ function normalizeRustType(type) {
   if (vector) return `${normalizeRustType(vector[1])}[]`;
   const array = /^\[(.*);\d+\]$/.exec(compact);
   if (array) return `${normalizeRustType(array[1])}[]`;
+  // serde writes a tuple as a JSON array, so `(String, String)` is read the way
+  // `normalizeTsType` reads `[string, string]`: one element type is `string[]`,
+  // and a mixed tuple stays a tuple.
+  const tuple = /^\((.+)\)$/.exec(compact);
+  if (tuple) {
+    const elements = splitTopLevel(tuple[1], ",").map(normalizeRustType);
+    if (elements.every((element) => element === elements[0])) return `${elements[0]}[]`;
+    return `[${elements.join(",")}]`;
+  }
   // A string-keyed map is a JSON object on the wire, whichever map type and
   // module path wrote it. Only `String` keys: serde writes other key types
   // as strings too, but TypeScript would then claim a key type it never gets.

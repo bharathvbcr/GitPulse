@@ -401,6 +401,52 @@ flowchart TD
   the error identifies retained recovery content for review. This is not an
   OS sandbox against another process already running with the user's rights.
 
+- The app's editor and the native window prototype save through one function
+  (`engine/file_save.rs`): the write gate judges the path first, then the file
+  is written only if it still has the content the draft started from.
+
+### VS Code Extensions: Declared Parts Only
+
+Waylode reads what a VS Code extension declares and **never runs what it
+ships**. There is no extension host: JavaScript, native modules and programs in
+an extension are not loaded, and its `main`, `browser` and activation entries
+are only listed as parts that will not work. Extensions that need code stay
+refused until a security review (spec 005, US6).
+
+- **What is read:** color themes, snippets, language associations and language
+  settings (`src-tauri/crates/waylode-explorer/src/vscode/`). A theme goes
+  through the same importer as a theme file you paste.
+- **Local files only.** You name a `.vsix` file on this computer. Waylode does
+  not contact a marketplace and does not check a publisher's signature, so a
+  card's name and publisher are what the file claims about itself.
+- **Never unpacked.** The original archive is kept as one file and read in
+  memory each time. No name inside it becomes a path on disk, and a link inside
+  it is not followed.
+- **Limits:** 32 MB per `.vsix`, 20,000 files in one, 4 MB per file read and
+  48 MB read in all, and 32 extensions. A file is unpacked no further than the
+  size it declares, and its size and checksum have to match. An archive with
+  two extension files of one name or a damaged file list is refused. A single
+  file that is damaged, encrypted, too large or nested past 128 levels of JSON
+  is left out, and the card says so.
+- **Consent is to exact content.** A new extension is off. Enabling carries the
+  SHA-256 of the file the card showed and is refused if the file changed since.
+  A file that changes later turns off until you review it. If the saved
+  approvals cannot be read, every extension is off and Settings says so. Mods
+  safe mode turns every extension off.
+- **Limits of this:** a theme or snippet you enable can still mislead, for
+  example by hiding text in similar colors or by inserting code you did not
+  read. Another program running as you can change both the file and the saved
+  approval.
+
+### File Previews Read Untrusted Files
+
+Tables, notebooks and archives in a repository are untrusted. Their readers
+(`src-tauri/crates/waylode-explorer/src/formats/`) work on files inside the viewer's
+8 MiB file budget, extract nothing, and stop reading a compressed tar after 256 MB of unpacked data and say
+the list is partial. Notebook HTML, SVG and script outputs are dropped in Rust
+and never reach the webview. A file is read through the same contained read as
+opening it, so a preview cannot reach outside the repository or the opened folder.
+
 ### Local `gh` Credential Safety
 - Waylode never requests, reads, stores, or transmits your GitHub personal access tokens or passwords.
 - All GitHub operations (PR inspection, workflow dispatch, Dependabot and code scanning queries) delegate exclusively to your locally installed and authenticated `gh` CLI.
@@ -1142,6 +1188,16 @@ page. Nothing listens until someone opens it.
   log entries as text, because a sandboxed program chose what is in them.
 - It is not a boundary against your own programs: one running as you, outside a
   sandbox, can already read these files.
+
+Binary files opened in the asset viewer are untrusted too. Rust reads their
+headers (`src-tauri/src/asset`) through a reader that caps one read at 4 MiB, an
+inspection at 16 MiB and 20,000 reads, and refuses a texture or a 3D model by its stated
+size before allocating it. Text found inside a file (tags, titles, entry names) is
+stripped of control and direction-changing characters and shown as text.
+`cmd_read_asset_bytes` passes the same containment check, hands out only files
+the viewer can play or draw, up to 64 MiB, and the page gives them to an
+`<audio>`, `<video>`, `<img>` or `FontFace` under a MIME type chosen by Waylode,
+never one read from the file. Nothing in an archive is extracted.
 
 ### Browser Sessions: Pages With No Route to Waylode
 

@@ -823,6 +823,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "mods plugin extension safe mode css palette command slot sha256 consent enable install bundle",
   },
   {
+    id: "extensions-manager",
+    section: "extensions",
+    label: "VS Code extensions",
+    keywords: "vscode visual studio code vsix extension plugin marketplace theme snippet language install enable uninstall consent",
+  },
+  {
     id: "terminal-dock",
     section: "terminal",
     label: "Terminal dock & default new tab",

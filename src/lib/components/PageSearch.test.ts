@@ -49,7 +49,7 @@ describe("PageSearch", () => {
     expect(body).toContain('data-page-search="palette"');
     expect(body).toContain('role="search"');
     expect(body).toContain('role="combobox"');
-    expect(body).toContain("Search this repository: commands, / files, @ branches, # commits");
+    expect(body).toContain("Search this repository: commands, files, branches, text");
     // Unfocused and empty, it shows the chord that reaches it.
     expect(body).toContain("gp-keycap");
     // No find controls without a find.
@@ -137,7 +137,7 @@ describe("PageSearch", () => {
         const { body } = render(PageSearch);
         expect(body).toContain('data-page-search="palette"');
         expect(body).not.toContain('aria-label="Next match"');
-        expect(body).toContain("Search named-here: commands, / files, @ branches, # commits");
+        expect(body).toContain("Search named-here: commands, files, branches, text");
         expect(body).toContain('aria-label="Search named-here"');
         expect(body).not.toContain("this repository");
       }

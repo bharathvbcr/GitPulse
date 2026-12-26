@@ -87,7 +87,7 @@ const CRED_BROKER_MANIFEST = "crates/waylode-cred-broker/Cargo.toml";
 const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
-// The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
+// The workspace of waylode-core-lib, waylode-explorer and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
 const PROTOCOL_WORKSPACE_MANIFEST = "src-tauri/crates/Cargo.toml";
 // The merge-train skill's Go tool, a module of its own.
 const FAILSET_DIR = "plugins/waylode/skills/merge-train/failset";

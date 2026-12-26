@@ -103,6 +103,36 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the egress log. That log now shows the time and reason of each entry, and the
   entries of terminal sessions: it was empty on macOS and Linux, where another
   process runs them.
+- **Work on files side by side in Code → Explorer.** Split the editor into up to
+  three groups with `⌘\`, open a file's uncommitted change in a tab of its own,
+  and close, pin or move tabs from their menu.
+- **More editing commands**: comment, indent, move, copy, join and delete lines,
+  replace in a file, folding, snippets, and suggestions from the words in the file.
+  The keyboard-shortcuts window lists the keys.
+- **Language checks while you edit.** Waylode marks layout mistakes that a language
+  punishes, such as a Go `{` or `else` on its own line, and offers a fix where there
+  is only one right answer. They cover Go, Python, JavaScript, TypeScript, C, C++,
+  shell, YAML, Makefiles and JSON, and can be turned off.
+- **Changes or blame beside the code.** One side of the editor shows the lines
+  changed since the last commit, or blame as a color strip or with author and age.
+  The other side shows an overview of the whole file. Both can be switched off from
+  **Margin** in the status bar, and the command palette lists what the side can show.
+- **History of the open file.** The path bar's **History** button lists the file's
+  commits, followed across renames. Choosing one shows that version in place, and
+  **Older** and **Newer** step through them. Paths with spaces work.
+- **Viewers for tables (CSV, TSV), Jupyter notebooks, JSON, and zip and tar
+  archives.** Notebooks are not run and archives are not extracted.
+- **Themes, snippets and language settings from VS Code extensions.** Install a
+  local `.vsix` file in **Settings → VS Code extensions**. Waylode never runs
+  extension code, so commands, panels, debuggers and language servers from an
+  extension do not work. An extension stays off until you enable it.
+- **Audio, video, game files and other binaries open in Explorer.** They showed a hex
+  dump only. Sound and video play, game textures (TGA, DDS, VTF, KTX, PVR,
+  ASTC and others), Aseprite art, fonts, BMP and ICO are drawn, and 3D models (GLB,
+  STL, PLY, 3DS, Quake MD2 and MD3) can be turned and zoomed. Engine packages, ROMs,
+  archives and programs show what they are and what is inside. Every byte is behind
+  **Hex**, with a search and a jump to an offset. A binary over 8 MB opens too, where it used to fail. See [View reference](docs/VIEW_REFERENCE.md).
+- Shader, Godot, Unity, glTF and Unreal project files have a language name.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -120,6 +150,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and issues assigned to your GitHub account come first. The rows
   per worktree and their filters are in the **Work in flight** card, closed until
   you open it. Searching the command palette for "overview" still finds the page.
+- **The command palette searches everything at once.** Type in `⌘K` or the view
+  bar's field to find commands, files, branches, commits, symbols and text inside
+  files in one list. A prefix still searches one kind: `>` is commands, and `"` is
+  new and finds text. A misspelt command or file is found anyway, and so are other
+  words for a command (`preferences`, `undo`). `model.ts:42` opens the file at that
+  line, and `*.ts` and `!test` narrow a file search.
+- Before anything is typed, the palette suggests what the repository needs: conflicts
+  to resolve, files to commit, commits to push or pull.
+- In the palette, `⌘↵` opens a file in your editor, `⇧↵` copies its path, `↑` in an
+  empty field brings back earlier searches, and `Ctrl+N` / `Ctrl+P` move the
+  selection. New commands copy the branch, commit hash, path or line, stage or
+  unstage all changes, check out the default branch, and show the open file's history.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -283,6 +325,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Searching files in the palette no longer stalls typing in large repositories.**
+  Files are ranked in native code on another thread instead of in the window, and the
+  list is prepared before you open the palette. Text typed with no prefix now
+  searches everything; type `>` first for commands only.
 - The runners panel says that its AWS option needs a separate `gitpulse-cloud`
   helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a
@@ -506,6 +552,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   not the same path in the repository in front.
 - Files open in the dock follow a file moved or renamed in the tree, unless they
   have unsaved edits.
+- Opening a file with a very long line, such as a minified bundle, no longer freezes
+  the code viewer. A line over 2,000 characters is drawn without colour, and
+  ⌘-click (Ctrl-click) on it looks up the name under the pointer.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not

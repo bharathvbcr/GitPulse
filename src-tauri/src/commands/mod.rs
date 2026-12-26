@@ -9,14 +9,14 @@ use crate::diff::conflict_session::{
     self, ConflictSaveOutcome, ConflictSaveRequest, ConflictSnapshot,
 };
 use crate::diff::{ConflictDocument, ConflictResolver, FilePatch, PatchBuilder};
+use crate::engine::file_save::save_file;
 use crate::engine::git_cli::{
-    git_text, sandbox_create, sandbox_overwrite_edited_text, sandbox_save_edited_text,
-    validate_repo, FileWriteError, ResolvedRepo, SavedFile,
+    git_text, sandbox_create, validate_repo, FileWriteError, ResolvedRepo, SavedFile,
 };
 use crate::engine::git_reader::{
     BlameLine, BlameOptions, CommitBody, CommitDetails, CommitFileChange, CommitNote, CompareFiles,
-    ConfigEntry, DiffPayload, DoraReport, FileBlob, FileHistoryPage, KnowledgeReport,
-    LanguageStatsReport, PulseReport, ReflogEntry, ResetPreview,
+    ConfigEntry, DiffPayload, DoraReport, FileBlob, KnowledgeReport, LanguageStatsReport,
+    PulseReport, ReflogEntry, ResetPreview,
 };
 use crate::engine::git_writer::{
     list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
@@ -49,6 +49,7 @@ use tauri::{AppHandle, State};
 
 mod analysis;
 mod app;
+mod assets;
 pub(crate) mod assist;
 mod audit;
 mod best_of_n;
@@ -57,8 +58,11 @@ mod campaigns;
 mod commit_graph;
 mod conflict;
 mod enterprise;
+mod explorer;
 mod export;
+mod file_history;
 mod forge;
+mod guards;
 mod history;
 mod inspect;
 mod intel;
@@ -84,6 +88,7 @@ mod worktrees;
 
 pub use analysis::*;
 pub use app::*;
+pub use assets::*;
 pub use assist::*;
 pub use audit::*;
 pub use best_of_n::*;
@@ -92,8 +97,11 @@ pub use campaigns::*;
 pub use commit_graph::*;
 pub use conflict::*;
 pub use enterprise::*;
+pub use explorer::*;
 pub use export::*;
+pub use file_history::*;
 pub use forge::*;
+pub use guards::*;
 pub use history::*;
 pub use inspect::*;
 pub use intel::*;

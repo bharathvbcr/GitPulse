@@ -214,6 +214,17 @@ must not open storage, and Manvi must observe a native task revision change and
 refuse a stale generation before provider resolution. It does not launch the
 installed desktop app or evaluate a live model.
 
+## The Code page's editor
+
+`editor-groups.html` drives editor groups and tabs: splitting, dragging, closing
+and reopening, diff tabs, one draft shown in two groups, and the files list's
+"Open changes" and "Open to the side". `editor-margin.html` drives what stands
+around the open file: change marks and blame beside the code, the overview,
+the language checks and their fixes, and the file's own history with old
+versions read in place. Both use a mocked host: the language rules and `git`
+are checked by the Rust tests, not here. Open `editor-margin.html#shot` to look at
+the page without running the checks.
+
 ## Blame and its code-age timeline
 
 Run `bun run test:browser -- --harness blame`, or

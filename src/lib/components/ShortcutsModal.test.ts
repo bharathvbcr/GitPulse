@@ -103,6 +103,6 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("::");
     expect(body).toContain("Repositories — Switch tabs or open a recent repository");
     expect(body).toContain("Symbols — Search");
-    expect(body).toContain("Files — Search");
+    expect(body).toContain("Files — File name or path");
   });
 });

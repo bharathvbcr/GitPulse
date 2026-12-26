@@ -131,7 +131,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 |  | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-|  | Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
@@ -235,7 +235,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Windows | ❌ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ |
 |  | Settings sync | ◐† | ✅ | ? |
-|  | Import from other tools | ◐† | ✅ | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ◐ | ✅ |
