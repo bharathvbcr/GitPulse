@@ -3481,7 +3481,7 @@
         "type": "array"
       },
       "remote": {
-        "description": "Optional Git remote name to fetch PR refs from (default: origin) (at most 4096 characters)",
+        "description": "Optional Git remote name to fetch PR refs from (default: the remote pull requests are read from) (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"

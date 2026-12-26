@@ -515,6 +515,40 @@ pub async fn cmd_fleet_record_metrics(
     .await
 }
 
+/// Post a note/comment on a GitLab MR or Bitbucket PR. `repo` is the target the
+/// person chose, which can be another repository than the open one; `repo_path`
+/// is the open one, whose policy judges the write and whose ledger records it.
+#[tauri::command(async)]
+pub async fn cmd_forge_post_note(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    body: String,
+) -> Result<Guarded<crate::github::forge::ForgeNoteReceipt>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, forge_post_note_argv, gitlab::GitLabProvider,
+            validate_forge_note_body, ForgeKind, ForgeProvider,
+        };
+        validate_forge_note_body(&body)?;
+        let argv_owned = forge_post_note_argv(&repo, pr_number)?;
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        validate_repo(&repo_path)?;
+        let policy = guard(&repo_path, &refs)?;
+        let output = match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body)?,
+            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body)?,
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use GitHub CLI actions for GitHub pull requests.",
+                ))
+            }
+        };
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod payload_cap_tests {
     use super::*;
@@ -651,28 +685,6 @@ pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
 ) -> Result<crate::github::GitHubContext, IpcError> {
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
-}
-
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
-#[tauri::command(async)]
-pub async fn cmd_forge_post_note(
-    repo: crate::github::forge::ForgeRepoRef,
-    pr_number: u64,
-    body: String,
-) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
-    off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
-    })
-    .await
 }
 
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.

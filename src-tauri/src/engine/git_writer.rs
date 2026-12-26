@@ -3,10 +3,10 @@
 
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_rebase_with_todo,
-    git_text, git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    read_objects_batch, resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
-    BatchObject,
+    find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
+    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
+    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
+    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -601,6 +601,25 @@ fn first_few(paths: &[&str]) -> String {
     text
 }
 
+/// How a pull joins the two histories. The default leaves it all to git's own
+/// settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullOptions {
+    /// `Some(true)` rebases local commits onto the upstream, `Some(false)`
+    /// merges, `None` leaves it to `pull.rebase`.
+    pub rebase: Option<bool>,
+    /// Moves the branch forward or refuses; never merges or rebases.
+    pub ff_only: bool,
+    /// Sets uncommitted changes aside for the pull and puts them back after it.
+    pub autostash: bool,
+}
+
+/// Ends the output of a pull that could not put the changes it set aside back.
+/// Git says so only on stderr and still exits with success. The interface shows
+/// this sentence (`AUTOSTASH_KEPT` in `src/lib/repos/pullOptions.ts`).
+const AUTOSTASH_KEPT: &str = "Pulled, but your uncommitted changes conflict with what came in. \
+     They are kept in the Stash list.";
+
 /// The command an autostash setting is read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Autostash {
@@ -875,11 +894,13 @@ impl CloneProgress {
 }
 
 /// Splits git's stderr into progress lines (git rewrites one line with `\r`)
-/// and hands each change of phase or percentage to `sink`.
+/// and hands each change of phase or percentage to `sink`. The runner polls
+/// `cancel` and stops git once it is set.
 struct CloneProgressObserver<'a> {
     pending: Vec<u8>,
     last: Option<CloneProgress>,
     sink: &'a mut dyn FnMut(&CloneProgress),
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CloneProgressObserver<'_> {
@@ -888,6 +909,10 @@ impl CloneProgressObserver<'_> {
 }
 
 impl ProcessObserver for CloneProgressObserver<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
         if !matches!(stream, OutputStream::Stderr) {
             return;
@@ -907,6 +932,82 @@ impl ProcessObserver for CloneProgressObserver<'_> {
             }
         }
     }
+}
+
+type CloneCancels = HashMap<String, Arc<std::sync::atomic::AtomicBool>>;
+
+/// Cancel flags of the clones in flight, by progress id (or an internal key
+/// for a caller that gave none, so a quit still reaches it).
+fn clone_cancels() -> &'static Mutex<CloneCancels> {
+    static CANCELS: OnceLock<Mutex<CloneCancels>> = OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// A cancel that arrived before its clone registered, by progress id. A clone
+/// that registers within [`CLONE_CANCEL_INTENT_LIFETIME`] of it starts already
+/// cancelled, so an early Cancel is not lost to the window between the click
+/// and the registration.
+fn clone_cancel_intents() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// How long an unanswered Cancel waits for its clone to register.
+const CLONE_CANCEL_INTENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Registers a clone's cancel flag (already set when a cancel was waiting for
+/// it) and unregisters it, with any unclaimed cancel, however the clone ends.
+struct CloneCancelRegistration(String);
+
+impl CloneCancelRegistration {
+    fn register(progress_id: Option<&str>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static UNNAMED: AtomicU64 = AtomicU64::new(0);
+        let key = match progress_id.filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => format!("unnamed clone {}", UNNAMED.fetch_add(1, Ordering::Relaxed)),
+        };
+        // Under the flags lock, the one a cancel takes before it records an
+        // intent: a cancel is either seen here or finds this flag.
+        let mut flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some_and(|asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        let flag = Arc::new(AtomicBool::new(waiting));
+        flags.insert(key.clone(), Arc::clone(&flag));
+        (Self(key), flag)
+    }
+}
+
+impl Drop for CloneCancelRegistration {
+    fn drop(&mut self) {
+        clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Sets every flag in `flags` and says how many there were.
+fn signal_clones(flags: &CloneCancels) -> usize {
+    for flag in flags.values() {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    flags.len()
+}
+
+/// What a cancelled clone returns. Same kind as a stopped fetch, pull or push,
+/// so the frontend says it was cancelled instead of showing a fault.
+fn clone_cancelled() -> CommandError {
+    CommandError::typed(IpcErrorKind::RemoteCancelled, "Clone cancelled")
 }
 
 /// Git's diagnosis of a failed clone, without the progress lines that fill
@@ -4484,20 +4585,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Git's arguments (no program) for a pull. Shared by the gate and
-    /// [`Self::pull`]. `rebase`: `Some(true)` rebases local commits onto the
-    /// upstream, `Some(false)` merges, `None` leaves it to `pull.rebase`.
-    /// A branch is only named after a remote; git reads a lone word as the
-    /// remote, so a branch without one is dropped rather than misread.
+    /// [`Self::pull`]. A branch is only named after a remote; git reads a lone
+    /// word as the remote, so a branch without one is dropped rather than misread.
     pub fn pull_argv<'a>(
         remote: Option<&'a str>,
         branch: Option<&'a str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Vec<&'a str> {
         let mut argv = vec!["pull"];
-        match rebase {
+        if options.ff_only {
+            argv.push("--ff-only");
+        }
+        match options.rebase {
             Some(true) => argv.push("--rebase"),
             Some(false) => argv.push("--no-rebase"),
             None => {}
+        }
+        if options.autostash {
+            argv.push("--autostash");
         }
         if let Some(remote) = remote {
             argv.push(remote);
@@ -4517,8 +4622,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<Vec<String>, CommandError> {
+        if options.ff_only && options.rebase.is_some() {
+            return Err(
+                "A fast-forward only pull neither rebases nor merges, so it can't be combined \
+                 with either."
+                    .into(),
+            );
+        }
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4531,7 +4643,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 return plan_branch_fast_forward(&repo, name);
             }
         }
-        Ok(Self::pull_argv(remote, branch, rebase)
+        Ok(Self::pull_argv(remote, branch, options)
             .into_iter()
             .map(String::from)
             .collect())
@@ -4541,11 +4653,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<String, CommandError> {
         Self::pull_planned(
             repo_path,
-            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+            &Self::plan_pull(repo_path, remote, branch, options)?,
         )
     }
 
@@ -4560,6 +4672,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !autostash_is_on(repo, how)? {
             return Ok(());
         }
+        Self::refuse_stash_loss(repo, nothing)
+    }
+
+    /// [`Self::refuse_autostash_loss`] where a stash is made whatever is set.
+    fn refuse_stash_loss(repo: &Path, nothing: &str) -> Result<(), CommandError> {
         // A stash made on the way lands on what a symbolic list points at.
         crate::engine::stash::refuse_symbolic_list(repo)
             .map_err(|e| e.wrap(|why| format!("{nothing}. Autostash is on. {why}")))?;
@@ -4576,7 +4693,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        if args.first() == Some(&"pull") {
+        let pulls = args.first() == Some(&"pull");
+        let autostash = pulls && args.contains(&"--autostash");
+        if pulls {
             // A pull that does not fast-forward records a merge or replays local
             // commits, and either one writes the configured identity.
             Self::refuse_fixture_identity(&repo, false)?;
@@ -4585,9 +4704,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 "--no-rebase" => Some(false),
                 _ => None,
             });
-            Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
+            if autostash {
+                Self::refuse_stash_loss(&repo, "Nothing was pulled")?;
+            } else {
+                Self::refuse_autostash_loss(
+                    &repo,
+                    Autostash::Pull { rebase },
+                    "Nothing was pulled",
+                )?;
+            }
         }
-        git_text_network(&repo, &args).map_err(explain_remote_failure)
+        let stashed_before = if autostash {
+            crate::engine::stash::tip(&repo)?
+        } else {
+            None
+        };
+        let mut output = git_text_network(&repo, &args).map_err(explain_remote_failure)?;
+        // An autostash that applied cleanly leaves no entry behind.
+        if autostash && crate::engine::stash::tip(&repo).is_ok_and(|now| now != stashed_before) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(AUTOSTASH_KEPT);
+        }
+        Ok(output)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -5885,6 +6025,56 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: &CloneOptions,
         on_progress: &mut dyn FnMut(&CloneProgress),
     ) -> Result<String, CommandError> {
+        Self::clone_repo_cancellable(url, target_dir, options, None, on_progress)
+    }
+
+    /// Asks the clone registered under `progress_id` to stop. `false` when none
+    /// is; the request is then kept for a few seconds, for a clone whose
+    /// command has been sent but has not registered yet.
+    pub fn cancel_clone(progress_id: &str) -> bool {
+        if progress_id.is_empty() {
+            return false;
+        }
+        let flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = flags.get(progress_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+        let mut intents = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intents.retain(|_, asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        intents.insert(progress_id.to_string(), std::time::Instant::now());
+        false
+    }
+
+    /// Asks every clone in this process to stop, for a quit: a clone that ends
+    /// this way removes its own staging directory. Returns how many were asked.
+    pub(crate) fn cancel_all_clones() -> usize {
+        signal_clones(
+            &clone_cancels()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// [`Self::clone_repo_with`], stoppable through [`Self::cancel_clone`] with
+    /// the same `progress_id`. A cancelled clone publishes nothing and removes
+    /// its staging directory.
+    pub fn clone_repo_cancellable(
+        url: &str,
+        target_dir: &str,
+        options: &CloneOptions,
+        progress_id: Option<&str>,
+        on_progress: &mut dyn FnMut(&CloneProgress),
+    ) -> Result<String, CommandError> {
+        let (_registration, cancel) = CloneCancelRegistration::register(progress_id);
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
+        if cancelled() {
+            return Err(clone_cancelled());
+        }
         validate_clone_url(url)?;
         options.validate()?;
         super::git_cli::require_git_for_clone(options.recurse_submodules)?;
@@ -5941,6 +6131,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             pending: Vec::new(),
             last: None,
             sink: on_progress,
+            cancel: Arc::clone(&cancel),
         };
         let result = git_global_observed_with_env(
             &args,
@@ -5949,7 +6140,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             &options.child_env(),
         )
         .and_then(|run| {
-            if run.success {
+            // A cancel that came after git finished still wins here: nothing
+            // is published until the rename below.
+            if run.cancelled || cancelled() {
+                Err(clone_cancelled())
+            } else if run.success {
                 Ok(())
             } else {
                 Err(clone_failure(&run).into())
@@ -5972,10 +6167,166 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
             };
+            // The flag, not the error, decides: a clone cancelled while it
+            // waited for a process slot fails with the runner's own words.
+            if cancelled() && removal.is_ok() {
+                return Err(clone_cancelled());
+            }
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
         Ok(clone_str)
     }
+
+    /// Runs `git init` in an existing folder and returns its canonical path.
+    ///
+    /// Refuses a symlink, the filesystem root, a folder every account can write
+    /// to (its `.git` could be replaced), and a folder that is or sits inside a
+    /// repository: one nested in another hides its files from the outer one.
+    pub fn init_repo(dir_path: &str) -> Result<String, CommandError> {
+        if dir_path.is_empty() || dir_path.chars().any(char::is_control) {
+            return Err("Invalid folder path".into());
+        }
+        let path = Path::new(dir_path);
+        if !path.is_absolute() {
+            return Err("Folder path must be absolute".into());
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("Cannot access folder '{}': {error}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Folder '{}' is a symlink; choose the folder it points to",
+                path.display()
+            )
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(format!("Not a directory: {}", path.display()).into());
+        }
+        let canonical = crate::engine::process::canonicalize_plain(path)
+            .map_err(|error| format!("Cannot resolve folder '{}': {error}", path.display()))?;
+        if canonical.parent().is_none() {
+            return Err("The filesystem root cannot be made a Git repository".into());
+        }
+        if is_git_repository(&canonical) {
+            return Err(format!("Already a Git repository: {}", canonical.display()).into());
+        }
+        if let Some(enclosing) = find_git_root(&canonical) {
+            return Err(format!(
+                "'{}' is inside the Git repository at {}",
+                canonical.display(),
+                enclosing.display()
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(format!(
+                    "Every account on this computer can write to '{}'; remove that permission \
+                     before making it a Git repository",
+                    canonical.display()
+                )
+                .into());
+            }
+        }
+        let folder = canonical.to_str().ok_or("Folder path is not UTF-8")?;
+        git_global(&["-C", folder, "init"])?;
+        Ok(folder.to_string())
+    }
+
+    /// The folder the Clone dialog starts with: the parent of the last clone
+    /// while it still exists, else `Projects` in the home folder when there is
+    /// one, else the home folder.
+    pub fn default_clone_dir(last_used: Option<&str>) -> Option<String> {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(PathBuf::from);
+        default_clone_dir_in(last_used, home.as_deref())
+    }
+
+    /// Where [`Self::clone_repo_with`] would put a clone of `url`, and what
+    /// would stop it, read from the filesystem alone. An empty `url` previews
+    /// the destination folder itself.
+    pub fn preview_clone_destination(
+        url: &str,
+        target_dir: &str,
+    ) -> Result<CloneDestinationPreview, CommandError> {
+        let url = url.trim();
+        let dest = resolve_clone_destination(Path::new(target_dir.trim()))?;
+        let is_parent_directory = dest.is_dir();
+        let dest_is_repo = dest.join(".git").exists();
+        let clone_path = if is_parent_directory && !url.is_empty() {
+            resolve_clone_destination(&dest.join(crate::engine::git_cli::repo_name_from_url(url)))?
+        } else {
+            dest
+        };
+        let problem = if dest_is_repo {
+            Some("Destination is already a Git repository".to_string())
+        } else if is_parent_directory && url.is_empty() {
+            None
+        } else if clone_path.join(".git").exists() {
+            Some(format!("Already cloned at {}", clone_path.display()))
+        } else if std::fs::symlink_metadata(&clone_path).is_ok() {
+            Some(format!("Already exists: {}", clone_path.display()))
+        } else {
+            None
+        };
+        Ok(CloneDestinationPreview {
+            problem,
+            trusted_folder: covering_trusted_folder(&clone_path),
+            resolved_path: clone_path.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+/// Where a clone would land. Mirrors `CloneDestinationPreview` in
+/// `src/lib/repos/cloneDestination.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloneDestinationPreview {
+    pub resolved_path: String,
+    /// Why a clone there would fail, when it would.
+    pub problem: Option<String>,
+    /// The trusted folder the clone would sit in, which trusts it with no
+    /// further question.
+    pub trusted_folder: Option<String>,
+}
+
+fn default_clone_dir_in(last_used: Option<&str>, home: Option<&Path>) -> Option<String> {
+    /// Resolved, because a clone refuses a destination that is itself a symlink
+    /// (a linked `~/Projects`), and one that names no entry, such as `/`.
+    fn usable(dir: &Path) -> Option<PathBuf> {
+        if !dir.is_absolute() {
+            return None;
+        }
+        crate::engine::process::canonicalize_plain(dir)
+            .ok()
+            .filter(|dir| dir.is_dir() && dir.file_name().is_some())
+    }
+    last_used
+        .and_then(|dir| usable(Path::new(dir)))
+        .or_else(|| {
+            let home = home?;
+            usable(&home.join("Projects")).or_else(|| usable(home))
+        })
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// The deepest live trusted folder `path` is in. A store that cannot be read
+/// names none: the preview then promises nothing, and trust is judged again
+/// when the clone is opened.
+fn covering_trusted_folder(path: &Path) -> Option<String> {
+    crate::repository_trust::folder::list_all()
+        .ok()?
+        .folders
+        .into_iter()
+        .filter(|entry| entry.live)
+        // The store spells a folder `\\?\C:\...` on Windows and `path` is plain.
+        .filter_map(|entry| crate::engine::process::canonicalize_plain(&entry.folder).ok())
+        .filter(|folder| path.starts_with(folder))
+        .max_by_key(|folder| folder.components().count())
+        .map(|folder| folder.to_string_lossy().into_owned())
 }
 
 fn allocate_clone_staging(parent: &Path) -> Result<PathBuf, CommandError> {
@@ -9796,7 +10147,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("origin"),
             Some("main"),
-            None,
+            PullOptions::default(),
         )
         .expect_err("pull must refuse the fixture identity");
         assert!(
@@ -12964,7 +13315,7 @@ mod tests {
                 (
                     "pull",
                     forced("pull", &|| {
-                        GitWriter::pull(&path, Some(target), Some("main"), None)
+                        GitWriter::pull(&path, Some(target), Some("main"), PullOptions::default())
                     }),
                 ),
                 (
@@ -14430,22 +14781,117 @@ mod tests {
         assert_eq!(refused, "policy: no");
     }
 
+    fn rebase(yes: bool) -> PullOptions {
+        PullOptions {
+            rebase: Some(yes),
+            ..PullOptions::default()
+        }
+    }
+
     #[test]
     fn pull_argv_names_the_rebase_choice_and_never_a_branch_without_a_remote() {
-        assert_eq!(GitWriter::pull_argv(None, None, None), ["pull"]);
         assert_eq!(
-            GitWriter::pull_argv(None, None, Some(true)),
+            GitWriter::pull_argv(None, None, PullOptions::default()),
+            ["pull"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(None, None, rebase(true)),
             ["pull", "--rebase"]
         );
         assert_eq!(
-            GitWriter::pull_argv(Some("origin"), Some("main"), Some(false)),
+            GitWriter::pull_argv(Some("origin"), Some("main"), rebase(false)),
             ["pull", "--no-rebase", "origin", "main"]
         );
         assert_eq!(
-            GitWriter::pull_argv(None, Some("main"), None),
+            GitWriter::pull_argv(None, Some("main"), PullOptions::default()),
             ["pull"],
             "git would read a lone branch as a remote"
         );
+    }
+
+    #[test]
+    fn a_pull_plan_carries_ff_only_and_autostash_and_refuses_ff_only_with_a_strategy() {
+        let dir = init_repo_with_commit();
+        git_ok(dir.path(), &["remote", "add", "origin", "/nonexistent/o"]);
+        let path = repo_path(&dir);
+        let ff_only = PullOptions {
+            ff_only: true,
+            autostash: true,
+            ..PullOptions::default()
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, Some("origin"), Some("main"), ff_only).unwrap(),
+            ["pull", "--ff-only", "--autostash", "origin", "main"]
+        );
+        let autostash = PullOptions {
+            autostash: true,
+            ..rebase(true)
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, None, autostash).unwrap(),
+            ["pull", "--rebase", "--autostash"]
+        );
+        for yes in [true, false] {
+            let both = PullOptions {
+                ff_only: true,
+                ..rebase(yes)
+            };
+            let err = GitWriter::plan_pull(&path, None, None, both).unwrap_err();
+            assert!(
+                err.message().contains("fast-forward only"),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn a_fast_forward_only_pull_refuses_a_diverged_branch_and_moves_a_plain_one() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        // It holds whatever the person's own settings say.
+        git_ok(local.path(), &["config", "pull.rebase", "true"]);
+        let ff_only = PullOptions {
+            ff_only: true,
+            ..PullOptions::default()
+        };
+        let head = || git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        let mine = head();
+        assert!(GitWriter::pull(&path, None, None, ff_only).is_err());
+        assert_eq!(head(), mine, "a diverged branch must not move");
+
+        git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        GitWriter::pull(&path, None, None, ff_only).unwrap();
+        assert!(local.path().join("theirs.txt").exists());
+        assert_eq!(parents_of_head(&local), 1);
+    }
+
+    /// Git exits with success when the changes it set aside do not go back.
+    #[test]
+    fn an_autostash_pull_puts_changes_back_or_says_that_they_are_in_the_stash() {
+        for conflicting in [false, true] {
+            let (local, _origin) = diverged_clone();
+            let path = repo_path(&local);
+            git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+            let name = if conflicting { "theirs.txt" } else { "own.txt" };
+            std::fs::write(local.path().join(name), "not committed\n").unwrap();
+            git_ok(local.path(), &["add", name]);
+
+            let options = PullOptions {
+                ff_only: true,
+                autostash: true,
+                ..PullOptions::default()
+            };
+            let output = GitWriter::pull(&path, None, None, options).unwrap();
+            assert_eq!(output.ends_with(AUTOSTASH_KEPT), conflicting, "{output}");
+            let stashes = git_text(local.path(), &["stash", "list"]).unwrap();
+            assert_eq!(stashes.lines().count(), usize::from(conflicting));
+            assert_eq!(parents_of_head(&local), 1);
+            if !conflicting {
+                let text = std::fs::read_to_string(local.path().join(name)).unwrap();
+                assert_eq!(text.trim_end(), "not committed");
+            }
+        }
     }
 
     /// `local` is a clone of a bare `origin`; `other` pushed one commit there.
@@ -14493,14 +14939,14 @@ mod tests {
         let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
 
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some(trunk), PullOptions::default()).unwrap(),
             [
                 "fetch".to_string(),
                 "origin".to_string(),
                 format!("refs/heads/{trunk}:refs/heads/{trunk}"),
             ]
         );
-        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap();
         let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
         assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
         assert_eq!(rev("HEAD"), head, "HEAD must not move");
@@ -14508,14 +14954,15 @@ mod tests {
 
         // Diverged: refused, not forced. No upstream: refused, not guessed.
         git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
-        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert!(GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).is_err());
         assert_eq!(rev(trunk), rev("mine-kept"));
-        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), PullOptions::default())
+            .unwrap_err();
         assert!(err.message().contains("no upstream"), "{}", err.message());
 
         // The checked-out branch still takes git's own pull.
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some("work"), PullOptions::default()).unwrap(),
             ["pull"]
         );
     }
@@ -14538,13 +14985,19 @@ mod tests {
         );
         let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
 
-        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        let err = GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap_err();
         assert!(err.message().contains("checked out"), "{}", err.message());
         assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
         assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
 
         // There it is an ordinary pull.
-        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        GitWriter::pull(
+            other.to_str().unwrap(),
+            None,
+            Some(trunk),
+            PullOptions::default(),
+        )
+        .unwrap();
         assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
     }
 
@@ -14558,7 +15011,7 @@ mod tests {
             GitWriter::pull_rebase_config(&repo_path(&local)).unwrap(),
             None
         );
-        GitWriter::pull(&repo_path(&local), None, None, Some(true)).unwrap();
+        GitWriter::pull(&repo_path(&local), None, None, rebase(true)).unwrap();
         assert_eq!(parents_of_head(&local), 1, "rebased, not merged");
         let log = git_text(local.path(), &["log", "--format=%s", "-3"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["mine", "theirs", "init"]);
@@ -14747,6 +15200,206 @@ mod tests {
             "the diagnosis survives: {missing}",
             missing = missing.message()
         );
+    }
+
+    #[test]
+    fn init_repo_makes_a_plain_folder_a_repository_and_refuses_it_twice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let before = validate_repo(folder).unwrap_err();
+        assert_eq!(before.kind(), IpcErrorKind::NotAGitRepository, "{before:?}");
+
+        let made = GitWriter::init_repo(folder).unwrap();
+        assert!(Path::new(&made).join(".git").is_dir());
+
+        let again = GitWriter::init_repo(folder).unwrap_err();
+        assert!(again.contains("Already a Git repository"), "{again:?}");
+    }
+
+    #[test]
+    fn init_repo_refuses_a_folder_inside_a_repository_and_paths_it_cannot_use() {
+        let outer = init_repo_with_commit();
+        let nested = outer.path().join("docs").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = GitWriter::init_repo(nested.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("is inside the Git repository at"), "{err:?}");
+        assert!(!nested.join(".git").exists());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(GitWriter::init_repo(file.to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo(dir.path().join("missing").to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo("relative/folder").is_err());
+        assert!(GitWriter::init_repo("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_repo_refuses_a_symlink_and_a_folder_everyone_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = GitWriter::init_repo(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("symlink"), "{err:?}");
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = GitWriter::init_repo(real.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("Every account"), "{err:?}");
+        assert!(!real.join(".git").exists());
+    }
+
+    #[test]
+    fn clone_preview_names_the_folder_and_what_would_stop_the_clone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parent = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let parent_text = parent.to_str().unwrap();
+        let url = "https://example.com/team/starter.git";
+        let landing = parent.join("starter");
+        let preview = || GitWriter::preview_clone_destination(url, parent_text).unwrap();
+
+        let free = preview();
+        assert_eq!(Path::new(&free.resolved_path), landing);
+        assert_eq!(free.problem, None);
+        let no_url = GitWriter::preview_clone_destination(" ", parent_text).unwrap();
+        assert_eq!(Path::new(&no_url.resolved_path), parent);
+        assert_eq!(no_url.problem, None);
+
+        std::fs::create_dir(&landing).unwrap();
+        let taken = preview().problem.unwrap();
+        assert!(taken.starts_with("Already exists"), "{taken}");
+        std::fs::create_dir(landing.join(".git")).unwrap();
+        let cloned = preview().problem.unwrap();
+        assert!(cloned.starts_with("Already cloned at"), "{cloned}");
+        let inside = GitWriter::preview_clone_destination(url, landing.to_str().unwrap()).unwrap();
+        assert_eq!(
+            inside.problem.as_deref(),
+            Some("Destination is already a Git repository")
+        );
+
+        let missing = parent.join("no").join("such");
+        assert!(GitWriter::preview_clone_destination(url, missing.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn default_clone_dir_prefers_the_last_one_that_still_exists() {
+        let home = tempfile::TempDir::new().unwrap();
+        let last = tempfile::TempDir::new().unwrap();
+        let text = |path: &Path| {
+            let resolved = crate::engine::process::canonicalize_plain(path).unwrap();
+            Some(resolved.to_str().unwrap().to_string())
+        };
+        let pick = |used: Option<&str>| default_clone_dir_in(used, Some(home.path()));
+
+        assert_eq!(pick(last.path().to_str()), text(last.path()));
+        let gone = last.path().join("gone");
+        assert_eq!(pick(gone.to_str()), text(home.path()));
+        assert_eq!(pick(Some("relative")), text(home.path()));
+        let projects = home.path().join("Projects");
+        std::fs::create_dir(&projects).unwrap();
+        assert_eq!(pick(None), text(&projects));
+        assert_eq!(default_clone_dir_in(None, None), None);
+        assert_eq!(default_clone_dir_in(None, Some(Path::new("/"))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_clone_dir_is_one_a_clone_accepts_when_projects_is_a_symlink() {
+        let home = tempfile::TempDir::new().unwrap();
+        let real = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(real.path(), home.path().join("Projects")).unwrap();
+
+        let picked = default_clone_dir_in(None, Some(home.path())).unwrap();
+        assert_eq!(Path::new(&picked), real.path().canonicalize().unwrap());
+        let preview =
+            GitWriter::preview_clone_destination("https://example.com/team/starter.git", &picked)
+                .unwrap();
+        assert_eq!(preview.problem, None);
+    }
+
+    /// What a clone into `parent` may leave there: nothing, once cancelled.
+    fn entries_of(parent: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    #[test]
+    fn clone_cancelled_before_it_registered_never_starts() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        let id = "clone-test-cancelled-early";
+        assert!(!GitWriter::cancel_clone(id), "nothing is running yet");
+
+        let clone = || {
+            GitWriter::clone_repo_cancellable(
+                src.path().to_str().unwrap(),
+                parent.path().join("early").to_str().unwrap(),
+                &CloneOptions::default(),
+                Some(id),
+                &mut |_| {},
+            )
+        };
+        let err = clone().unwrap_err();
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert!(entries_of(parent.path()).is_empty());
+
+        // The request was spent on that clone; the next one runs.
+        clone().unwrap();
+        assert_eq!(entries_of(parent.path()), ["early"]);
+    }
+
+    #[test]
+    fn clone_cancelled_while_git_runs_publishes_nothing_and_removes_staging() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        let id = "clone-test-cancelled-midway";
+        let url = format!("file://{}", src.path().display());
+        let mut found = None;
+        // Cancelled from git's first progress line, so git is running and the
+        // clone is registered, with no sleep to guess at.
+        let err = GitWriter::clone_repo_cancellable(
+            &url,
+            parent.path().join("midway").to_str().unwrap(),
+            &CloneOptions::default(),
+            Some(id),
+            &mut |_| {
+                found.get_or_insert_with(|| GitWriter::cancel_clone(id));
+            },
+        )
+        .unwrap_err();
+        assert_eq!(found, Some(true), "the running clone was found by its id");
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert_eq!(err.message(), "Clone cancelled");
+        assert!(entries_of(parent.path()).is_empty());
+        assert!(
+            !clone_cancels().lock().unwrap().contains_key(id),
+            "unregistered"
+        );
+    }
+
+    /// The quit path signals every registered clone, and the observer passes
+    /// the flag to the runner. Works on its own map: signalling the shared one
+    /// would cancel the clones of tests running beside this one.
+    #[test]
+    fn signalled_clones_are_cancelled_through_their_observer() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer = CloneProgressObserver {
+            pending: Vec::new(),
+            last: None,
+            sink: &mut |_| {},
+            cancel: Arc::clone(&flag),
+        };
+        assert!(!observer.cancelled());
+        let flags = CloneCancels::from([("a".to_string(), flag)]);
+        assert_eq!(signal_clones(&flags), 1);
+        assert!(observer.cancelled());
     }
 
     #[test]

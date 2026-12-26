@@ -72,6 +72,39 @@ describe("MaviApproval keyboard triage", () => {
     expect(noted).not.toContain("checks did not refuse this");
   });
 
+  it("offers the Allow button but not its shortcut when the input is hidden", () => {
+    resetHostPlatformForTests({ ...fallbackHostPlatform(), os: "macos" });
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: { ...sampleTool, approval: { ...sampleTool.approval!, hiddenBytes: 300_000 } },
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    const allow = /<button[^>]*title="Allow[^"]*"[^>]*>/.exec(body)?.[0] ?? "";
+    expect(allow).toContain('title="Allow"');
+    expect(allow).not.toContain("disabled");
+    expect(body).not.toContain("⌘↵");
+    expect(body).toContain("⌘⌫");
+  });
+
+  it("sends both shortcut routes through the arm delay and the hidden-input check", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    const bodyOf = (name: string) =>
+      source.slice(source.indexOf(name), source.indexOf("\n  }\n", source.indexOf(name)));
+    for (const name of ["function handleKeydown", "function onKeymapAction"]) {
+      expect(bodyOf(name), name).toContain("approveByShortcut();");
+      expect(bodyOf(name), name).not.toContain('"allow"');
+    }
+    const approve = bodyOf("function approveByShortcut");
+    expect(approve).toContain("if (!guard.admit(keyHeld)) return;");
+    expect(source).toContain('window.addEventListener("keydown", noteHeld, true);');
+    expect(approve.indexOf("if (inputHidden)")).toBeGreaterThan(-1);
+    expect(approve.indexOf("guard.admit(")).toBeLessThan(approve.indexOf("void answer("));
+    // The button is a deliberate press and waits for nothing.
+    expect(source).toContain('onclick={() => answer("allow")}');
+  });
+
   it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
     const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
     expect(source).toContain("const mod = event.metaKey || event.ctrlKey;");

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { installWindowStatePersistence, type WindowStateStorage } from "./windowState";
+import { readFileSync } from "node:fs";
+import { installWindowStatePersistence, windowStateStorageKey, type WindowStateStorage } from "./windowState";
 
 /** The Tauri window API, as one object the test can drive and inspect. */
 const win = {
@@ -166,6 +167,48 @@ describe("installWindowStatePersistence", () => {
     await vi.advanceTimersByTimeAsync(20);
     expect(storage.data.has(KEY)).toBe(false);
     dispose();
+  });
+
+  it("opens a first popout at its own size, not the main window's", async () => {
+    const storage = memoryStorage({ [KEY]: SAVED });
+    const dispose = await installWindowStatePersistence(true, storage, 400, "diff");
+    expect(win.setSize).not.toHaveBeenCalled();
+    expect(win.setPosition).not.toHaveBeenCalled();
+    dispose();
+  });
+
+  it("keeps a moved popout's geometry apart from the main window's and the other kind's", async () => {
+    win.outerSize.mockResolvedValueOnce({ width: 960, height: 620 });
+    win.outerPosition.mockResolvedValueOnce({ x: 320, y: 200 });
+    const storage = memoryStorage({ [KEY]: SAVED });
+    const dispose = await installWindowStatePersistence(true, storage, 10, "terminal");
+    (win.onMoved.mock.calls[0]![0] as () => void)();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(storage.data.get(KEY)).toBe(SAVED);
+    expect(storage.data.has(windowStateStorageKey("diff"))).toBe(false);
+    expect(JSON.parse(storage.data.get(windowStateStorageKey("terminal"))!)).toEqual({
+      x: 320,
+      y: 200,
+      width: 960,
+      height: 620,
+      maximized: false,
+    });
+    const saved = Object.fromEntries(storage.data);
+    dispose();
+
+    const again = await installWindowStatePersistence(true, memoryStorage(saved), 10, "terminal");
+    expect(win.setSize).toHaveBeenCalledWith(expect.objectContaining({ width: 960, height: 620 }));
+    expect(win.setPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 320, y: 200 }));
+    again();
+  });
+
+  it("is allowed to ask for full screen in the main window and in a popout", () => {
+    for (const capability of ["default", "popout"]) {
+      const { permissions } = JSON.parse(
+        readFileSync(new URL(`../../../src-tauri/capabilities/${capability}.json`, import.meta.url), "utf8"),
+      ) as { permissions: string[] };
+      expect(permissions, capability).toContain("core:window:allow-is-fullscreen");
+    }
   });
 
   it("falls back to a no-op disposer when the window API refuses", async () => {

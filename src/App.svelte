@@ -39,6 +39,7 @@
   import { requestConflictsFocus } from "./lib/ui/workConflicts";
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
+  import { badgedIconLabel } from "./lib/ui/accessibleLabel";
   import {
     subscribeNativeShell,
     syncRecentMenu,
@@ -210,7 +211,9 @@
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import { REPOSITORY_URL } from "./lib/updates/repoUrl";
   import { openExternal } from "./lib/desktop/openExternal";
-  import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
+  import { dispatchNativeMenu, type NativeEvent } from "./lib/desktop/nativeActions";
+  import { shellOwnsKey } from "./lib/keyboard/terminalFocus";
+  import { offMacMenuChord, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
@@ -1097,8 +1100,19 @@
       }
     };
 
+    // Set once the shell's handlers are subscribed below, so a chord the menu
+    // does not bind runs the same handler, behind the same gate, as its item.
+    let runMenuItem: (event: NativeEvent) => boolean = () => false;
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
+      const menuChord = isTauri() ? offMacMenuChord(e, macos) : null;
+      if (menuChord && shellOwnsKey(e)) {
+        // The terminal has had the key; this only stops WebView2 from also
+        // reloading the page or opening its own find bar.
+        e.preventDefault();
+        return;
+      }
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -1205,6 +1219,18 @@
       ) {
         e.preventDefault();
         focusPageSearch();
+        return;
+      }
+      if (menuChord && !e.defaultPrevented) {
+        // Prevented even when the item is off: WebView2 would act on the key.
+        e.preventDefault();
+        if (isImeComposition(e)) return;
+        if (menuChord === "focus-filter") {
+          // An F was the field's above; this one is typed on a layout without it.
+          if ($repoStore.currentPath) focusPageSearch();
+        } else {
+          runMenuItem({ id: menuChord, repo_path: get(repoStore).currentPath });
+        }
         return;
       }
       // ⌥1…⌥n selects a section of the ACTIVE view. Matched on `code` because ⌥1 on a Mac produces "¡".
@@ -1407,7 +1433,10 @@
     };
     const bootPromise = bootCoordinator.runReadyGate(
       {
-        subscribeNativeShell,
+        subscribeNativeShell: (handlers) => {
+          runMenuItem = (event) => dispatchNativeMenu(event, handlers);
+          return subscribeNativeShell(handlers);
+        },
         bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
         applyBootSnapshot,
         takePendingOpen: isPopoutMode ? async () => null : takePendingOpen,
@@ -1789,14 +1818,14 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
+        aria-label={badgedIconLabel("Open Diagnostics", diagnosticErrorCount, "error")}
         data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
         <Bug size={14} />
         {#if diagnosticErrorCount > 0}
           <span
-            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
+            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-onDanger text-micro leading-[15px] font-semibold text-center"
             title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
           >
             {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}

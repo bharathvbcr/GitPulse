@@ -8,7 +8,8 @@
 
 use super::{
     configured_self_hosted_gitlab_hosts, forge_http_request, is_trusted_gitlab_host,
-    lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue, ForgeKind,
+    is_valid_forge_authority, is_valid_forge_segment, lookup_forge_token, validate_forge_note_body,
+    validate_https_api_base, ForgeHttpResponse, ForgeIssue, ForgeKind, ForgeListing,
     ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage,
     ForgeRepoRef,
 };
@@ -49,6 +50,20 @@ impl GitLabProvider {
 
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        // The host and path can be typed by hand or come from the webview, and
+        // the token goes wherever this URL points.
+        if !is_valid_forge_authority(&repo.host) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab host {:?}",
+                repo.host
+            )));
+        }
+        if !repo.full_path.split('/').all(is_valid_forge_segment) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab project path {:?}",
+                repo.full_path
+            )));
+        }
         let encoded = Self::encode_project_path(&repo.full_path);
         let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
         validate_https_api_base(&raw)
@@ -90,10 +105,6 @@ impl GitLabProvider {
             )));
         }
         Ok(resp)
-    }
-
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        Ok(self.get_response(repo, suffix)?.body)
     }
 
     pub(crate) fn merge_requests_suffix(
@@ -138,14 +149,14 @@ impl ForgeProvider for GitLabProvider {
         parse_gitlab_mr_page(&resp.body, resp.next_page, resp.total_count)
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgePipelineRun> {
+        let resp = self.get_response(repo, "pipelines?per_page=20")?;
+        listing(resp, parse_gitlab_pipelines)
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgeIssue> {
+        let resp = self.get_response(repo, "issues?state=opened&per_page=30")?;
+        listing(resp, parse_gitlab_issues)
     }
 
     fn post_note(
@@ -154,10 +165,8 @@ impl ForgeProvider for GitLabProvider {
         mr_iid: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError> {
+        validate_forge_note_body(body)?;
         let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::from("GitLab note body cannot be empty"));
-        }
         let token = Self::auth_token(&repo.host).ok_or_else(|| {
             CommandError::from(format!(
                 "Posting a GitLab note to {} requires a token in Keychain or GITLAB_TOKEN",
@@ -287,6 +296,15 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
             author: mr.author.map(|u| u.username).unwrap_or_default(),
         })
         .collect())
+}
+
+/// One page and whether `X-Next-Page` names another.
+fn listing<T>(
+    resp: ForgeHttpResponse,
+    parse: fn(&[u8]) -> Result<Vec<T>, CommandError>,
+) -> ForgeListing<T> {
+    let more = resp.next_page.is_some_and(|page| !page.trim().is_empty());
+    Ok((parse(&resp.body)?, more))
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -491,6 +509,21 @@ mod tests {
         assert!(page.has_next_page);
         assert_eq!(page.next_cursor.as_deref(), Some("2"));
         assert_eq!(page.total_count, Some(81));
+
+        let listed = |next_page: Option<&str>| {
+            let resp = ForgeHttpResponse {
+                status: 200,
+                body: br#"[{"iid":9,"title":"t"}]"#.to_vec(),
+                next_page: next_page.map(str::to_string),
+                total_count: None,
+            };
+            let (issues, more) = listing(resp, parse_gitlab_issues).unwrap();
+            assert_eq!(issues.len(), 1);
+            more
+        };
+        assert!(listed(Some("2")));
+        assert!(!listed(Some("")));
+        assert!(!listed(None));
 
         let last = parse_gitlab_mr_page(b"[]", Some("".into()), Some(81)).unwrap();
         assert!(!last.has_next_page);

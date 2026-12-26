@@ -33,6 +33,7 @@ vi.mock("../updates/updaterClient", async (importOriginal) => ({
 }));
 
 const { openExternal } = await import("../desktop/openExternal");
+const { installWindowStatePersistence } = await import("../desktop/windowState");
 const { checkForAppUpdate } = await import("../updates/updateCheck");
 const { getUpdaterChannelStatus } = await import("../updates/updaterClient");
 const { interfaceStore } = await import("../stores/interfaceStore");
@@ -195,5 +196,23 @@ describe("startPostMountBoot updater notifications", () => {
     if (toasts === 0) return;
     expect(actionSpy.mock.calls[0]![0]).toContain("1.1.0");
     expect(actionSpy.mock.calls[0]![1]).toBe("Open Updates");
+  });
+
+  it.each([
+    ["", "main"],
+    ["?popout=diff&repo=%2Fr", "diff"],
+    ["?popout=terminal", "terminal"],
+  ])("remembers the geometry of a window opened on %j as %s", (search, kind) => {
+    vi.stubGlobal("window", { location: { search }, dispatchEvent: () => true });
+    interfaceStore.setCheckForUpdates(false);
+    vi.mocked(installWindowStatePersistence).mockClear();
+    vi.mocked(installWindowStatePersistence).mockResolvedValue(() => {});
+    startPostMountBoot({
+      track: (fn) => disposers.push(fn),
+      isDisposed: () => disposed,
+      hasOpenModal: () => false,
+      onFlushBeforeHibernate: () => {},
+    });
+    expect(vi.mocked(installWindowStatePersistence).mock.calls[0]![3]).toBe(kind);
   });
 });

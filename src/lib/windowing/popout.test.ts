@@ -16,7 +16,13 @@ vi.mock("../ipc/invoke", () => ({
   },
 }));
 
-import { buildPopoutUrl, openPopoutWindow, parsePopoutQuery, popoutWindowTitle } from "./popout";
+import {
+  buildPopoutUrl,
+  openPopoutOrReport,
+  openPopoutWindow,
+  parsePopoutQuery,
+  popoutWindowTitle,
+} from "./popout";
 
 describe("popout window through the backend command", () => {
   beforeEach(() => {
@@ -50,6 +56,25 @@ describe("popout window through the backend command", () => {
     expect(backend.calls[1].args).toMatchObject({ kind: "terminal", repoPath: null, title: "Waylode Terminal", width: 960, height: 620 });
   });
 
+  it("carries the selected diff to the backend, and never to a terminal window", async () => {
+    const selection = {
+      kind: "compare" as const,
+      filePath: "src/a b.ts",
+      commitId: "feat",
+      parentIndex: null,
+      compareBase: "main",
+      staged: false,
+    };
+    const deps = { tauri: true, baseHref: "http://localhost/", selection };
+    const diff = await openPopoutWindow("diff", "/work/app", deps);
+    expect(backend.calls[0].args.selection).toEqual(selection);
+    expect(parsePopoutQuery(new URL(diff.url).search)).toEqual({ kind: "diff", repoPath: "/work/app", selection });
+
+    const terminal = await openPopoutWindow("terminal", "/work/app", deps);
+    expect(backend.calls[1].args.selection).toBeUndefined();
+    expect(terminal.url).toBe("http://localhost/?popout=terminal&repo=%2Fwork%2Fapp");
+  });
+
   it("reports the window as not opened, with the backend's reason, when creation fails", async () => {
     backend.failure = new Error("a window with that label already exists");
     const failed = await openPopoutWindow("terminal", "/work/app", { tauri: true, baseHref: "http://localhost/" });
@@ -61,6 +86,87 @@ describe("popout window through the backend command", () => {
     backend.failure = "denied by capability";
     const refused = await openPopoutWindow("diff", null, { tauri: true, baseHref: "http://localhost/" });
     expect(refused).toMatchObject({ opened: false, mode: "tauri", reason: "denied by capability" });
+  });
+
+  const fileSelection = (filePath: string) => ({
+    kind: "file" as const,
+    filePath,
+    commitId: null,
+    parentIndex: null,
+    compareBase: null,
+    staged: false,
+  });
+
+  it("labels a diff by what it shows, so asking again after a reload finds its window", async () => {
+    const label = async (module: typeof import("./popout"), repo: string, file: string) =>
+      (await module.openPopoutWindow("diff", repo, { tauri: true, selection: fileSelection(file) })).label;
+    const first = await label(await import("./popout"), "/work/App", "a.ts");
+    vi.resetModules();
+    const reloaded = await import("./popout");
+    expect(await label(reloaded, "/work/App", "a.ts")).toBe(first);
+    expect(first).toMatch(/^waylode-popout-diff-[0-9a-f]{16}$/);
+    // Another file, and a repository that differs only by case, have their own windows.
+    expect(await label(reloaded, "/work/App", "b.ts")).not.toBe(first);
+    expect(await label(reloaded, "/work/app", "a.ts")).not.toBe(first);
+  });
+
+  it("never gives a terminal a label an earlier page used", async () => {
+    vi.useFakeTimers();
+    try {
+      const labels = new Set<string>();
+      for (let load = 0; load < 2; load += 1) {
+        vi.resetModules();
+        const page = await import("./popout");
+        for (let i = 0; i < 2; i += 1) {
+          const { label } = await page.openPopoutWindow("terminal", "/work/app", { tauri: true });
+          expect(label).toMatch(/^waylode-popout-terminal-[0-9a-z-]+$/);
+          labels.add(label);
+        }
+        vi.advanceTimersByTime(1);
+      }
+      expect(labels.size).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["diff", "terminal"] as const)("asks once for a %s double-clicked, and again after it settled", async (kind) => {
+    const deps = { tauri: true, selection: fileSelection("a.ts") };
+    const results = await Promise.all([openPopoutWindow(kind, "/r", deps), openPopoutWindow(kind, "/r", deps)]);
+    expect(results.map((result) => result.opened)).toEqual([true, true]);
+    expect(backend.calls).toHaveLength(1);
+    await openPopoutWindow(kind, "/r", deps);
+    expect(backend.calls).toHaveLength(2);
+  });
+
+  it("opens two different windows asked for at once", async () => {
+    await Promise.all([
+      openPopoutWindow("diff", "/r", { tauri: true, selection: fileSelection("a.ts") }),
+      openPopoutWindow("diff", "/r", { tauri: true, selection: fileSelection("b.ts") }),
+      openPopoutWindow("terminal", "/r", { tauri: true }),
+      openPopoutWindow("terminal", "/other", { tauri: true }),
+    ]);
+    expect(new Set(backend.calls.map((call) => call.args.label)).size).toBe(4);
+  });
+
+  it("reports a double click that failed once", async () => {
+    const report = vi.fn();
+    backend.failure = "denied by capability";
+    const click = () => openPopoutOrReport("terminal", "/r", report, { tauri: true });
+    await Promise.all([click(), click()]);
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why a window did not open, and nothing when it did", async () => {
+    const report = vi.fn();
+    await openPopoutOrReport("diff", "/r", report, { tauri: true });
+    expect(report).not.toHaveBeenCalled();
+    backend.failure = "denied by capability";
+    await openPopoutOrReport("diff", "/r", report, { tauri: true });
+    expect(report).toHaveBeenLastCalledWith("Couldn't open the detached diff window: denied by capability");
+    backend.failure = "";
+    await openPopoutOrReport("terminal", "/r", report, { tauri: true });
+    expect(report).toHaveBeenLastCalledWith("Couldn't open the detached terminal window.");
   });
 
   it("names and addresses popouts consistently", () => {

@@ -105,15 +105,19 @@ pub enum IpcErrorKind {
     /// person before it sends the restore again with `force`.
     RestoreWouldOverwrite,
     /// A person stopped a fetch, pull or push from the UI
-    /// (`git_cli::hooks::cancel_remote`). The frontend says it was cancelled
+    /// (`git_cli::hooks::cancel_remote`), or a clone
+    /// (`GitWriter::cancel_clone`). The frontend says it was cancelled
     /// instead of showing a fault.
     RemoteCancelled,
+    /// The path is a directory that is not a Git repository. The folder picker
+    /// offers to initialize one there.
+    NotAGitRepository,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -129,6 +133,7 @@ impl IpcErrorKind {
         Self::GraphSessionEvicted,
         Self::RestoreWouldOverwrite,
         Self::RemoteCancelled,
+        Self::NotAGitRepository,
     ];
 }
 

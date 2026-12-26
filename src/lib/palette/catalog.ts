@@ -35,6 +35,8 @@ import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { keymapStore } from "../stores/keymapStore";
 import { askText } from "../stores/modalStore";
+import { reportFailure } from "../stores/mutationOutcome";
+import { confirmForcePush, planForcePush } from "../branches/forcePush";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
@@ -215,6 +217,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   // passes this to the store, which runs there or refuses; a command that does
   // not go through the store (the terminal launch) checks it with `checkOrigin`.
   const target: MutationTarget | null = state.activeTabId && state.currentPath ? { tabId: state.activeTabId, path: state.currentPath } : null;
+  const currentInfo = state.branches.find((branch) => branch.is_current && !branch.is_remote);
+  const forcePush = planForcePush(currentInfo);
   const checkOrigin = () => {
     if (!repoStore.targetIsActive(target)) {
       throw Error("The active repository changed. Run the command again in the intended repository.");
@@ -405,9 +409,18 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       return repoStore.renameBranch(current, name.trim(), target);
     } },
     { id: "fetch", label: "Fetch all remotes", category: "Git actions", icon: Download, shortcut: shortcutFor("git.fetch"), disabledReason: unavailable, action: () => repoStore.fetch(undefined, target) },
-    { id: "pull", label: "Pull (fast-forward)", category: "Git actions", icon: Download, shortcut: shortcutFor("git.pull"), disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
+    { id: "pull", label: "Pull", description: "git pull: merge or rebase, as this repository's settings say", category: "Git actions", icon: Download, shortcut: shortcutFor("git.pull"), disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
+    { id: "pull-ff-only", label: "Pull (fast-forward only)", description: "git pull --ff-only: move the branch forward, or stop if it has diverged from its upstream", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target, { ffOnly: true }) },
+    { id: "pull-autostash", label: "Pull (autostash)", description: "git pull --autostash: set uncommitted changes aside, pull, then put them back", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target, { autostash: true }) },
     { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, shortcut: shortcutFor("git.push"), disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
+    { id: "push-force", label: "Force push current branch…", description: "git push --force-with-lease: replace the published branch after an amend, rebase or restack", category: "Git actions", icon: Upload, closeBefore: true, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : forcePush.ok ? undefined : forcePush.reason), action: async () => {
+      const outcome = await confirmForcePush(currentInfo, target);
+      if (!outcome) return { ok: false };
+      // The palette closed for the question, so it can't show why nothing was pushed.
+      reportFailure(outcome, "Couldn't force push the branch");
+      return outcome;
+    } },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, shortcut: shortcutFor("git.stash_save"), disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },

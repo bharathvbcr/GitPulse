@@ -60,7 +60,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPushMenu, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -103,6 +103,7 @@
   import Search from "@lucide/svelte/icons/search";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { reportFailure } from "../stores/mutationOutcome";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -406,6 +407,7 @@
       stagedScroll = 0;
       unstagedScroll = 0;
       fileMenu = null;
+      pushMenuOpen = false;
       if (bodyScroller) bodyScroller.scrollTop = 0;
     },
   );
@@ -440,6 +442,18 @@
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
 
+  // A second press would not be refused, only queued behind the first and run
+  // again, so each button is off while its own operation runs here.
+  const mutationActivity = repoStore.mutationActivity;
+  let running = $derived(($currentRepoPath && $mutationActivity[$currentRepoPath]) || []);
+  let fetchBusy = $derived(running.includes("fetch"));
+  let pullBusy = $derived(running.some((kind) => kind === "pull" || kind.startsWith("pull-")));
+  let pushBusy = $derived(running.some((kind) => kind === "push" || kind.startsWith("push-")));
+  let stashBusy = $derived(running.includes("stash"));
+
+  let pushMenuOpen = $state(false);
+  let pushMenuTrigger = $state<HTMLButtonElement | null>(null);
+
   let query = $derived(fileFilter.trim().toLowerCase());
   let isFiltering = $derived(query.length > 0);
   let stagedFiles = $derived(statuses.filter((s) => s.is_staged).map((s) => statusForSide(s, true)));
@@ -457,11 +471,24 @@
   let stagedKeys = $derived(uniqueRowKeys(filteredStaged.map((f) => f.path)));
   let unstagedKeys = $derived(uniqueRowKeys(filteredUnstaged.map((f) => f.path)));
 
-  function stageAll() {
-    void repoStore.stageAll();
+  // With a filter on, the lists show part of the files, and only that part is
+  // staged or unstaged: the rest is out of sight.
+  async function stageListed() {
+    const outcome = isFiltering
+      ? await repoStore.stageFiles(filteredUnstaged.map((f) => f.path))
+      : await repoStore.stageAll();
+    reportFailure(outcome, "Couldn't stage the files");
   }
-  function unstageAll() {
-    void repoStore.unstageAll();
+  async function unstageListed() {
+    const outcome = isFiltering
+      ? await repoStore.unstageFiles(filteredStaged.map((f) => f.path))
+      : await repoStore.unstageAll();
+    reportFailure(outcome, "Couldn't unstage the files");
+  }
+
+  /** "2 files that match the filter", for the tooltips of the two actions above. */
+  function matching(count: number): string {
+    return `${count} file${count === 1 ? " that matches" : "s that match"} the filter`;
   }
 
   function pathClass(conflicted: boolean): string {
@@ -781,7 +808,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.fetch()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || fetchBusy}
+            aria-busy={fetchBusy || undefined}
             title="Fetch from remote"
             aria-label="Fetch from remote"
           >
@@ -792,7 +820,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.pull()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || pullBusy}
+            aria-busy={pullBusy || undefined}
             title="Pull from upstream"
             aria-label="Pull from upstream"
           >
@@ -803,18 +832,36 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || pushBusy}
+            aria-busy={pushBusy || undefined}
             title="Push to upstream"
             aria-label="Push to upstream"
           >
             <ArrowUpFromLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Push</span>
           </button>
+          {#if currentBranchInfo}
+            <button
+              bind:this={pushMenuTrigger}
+              type="button"
+              class="gp-btn shrink-0 justify-center px-1! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+              data-sidebar-push-trigger
+              onclick={() => (pushMenuOpen = !pushMenuOpen)}
+              disabled={$repoStore.isLoading || pullBusy || pushBusy}
+              aria-haspopup="menu"
+              aria-expanded={pushMenuOpen}
+              title="Pull and push options"
+              aria-label="Pull and push options"
+            >
+              <ChevronDown size={12} class="shrink-0" />
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.stashSave()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || stashBusy}
+            aria-busy={stashBusy || undefined}
             title="Stash changes"
             aria-label="Stash changes"
           >
@@ -883,11 +930,12 @@
           {#if !sections.staged && stagedFiles.length > 0}
             <button
               type="button"
-              onclick={unstageAll}
-              title="Unstage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-danger transition-colors"
+              onclick={() => void unstageListed()}
+              disabled={filteredStaged.length === 0}
+              title={isFiltering ? `Unstage the ${matching(filteredStaged.length)}` : "Unstage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-danger disabled:pointer-events-none disabled:opacity-50 transition-colors"
             >
-              unstage all
+              {isFiltering ? `unstage ${filteredStaged.length} matching` : "unstage all"}
             </button>
           {/if}
         </div>
@@ -977,11 +1025,12 @@
           {#if !sections.unstaged && unstagedFiles.length > 0}
             <button
               type="button"
-              onclick={stageAll}
-              title="Stage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-ok transition-colors"
+              onclick={() => void stageListed()}
+              disabled={filteredUnstaged.length === 0}
+              title={isFiltering ? `Stage the ${matching(filteredUnstaged.length)}` : "Stage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-ok disabled:pointer-events-none disabled:opacity-50 transition-colors"
             >
-              stage all
+              {isFiltering ? `stage ${filteredUnstaged.length} matching` : "stage all"}
             </button>
           {/if}
         </div>
@@ -1197,7 +1246,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.fetch()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || fetchBusy}
+          aria-busy={fetchBusy || undefined}
           title="Fetch from remote"
           aria-label="Fetch from remote"
         >
@@ -1207,7 +1257,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.pull()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || pullBusy}
+          aria-busy={pullBusy || undefined}
           title="Pull from upstream"
           aria-label="Pull from upstream"
         >
@@ -1217,7 +1268,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.push()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || pushBusy}
+          aria-busy={pushBusy || undefined}
           title="Push to upstream"
           aria-label="Push to upstream"
         >
@@ -1324,6 +1376,18 @@
       x: fileMenu.x,
       y: fileMenu.y,
       onClose: closeFileMenu,
+    }}
+  />
+{/if}
+
+{#if pushMenuOpen && pushMenuTrigger}
+  <LazyMount
+    load={loadSidebarPushMenu}
+    name="Pull and push options"
+    props={{
+      anchor: pushMenuTrigger,
+      branch: currentBranchInfo,
+      onClose: () => (pushMenuOpen = false),
     }}
   />
 {/if}

@@ -794,14 +794,21 @@ pub async fn cmd_features_save(
 /// its output delivered in larger, rarer batches. Absent means no session is
 /// known to be in the background. Only a session named here is batched harder;
 /// one the view never mentioned is shown at full rate.
+///
+/// Each window speaks for itself: a report replaces only that window's last.
 #[tauri::command(async)]
 pub async fn cmd_session_alerts_visible(
-    terminals: State<'_, crate::terminal::TerminalSessions>,
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     session_ids: Vec<String>,
     background_ids: Option<Vec<String>>,
 ) -> Result<(), IpcError> {
-    crate::alerts::set_visible_sessions(session_ids);
-    crate::terminal::set_background_sessions(&terminals, &background_ids.unwrap_or_default());
+    crate::desktop::report_window_sessions(
+        &app,
+        window.label(),
+        session_ids,
+        background_ids.unwrap_or_default(),
+    );
     Ok(())
 }
 

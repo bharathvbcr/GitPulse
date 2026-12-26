@@ -593,6 +593,18 @@ fn merge_and_pull_refuse_before_git_runs() {
         "{}",
         error.message()
     );
+    // Asked for in the command itself, whatever the settings say.
+    git_in(root, &["config", "merge.autostash", "false"]);
+    git_in(root, &["config", "pull.autostash", "false"]);
+    let args = ["pull", "--ff-only", "--autostash"].map(String::from);
+    let error = GitWriter::pull_planned(path, &args).unwrap_err();
+    assert!(
+        error
+            .message()
+            .starts_with("Nothing was pulled. With autostash on, p is now a folder"),
+        "{}",
+        error.message()
+    );
     assert_eq!(disk(root), before);
 }
 

@@ -32,6 +32,7 @@ export const IPC_ERROR_KINDS = [
   "graph_session_evicted",
   "restore_would_overwrite",
   "remote_cancelled",
+  "not_a_git_repository",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

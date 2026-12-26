@@ -6,6 +6,7 @@ import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/pla
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -81,6 +82,7 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
+import { AUTOSTASH_KEPT, type PullOptions } from "../repos/pullOptions";
 import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type RemoteChange, type RemoteInfo } from "../repos/remotes";
 export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
@@ -786,7 +788,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /** A person stopped the fetch, pull or push: a notice, never a fault. */
   const remoteCancelled = (err: unknown) => ipcErrorKind(err) === "remote_cancelled";
 
-  function noteRemoteCancelled(what: string, outcome: MutationOutcome): MutationOutcome {
+  function noteRemoteCancelled<T>(what: string, outcome: MutationOutcome<T>): MutationOutcome<T> {
     if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
     toastStore.info(`${what} cancelled.`);
     return { ...outcome, surfaced: true };
@@ -821,11 +823,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return answer;
   }
 
+  /**
+   * After a fetch, pull or push the held GitHub answer describes the branches
+   * as they were, so the next read asks again. Runs before the refresh that
+   * follows the action, and only when the action worked.
+   */
+  const dropGitHubContext =
+    (path: string) =>
+    <T>(value: T): T => {
+      invalidateGitHubContext(path);
+      return value;
+    };
+
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
     if (outcome.status === "fetched") {
+      invalidateGitHubContext(path);
       watchCoordinator.markEchoSuccess(path);
       const session = activeSession();
       if (session?.path === path) await refresh(path);
@@ -843,24 +858,31 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return list.entries.find((entry) => entry.oid === oid);
   }
 
-  async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
+  /** Every file `kind` applies to, or only those of them that `only` names. */
+  async function runStageBatch(kind: IndexAction, only?: readonly string[]): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
-      kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
+    const named = only && new Set(only);
+    const files = session.statuses.filter(
+      (file) =>
+        (kind === "unstage" ? file.is_staged : hasUnstagedChanges(file)) &&
+        (!named || named.has(file.path)),
     );
     if (files.length === 0) return { ok: true };
     if (kind === "stage" && files.some((file) => file.is_conflicted)) {
       return {
         ok: false,
-        error: "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
+        error: named
+          ? "Some of these files have conflicts. Resolve them, then stage each resolved file explicitly."
+          : "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
       };
     }
     const filePaths = indexSelectionPaths(files, kind);
-    const finishActivity = beginMutation(session.path, `${kind}-all`);
+    const activity = named ? kind : `${kind}-all`;
+    const finishActivity = beginMutation(session.path, activity);
     try {
       const outcome = await runMutating(
-        `${kind}-all`,
+        activity,
         `${filePaths.length} paths`,
         (path) => invokeFn("cmd_change_index", { repoPath: path, filePaths, action: kind }),
         { session, trackActivity: false, ...WORKTREE_ONLY },
@@ -978,6 +1000,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
+    /** Stages those of `filePaths` that have something to stage, in one index write. */
+    stageFiles: (filePaths: readonly string[]) => runStageBatch("stage", filePaths),
+    unstageFiles: (filePaths: readonly string[]) => runStageBatch("unstage", filePaths),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
       runMutating(
         "discard",
@@ -1648,9 +1673,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               kind,
               target.label,
               (path) =>
-                kind === "fetch"
+                (kind === "fetch"
                   ? invokeFn("cmd_fetch", { repoPath: path })
-                  : invokeFn("cmd_pull", { repoPath: path }),
+                  : invokeFn("cmd_pull", { repoPath: path })
+                ).then(dropGitHubContext(path)),
               { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
             if (!outcome.ok && remoteCancelled(outcome.cause)) {
@@ -1708,7 +1734,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             repoPath: path,
             remote,
             ...(options ? { options } : {}),
-          }),
+          }).then(dropGitHubContext(path)),
         { target, expected: remoteCancelled },
       )),
     pull: async (
@@ -1716,13 +1742,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      noteRemoteCancelled("Pull", await runMutating(
+      options: PullOptions = {},
+    ): Promise<MutationOutcome<string>> => {
+      const outcome = await runMutating<string>(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
+        (path) =>
+          invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase, ...options }).then(dropGitHubContext(path)),
         { target, expected: remoteCancelled },
-      )),
+      );
+      if (outcome.ok && options.autostash && outcome.output?.endsWith(AUTOSTASH_KEPT)) {
+        toastStore.warning(AUTOSTASH_KEPT, undefined, 0);
+      }
+      return noteRemoteCancelled("Pull", outcome);
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1847,7 +1880,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               branch,
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
-            }),
+            }).then(dropGitHubContext(path)),
           {
             target: at,
             expected: (err) => remoteCancelled(err) || (!allowSecrets && secretScanRefused(err)),

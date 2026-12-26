@@ -175,6 +175,9 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
         }
         crate::emit_catchup_host_load_pulse(window.app_handle());
     }
+    if matches!(event, WindowEvent::Destroyed) {
+        forget_window_sessions(window.app_handle(), window.label());
+    }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
         if let Some(desktop) = app.try_state::<DesktopState>() {
@@ -223,6 +226,35 @@ pub fn detach_window<R: Runtime>(app: &AppHandle<R>, label: &str, why: &str) {
     if !detached.is_empty() {
         log::info!(target: "terminal", "window {label} {why}; {} terminal session(s) detached and still running", detached.len());
         tell_main_of_detached(app, detached);
+    }
+}
+
+/// Records which terminal sessions the window `label` shows and which it holds
+/// in hidden tabs, and batches harder the ones no window shows.
+pub fn report_window_sessions<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    visible: Vec<String>,
+    background: Vec<String>,
+) {
+    crate::alerts::window_sessions::report(label, visible, background, |hidden| {
+        batch_hidden_sessions(app, hidden);
+    });
+    // Closed while the report was on its way: nothing would drop it later.
+    if label != "main" && app.get_webview_window(label).is_none() {
+        forget_window_sessions(app, label);
+    }
+}
+
+/// The window `label` closed or its page is being replaced: what it last said
+/// it shows no longer holds.
+fn forget_window_sessions<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    crate::alerts::window_sessions::forget(label, |hidden| batch_hidden_sessions(app, hidden));
+}
+
+fn batch_hidden_sessions<R: Runtime>(app: &AppHandle<R>, hidden: &[String]) {
+    if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
+        crate::terminal::set_background_sessions(&sessions, hidden);
     }
 }
 
@@ -376,6 +408,7 @@ pub fn handle_page_load<R: Runtime>(
     if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
         return;
     }
+    forget_window_sessions(webview.app_handle(), webview.label());
     if webview.label() != "main" {
         detach_window(webview.app_handle(), webview.label(), "reloaded");
         return;
@@ -2099,6 +2132,31 @@ mod tests {
         assert!(!allow_main("data:text/html,<h1>x</h1>"));
         assert!(!allow_popover("about:srcdoc"));
         assert!(!allow_popover("about:srcdoc#section-1"));
+    }
+
+    #[test]
+    fn what_a_window_reports_goes_with_the_window() {
+        use crate::alerts::window_sessions::windows_showing;
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        const LABEL: &str = "waylode-popout-terminal-reports";
+        let popout = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let shown = || vec!["term-window-reports".to_string()];
+
+        report_window_sessions(app.handle(), LABEL, shown(), Vec::new());
+        assert_eq!(windows_showing(&shown()[0]), [LABEL]);
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+        assert!(windows_showing(&shown()[0]).is_empty());
+
+        // A report that lands after its window closed is not kept.
+        const CLOSED: &str = "waylode-popout-terminal-closed";
+        report_window_sessions(app.handle(), CLOSED, shown(), Vec::new());
+        assert!(windows_showing(&shown()[0]).is_empty());
     }
 
     #[test]

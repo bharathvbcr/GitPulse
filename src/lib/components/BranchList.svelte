@@ -10,6 +10,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { offerBranchUndo } from "../repos/branchUndo";
   import { offerForceMoveUndo } from "../branches/commitActions";
+  import { confirmForcePush, planForcePush } from "../branches/forcePush";
   import { filterStore } from "../stores/filterStore";
   import { debounce } from "../async/debounce";
   import { describeError } from "../ui/copy/describeFailure";
@@ -815,6 +816,12 @@
     if (!trimmed || trimmed === branch.name) return;
     const outcome = await repoStore.renameBranch(branch.name, trimmed, target);
     reportFailure(outcome, "Couldn't rename the branch");
+  }
+
+  async function runForcePush(branch: BranchInfo) {
+    closeMenu();
+    const outcome = await confirmForcePush(branch);
+    if (outcome) reportFailure(outcome, "Couldn't force push the branch");
   }
 
   async function runForceMove(branch: BranchInfo) {
@@ -1882,6 +1889,11 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
         </button>
+        {#if planForcePush(b).ok}
+          <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runForcePush(b)}>
+            <AlertTriangle size={12} /> Force push…
+          </button>
+        {/if}
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
         </button>

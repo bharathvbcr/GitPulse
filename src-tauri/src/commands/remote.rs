@@ -121,12 +121,41 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        let cloned_path =
-            GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)?;
+        let cloned_path = GitWriter::clone_repo_cancellable(
+            &url,
+            &target_dir,
+            &options,
+            progress_id.as_deref(),
+            &mut on_progress,
+        )?;
         spawn_background_trailer_hydration(cloned_path.clone());
         Ok(cloned_path)
     })
     .await
+}
+
+/// Stops the clone started with `progress_id` and removes what it had fetched.
+/// Returns whether that clone was running; one that is about to start is
+/// stopped too, though this answers `false`.
+#[tauri::command(async)]
+pub async fn cmd_cancel_clone(progress_id: String) -> Result<bool, IpcError> {
+    off_thread(move || Ok(GitWriter::cancel_clone(&progress_id))).await
+}
+
+/// The folder the Clone dialog starts with. `last_used` is where the last clone
+/// went, used while it still exists.
+#[tauri::command(async)]
+pub async fn cmd_default_clone_dir(last_used: Option<String>) -> Result<Option<String>, IpcError> {
+    off_thread(move || Ok(GitWriter::default_clone_dir(last_used.as_deref()))).await
+}
+
+/// Where a clone would land and what would stop it. Reads the filesystem only.
+#[tauri::command(async)]
+pub async fn cmd_preview_clone_destination(
+    url: String,
+    target_dir: String,
+) -> Result<CloneDestinationPreview, IpcError> {
+    off_thread(move || GitWriter::preview_clone_destination(&url, &target_dir)).await
 }
 
 /// Whether a usable git is installed: missing, older than 2.36, or broken,
@@ -309,12 +338,19 @@ pub async fn cmd_pull(
     remote: Option<String>,
     branch: Option<String>,
     rebase: Option<bool>,
+    ff_only: Option<bool>,
+    autostash: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // A pull merges or rebases into the working tree, which is what the
         // write gate exists to protect. Judged argv is the executed argv:
         // GitWriter::plan_pull is the single planner.
-        let args = GitWriter::plan_pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        let options = PullOptions {
+            rebase,
+            ff_only: ff_only.unwrap_or(false),
+            autostash: autostash.unwrap_or(false),
+        };
+        let args = GitWriter::plan_pull(&repo_path, remote.as_deref(), branch.as_deref(), options)?;
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();

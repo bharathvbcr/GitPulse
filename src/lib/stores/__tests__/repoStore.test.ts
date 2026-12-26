@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { AUTOSTASH_KEPT } from "../../repos/pullOptions";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
@@ -2767,6 +2768,43 @@ describe("repoStore diff selection", () => {
     await vi.waitFor(() => expect(mutated).toBe(true));
     expect(get(store.mutationActivity)).toEqual({ "/r/batch": ["stage-all"] });
     refreshed.resolve(undefined); await work;
+    expect(get(store.mutationActivity)).toEqual({});
+  });
+
+  it("stageFiles and unstageFiles touch only the files named, and refuse a named conflict", async () => {
+    const calls: unknown[] = [];
+    const row = (path: string, status_code: string, is_staged: boolean, more = {}) => ({
+      path, status_code, is_staged, is_conflicted: false, additions: 1, deletions: 0, ...more,
+    });
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => [
+        row("a.ts", " M", false),
+        row("b.ts", " M", false),
+        row("conflict.ts", "UU", false, { is_conflicted: true }),
+        row("s1.ts", "M ", true),
+        row("new.ts", "R ", true, { old_path: "old.ts" }),
+      ] as never,
+      cmd_change_index: async (_cmd, args) => {
+        calls.push(args);
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/named");
+
+    // A conflict elsewhere does not stop the named files; a named one does.
+    expect((await store.stageFiles(["a.ts"])).ok).toBe(true);
+    const refused = await store.stageFiles(["a.ts", "conflict.ts"]);
+    expect(refused).toMatchObject({ ok: false });
+    expect(refused.error).toContain("conflicts");
+    // A staged rename is undone on both of its paths.
+    expect((await store.unstageFiles(["new.ts"])).ok).toBe(true);
+    // Nothing named, or nothing to do for it, is not "everything".
+    expect(await store.stageFiles([])).toEqual({ ok: true });
+    expect(await store.unstageFiles(["a.ts", "gone.ts"])).toEqual({ ok: true });
+    expect(calls).toEqual([
+      { repoPath: "/r/named", filePaths: ["a.ts"], action: "stage" },
+      { repoPath: "/r/named", filePaths: ["new.ts", "old.ts"], action: "unstage" },
+    ]);
     expect(get(store.mutationActivity)).toEqual({});
   });
 
@@ -6406,6 +6444,44 @@ describe("a push the secret scan refused", () => {
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+  });
+});
+
+describe("repoStore.pull options", () => {
+  afterEach(() => toastStore.clear());
+
+  it("sends only the flags that were asked for", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_pull: async (_cmd, args) => {
+          calls.push(args);
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.pull();
+    await store.pull(undefined, undefined, undefined, undefined, { ffOnly: true });
+    await store.pull(undefined, undefined, true, undefined, { autostash: true });
+    expect(calls).toEqual([
+      { repoPath: "/r/a" },
+      { repoPath: "/r/a", ffOnly: true },
+      { repoPath: "/r/a", rebase: true, autostash: true },
+    ]);
+  });
+
+  it("says so when the changes an autostash set aside did not go back", async () => {
+    let output = "Fast-forward\n";
+    const { store } = makeStore(makeInvoke({ cmd_pull: async () => ({ policy: null, output }) as never }));
+    await store.openRepo("/r/a");
+    const pull = () => store.pull(undefined, undefined, undefined, undefined, { autostash: true });
+    expect((await pull()).ok).toBe(true);
+    expect(get(toastStore)).toEqual([]);
+
+    output += AUTOSTASH_KEPT;
+    expect((await pull()).ok).toBe(true);
+    expect(get(toastStore).map((t) => [t.kind, t.message])).toEqual([["warning", AUTOSTASH_KEPT]]);
   });
 });
 

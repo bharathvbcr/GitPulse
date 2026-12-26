@@ -165,7 +165,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::PreflightBlocked
             | IpcErrorKind::GraphSessionEvicted
             | IpcErrorKind::RestoreWouldOverwrite
-            | IpcErrorKind::RemoteCancelled => {}
+            | IpcErrorKind::RemoteCancelled
+            | IpcErrorKind::NotAGitRepository => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

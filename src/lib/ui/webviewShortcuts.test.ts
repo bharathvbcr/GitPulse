@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyShortcut,
+  offMacMenuChord,
   shouldSkipWebviewShortcut,
   type ShortcutKeyState,
 } from "./webviewShortcuts";
@@ -85,6 +86,41 @@ describe("classifyShortcut", () => {
     ).toBeNull();
     // Plain keys are nothing.
     expect(classifyShortcut(key({ key: "w" }))).toBeNull();
+  });
+});
+
+describe("offMacMenuChord", () => {
+  it("answers Ctrl+O, Ctrl+F and Ctrl+R off macOS, where the menu does not bind them", () => {
+    expect(offMacMenuChord(key({ key: "o", ctrlKey: true }), false)).toBe("open");
+    expect(offMacMenuChord(key({ key: "f", ctrlKey: true }), false)).toBe("focus-filter");
+    // Caps Lock reports the capital.
+    expect(offMacMenuChord(key({ key: "R", ctrlKey: true }), false)).toBe("refresh");
+    for (const value of ["o", "f", "r"]) {
+      expect(shouldSkipWebviewShortcut(key({ key: value, ctrlKey: true }), true, false)).toBe(false);
+    }
+  });
+
+  it("reads the key's position on a layout that types no Latin letter there", () => {
+    expect(offMacMenuChord(key({ key: "щ", code: "KeyO", ctrlKey: true }), false)).toBe("open");
+    expect(offMacMenuChord(key({ key: "а", code: "KeyF", ctrlKey: true }), false)).toBe("focus-filter");
+    expect(offMacMenuChord(key({ key: "К", code: "KeyR", ctrlKey: true }), false)).toBe("refresh");
+    // Dvorak types "p" on the R key: the letter decides.
+    expect(offMacMenuChord(key({ key: "p", code: "KeyR", ctrlKey: true }), false)).toBeNull();
+  });
+
+  it("leaves them alone on macOS, where the menu owns ⌘ and the shell owns Control", () => {
+    for (const value of ["o", "f", "r"]) {
+      expect(offMacMenuChord(key({ key: value, metaKey: true }), true)).toBeNull();
+      expect(offMacMenuChord(key({ key: value, ctrlKey: true }), true)).toBeNull();
+    }
+  });
+
+  it("takes no other modifier and no other key", () => {
+    for (const extra of [{ shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+      expect(offMacMenuChord(key({ key: "r", ctrlKey: true, ...extra }), false)).toBeNull();
+    }
+    expect(offMacMenuChord(key({ key: "r" }), false)).toBeNull();
+    expect(offMacMenuChord(key({ key: "e", ctrlKey: true }), false)).toBeNull();
   });
 });
 

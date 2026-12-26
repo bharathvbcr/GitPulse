@@ -50,6 +50,7 @@
   import { toastStore } from "../stores/toastStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
+  import { badgedIconLabel } from "../ui/accessibleLabel";
   import { LAYERS } from "../ui/layers";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { MAX_COLUMN_PAGES, fillColumns, readOn, readToEnd, reloadPaged, reloadSize, samePage, sameRecords } from "../workbench/boardPaging";
@@ -3201,12 +3202,13 @@
         {#if initialized}
           <!-- Unread is a call for attention, so it is a corner badge on the
                icon; the archived total is only a size, so it reads as muted
-               text beside the icon. Both stay the button's whole text. -->
-          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label="Inbox" title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
+               text beside the icon. Both stay the button's whole text, and its
+               accessible name says them. -->
+          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label={badgedIconLabel("Inbox", unreadError ? 0 : unread, "unread notification")} title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
             <Inbox size={13} />
             {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
           </button>
-          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
+          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label={badgedIconLabel("Archive", archivedCount, "archived task")} title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
             <Archive size={13} />
             {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
           </button>

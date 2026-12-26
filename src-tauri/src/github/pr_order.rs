@@ -18,8 +18,7 @@
 
 use super::pr_coordinator::PrCoordinator;
 use super::{
-    discover_github_remote, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli, run_gh,
-    sanitize_gh_title,
+    find_named_github_remote, gh_unavailable_reason, probe_gh_cli, run_gh, sanitize_gh_title,
 };
 use crate::devmap::repo_map::{load_repo_map, RepoMapDocument};
 use crate::devmap::viz::code_graph_path;
@@ -1408,14 +1407,11 @@ pub(crate) fn order_repo_snapshot_with_coordinator(
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return fallback_or_unavailable(reason);
     }
-    let remote = match discover_github_remote(repo_path)? {
-        Some(r) => r,
+    let named = match find_named_github_remote(&repo)? {
+        Some(named) => named,
         None => return fallback_or_unavailable("No GitHub remote configured".to_string()),
     };
-    let remote_v = git_text(&repo, &["remote", "-v"]).unwrap_or_default();
-    let remote_name = pick_named_github_remote(&remote_v)
-        .map(|r| r.name)
-        .unwrap_or_else(|| "origin".to_string());
+    let (remote, remote_name) = (named.github, named.name);
 
     let fetch_limit = options.max_prs.saturating_add(1).to_string();
     let stdout = match run_gh(

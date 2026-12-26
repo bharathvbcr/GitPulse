@@ -527,7 +527,7 @@ describe("the two header rows", () => {
   it("orders the host-wide chips Manvi then Diagnostics, last, so the badge sits at the corner", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
     expect(row.indexOf("load={loadHarnessBadge}")).toBeGreaterThan(-1);
-    expect(row.indexOf("load={loadHarnessBadge}")).toBeLessThan(row.indexOf('aria-label="Open Diagnostics"'));
+    expect(row.indexOf("load={loadHarnessBadge}")).toBeLessThan(row.indexOf('badgedIconLabel("Open Diagnostics"'));
   });
 
   it("keeps only the compact Manvi chip in the title bar, and only where the status bar is not showing it", () => {
