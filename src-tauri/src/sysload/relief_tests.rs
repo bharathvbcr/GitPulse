@@ -4229,7 +4229,12 @@ fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
         "watchdog must wake and continue overdue process within WATCHDOG_EVERY"
     );
     assert!(wake_start.elapsed() < WATCHDOG_EVERY);
-    assert!(passes.load(Ordering::SeqCst) >= 1);
+    // `run_loop` sends the `Cont` inside `pass()` and counts the pass in
+    // `on_pass` only after it returns, so seeing the `Cont` does not mean the
+    // count has moved yet: wait for it as for the `Cont`.
+    assert!(crate::test_support::wait_until(WATCHDOG_EVERY, || {
+        passes.load(Ordering::SeqCst) >= 1
+    }));
 
     watch.stop();
     handle.join().expect("watchdog thread joins cleanly");
