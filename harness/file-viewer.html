@@ -27,6 +27,10 @@ const file = "src/app.ts";
 const splitFile = "src/split.ts";
 let splitDisk = { text: "alpha\n", base: "6:s000" };
 const splitSaves = [];
+// While set, the split file is in neither the checkout nor the index, as after `git rm`.
+let splitGone = false;
+// Files written by a save that asks for a file that is not there.
+const created = new Map();
 // A note with a link to that file, for a pane that shows notes.
 const noteFile = "docs/note.md";
 const unexpected = [], saves = [], blobReads = [], searches = [], blameReads = [];
@@ -50,7 +54,7 @@ const historyReads = [], fileDiffReads = [];
 const definitionLookups = [];
 let highlightSpans = [];
 let historyFails = false;
-const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
+const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: splitDisk.text.includes("\r\n") ? "crlf" : "lf", disk_base: splitDisk.base });
 const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
 mockIPC((cmd, args) => {
   switch (cmd) {
@@ -69,11 +73,19 @@ mockIPC((cmd, args) => {
     case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
     case "cmd_docs_backlinks": return [];
     case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
-    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (args.commitId) return { ...blob(), text: "one\nas it was\n", disk_base: null }; if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
+    case "cmd_get_file_blob": if (args.filePath === splitFile && splitGone) throw new Error("path is not in this branch"); if (created.has(args.filePath)) return { ...splitBlob(), path: args.filePath, text: created.get(args.filePath), disk_base: "9:new" }; if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (args.commitId) return { ...blob(), text: "one\nas it was\n", disk_base: null }; if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
+      if (args.expectedBase === "absent") {
+        const there = args.filePath === file || (args.filePath === splitFile ? !splitGone : created.has(args.filePath));
+        if (there) throw { code: "changed_on_disk", message: `'${args.filePath}' changed on disk since it was opened. Nothing was written.`, path: args.filePath, expected: "absent", actual: "9:there" };
+        if (args.filePath === splitFile) { splitGone = false; splitDisk = { text: args.content, base: "9:remade" }; }
+        else created.set(args.filePath, args.content);
+        return { policy: null, output: { disk_base: "9:new" } };
+      }
       if (args.filePath === splitFile) {
         splitSaves.push(args);
-        if (args.expectedBase !== splitDisk.base) throw { code: "changed_on_disk", message: `'${args.filePath}' changed on disk since it was opened. Nothing was written.`, path: args.filePath, expected: args.expectedBase ?? "", actual: splitDisk.base };
+        const actual = splitGone ? "absent" : splitDisk.base;
+        if (args.expectedBase !== actual) throw { code: "changed_on_disk", message: `'${args.filePath}' changed on disk since it was opened. Nothing was written.`, path: args.filePath, expected: args.expectedBase ?? "", actual };
         splitDisk = { text: args.content, base: `s${splitSaves.length}` };
         return { policy: null, output: { disk_base: splitDisk.base } };
       }
@@ -1263,6 +1275,128 @@ const type = async value => { const area = textarea(); area.value = value; area.
     longHost.remove();
     highlightSpans = [];
     await tick();
+  }
+
+  // --- a draft whose file can no longer be read ---
+  // A branch switch or `git rm` takes the file from the checkout and the index.
+  // The typed text stays on screen, in both hosts, with a way to keep it.
+  {
+    const { openDocuments, refreshHeldDocuments, discardDraft } = await import("../src/lib/files/openDocuments");
+    const Host = (await import("./FilePaneHost.svelte")).default;
+    const PromptModal = (await import("../src/lib/components/PromptModal.svelte")).default;
+    const modalHost = document.createElement("div");
+    const splitHost = document.createElement("div");
+    splitHost.style.cssText = "position:fixed;right:0;top:0;width:420px;height:460px;display:flex;flex-direction:column;background:rgb(var(--c-background))";
+    document.body.append(splitHost, modalHost);
+    const modal = mount(PromptModal, { target: modalHost });
+    const copied = [];
+    const clipboard = navigator.clipboard;
+    const realWrite = clipboard?.writeText;
+    if (clipboard) clipboard.writeText = async text => { copied.push(text); };
+    const gone = where => where.querySelector('[data-testid="editor-gone"]');
+    const inGone = (where, label) => [...gone(where).querySelectorAll("button")].find(el => el.textContent.trim() === label);
+    const splitArea = () => splitHost.querySelector("textarea");
+    const draftNow = () => [...get(openDocuments).values()].find(d => d.repo === root && d.path === splitFile)?.draft?.content;
+    const outside = async () => { statuses = [status(splitFile, splitGone ? "D" : "M")]; await repoStore.refresh(root); await refreshHeldDocuments(root, null); await wait(200); };
+    const answer = async value => {
+      await until(() => modalHost.querySelector('[role="dialog"] input'), "the name is asked");
+      const input = modalHost.querySelector('[role="dialog"] input');
+      input.value = value; input.dispatchEvent(new Event("input", { bubbles: true })); await tick();
+      modalHost.querySelector('[role="dialog"] button[type="submit"]').click(); await wait(300);
+    };
+
+    splitGone = false; splitDisk = { text: "alpha\n", base: "6:gone" };
+    discardDraft(root, splitFile);
+    repoStore.selectFilePath(splitFile); await tick(); await refreshHeldDocuments(root, null);
+    // The editor may still be open from the checks above.
+    await until(() => textarea()?.value === "alpha\n" || (button("Edit") && host.textContent.includes("alpha") && !host.textContent.includes("delta")), "the file is on the Code page");
+    const chosen = [];
+    const pane = mount(Host, { target: splitHost, props: { repoPath: root, first: splitFile, onChoose: path => chosen.push(path) } });
+    await until(() => splitHost.textContent.includes("alpha"), "and in the split");
+    if (button("Edit")) button("Edit").click();
+    await until(textarea, "the editor opens");
+    await type("alpha\nunsaved work\n");
+    await until(() => splitArea()?.value === "alpha\nunsaved work\n", "the split holds the draft");
+
+    splitGone = true; await outside();
+    await until(() => gone(host) && gone(splitHost), "the banner in both hosts");
+    check("a file that left the branch keeps the typed text on screen in both hosts, under a banner", () =>
+      textarea()?.value === "alpha\nunsaved work\n" && splitArea()?.value === "alpha\nunsaved work\n"
+      && !host.textContent.includes("Couldn't read this file") && !splitHost.textContent.includes("Couldn't read this file"));
+    check("the banner names the file and says why", () => gone(host).textContent.includes(splitFile) && gone(host).textContent.includes("path is not in this branch"));
+    check("the banner and its buttons stay inside a narrow split", () => {
+      const box = gone(splitHost).getBoundingClientRect();
+      return [...gone(splitHost).querySelectorAll("button")].every(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.left >= box.left && r.right <= box.right + 1; });
+    });
+    await type("alpha\nunsaved work\nand more\n");
+    check("the text is still editable, and both hosts follow", () => draftNow() === "alpha\nunsaved work\nand more\n" && splitArea()?.value === "alpha\nunsaved work\nand more\n");
+    inGone(host, "Copy").click(); await wait(100);
+    check("Copy gives the full text", () => copied.at(-1) === "alpha\nunsaved work\nand more\n" && gone(host).textContent.includes("Copied."), () => JSON.stringify(copied));
+
+    const toolbarSave = [...host.querySelectorAll("button")].find(el => el.textContent.trim().startsWith("Save ("));
+    const writesBefore = splitSaves.length;
+    toolbarSave.click(); await wait(300);
+    check("the ordinary Save of a file that is gone writes nothing and keeps the text and the banner", () =>
+      splitSaves.length === writesBefore + 1 && splitGone && Boolean(gone(host)) && textarea()?.value === "alpha\nunsaved work\nand more\n",
+      () => JSON.stringify([splitSaves.length - writesBefore, splitGone, host.textContent.slice(0, 200)]));
+
+    inGone(splitHost, "Save as new file").click(); await answer(file);
+    check("saving onto a file that exists is refused with a sentence, and nothing is lost", () =>
+      gone(splitHost).textContent.includes(`${file} already exists. Nothing was written; choose another name.`) && draftNow() === "alpha\nunsaved work\nand more\n",
+      () => gone(splitHost)?.textContent);
+    const splitConflict = () => splitHost.querySelector('[data-testid="editor-conflict"]');
+    splitGone = false; splitDisk = { text: "returned\n", base: "9:back" }; await outside();
+    await until(() => !gone(host) && !gone(splitHost) && banner() && splitConflict(), "the file is back").catch(() => {});
+    check("when the file comes back both hosts keep the draft under the usual conflict banner, with no read error", () =>
+      !gone(host) && !gone(splitHost) && Boolean(banner()) && Boolean(splitConflict())
+      && textarea()?.value === "alpha\nunsaved work\nand more\n" && splitArea()?.value === "alpha\nunsaved work\nand more\n"
+      && !/Couldn't read|can't be read/.test(host.textContent + splitHost.textContent),
+      () => splitHost.textContent.slice(0, 300));
+
+    splitGone = true; await outside();
+    await until(() => gone(host) && gone(splitHost), "gone again");
+    inGone(splitHost, "Save as new file").click(); await answer(splitFile);
+    check("saving under its own name makes the file again, in both hosts", () =>
+      !splitGone && splitDisk.text === "alpha\nunsaved work\nand more\n" && draftNow() === undefined && !gone(host) && !gone(splitHost) && !banner() && !splitConflict(),
+      () => JSON.stringify([splitGone, splitDisk, draftNow(), splitHost.textContent.slice(0, 200)]));
+
+    splitDisk = { text: "first\r\nsecond\r\n", base: "14:crlf" }; await outside();
+    if (button("Edit")) button("Edit").click();
+    await until(() => textarea()?.value === "first\nsecond\n", "the editor opens on the CRLF file");
+    await type("kept elsewhere\nsecond\n");
+    splitGone = true; await outside();
+    await until(() => gone(host) && gone(splitHost), "gone a third time");
+    await type("first\nsecond\n");
+    check("undone to the original while the file is away, the editor and its text stay in both hosts", () =>
+      Boolean(gone(host)) && Boolean(gone(splitHost)) && textarea()?.value === "first\nsecond\n" && splitArea()?.value === "first\nsecond\n",
+      () => host.textContent.slice(0, 200));
+    await type("kept elsewhere\nsecond\n");
+    inGone(splitHost, "Save as new file").click(); await answer("src/split-split.ts");
+    check("from the split, Save as new file writes the text with the file's CRLF, and the pane moves to the new file", () =>
+      created.get("src/split-split.ts") === "kept elsewhere\r\nsecond\r\n" && chosen.at(-1) === "src/split-split.ts" && splitHost.textContent.includes("kept elsewhere"),
+      () => JSON.stringify([[...created], chosen]));
+    await unmount(pane); splitHost.remove(); await tick();
+
+    splitGone = false; splitDisk = { text: "alpha\n", base: "6:last" }; await outside();
+    if (button("Edit")) button("Edit").click();
+    await until(() => textarea()?.value === "alpha\n", "the editor opens once more");
+    await type("alpha\nunsaved work\n");
+    splitGone = true; await outside();
+    await until(() => gone(host), "gone, Code page only");
+    host.querySelector('button[aria-label="Close split.ts"]').click();
+    await until(() => get(promptState), "closing asks").catch(() => {});
+    check("closing the tab of such a draft still asks", () => get(promptState)?.options.message.includes(splitFile) === true);
+    if (get(promptState)) completePrompt(false);
+    await tick();
+    inGone(host, "Save as new file").click(); await answer("src/split-kept.ts");
+    check("Save as new file writes the text", () => created.get("src/split-kept.ts") === "alpha\nunsaved work\n", () => JSON.stringify([...created]));
+    await until(() => [...host.querySelectorAll('[role="tab"]')].some(t => (t.getAttribute("title") ?? "").startsWith("src/split-kept.ts")), "the new file opens").catch(() => {});
+    check("and the new file opens, with no draft left behind", () => host.textContent.includes("unsaved work") && draftNow() === undefined);
+
+    if (clipboard) clipboard.writeText = realWrite;
+    await unmount(modal); modalHost.remove();
+    splitGone = false; statuses = [status(file, "M")]; await repoStore.refresh(root);
+    repoStore.selectFilePath(file); await tick(); await wait(200);
   }
 
   check("No unexpected commands", () => unexpected.length === 0);

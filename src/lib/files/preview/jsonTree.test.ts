@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   carryCollapsed,
   collapseAll,
@@ -12,6 +12,7 @@ import {
   MAX_JSON_DEPTH,
   MAX_JSON_PROBLEMS,
   parseJsonDocument,
+  MAX_JSON_BAD_LINES,
   positionOf,
   visibleJsonNodes,
   type JsonDocument,
@@ -30,6 +31,37 @@ function rebuild(document: JsonDocument, index = 0): unknown {
 }
 
 describe("parseJsonDocument", () => {
+  it("looks for a comment's end on its own line only, in JSON Lines", () => {
+    const text = `${"/*\n".repeat(200)}*/`;
+    const searched: number[] = [];
+    const real = String.prototype.indexOf;
+    const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (this: string, needle: string, from?: number) {
+      if (needle === "*/") searched.push(this.length - (from ?? 0));
+      return real.call(this, needle, from);
+    });
+    try {
+      expect(parseJsonDocument(text, { lines: true }).problemCount).toBe(201);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(searched).toHaveLength(200);
+    expect(Math.max(...searched)).toBe(0);
+  });
+
+  it("still reads a comment over several lines in ordinary JSON", () => {
+    const document = parseJsonDocument('{\n  /* one\n     two */\n  "a": [1, /*\n*/ 2]\n}\n/* after\n */\n');
+    expect(document).toMatchObject({ problemCount: 0, relaxed: true, truncated: false });
+    expect(rebuild(document)).toEqual({ a: [1, 2] });
+  });
+
+  it("stops a JSON Lines read after a bounded number of bad lines, and says so", () => {
+    const bad = parseJsonDocument("/*\n".repeat(MAX_JSON_BAD_LINES + 50), { lines: true });
+    expect(bad).toMatchObject({ truncated: true, tooManyBadLines: true, problemCount: MAX_JSON_BAD_LINES });
+    // Exactly the limit with nothing after it is a whole read.
+    const all = parseJsonDocument("/*\n".repeat(MAX_JSON_BAD_LINES), { lines: true });
+    expect(all).toMatchObject({ truncated: false, tooManyBadLines: false });
+  });
+
   it("agrees with JSON.parse", () => {
     for (const text of [
       '{"a":[1,-2.5e3,{"b":null}],"c":{},"d":[],"e":"x\\n\\u00e9\\"","f":true}',

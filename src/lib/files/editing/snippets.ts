@@ -18,6 +18,8 @@ type Node =
   | { kind: "variable"; name: string; fallback: Node[] | null };
 
 export const MAX_SNIPPET_CHARS = 100_000;
+/** Stops that name the next one twice double the work per level and write nothing. */
+const MAX_SNIPPET_STEPS = 10_000;
 const MAX_NESTING = 32;
 
 /** Parses a body. Anything malformed is text, as in VS Code; it never throws. */
@@ -264,7 +266,7 @@ export interface ExpandedSnippet {
 
 class TooLong extends Error {}
 
-/** Null when the body expands past `MAX_SNIPPET_CHARS`. */
+/** Null when the body expands past `MAX_SNIPPET_CHARS` or `MAX_SNIPPET_STEPS`. */
 export function expandSnippet(body: string, context: SnippetContext): ExpandedSnippet | null {
   if (body.length > MAX_SNIPPET_CHARS) return null;
   const nodes = parseSnippet(body.replace(/\r\n?/g, "\n"));
@@ -295,6 +297,7 @@ export function expandSnippet(body: string, context: SnippetContext): ExpandedSn
 
   let out = "";
   let seq = 0;
+  let steps = 0;
   const ranges = new Map<number, { range: StopRange; defines: boolean }[]>();
   const add = (text: string) => {
     if (out.length + text.length > MAX_SNIPPET_CHARS) throw new TooLong();
@@ -304,6 +307,7 @@ export function expandSnippet(body: string, context: SnippetContext): ExpandedSn
   // `open` holds the stops being written, so one that names itself stays empty.
   const emit = (list: Node[], open: readonly { index: number; seq: number }[], repeat: boolean): void => {
     for (const node of list) {
+      if ((steps += 1) > MAX_SNIPPET_STEPS) throw new TooLong();
       if (node.kind === "text") add(laidOut(node.text));
       else if (node.kind === "variable") {
         const value = lookup(node.name);

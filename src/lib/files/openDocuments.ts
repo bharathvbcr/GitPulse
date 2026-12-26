@@ -24,6 +24,7 @@
 
 import { writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "./editorDraftRegistry";
@@ -61,7 +62,10 @@ export interface OpenDocument {
   readonly repo: string;
   /** Normalized (see `normalizeDocumentPath`). */
   readonly path: string;
-  /** What was last read from, or written to, disk. Null until a read lands, and after a failed one. */
+  /**
+   * What was last read from, or written to, disk. Null until a read lands, and
+   * after a failed one unless a draft is on it: the editor stays for that.
+   */
   readonly blob: FileBlob | null;
   readonly loading: boolean;
   readonly error: string | null;
@@ -268,7 +272,7 @@ export function loadDocument(
   const useFolderMode = options.folderMode ?? isExplorerBrowseFolder(repo);
   if (!options.force) {
     const doc = documents.get(key);
-    if (doc?.blob && !doc.loading && doc.readOnly === useFolderMode) {
+    if (doc?.blob && !doc.loading && !doc.error && doc.readOnly === useFolderMode) {
       return Promise.resolve({ status: "loaded", blob: doc.blob });
     }
     const pending = inflight.get(key);
@@ -279,7 +283,8 @@ export function loadDocument(
   patch(repo, target, (doc) => ({
     ...doc,
     loading: true,
-    error: null,
+    // With a draft the last failure stays said until a read succeeds.
+    error: doc.draft ? doc.error : null,
     readOnly: useFolderMode,
     blob: options.remount ? null : doc.blob,
   }));
@@ -299,6 +304,8 @@ export function loadDocument(
         loading: false,
         error: null,
         readOnly: useFolderMode,
+        // Kept only while the file was away: text undone to the original is no draft.
+        ...(doc.draft && doc.draft.content === doc.draft.sourceContent ? { draft: null, refusal: null } : {}),
       }));
       return { status: "loaded", blob };
     } catch (err: unknown) {
@@ -306,7 +313,9 @@ export function loadDocument(
       const error = formatError(err);
       patch(repo, target, (doc) => ({
         ...doc,
-        blob: null,
+        // A draft is not reachable without an editor, and an editor needs a
+        // blob: the last one stays, and `error` says it is no longer the file.
+        blob: doc.draft ? doc.blob : null,
         loading: false,
         error,
         readOnly: useFolderMode,
@@ -388,7 +397,8 @@ export async function refreshHeldDocuments(repo: string, change: RepoChange | nu
  * The editor's latest input. Only the first dirtying keystroke fixes the
  * baseline and the base: later ones arrive carrying whatever blob is loaded
  * now, which after an external change is not the version this draft was made
- * from. Input that equals the baseline is not a draft.
+ * from. Input that equals the baseline is not a draft, unless the file can no
+ * longer be read: then the draft is all that holds the editor on screen.
  */
 export function editDocument(repo: string, path: string, content: string, sourceContent: string): void {
   if (isDocumentReadOnly(repo, path)) return;
@@ -396,7 +406,7 @@ export function editDocument(repo: string, path: string, content: string, source
     if (doc.readOnly) return doc;
     const existing = doc.draft;
     const source = existing ? existing.sourceContent : sourceContent;
-    if (content === source) {
+    if (content === source && !doc.error) {
       return doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null };
     }
     // A refusal belongs to the draft it refused; a new draft starts clean.
@@ -463,7 +473,7 @@ function completeSave(repo: string, path: string, savedContent: string, savedBas
     // The blob now is what was written, so its base is the saved one: left
     // stale it would read as an external change to the next keystroke.
     const blob = doc.blob ? { ...doc.blob, text: savedContent, disk_base: savedBase } : null;
-    return { ...doc, draft: kept, blob, refusal: null, ...(overtaken ? { loading: false } : {}) };
+    return { ...doc, draft: kept, blob, error: null, refusal: null, ...(overtaken ? { loading: false } : {}) };
   });
   settle(repo, path);
 }
@@ -517,6 +527,59 @@ export async function saveDocument(
 
 function refuse(repo: string, path: string, actual: string | null): void {
   patch(repo, path, (doc) => (doc.draft ? { ...doc, refusal: { actual } } : doc));
+}
+
+/** True when a document other than `source` has a draft under a name the disk would take for `target`. */
+function hasOtherDraft(repo: string, target: string, source: string): boolean {
+  const options = { caseInsensitive: isCaseInsensitiveFs() };
+  const name = identityKey(target, options);
+  return draftPaths(repo).some((path) => path !== source && identityKey(path, options) === name);
+}
+
+/**
+ * Writes the draft of `path`, which can no longer be read, to `as`. The write
+ * asks for a file that is not there, so nothing that exists is replaced. A
+ * draft that did not move on while it was written is done with.
+ */
+export async function saveDraftAsNewFile(repo: string, path: string, as: string): Promise<string> {
+  const source = normalizeDocumentPath(path);
+  const target = normalizeDocumentPath(as);
+  const doc = getDocument(repo, source);
+  const draft = doc?.draft;
+  if (!draft) throw new Error("There is no unsaved text to save");
+  if (!target) throw new Error("A file name is needed");
+  // Dropping the leading "/" would write somewhere the name does not say.
+  if (/^(?:[\\/~]|[A-Za-z]:)/.test(as)) {
+    throw new Error(`Use a path inside this checkout, not ${as}. Nothing was written.`);
+  }
+  if (isDocumentReadOnly(repo, target)) throw new Error("Cannot save files in read-only folder browse mode");
+  // The editor hands back LF, in the draft and its baseline alike; the kept
+  // blob says what the file had. A mixed one is written as it stands, as
+  // Overwrite writes it.
+  const content = doc.blob?.eol === "crlf" ? draft.content.replace(/\r?\n/g, "\r\n") : draft.content;
+  try {
+    await editorFileSaveQueue.run(fileSaveKey(repo, target), async () => {
+      if (hasOtherDraft(repo, target, source)) {
+        throw new Error(`${target} has unsaved text of its own. Nothing was written; choose another name.`);
+      }
+      const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
+        repoPath: repo,
+        filePath: target,
+        content,
+        expectedBase: "absent",
+      });
+      const unchanged = getDocument(repo, source)?.draft?.content === draft.content;
+      // The baseline is what the editor hands back, not the bytes written.
+      if (target === source) completeSave(repo, source, draft.content, saved.output.disk_base);
+      else if (unchanged) discardDraft(repo, source);
+    });
+  } catch (err: unknown) {
+    if (readFileWriteError(err)?.code !== "changed_on_disk") throw err;
+    // It is there again: read it, so a draft on it is compared with what is there.
+    if (target === source) void loadDocument(repo, source, { force: true });
+    throw new Error(`${target} already exists. Nothing was written; choose another name.`);
+  }
+  return target;
 }
 
 /** Test isolation for the intentionally process-lifetime store. */

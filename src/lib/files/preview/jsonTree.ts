@@ -42,6 +42,8 @@ export interface JsonDocument {
   problemCount: number;
   /** Reading stopped at `MAX_JSON_NODES`: later values are missing. */
   truncated: boolean;
+  /** Reading JSON Lines stopped at `MAX_JSON_BAD_LINES`: `truncated` says later lines are missing. */
+  tooManyBadLines: boolean;
   /** Comments or trailing commas: a strict parser would refuse this. */
   relaxed: boolean;
 }
@@ -49,6 +51,8 @@ export interface JsonDocument {
 export const MAX_JSON_NODES = 200_000;
 export const MAX_JSON_DEPTH = 500;
 export const MAX_JSON_PROBLEMS = 50;
+/** A file of lines that are not JSON adds no node, so the node limit never ends it. */
+export const MAX_JSON_BAD_LINES = 1_000;
 /** Small documents open fully expanded; larger ones show their first two levels. */
 const EXPAND_ALL_BELOW = 300;
 
@@ -104,9 +108,11 @@ function readValue(
         const end = text.indexOf("\n", at);
         at = end === -1 || end > to ? to : end;
       } else if (text[at + 1] === "*") {
-        const end = text.indexOf("*/", at + 2);
-        if (end === -1 || end + 2 > to) throw new JsonError("This comment is never closed", at);
-        at = end + 2;
+        // Only up to the value's end: in JSON Lines that is the line's, and a
+        // search to the file's end for every line freezes the window.
+        const end = text.slice(at + 2, to).indexOf("*/");
+        if (end === -1) throw new JsonError("This comment is never closed", at);
+        at += 2 + end + 2;
       } else throw new JsonError('Unexpected "/"', at);
       document.relaxed = true;
     }
@@ -240,6 +246,7 @@ export function parseJsonDocument(
     problems: [],
     problemCount: 0,
     truncated: false,
+    tooManyBadLines: false,
     relaxed: false,
   };
   /** False when the reader is full and should stop. */
@@ -289,6 +296,11 @@ export function parseJsonDocument(
       record += 1;
       const from = start;
       if (!attempt(() => readValue(document, from, end, key, 0, maxNodes), { number, start })) break;
+      if (document.problemCount >= MAX_JSON_BAD_LINES && text.slice(end).trim()) {
+        document.truncated = true;
+        document.tooManyBadLines = true;
+        break;
+      }
     }
     start = end + 1;
   }

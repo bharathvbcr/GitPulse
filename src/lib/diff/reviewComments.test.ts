@@ -24,6 +24,7 @@ import {
   type ReviewComment,
   type ReviewCommentSendProgress,
 } from "./reviewComments";
+import { toastStore } from "../stores/toastStore";
 
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 
@@ -476,12 +477,67 @@ describe("the stored queue", () => {
     expect(notes(reloaded, "scope-6")).toEqual([]);
     expect(notes(store, "scope-6")).toEqual(["n"]);
 
+    const warned = vi.spyOn(toastStore, "warning");
     for (let i = 0; i < MAX_STORED_REVIEW_COMMENTS + 50; i += 1) store.add(input(`big ${i}`));
     flushPendingWrites();
+    expect(warned).toHaveBeenLastCalledWith(expect.stringMatching(/^\d+ unsent review comments are over the storage limit/));
+    warned.mockRestore();
     reloaded = createReviewCommentsStore(storage);
     expect(notes(reloaded)).toHaveLength(MAX_STORED_REVIEW_COMMENTS);
     expect(notes(reloaded)[0]).toBe("big 50");
     expect(notes(store)).toHaveLength(MAX_STORED_REVIEW_COMMENTS + 50);
+  });
+
+  it("counts every comment still held that is not stored, over several saves", () => {
+    const store = createReviewCommentsStore(memoryStorage());
+    for (let i = 0; i < MAX_STORED_REVIEW_COMMENTS; i += 1) store.add(input(`n${i}`));
+    flushPendingWrites();
+    const warned = vi.spyOn(toastStore, "warning");
+    for (const count of [1, 2, 3]) {
+      store.add(input(`over ${count}`));
+      flushPendingWrites();
+      expect(warned).toHaveBeenCalledTimes(count);
+      expect(warned).toHaveBeenLastCalledWith(expect.stringMatching(new RegExp(`^${count} unsent review comments? (is|are) over`)));
+    }
+    // A save that pushes nothing more out says nothing.
+    const last = store.forScope(scope).at(-1);
+    if (!last) throw new Error("no comment");
+    store.update(scope, last.id, "reworded");
+    flushPendingWrites();
+    expect(warned).toHaveBeenCalledTimes(3);
+    warned.mockRestore();
+  });
+
+  it("stores a pushed-out comment again once removing others makes room", () => {
+    const storage = memoryStorage();
+    const store = createReviewCommentsStore(storage);
+    for (let i = 0; i < MAX_STORED_REVIEW_COMMENTS; i += 1) store.add(input(`n${i}`));
+    flushPendingWrites();
+    const warned = vi.spyOn(toastStore, "warning");
+    store.add(input("one more"));
+    flushPendingWrites();
+    expect(warned).toHaveBeenCalledTimes(1);
+    for (const comment of store.forScope(scope).slice(10, 15)) store.remove(scope, comment.id);
+    flushPendingWrites();
+    expect(notes(createReviewCommentsStore(storage))).toEqual(notes(store));
+    expect(notes(store)[0]).toBe("n0");
+    expect(warned).toHaveBeenCalledTimes(1);
+    // The count went down with it: the next one over is the first again.
+    for (let i = 0; i < 5; i += 1) store.add(input(`again ${i}`));
+    flushPendingWrites();
+    expect(warned).toHaveBeenLastCalledWith(expect.stringMatching(/^1 unsent review comment is over/));
+    warned.mockRestore();
+  });
+
+  it("stores a whole pushed-out scope again once there is room for it", () => {
+    const storage = memoryStorage();
+    const store = createReviewCommentsStore(storage);
+    for (let i = 0; i <= MAX_STORED_REVIEW_COMMENT_SCOPES; i += 1) store.add(input("n", `scope-${i}`));
+    flushPendingWrites();
+    expect(notes(createReviewCommentsStore(storage), "scope-0")).toEqual([]);
+    store.clearScope("scope-5");
+    flushPendingWrites();
+    expect(notes(createReviewCommentsStore(storage), "scope-0")).toEqual(["n"]);
   });
 
   it("bounds the stored size of long snippets", () => {

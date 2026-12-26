@@ -23,6 +23,12 @@ const texts = (body: string, extra = {}) => {
 };
 
 describe("expandSnippet", () => {
+  it("refuses stops that double the work at every level without adding text", () => {
+    const body = Array.from({ length: 40 }, (_, i) => `\${${i + 1}:$${i + 2}$${i + 2}}`).join("");
+    expect(body.length).toBeLessThan(1_000);
+    expect(expandSnippet(body, context)).toBeNull();
+  });
+
   it("walks stops in number order with $0 last, adding one when there is none", () => {
     expect(expand("for ($2; $1) {$0}").text).toBe("for (; ) {}");
     expect(expand("for ($2; $1) {$0}").stops.map((s) => s.index)).toEqual([1, 2, 0]);

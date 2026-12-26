@@ -31,6 +31,7 @@ import {
   openDocuments,
   refreshHeldDocuments,
   saveDocument,
+  saveDraftAsNewFile,
 } from "./openDocuments";
 import { editorFileSaveQueue } from "./serialSave";
 import type { FileBlob } from "./types";
@@ -44,7 +45,7 @@ interface Disk {
 }
 
 /** A host that answers reads and writes from per-checkout, per-path files. */
-function fakeHost(files: Record<string, Disk>) {
+function fakeHost(files: Record<string, Disk>, eol?: FileBlob["eol"]) {
   const writes: Record<string, unknown>[] = [];
   const reads: string[] = [];
   let writeGate: Promise<void> | null = null;
@@ -64,7 +65,7 @@ function fakeHost(files: Record<string, Disk>) {
         mime: "text/plain",
         text: disk.text,
         invalid_utf8_bytes: 0,
-        eol: "lf",
+        eol: eol ?? (disk.text.includes("\r\n") ? "crlf" : "lf"),
         disk_base: disk.base,
       };
       return blob;
@@ -814,5 +815,139 @@ describe("refreshHeldDocuments", () => {
     expect((await own).status).toBe("failed");
     await refreshed;
     expect(getDocument(REPO, "gone.ts")?.error).toContain("no such file");
+  });
+});
+
+describe("a draft whose file can no longer be read", () => {
+  async function gone(extra: Record<string, Disk> = {}) {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one\r\n", base: "b1" }, ...extra };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    // As the editor hands it over: both sides already LF.
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    return { files, ...host };
+  }
+
+  it("keeps an editor's blob and says why, until a read succeeds", async () => {
+    const { files } = await gone();
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ blob: { text: "one\r\n" }, draft: { content: "mine\n" } });
+    expect(getDocument(REPO, "a.txt")?.error).toContain("no such file");
+    // The kept blob is not an answer to a later read.
+    expect(await loadDocument(REPO, "a.txt")).toMatchObject({ status: "failed" });
+    files[`${REPO}:a.txt`] = { text: "back", base: "b2" };
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")?.error).toBeNull();
+    expect(documentConflict(getDocument(REPO, "a.txt"))).toEqual({ actual: "b2" });
+  });
+
+  it("still drops the blob of a file that carries no draft", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one", base: "b1" } };
+    fakeHost(files);
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")?.blob).toBeNull();
+  });
+
+  it("is saved to its own path again, asking for a file that is not there", async () => {
+    const { files, writes } = await gone();
+    await saveDraftAsNewFile(REPO, "a.txt", "a.txt");
+    expect(writes.at(-1)).toMatchObject({ expectedBase: "absent", content: "mine\r\n" });
+    expect(files[`${REPO}:a.txt`].text).toBe("mine\r\n");
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ draft: null, error: null });
+  });
+
+  it("is saved under another name and then done with", async () => {
+    const { files } = await gone();
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "./b.txt")).resolves.toBe("b.txt");
+    expect(files[`${REPO}:b.txt`].text).toBe("mine\r\n");
+    expect(getDocument(REPO, "a.txt")?.draft).toBeNull();
+  });
+
+  it("replaces nothing that exists, and keeps the draft", async () => {
+    const { files } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "b.txt")).rejects.toThrow("already exists");
+    files[`${REPO}:a.txt`] = { text: "returned", base: "b3" };
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "a.txt")).rejects.toThrow("already exists");
+    expect(files[`${REPO}:b.txt`].text).toBe("theirs");
+    expect(files[`${REPO}:a.txt`].text).toBe("returned");
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+  });
+
+  it("keeps the draft when it is undone to the original, until the file can be read", async () => {
+    const { files } = await gone();
+    editDocument(REPO, "a.txt", "one\n", "one\n");
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ blob: { text: "one\r\n" }, draft: { content: "one\n" } });
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+    editDocument(REPO, "a.txt", "one\n", "one\n");
+    files[`${REPO}:a.txt`] = { text: "back", base: "b2" };
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ draft: null, blob: { text: "back" } });
+  });
+
+  it("is not written over another file's own unsaved text", async () => {
+    const { files, writes } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+    holdDocument(REPO, "b.txt", "test");
+    await loadDocument(REPO, "b.txt");
+    editDocument(REPO, "b.txt", "b's own", "theirs");
+    delete files[`${REPO}:b.txt`];
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "b.txt")).rejects.toThrow("has unsaved text of its own");
+    expect(writes).toHaveLength(0);
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+  });
+
+  it("refuses a path that is not inside the checkout", async () => {
+    const { writes } = await gone();
+    for (const as of ["/tmp/x", "~/x", "C:\\x", "\\\\server\\x"]) {
+      await expect(saveDraftAsNewFile(REPO, "a.txt", as)).rejects.toThrow("inside this checkout");
+    }
+    expect(writes).toHaveLength(0);
+  });
+
+  it("is clean again when text typed during a same-name save returns to what was written", async () => {
+    const { gateWrites } = await gone();
+    const release = gateWrites();
+    const saving = saveDraftAsNewFile(REPO, "a.txt", "a.txt");
+    await flush();
+    editDocument(REPO, "a.txt", "mine more\n", "one\n");
+    release();
+    await saving;
+    expect(getDocument(REPO, "a.txt")?.draft).toMatchObject({ content: "mine more\n", sourceContent: "mine\n" });
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    expect(getDocument(REPO, "a.txt")?.draft).toBeNull();
+  });
+
+  it("writes a file that turned mixed as the editor hands it over", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one\r\ntwo\n", base: "b1" } };
+    const { writes } = fakeHost(files, "mixed");
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    editDocument(REPO, "a.txt", "mine\nmore\n", "one\ntwo\n");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    await saveDraftAsNewFile(REPO, "a.txt", "b.txt");
+    expect(writes.at(-1)).toMatchObject({ content: "mine\nmore\n" });
+  });
+
+  it("knows another file's draft under a different case where the disk does not tell them apart", async () => {
+    vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Mac" });
+    try {
+      const { files, writes } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+      holdDocument(REPO, "b.txt", "test");
+      await loadDocument(REPO, "b.txt");
+      editDocument(REPO, "b.txt", "b's own", "theirs");
+      delete files[`${REPO}:b.txt`];
+      await expect(saveDraftAsNewFile(REPO, "a.txt", "B.txt")).rejects.toThrow("has unsaved text of its own");
+      expect(writes).toHaveLength(0);
+      // Its own name in another case is not another file's.
+      await expect(saveDraftAsNewFile(REPO, "a.txt", "A.txt")).resolves.toBe("A.txt");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

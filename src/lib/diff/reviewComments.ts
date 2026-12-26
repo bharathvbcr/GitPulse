@@ -16,6 +16,7 @@
 import { get, writable } from "svelte/store";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import { movedPathKey } from "../repos/pathKey";
+import { toastStore } from "../stores/toastStore";
 import { fenceFor, safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
@@ -129,6 +130,23 @@ export function createReviewCommentsStore(storage: ReviewCommentStorage | null =
   const { subscribe, set } = writable<Record<string, ReviewComment[]>>(Object.fromEntries(byScope));
   /** Comments added, reworded or removed since the last save, by scope. */
   const unsaved = new Map<string, Set<string>>();
+  /** Comments the storage caps pushed out, until a save stores them again. */
+  const dropped = new Set<string>();
+  /** How many of those the queue still holds at the last save, so a rise is said. */
+  let leftOut = 0;
+
+  function sayLeftOut(stored: Map<string, ReviewComment[]>, kept: Record<string, ReviewComment[]>) {
+    for (const list of stored.values()) for (const { id } of list) dropped.add(id);
+    for (const list of Object.values(kept)) for (const { id } of list) dropped.delete(id);
+    let now = 0;
+    for (const list of byScope.values()) for (const { id } of list) if (dropped.has(id)) now += 1;
+    if (now > leftOut) {
+      toastStore.warning(
+        `${now} unsent review ${now === 1 ? "comment is" : "comments are"} over the storage limit and will be lost when Waylode quits. Send or remove some.`,
+      );
+    }
+    leftOut = now;
+  }
 
   /**
    * Saves only this window's own changes over what is stored now: a popped-out
@@ -137,7 +155,7 @@ export function createReviewCommentsStore(storage: ReviewCommentStorage | null =
    */
   function save() {
     if (!storage) return;
-    const stored = readStoredComments(storage);
+    let stored = readStoredComments(storage);
     for (const [scopeKey, ids] of unsaved) {
       const mine = new Map((byScope.get(scopeKey) ?? []).map((c) => [c.id, c]));
       const before = stored.get(scopeKey) ?? [];
@@ -149,9 +167,24 @@ export function createReviewCommentsStore(storage: ReviewCommentStorage | null =
       stored.delete(scopeKey);
       if (next.length > 0) stored.set(scopeKey, next);
     }
+    // What the caps pushed out and the queue still holds is offered again, as
+    // the oldest of its scope, so removing other comments makes room for it.
+    const gone: [string, ReviewComment[]][] = [];
+    for (const [scopeKey, mine] of byScope) {
+      const there = stored.get(scopeKey);
+      const known = new Set(there?.map((c) => c.id));
+      const back = mine.filter((c) => dropped.has(c.id) && !known.has(c.id));
+      if (back.length === 0) continue;
+      if (there) stored.set(scopeKey, [...back, ...there]);
+      else gone.push([scopeKey, back]);
+    }
+    // A scope with nothing stored goes first, where the scope cap looks last.
+    if (gone.length > 0) stored = new Map([...gone, ...stored]);
     try {
-      storage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify(withinStorageCaps(stored)));
+      const kept = withinStorageCaps(stored);
+      storage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify(kept));
       unsaved.clear();
+      sayLeftOut(stored, kept);
     } catch {
       /* storage unavailable or full: the queue stays in memory and the next change tries again */
     }

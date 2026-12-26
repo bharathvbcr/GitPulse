@@ -617,7 +617,7 @@
       indentUnit: indentStyle.unit,
     });
     if (!expanded) {
-      toastStore.error(`"${item.snippet.name}" was not inserted: it expands to more than ${MAX_SNIPPET_CHARS.toLocaleString()} characters.`);
+      toastStore.error(`"${item.snippet.name}" was not inserted: it expands too far (over ${MAX_SNIPPET_CHARS.toLocaleString()} characters, or too many repeated stops).`);
       return;
     }
     session = null;

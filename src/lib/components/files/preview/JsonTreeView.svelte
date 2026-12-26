@@ -17,6 +17,7 @@
     jsonPath,
     jsonRowSummary,
     jsonValueText,
+    MAX_JSON_BAD_LINES,
     MAX_JSON_NODES,
     parseJsonDocument,
     positionOf,
@@ -215,7 +216,11 @@
   {/if}
   {#if doc.truncated}
     <div class="shrink-0 mx-3! mb-1.5! gp-notice text-meta" data-tone="warn" role="status" data-testid="json-truncated">
-      Showing the first {MAX_JSON_NODES.toLocaleString()} values. Counts and values after that are not included.
+      {#if doc.tooManyBadLines}
+        Stopped after {MAX_JSON_BAD_LINES.toLocaleString()} lines that couldn't be read. Later lines are not included.
+      {:else}
+        Showing the first {MAX_JSON_NODES.toLocaleString()} values. Counts and values after that are not included.
+      {/if}
     </div>
   {/if}
   {#if doc.relaxed && strict}

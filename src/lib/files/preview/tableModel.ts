@@ -35,7 +35,7 @@ export function columnLabel(table: TablePreview, column: number, headerRow: bool
 /** A plain decimal number, or null. `Number("")` is 0 and `Number("0x1f")` is 31; neither is one here. */
 export function numericCell(cell: string | undefined): number | null {
   const text = cell?.trim() ?? "";
-  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text)) return null;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(text)) return null;
   const value = Number(text);
   return Number.isFinite(value) ? value : null;
 }

@@ -62,6 +62,13 @@ describe("tableView", () => {
     expect(numericCell(" 1e3 ")).toBe(1000);
     for (const cell of ["", "0x1f", "1,000", "1a", undefined, "Infinity"]) expect(numericCell(cell), String(cell)).toBeNull();
   });
+  it("reads plain decimals, and a long digit run that is not one is text", () => {
+    for (const cell of ["1.", "1.5", ".5", "-12.0e-3", "+7"]) expect(numericCell(cell), cell).toBe(Number(cell));
+    for (const cell of [".", "1..2", "e3", "1.e", "5.5.5"]) expect(numericCell(cell), cell).toBeNull();
+    // The reader's own limits: the pattern this replaced took seconds over a column of these.
+    const cell = `${"1".repeat(2_000)}x`;
+    for (let row = 0; row < 5_000; row += 1) expect(numericCell(cell)).toBeNull();
+  });
   it("cycles ascending, descending, file order", () => {
     const asc = nextSort(null, 1);
     const desc = nextSort(asc, 1);
