@@ -4797,9 +4797,9 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
         // moments, so a retry that hung as well would time out while some of
         // them had time left, and those would rightly start a third child.
         let script = format!(
-            "echo $$ >> '{}/pids'; [ $(wc -l < pids) -gt 1 ] || exec sleep 30; \
+            "echo $$ >> '{pids}'; [ $(wc -l < '{pids}') -gt 1 ] || exec sleep 30; \
              sleep 0.3; echo answered",
-            rig.cwd.display()
+            pids = rig.cwd.join("pids").display()
         );
         let leader = rig.read(&script, Duration::from_secs(1));
         rig.wait_for_flight();
