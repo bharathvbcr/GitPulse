@@ -129,6 +129,7 @@
         ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        cmd_mavi_delegations: () => ({ delegations: [], agents: [], max_running: 0, max_unfinished: 0 }),
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),

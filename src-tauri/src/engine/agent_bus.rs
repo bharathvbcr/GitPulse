@@ -10839,10 +10839,11 @@ mod tests {
     impl FanOut {
         /// The graph knows the first commit. The parent has committed to both files since.
         fn new() -> Self {
+            use crate::engine::process::canonicalize_plain;
             let anchor_dir = seed_clean_indexed_anchor_with_csr();
-            let anchor = anchor_dir.path().canonicalize().unwrap();
+            let anchor = canonicalize_plain(anchor_dir.path()).unwrap();
             let lanes_dir = tempfile::tempdir().unwrap();
-            let lanes = lanes_dir.path().canonicalize().unwrap();
+            let lanes = canonicalize_plain(lanes_dir.path()).unwrap();
             let fan = Self {
                 anchor,
                 lanes,
