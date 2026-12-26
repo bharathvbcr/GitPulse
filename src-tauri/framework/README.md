@@ -76,6 +76,13 @@ not published upstream releases.
   hook, `tauri-runtime-wry` reloads the page as it does on macOS. Retire this change
   when upstream wires the signal. `src-tauri/tests/gtk_runtime.rs` ends a real web
   process to cover it.
+- `tauri`'s Rust event listeners (`src/event/listener.rs`) hear every event. Upstream
+  queues what is sent while another event is being handled, and runs the queue only
+  after a later event that has a Rust listener, so an event could wait for good; a
+  queued listener change could too. The emit that is under way now runs whatever was
+  queued, oldest first, before it finishes, and nothing is queued when no emit is
+  under way. `event_delivery` in `src-tauri/tests/desktop_menu_integration.rs` covers
+  it. Retire this change when upstream stops leaving events in that queue.
 - WRY keeps its GTK lint allows (`#![allow(deprecated)]` in `webkitgtk/mod.rs` and
   `synthetic_mouse_events.rs`, the two `check-cfg` entries in `Cargo.toml`), its
   `wkwebview/download.rs` `unused_variables` allow (a release build sees `error`

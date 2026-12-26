@@ -102,7 +102,7 @@
         "src/event/event-system-spec.md": "ca15ed691a62d531b790f1fab1d3b07f6e5dad3711c14e6c821d64b802038e02",
         "src/event/event_name.rs": "982908c70b4d51378d2298f8446fbbf1dbb253856b46c591c680303affd4765e",
         "src/event/init.js": "8946488895cc9879f2bf8fee98be454d0f21949b946c264b47d2a2fc84eb1df0",
-        "src/event/listener.rs": "12c73565a9ce0bb9ceea819650b21a2711063a9b6dd191502feb07521d3dae5b",
+        "src/event/listener.rs": "d76a3807de90dc445a60826abd800904c392f116d63521146d7f58fb1cab315b",
         "src/event/mod.rs": "d56c92f9e9ee0f0c2a24a884114dc96e31b3550a452d5605d66fbe337cea8151",
         "src/event/plugin.rs": "32f3b01840e02b21b34e8ec7e35fdc27123717ee4a27d44f26c6814e7df44f0f",
         "src/image/mod.rs": "3ea357f4b38c35bb48007fa10fb9180f90dd4a072995c84f4b6e8dae5d431334",
@@ -186,6 +186,10 @@
         "src/app.rs": {
           "upstream": "3d32393f62a9ac530422f2f85688b1fbecbaabb0b98c6c11ca6d14305929360e",
           "patched": "7842e16df28cad1fee285cde3f5ccf19de4ed6353a1d9b6d70e4e23400a86830"
+        },
+        "src/event/listener.rs": {
+          "upstream": "12c73565a9ce0bb9ceea819650b21a2711063a9b6dd191502feb07521d3dae5b",
+          "patched": "d76a3807de90dc445a60826abd800904c392f116d63521146d7f58fb1cab315b"
         },
         "src/ipc/protocol.rs": {
           "upstream": "bf93dc095490db290d5d3fc2a3c81fa0778ca8142911a7c2f97dcbcc98b3be97",
