@@ -677,7 +677,8 @@ fn execute_in(
 
 /// Answers one call of a parent agent's `waylode-mcp`. The delegations must have
 /// been given their app ([`attach`]).
-#[cfg(test)]
+// Its only callers are unix-only tests.
+#[cfg(all(test, unix))]
 pub(crate) fn execute(state: &MaviState, call: ThreadCall) -> Result<Value, String> {
     execute_unless_gone(state, call, &|| false)
 }
