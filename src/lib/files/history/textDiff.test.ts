@@ -14,7 +14,8 @@ function applied(from: string, to: string): string {
   try {
     writeFileSync(join(dir, "f"), from);
     writeFileSync(join(dir, "p"), `--- a/f\n+++ b/f\n${unifiedTextDiff(from, to)}`);
-    execFileSync("git", ["apply", "p"], { cwd: dir, env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() } });
+    // Git for Windows turns line endings into CRLF by default, which would test Git's setting, not the patch.
+    execFileSync("git", ["-c", "core.autocrlf=false", "apply", "p"], { cwd: dir, env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() } });
     return readFileSync(join(dir, "f"), "utf8");
   } finally {
     rmSync(dir, { recursive: true, force: true });

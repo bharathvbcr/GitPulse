@@ -7,7 +7,7 @@ use super::*;
 use crate::engine::budget;
 use crate::engine::git_cli::git_with_stdin;
 use crate::procguard::LockedSpawn;
-use crate::test_support::pinned_git_command;
+use crate::test_support::{pinned_git_command, trust_repo};
 use std::cell::Cell;
 
 struct Repo {
@@ -25,6 +25,8 @@ impl Repo {
         repo.git(&["config", "user.name", "Ada Example"]);
         repo.git(&["config", "user.email", "ada@example.com"]);
         repo.git(&["config", "core.autocrlf", "false"]);
+        // Windows cannot prove who owns a repository, so there an unapproved one is refused.
+        trust_repo(repo.dir.path());
         repo
     }
 
@@ -592,6 +594,7 @@ fn a_shallow_clone_says_its_history_is_cut() {
     };
     let url = format!("file://{}", origin.path());
     clone.git(&["clone", "-q", "--depth", "2", &url, "."]);
+    trust_repo(clone.dir.path());
     let page = clone.all("src/new.txt");
     assert_eq!(changes(&page), [("edit new", "added")]);
     assert!(page.shallow && !page.has_more);
@@ -624,7 +627,7 @@ fn a_repositorys_own_log_settings_change_nothing() {
         repo.git(&["config", key, value]);
     }
     // One of these names a program git could run, which a person approves.
-    crate::test_support::trust_repo(repo.dir.path());
+    trust_repo(repo.dir.path());
     assert_eq!(repo.all("src/new.txt"), before);
 }
 
