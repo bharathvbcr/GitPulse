@@ -1386,7 +1386,7 @@ pub(crate) fn list_trusted_repositories_in(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
-    tauri::async_runtime::spawn_blocking(list_trusted_repositories)
+    crate::logging::on_blocking_pool(list_trusted_repositories)
         .await
         .map_err(|error| format!("The trusted repository list stopped unexpectedly: {error}"))?
 }
@@ -1812,6 +1812,9 @@ fn require_identified_with(
     inert_enough: &dyn Fn(&Identity) -> bool,
 ) -> Result<(Identity, TrustScope), CommandError> {
     let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
+    // Approved or not: from here on none of the programs Waylode shares between
+    // repositories may come from this one.
+    crate::engine::process::note_repository(&current.common_dir.path);
     let resolution = resolve(&current)?;
     if resolution.scope.runs_code()
         || (resolution.scope == TrustScope::Inert && inert_enough(&current))

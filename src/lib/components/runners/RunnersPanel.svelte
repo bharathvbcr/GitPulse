@@ -85,7 +85,8 @@
     onOpenTerminalTab,
   }: {
     active?: boolean;
-    onOpenTerminalTab?: (tab: RunnerTerminalTab) => void | Promise<void>;
+    /** Resolves false when the tab was refused and the host has said why. */
+    onOpenTerminalTab?: (tab: RunnerTerminalTab) => Promise<boolean>;
   } = $props();
 
   let status = $state<RunnerStatus | null>(null);
@@ -273,8 +274,9 @@
       });
       sessions = [started.session, ...sessions];
       startPrompt = "";
-      notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
-      await showTerminalTab(started.session, started.terminal, repo);
+      const startedNotice = `Started remote ${started.session.launcher} session ${started.session.id}`;
+      notice = `${startedNotice}.`;
+      if (await showTerminalTab(started.session, started.terminal, repo)) notice = `${startedNotice} (tab ${started.terminal.id}).`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -287,11 +289,11 @@
    * repository's dock. The session is running either way, so a tab that could
    * not open is said without taking back the notice.
    */
-  async function showTerminalTab(session: RunnerSession | undefined, terminal: TerminalSpawned, fallbackRepo: string) {
-    if (!onOpenTerminalTab) return;
+  async function showTerminalTab(session: RunnerSession | undefined, terminal: TerminalSpawned, fallbackRepo: string): Promise<boolean> {
+    if (!onOpenTerminalTab) return false;
     const launcher: RunnerLauncher = session?.launcher === "codex" ? "codex" : "claude";
     try {
-      await onOpenTerminalTab({
+      return await onOpenTerminalTab({
         repoPath: session?.repo_path || fallbackRepo,
         terminal,
         launcher,
@@ -299,6 +301,7 @@
       });
     } catch (err) {
       error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
+      return false;
     }
   }
 
@@ -308,8 +311,8 @@
     try {
       const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
-      notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
-      await showTerminalTab(session, term, $currentRepoPath ?? "");
+      notice = `Reconnected session ${sessionId}.`;
+      if (await showTerminalTab(session, term, $currentRepoPath ?? "")) notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
     } catch (err) {
       error = formatError(err);
     } finally {

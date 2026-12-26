@@ -70,15 +70,6 @@ const LEASE_NET_INTERVAL: Duration = Duration::from_secs(10);
 /// in-memory ring buffer for on-demand Health / popover reads.
 pub const MAX_PULSE_HISTORY: usize = 60;
 
-/// How long an on-screen page may go without a pulse when nothing it displays
-/// changed. The moving wallpaper reads silence as "load unknown" after 10 s
-/// (`PULSE_EXPIRY_MS` in `wallpaperMotion.ts`), so [`should_emit_pulse`] alone
-/// would stop it on exactly the machines that are quiet. The longest silence is
-/// a tick held back just under this long, then one calm sleep, when active work
-/// ends at that tick.
-pub const PULSE_HEARTBEAT: Duration = Duration::from_secs(3);
-const _: () = assert!(PULSE_HEARTBEAT.as_millis() + (CALM_ACTIVE_CADENCE_MS as u128) < 10_000);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
     Normal,
@@ -1034,11 +1025,29 @@ fn disk_severity_bucket(free: Option<u64>, total: Option<u64>) -> u8 {
     }
 }
 
+/// The longest a window on screen goes without a `host-load-pulse`, however
+/// steady the host. The page counts pulses and takes `PULSE_EXPIRY_MS` of
+/// silence for a sensor that stopped (`wallpaperMotion.ts`). A pulse goes on a
+/// tick, so the longest silence is one held back just under this long and then
+/// one calm sleep; a contract test keeps that sum under the page's limit.
+pub const PULSE_RESEND_AFTER: Duration = Duration::from_millis(3_000);
+
+/// Whether a window on screen is sent `next`: it shows something `prev`, the
+/// last pulse sent, did not, or `since_sent` has reached
+/// [`PULSE_RESEND_AFTER`]. With nothing known to have been sent, it is sent.
+pub fn should_send_pulse(
+    prev: Option<&HostLoadPulse>,
+    next: &HostLoadPulse,
+    since_sent: Option<Duration>,
+) -> bool {
+    since_sent.is_none_or(|since| since >= PULSE_RESEND_AFTER) || should_emit_pulse(prev, next)
+}
+
 /// Returns `true` when `next` changes any status-bar display metric, sensor
 /// visibility/pressure state, or governor refusal / notice state relative to
-/// `prev`, so steady-state ticks emit zero redundant `host-load-pulse` IPC
-/// broadcasts while never dropping refusal notices or forced-visibility changes.
-/// The caller still repeats an unchanged pulse every [`PULSE_HEARTBEAT`].
+/// `prev`, so a change, a refusal notice or forced visibility goes at once.
+/// A tick that changes none of them is not silent for good:
+/// [`should_send_pulse`] still sends it once [`PULSE_RESEND_AFTER`] has passed.
 pub fn should_emit_pulse(prev: Option<&HostLoadPulse>, next: &HostLoadPulse) -> bool {
     let Some(prev) = prev else {
         return true;
@@ -4467,6 +4476,31 @@ mod tests {
         push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         assert_eq!(reader_ring.len(), 2);
+    }
+
+    #[test]
+    fn an_unchanged_pulse_is_sent_again_once_the_limit_has_passed() {
+        let pulse = pulse_of(&status());
+        let under = PULSE_RESEND_AFTER - Duration::from_millis(1);
+        assert!(should_send_pulse(None, &pulse, None));
+        assert!(!should_send_pulse(
+            Some(&pulse),
+            &pulse,
+            Some(Duration::ZERO)
+        ));
+        assert!(!should_send_pulse(Some(&pulse), &pulse, Some(under)));
+        assert!(should_send_pulse(
+            Some(&pulse),
+            &pulse,
+            Some(PULSE_RESEND_AFTER)
+        ));
+        let mut changed = pulse;
+        changed.enabled = !changed.enabled;
+        assert!(should_send_pulse(
+            Some(&pulse),
+            &changed,
+            Some(Duration::ZERO)
+        ));
     }
 
     #[test]

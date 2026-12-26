@@ -1103,12 +1103,37 @@ class MaviStore {
     void this.hydrateVisiblePanes();
   }
 
+  /** Who is told when a text they placed is sent, by that text. */
+  readonly #owed = new Map<string, (message: string) => void>();
+
+  /** The last compose request a view filled its form from; plain, nothing renders it. */
+  #takenCompose = 0;
+
+  /**
+   * What a view shows for `request`. A view that comes back finds the last
+   * request still here: filled from its message again, the form would put
+   * that over what the person has typed since. So a taken request reopens the
+   * form on the draft when one is left, and does nothing when none is.
+   */
+  takeCompose(request: MaviComposeRequest, draftLeft: boolean): MaviComposeRequest | null {
+    if (request.id !== this.#takenCompose) {
+      this.#takenCompose = request.id;
+      return request;
+    }
+    return draftLeft ? { ...request, message: "" } : null;
+  }
+
   requestCompose(message: string, options: ComposeOptions = {}): void {
+    // The form adds this below what is unsent, so whoever filled it before is
+    // still owed the call; each looks for its own words in what is sent. The
+    // same words placed again are one text, and are counted by one caller.
+    if (options.onSent) this.#owed.set(message.trim(), options.onSent);
+    const owed = [...this.#owed.values()];
     this.composeRequest = {
       id: (this.composeRequest?.id ?? 0) + 1,
       message,
       newWorktree: options.newWorktree === true,
-      onSent: options.onSent,
+      onSent: owed.length > 1 ? (sent) => { for (const told of owed) told(sent); } : owed[0],
     };
   }
 

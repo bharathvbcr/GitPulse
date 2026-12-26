@@ -79,13 +79,14 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   });
 
-  it("has no semver 7.x below 7.8.6 (GHSA-rfgr-cjwv-66j6)", () => {
-    // semver 6.x (Babel) sits below the affected range.
+  it("has no semver below 6.3.2, or 7.x below 7.8.6 (GHSA-rfgr-cjwv-66j6)", () => {
+    // 6.0.0 to 6.3.1 (Babel's line) is affected as well; 6.3.2 fixes it.
+    const floors: Record<string, string> = { "6": "6.3.2", "7": "7.8.6" };
     const versions = locked.get("semver") ?? [];
     expect(versions.length).toBeGreaterThan(0);
     for (const v of versions) {
-      const affected = Number(v.split(".")[0]) === 7 && !atLeast(v, "7.8.6");
-      expect(affected, `semver@${v}`).toBe(false);
+      const floor = floors[v.split(".")[0]];
+      expect(floor === undefined || atLeast(v, floor), `semver@${v}`).toBe(true);
     }
   });
 

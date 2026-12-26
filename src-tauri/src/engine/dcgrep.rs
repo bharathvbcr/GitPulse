@@ -323,7 +323,7 @@ fn locate_binary_with_policy(
         return Ok(None);
     }
 
-    match process::find_external_tool("dcgrep") {
+    match process::find_companion("dcgrep").ok() {
         Some(found) => {
             if use_absent_cache {
                 set_absent_cache(false);

@@ -187,6 +187,28 @@ describe("maviStore", () => {
     expect(refused).not.toHaveBeenCalled();
   });
 
+  it("counts a text placed twice and sent once a single time", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const again = vi.fn();
+    store.requestCompose("the batch", { onSent: first });
+    store.requestCompose("the batch", { onSent: again });
+    store.composeRequest?.onSent?.("the batch");
+    expect(first.mock.calls.length + again.mock.calls.length).toBe(1);
+  });
+
+  it("still tells an earlier sender when more is added to the form", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const second = vi.fn();
+    store.requestCompose("first batch", { onSent: first });
+    store.requestCompose("@src/a.ts ");
+    store.requestCompose("second batch", { onSent: second });
+    store.composeRequest?.onSent?.("first batch\n\nsecond batch");
+    expect(first).toHaveBeenCalledWith("first batch\n\nsecond batch");
+    expect(second).toHaveBeenCalledWith("first batch\n\nsecond batch");
+  });
+
   it("hands a compose request's sent callback to the form that takes it", async () => {
     const store = await freshStore();
     const onSent = vi.fn();
@@ -199,8 +221,14 @@ describe("maviStore", () => {
     // A form refilled for something else no longer answers to the batch.
     expect(pane.split("composeSent = undefined;")).toHaveLength(3);
     const form = read("../components/mavi/MaviNewThread.svelte");
-    expect(form).toContain("onFirstMessageSent: () => onSent?.(finalMessage),");
-    expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
+    // The callback is taken as the send starts: the pane can be refilled while
+    // the worktree is still being made, and the prop is then another form's.
+    const start = form.slice(form.indexOf("async function start() {"), form.indexOf("async function createWorktree("));
+    expect(start.indexOf("const sent = onSent;")).toBeGreaterThan(-1);
+    expect(start.indexOf("const sent = onSent;")).toBeLessThan(start.indexOf("await "));
+    expect(start).not.toContain("onSent?.(");
+    expect(start).toContain("onFirstMessageSent: () => sent?.(finalMessage),");
+    expect(start).toMatch(/await opened;\s*sent\?\.\(finalMessage\);/);
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -376,6 +404,23 @@ describe("maviStore", () => {
     const first = store.composeRequest!.id;
     store.requestCompose("And the docs", { newWorktree: true });
     expect(store.composeRequest).toEqual({ id: first + 1, message: "And the docs", newWorktree: true });
+  });
+
+  it("fills the form from a request once, and reopens on the draft when a view comes back", async () => {
+    const store = await freshStore();
+    const onSent = vi.fn();
+    store.requestCompose("Review these", { onSent });
+    const request = store.composeRequest!;
+    expect(store.takeCompose(request, false)).toBe(request);
+    // Back with words typed since: an empty message lets the draft show them.
+    expect(store.takeCompose(request, true)).toEqual({ ...request, message: "" });
+    // Back after it was sent or discarded: nothing to reopen.
+    expect(store.takeCompose(request, false)).toBeNull();
+    store.requestCompose("Something else");
+    expect(store.takeCompose(store.composeRequest!, true)?.message).toBe("Something else");
+    const view = readFileSync(new URL("../components/mavi/MaviView.svelte", import.meta.url), "utf8");
+    expect(view).toContain("maviStore.takeCompose(request, composerDraftStore.has(draftKey))");
+    expect(view).not.toContain("target.compose(request)");
   });
 
   it("keeps sessions as they were when the host cannot be asked, and can try again", async () => {

@@ -81,6 +81,9 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("confirm_dirty: confirmDirty");
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
+    // No backup or stash is made of what the undo discards, and HEAD need not
+    // move for it to discard.
+    expect(source).toContain(`label="Allow this undo to discard my uncommitted changes. They can't be restored."`);
     expect(source).toContain('onclick={confirmUndo}');
   });
 

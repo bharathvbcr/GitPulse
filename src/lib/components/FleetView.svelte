@@ -68,7 +68,7 @@
     terminal: TerminalSpawned;
     launcher: "claude" | "codex";
     title: string;
-  }) {
+  }): Promise<boolean> {
     let at: string | null = tab.repoPath;
     if ($repoStore.currentPath !== tab.repoPath) {
       let readyPath: string | null = null;
@@ -81,6 +81,7 @@
     repoStore.setTerminalOpen(true);
     try {
       await attached;
+      return true;
     } catch (err) {
       // Fleet, and the runners panel that would show this, are hidden by now:
       // the surface switched before the dock could refuse the tab (its strip
@@ -88,6 +89,7 @@
       // here: passed on, the panel would repeat it on its own line.
       const reason = err instanceof Error ? err.message : String(err);
       toastStore.error(`The runner session is running, but its terminal tab did not open: ${reason}`);
+      return false;
     }
   }
   /**

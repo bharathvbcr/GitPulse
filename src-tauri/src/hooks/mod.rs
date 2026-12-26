@@ -5481,7 +5481,8 @@ fn command_gate_decided(
         // The budget can be spent, even to nothing, on a machine with no
         // Manvi: there was nobody to ask, so nothing is refused for it.
         if input.command.len() > UNJUDGED_COMMAND_MAX_BYTES
-            && harness::sidecar::resolve_binary().is_some()
+            && (harness::sidecar::resolve_binary().is_some()
+                || harness::sidecar::there_but_not_used().is_some())
         {
             return HookOutput {
                 hook_specific_output: Some(decision(

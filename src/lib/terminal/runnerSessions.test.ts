@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "../ipc/invoke";
-import { reconnectRunnerSession } from "../runners/client";
+import { reconnectRunnerSession, startRunnerSession } from "../runners/client";
 import { buildRestoredStrip, buildTabStrip, composeWorkspaceWithStrip, parsePersistedTabStrip, planReloadRestore } from "./reloadRestore";
 import { openAttachedChildTab } from "./tabs";
 
@@ -45,5 +45,62 @@ describe("a remote runner's tab across a page reload", () => {
     // And the terminal view asks by that id.
     const view = readFileSync(new URL("../components/TerminalSession.svelte", import.meta.url), "utf8");
     expect(view).toContain("Boolean(attachSpawned) || isRunnerSession(attachSessionId)");
+  });
+});
+
+/**
+ * A reload while the start is still running: the page is gone before the reply
+ * that names the terminal, so nothing was stored for it. The host detaches what
+ * it holds as a page starts to load, and the new page adopts that for Sessions,
+ * which opens it again by id alone.
+ */
+describe("a reload while a runner is still starting", () => {
+  const listed = (patch: Record<string, unknown>) => ({
+    id: "term-runner", shell: "/usr/bin/env", cwd: "/r", repo: "/r", launcher: null, run_id: null, detached: true, ...patch,
+  });
+  const bus = {
+    prepare: async () => () => {},
+    subscribe: () => () => {},
+    pendingCount: () => 0,
+    openOutput: () => ({ channel: {} as never, bind() {}, release() {} }),
+  };
+
+  async function reloadAndAdopt(rows: unknown[]) {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {} });
+    vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
+    void startRunnerSession({ repoPath: "/r", runnerId: "box", launcher: "claude", bus, makeChannel: () => ({}) as never });
+    // The reload: new module instances, and the start's reply reaches no one.
+    vi.resetModules();
+    const { adoptDetachedSessions } = await import("./detachedSessions");
+    const { createSessionRegistry } = await import("./sessionRegistry");
+    const registry = createSessionRegistry();
+    await adoptDetachedSessions({
+      invoke: async <T,>() => rows as T,
+      bus,
+      registry,
+      confirm: async () => true,
+    });
+    return await import("./runnerSessions");
+  }
+
+  it("knows the terminal the host lists for it as a runner's", async () => {
+    const reloaded = await reloadAndAdopt([listed({})]);
+    expect(reloaded.isRunnerSession("term-runner")).toBe(true);
+    // What makes the host's row enough: this is what a runner's tab is started as.
+    const service = readFileSync(new URL("../../../src-tauri/src/runner/service.rs", import.meta.url), "utf8");
+    expect(service).toContain('program: "/usr/bin/env".into(),');
+  });
+
+  it("takes no local session for one", async () => {
+    const reloaded = await reloadAndAdopt([
+      listed({ id: "term-shell", shell: "/bin/zsh" }),
+      listed({ id: "term-agent", shell: "/opt/homebrew/bin/claude", launcher: "claude" }),
+      // An agent's child and a task attempt are local whatever they run.
+      listed({ id: "term-child", parent_session_id: "term-agent" }),
+      listed({ id: "term-task", run_id: "run-1" }),
+    ]);
+    for (const id of ["term-shell", "term-agent", "term-child", "term-task"]) {
+      expect(reloaded.isRunnerSession(id), id).toBe(false);
+    }
   });
 });

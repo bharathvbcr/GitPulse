@@ -167,6 +167,12 @@
       "url": "https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git/src/repository.rs",
       "checked": "2026-12-25"
     },
+    "menu": {
+      "kind": "web",
+      "title": "Zed 1.33.0 source: commit_context_menu.rs",
+      "url": "https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/commit_context_menu.rs",
+      "checked": "2026-12-25"
+    },
     "gp": {
       "kind": "web",
       "title": "Zed 1.33.0 source: git_panel.rs",
@@ -309,7 +315,8 @@
       "quote": "The Git Graph supports running custom Git command tasks from the commit context menu",
       "sources": [
         "tasks",
-        "r124"
+        "r124",
+        "menu"
       ]
     },
     "graph.compare": {

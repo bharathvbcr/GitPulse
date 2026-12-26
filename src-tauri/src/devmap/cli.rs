@@ -553,10 +553,10 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
         });
     }
 
-    let path =
-        crate::tool_capability::resolve_cached(crate::tool_install::ExternalTool::Devmap, || {
-            resolve_binary_uncached().map(|r| r.path)
-        })?;
+    let path = crate::tool_install::companion::resolve_cached(
+        crate::tool_install::ExternalTool::Devmap,
+        || resolve_binary_uncached().map(|r| r.path),
+    )?;
     // Re-tag lookup for the cached path.
     if crate::tool_config::saved_binary(crate::tool_install::ExternalTool::Devmap).as_deref()
         == Some(path.as_str())
@@ -650,6 +650,15 @@ pub fn is_build_in_flight(repo_path: &str) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guards.contains(key.as_ref())
+}
+
+/// Keeps every claim and release of a writer slot waiting while it is held, so
+/// a test can stop an ask at its claim.
+#[cfg(all(test, unix))]
+pub(crate) fn hold_build_guards_for_test() -> impl Sized {
+    build_guards()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Drop for BuildGuard {
@@ -923,6 +932,17 @@ fn read_wait() -> Duration {
     READ_WAIT
 }
 
+/// A command that starts the `devmap` at `path`. What that starts by name, git above all,
+/// comes from outside the repositories as `devmap` itself does.
+pub(super) fn devmap_command(path: &str) -> Command {
+    let mut cmd = Command::new(path);
+    if let Some(child_path) = process::companion_child_path() {
+        cmd.env("PATH", child_path);
+    }
+    process::look_on_path_alone(&mut cmd);
+    cmd
+}
+
 fn run_devmap(
     binary: &ResolvedDevmap,
     repo: &Path,
@@ -930,7 +950,7 @@ fn run_devmap(
     stdin: Option<&[u8]>,
     deadline: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    let mut cmd = Command::new(&binary.path);
+    let mut cmd = devmap_command(&binary.path);
     cmd.current_dir(repo);
     cmd.args(args);
     // stdout and stderr are independently drained. Plain build progress makes

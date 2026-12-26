@@ -43,11 +43,17 @@ function production(source: string): string {
   return marker === -1 ? source : source.slice(0, marker);
 }
 
-/** Every `[[bin]]` in Cargo.toml, as declared — not as remembered here. */
-function declaredBinaries(): Array<{ name: string; path: string }> {
-  return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map(
-    (match) => ({ name: match[1], path: match[2] }),
+/** Every `[[bin]]` of one Cargo.toml, as declared — not as remembered here. */
+function binariesOf(cargo: string, folder: string): Array<{ name: string; path: string }> {
+  return [...cargo.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map(
+    (match) => ({ name: match[1], path: `${folder}/${match[2]}` }),
   );
+}
+
+/** The library's own binaries, and those of the command line that ships from its own crate. */
+function declaredBinaries(): Array<{ name: string; path: string }> {
+  const crate = "crates/waylode-worktree";
+  return [...binariesOf(CARGO, "src-tauri"), ...binariesOf(repo(`${crate}/Cargo.toml`), crate)];
 }
 
 /**
@@ -62,9 +68,9 @@ describe("every shipped binary is wired for diagnostics", () => {
   const binaries = declared.filter(({ name }) => name !== STANDS_IN_FOR_RUSTC);
 
   it("keeps the compiler stand-in quiet", () => {
-    const entry = declared.find(({ name }) => name === STANDS_IN_FOR_RUSTC);
-    expect(entry, "the exemption names a binary that exists").toBeTruthy();
-    expect(production(repo(`src-tauri/${entry?.path}`))).not.toMatch(/logging::/);
+    const entries = declared.filter(({ name }) => name === STANDS_IN_FOR_RUSTC);
+    expect(entries, "the exemption names a binary that exists").not.toEqual([]);
+    for (const { path } of entries) expect(production(repo(path)), path).not.toMatch(/logging::/);
   });
 
   it("finds the binaries at all", () => {
@@ -74,6 +80,7 @@ describe("every shipped binary is wired for diagnostics", () => {
       "waylode-hook",
       "waylode-mcp",
       "waylode-ptyd",
+      "waylode-worktree",
       "wayloded",
       "wl",
     ]);
@@ -81,7 +88,7 @@ describe("every shipped binary is wired for diagnostics", () => {
 
   for (const { name, path } of binaries) {
     it(`${name} installs the logger and the panic hook`, () => {
-      const entry = production(repo(`src-tauri/${path}`));
+      const entry = production(repo(path));
       // main.rs delegates to lib.rs's `run()`; follow that one hop rather
       // than demanding the calls sit in a file that only forwards.
       const source = /waylode_lib::run\(\)/.test(entry) ? production(LIB_RS) : entry;
@@ -124,11 +131,25 @@ describe("the panic hook can actually record", () => {
   });
 
   it("keeps write_entry writing to the durable sink", () => {
-    const writeEntry = /fn write_entry\([\s\S]*?\n    }/.exec(production(LOGGING));
+    // Followed step by step, so no link of it can go missing: write_entry hands every
+    // entry on, and what it hands it to writes to the file before it can return.
+    const source = production(LOGGING);
+    const writeEntry = /fn write_entry\([\s\S]*?\{\n([\s\S]*?)\n    }/.exec(source);
     expect(writeEntry, "write_entry must be findable").toBeTruthy();
-    expect(writeEntry?.[0], "entries must reach the file, not only the ring").toMatch(
-      /sink\.write_line\(/,
+    expect(writeEntry?.[1].trim(), "write_entry hands on every entry, whatever it is").toBe(
+      "self.write_to(level, target, message, self.mirror_stderr);",
     );
+    const writeTo = /fn write_to\([\s\S]*?\{\n([\s\S]*?)\n    }/.exec(source);
+    expect(writeTo, "write_to must be findable").toBeTruthy();
+    const body = (writeTo?.[1] ?? "").replace(/^\s*\/\/.*\n/gm, "");
+    const sink = /\n {8}if let Some\(sink\) = self\.sink\.as_ref\(\) \{\n\s*sink\.write_line\(&line\);\n {8}\}/.exec(body);
+    expect(sink, "entries must reach the file, not only the ring").toBeTruthy();
+    // An entry made while one is being written would wait for itself; it is counted
+    // instead. Nothing else may leave before the file has the line.
+    const nested = /if inside\.nested\(\) \{\n[^}]*reentrant_drops\.fetch_add\([^}]*\n\s*return;\n\s*\}/;
+    const before = body.slice(0, sink?.index);
+    expect(before).toMatch(nested);
+    expect(before.replace(nested, "")).not.toMatch(/\breturn\b|\?;|\?\.|\bpanic!|\.(unwrap|expect)\(/);
   });
 
   it("never lets the sink panic while a panic is being handled", () => {

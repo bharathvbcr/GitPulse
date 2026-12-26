@@ -277,6 +277,14 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
 
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
+    let code = run(cmd);
+    if let Some(note) = crate::engine::process::where_it_is_written() {
+        let _ = writeln!(std::io::stderr().lock(), "{note}");
+    }
+    code
+}
+
+fn run(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help(text) => {
             let mut out = std::io::stdout().lock();

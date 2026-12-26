@@ -1907,7 +1907,7 @@ pub async fn cmd_set_recent_menu(app: AppHandle, paths: Vec<String>) -> Result<(
 /// not as sync code on an async runtime worker.
 #[tauri::command(async)]
 pub async fn cmd_resolve_git_root(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::logging::on_blocking_pool(move || {
         find_git_root(Path::new(&path))
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| format!("Not a Git repository: {path}"))

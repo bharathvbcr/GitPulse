@@ -104,10 +104,11 @@ describe("MaviApproval leaves a covered request unanswered", () => {
   it("does not dispatch the shortcuts while another surface is in front", () => {
     const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
     const branch = app.slice(app.indexOf('case "mavi.approve":'), app.indexOf('case "diff.next_file":'));
-    expect(branch).toContain('$interfaceStore.globalSurface !== "repository" ||');
-    expect(branch).toContain('$repoStore.activeTab !== "mavi" ||');
-    expect(branch.indexOf("viewCoveredByTerminal")).toBeGreaterThan(-1);
-    expect(branch.indexOf("viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
+    const dispatch = branch.indexOf("dispatchKeymapSurfaceAction(action)");
+    for (const condition of ['$interfaceStore.globalSurface === "repository"', '$repoStore.activeTab === "mavi"', "!viewCoveredByTerminal"]) {
+      expect(branch.indexOf(condition), condition).toBeGreaterThan(-1);
+      expect(branch.indexOf(condition), condition).toBeLessThan(dispatch);
+    }
   });
 
   it("checks that nothing covers the card before either shortcut route answers", () => {

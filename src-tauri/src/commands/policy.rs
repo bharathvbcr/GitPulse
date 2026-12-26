@@ -207,15 +207,20 @@ pub(super) fn harness_join_failure(error: String) -> crate::harness::HarnessStat
     }
 }
 
+/// The status as the app shows it, with the reason a Manvi was not used.
+fn probed_for_the_app() -> crate::harness::HarnessStatus {
+    let mut status = crate::harness::HarnessStatus::probe();
+    status.error = crate::engine::process::for_a_person(status.error);
+    status
+}
+
 #[tauri::command(async)]
 pub async fn cmd_harness_status() -> crate::harness::HarnessStatus {
     // Probing can spawn the sidecar and wait out a 20s handshake; keep that
     // off the async workers.
-    off_thread(|| {
-        Ok::<_, String>(crate::harness::HarnessStatus::probe()).map_err(CommandError::from)
-    })
-    .await
-    .unwrap_or_else(|e| harness_join_failure(e.to_string()))
+    off_thread(|| Ok::<_, String>(probed_for_the_app()).map_err(CommandError::from))
+        .await
+        .unwrap_or_else(|e| harness_join_failure(e.to_string()))
 }
 
 /// Drops the current sidecar and clears its backoff, so the next call starts a
@@ -224,7 +229,7 @@ pub async fn cmd_harness_status() -> crate::harness::HarnessStatus {
 pub async fn cmd_harness_reconnect() -> crate::harness::HarnessStatus {
     off_thread(|| {
         crate::harness::sidecar::reset();
-        Ok::<_, String>(crate::harness::HarnessStatus::probe()).map_err(CommandError::from)
+        Ok::<_, String>(probed_for_the_app()).map_err(CommandError::from)
     })
     .await
     .unwrap_or_else(|e| harness_join_failure(e.to_string()))

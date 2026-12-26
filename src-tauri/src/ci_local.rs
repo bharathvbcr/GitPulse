@@ -26,7 +26,7 @@
 
 use crate::analyzer::deps::npm_program;
 use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::process::{capture_command, CapturedOutput};
+use crate::engine::process::{capture_project_step, CapturedOutput};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2604,13 +2604,8 @@ fn finish_run(
             return (Err(refusal.into()), duration_ms);
         }
 
-        let outcome = capture_command(
-            &step.program,
-            &arg_refs,
-            Some(repo),
-            STEP_TIMEOUT,
-            &step_env_refs,
-        );
+        let outcome =
+            capture_project_step(&step.program, &arg_refs, repo, STEP_TIMEOUT, &step_env_refs);
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (outcome, duration_ms)
     });
