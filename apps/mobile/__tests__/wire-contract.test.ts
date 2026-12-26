@@ -12,6 +12,7 @@ import {
   deriveCapabilityBadges,
   type ControlPlaneEvent,
   type OuterFrame,
+  type SteeringConfirmReq,
 } from "../src/protocol/types";
 
 const CONTRACT_PATH = path.resolve(
@@ -52,7 +53,7 @@ describe("Cross-language wire contract (apps/mobile <-> waylode-protocol)", () =
       },
     });
 
-    client.subscribePtyOutput((sessionKey, dataB64) => {
+    client.subscribePtyOutput(({ sessionKey, dataB64 }) => {
       ptyChunks.push({ sessionKey, dataB64 });
     });
 
@@ -61,9 +62,13 @@ describe("Cross-language wire contract (apps/mobile <-> waylode-protocol)", () =
     sent.length = 0;
 
     const { events } = contractFixture;
+    // As the tunnel delivers them, so `wire.rs`'s omitted lists are decoded too.
+    let seq = 0;
+    const receive = (event: ControlPlaneEvent | undefined, at = (seq += 1)) =>
+      socket!.onmessage?.({ data: JSON.stringify(event), seq: at, hostEpoch: 7 });
 
     // 1. inbox_snapshot (open_approvals, no probe_gaps)
-    client.applyEvent(events.inbox_snapshot!);
+    receive(events.inbox_snapshot);
     expect(client.getState().hostEpoch).toBe(7);
     expect(client.getState().lastSeq).toBe(42);
     expect(client.getState().probeGaps).toEqual([]);
@@ -80,7 +85,7 @@ describe("Cross-language wire contract (apps/mobile <-> waylode-protocol)", () =
     expect(agyBadges[0]?.detail).toContain("Antigravity tool calls are NOT gated remotely");
 
     // 2. session_delta, approval_created, steering_expired preserve cursor
-    client.applyEvent(events.session_delta!);
+    receive(events.session_delta);
     const claudeSession = client
       .getState()
       .sessions.find((s) => s.session_key === "claude:repo:1");
@@ -89,40 +94,44 @@ describe("Cross-language wire contract (apps/mobile <-> waylode-protocol)", () =
     expect(client.getState().hostEpoch).toBe(7);
     expect(client.getState().lastSeq).toBe(42);
 
-    client.applyEvent(events.approval_created!);
+    receive(events.approval_created);
     expect(client.getState().hostEpoch).toBe(7);
     expect(client.getState().lastSeq).toBe(42);
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toContain("tkt-102");
 
     // 3. approval_resolved (nested resolved)
-    client.applyEvent(events.approval_resolved!);
+    receive(events.approval_resolved);
     expect(client.getState().openTickets.map((t) => t.ticket_id)).not.toContain("tkt-102");
     expect(client.getState().banners[0]?.kind).toBe("not_applied");
     expect(client.getState().banners[0]?.ticket_id).toBe("tkt-102");
 
     // 4. steering_expired
-    client.applyEvent(events.steering_expired!);
+    receive(events.steering_expired);
     expect(client.getState().hostEpoch).toBe(7);
     expect(client.getState().lastSeq).toBe(42);
     expect(client.getState().banners[0]?.kind).toBe("steering_expired");
 
     // 5. pty_output (data_b64)
-    client.applyEvent(events.pty_output!);
+    receive(events.pty_output);
     expect(ptyChunks).toEqual([{ sessionKey: "agy:repo:1", dataB64: "aGVsbG8gcHR5Cg==" }]);
 
     // 6. revocation_list_update (list) for another device keeps connection alive
-    client.applyEvent(events.revocation_list_update!);
+    receive(events.revocation_list_update);
     expect(client.getState().connectionState).toBe("connected");
 
     // 7. Verified OuterFrame advances cursor monotonically
-    client.advanceCursor(7, 45);
+    receive(events.pong, 45);
     expect(client.getState().hostEpoch).toBe(7);
     expect(client.getState().lastSeq).toBe(45);
-    client.advanceCursor(7, 40); // regression ignored
+    receive(events.pong, 40); // regression ignored
     expect(client.getState().lastSeq).toBe(45);
 
-    // 8. cursor_gap emits canonical snapshot_resync_req with request_id
-    client.applyEvent(events.cursor_gap!);
+    // 8. cursor_gap names epoch 8: the tunnel bound to 7 is replaced, and the new one emits
+    // the canonical snapshot_resync_req with request_id
+    receive(events.cursor_gap);
+    expect(client.getState()).toMatchObject({ hostEpoch: 8, lastSeq: 120 });
+    client.connect();
+    socket!.onopen?.();
     expect(sent).toContainEqual({
       type: "snapshot_resync_req",
       request_id: expect.any(String),
@@ -163,26 +172,38 @@ describe("Cross-language wire contract (apps/mobile <-> waylode-protocol)", () =
       ControlPlaneEvent,
       { type: "steering_confirm_req" }
     >;
-    await client.confirmSteering(canonicalConfirm.req);
+    const confirming = client.confirmSteering(canonicalConfirm.req as SteeringConfirmReq);
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      resp: {
+        request_id: canonicalConfirm.req.request_id,
+        session_key: canonicalConfirm.req.session_key,
+        status: "queued",
+      },
+    });
+    expect((await confirming).status).toBe("queued");
     expect(sent).toContainEqual(canonicalConfirm);
 
     const canonicalPtyInput = contractFixture.events.pty_input as Extract<
       ControlPlaneEvent,
       { type: "pty_input" }
     >;
-    client.setPtyGrant({
-      session_key: canonicalPtyInput.session_key,
-      host_id: "host-mac-1",
-      device_id: "ios-dev-1",
-      scope: "pty.input",
-      granted_at_ms: 1_699_999_990_000,
-      expires_at_ms: 1_700_000_060_000,
-      audit_id: canonicalPtyInput.consent_grant_id,
+    client.applyEvent({
+      type: "pty_consent_granted",
+      grant: {
+        session_key: canonicalPtyInput.session_key,
+        host_id: "host-mac-1",
+        device_id: "ios-dev-1",
+        scope: "pty.input",
+        granted_at_ms: 1_699_999_990_000,
+        expires_at_ms: 1_700_000_060_000,
+        consent_grant_id: canonicalPtyInput.consent_grant_id,
+      },
     });
     client.sendPtyInput(
       canonicalPtyInput.session_key,
       canonicalPtyInput.data_b64,
-      1_699_999_995_000,
+      1_700_000_000_000,
     );
     expect(sent).toContainEqual(canonicalPtyInput);
   });

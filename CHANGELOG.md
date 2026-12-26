@@ -39,6 +39,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   after a restart, work brought back by older versions included. Bringing back the
   same session twice keeps both.
 - Work an agent amended or rebased on a runner can be brought back. It was refused.
+- **Runners panel.** Rename a runner, check all runners at once, pick a host from your
+  ssh config, and see why a check failed and how many places have a session open. The
+  host key is optional when ssh already trusts the host: the key ssh verified is
+  pinned and shown before you confirm.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -360,6 +364,28 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   change.
 
 ### Fixed
+
+- **The phone and the desktop speak the same protocol.** The phone's own types had
+  drifted from the desktop's, so an inbox snapshot failed, terminal output came
+  through empty and answered approvals stayed listed. Both now read one shared set
+  of event examples. Signed decisions are kept until the desktop settles them, lost
+  or reordered frames are noticed, and a dead link is replaced. Pairing a phone is
+  still not available.
+- **Runner connections end cleanly and can be taken over.** A runner tab whose link
+  drops says why and offers **Reconnect** in the same place. Opening a session that
+  another tab shows moves it. A computer that lost its link no longer locks you out
+  of a runner: starting, reconnecting or stopping a session there ends the old
+  connection, and refreshing the list never does. Runners need the updated
+  `waylode-ptyd` for this.
+- **Stopping a runner session holds.** The desktop app now retries a stop that could
+  not reach its host, and a session stopped while it is being sent never starts its
+  agent. One slow runner no longer holds up the list for the others.
+- **Personal ssh settings no longer change runner connections.** Shared connections
+  and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
+  key follows `HostKeyAlias`.
+- **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
+  on the host. "Reconnected" shows only once the host has answered, a turn cut off by
+  a drop is closed, and a changed host key is told apart from an unknown one.
 
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.

@@ -69,22 +69,98 @@ mod unix_client {
     use crate::terminal::host::proto::{
         self, Envelope, Hello, HostFrame, Request, SpawnReply, PROTOCOL,
     };
+    use crate::terminal::host::takeover::{IN_USE, TAKEN_OVER};
     use crate::terminal::{
         OutputSink, RemoteTerminalHandle, SessionEnded, SessionEvents, SpawnRequest,
-        TerminalListing, TerminalSpawned,
+        TerminalExitPayload, TerminalListing, TerminalSpawned,
     };
     use serde::de::DeserializeOwned;
     use std::collections::HashMap;
     use std::io::{BufReader, Read, Write};
     use std::process::ChildStdin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
 
     const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
     const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+    /// How long an open stream may stay silent before a person's request gives
+    /// up on it and opens another.
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
     const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
     const IO_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long a stopped session's exit has to arrive after the host's reply.
+    const EXIT_GRACE: Duration = Duration::from_secs(2);
+    /// How long a closed stream waits for what ssh still has to say on stderr.
+    const STDERR_GRACE: Duration = Duration::from_millis(500);
+    /// How long the kill switch leaves a runner another Waylode took over alone
+    /// before it takes it back for a stop the person asked for.
+    const TAKEN_OVER_PAUSE: Duration = Duration::from_secs(60);
+
+    /// The runners another Waylode took over from this app, and when. Reconnecting
+    /// takes a runner back, so a refresh must not: two laptops, or two aliases of
+    /// one host, would end each other's tabs in turn. Only the person's own
+    /// request ([`forget_taken_over`]) or a stop still owed lifts it.
+    static TAKEN_OVER_AT: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+    fn note_taken_over(alias: &str, waylode_ptyd: &str) {
+        let mut taken = TAKEN_OVER_AT.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.retain(|(a, p, _)| !(a == alias && p == waylode_ptyd));
+        taken.push((alias.to_string(), waylode_ptyd.to_string(), Instant::now()));
+    }
+
+    /// The person asked for this runner: the next connection may take it back.
+    pub fn forget_taken_over(alias: &str, waylode_ptyd: &str) {
+        TAKEN_OVER_AT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(a, p, _)| !(a == alias && p == waylode_ptyd));
+    }
+
+    /// The kill switch owes this runner a stop: it may take it back too, once
+    /// the pause is over.
+    pub fn forget_old_take_over(alias: &str, waylode_ptyd: &str) {
+        TAKEN_OVER_AT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(a, p, at)| {
+                !(a == alias && p == waylode_ptyd && at.elapsed() >= TAKEN_OVER_PAUSE)
+            });
+    }
+
+    /// Refuses to connect to a runner another Waylode took over.
+    fn check_not_taken_over(alias: &str, waylode_ptyd: &str) -> Result<(), RunnerRefusal> {
+        let taken = TAKEN_OVER_AT.lock().unwrap_or_else(PoisonError::into_inner);
+        if taken
+            .iter()
+            .any(|(a, p, _)| a == alias && p == waylode_ptyd)
+        {
+            return Err(RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                "Another Waylode took over this runner's sessions. Reconnect to one of them \
+                 here to take them back.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// What the end of a stream that said `tail` on stderr means.
+    fn refusal_of(tail: &str) -> RunnerRefusal {
+        if tail.contains(TAKEN_OVER) {
+            return RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                "Another Waylode took over this runner's sessions.",
+            );
+        }
+        if tail.contains(IN_USE) {
+            return RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                "Another connection is using this runner's sessions. Reconnect to one of them \
+                 here to move them to this app.",
+            );
+        }
+        ssh::classify_failure(tail)
+    }
 
     type Waiter = mpsc::Sender<Result<serde_json::Value, String>>;
 
@@ -104,30 +180,121 @@ mod unix_client {
         pub on_exit: Option<ExitCallback>,
     }
 
+    impl ViewBinding {
+        /// Ends this tab without an exit from the runner: `why` is shown in it.
+        /// `ours` says Waylode ended the view on purpose, so the tab offers no
+        /// recovery. Call it only for a binding just taken out of `views`, so a
+        /// tab never ends twice, and never with a lock held.
+        fn end_without_exit(&self, why: String, ours: bool) {
+            let _ = self.sink.end(&self.local_id);
+            if let Some(events) = &self.events {
+                events.exit(SessionEnded {
+                    payload: TerminalExitPayload {
+                        id: self.local_id.clone(),
+                        exit_code: None,
+                        signal: String::new(),
+                        error: Some(why),
+                        reaped: false,
+                        ended_by_gitpulse: ours,
+                    },
+                    ended_by_gitpulse: ours,
+                    program: String::new(),
+                    // Not known here, and never the alias: this is read as a path.
+                    cwd: String::new(),
+                });
+            }
+            if let Some(on_exit) = &self.on_exit {
+                on_exit(&self.local_id);
+            }
+        }
+    }
+
     struct Inner {
         alias: String,
         waylode_ptyd: String,
         writer: Mutex<Option<Box<dyn Write + Send>>>,
         next_id: AtomicU64,
         pending: Mutex<HashMap<u64, Waiter>>,
+        /// Never held over an RPC: the reader needs it to deliver output.
         views: Mutex<HashMap<String, ViewBinding>>,
+        /// Held while a session's view changes hands, RPCs included, so a late
+        /// `Detach` for the old view cannot let go of the new one.
+        view_change: Mutex<()>,
         stderr_buf: Mutex<Vec<u8>>,
+        /// Whether stderr has ended, and its waiter.
+        stderr_ended: (Mutex<bool>, Condvar),
         alive: AtomicBool,
+        /// Frames received so far.
+        frames: AtomicU64,
+        /// Set by [`Inner::close`]: this side ended the stream.
+        closed_here: AtomicBool,
         child: Mutex<Option<ssh::StreamChild>>,
     }
 
     impl Inner {
         /// Closes the stream, then stops and reaps the process that carried it.
         fn close(&self) {
+            self.closed_here.store(true, Ordering::SeqCst);
             self.alive.store(false, Ordering::SeqCst);
-            if let Ok(mut w) = self.writer.lock() {
-                let _ = w.take();
+            // The process first: a call blocked on a full pipe holds the writer,
+            // and only the end of the process releases it.
+            let child = self
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((mut child, registration)) = child {
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
             }
-            if let Ok(mut guard) = self.child.lock() {
-                if let Some((mut child, registration)) = guard.take() {
-                    let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
-                }
-            }
+            let _ = self
+                .writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
+
+        fn views(&self) -> MutexGuard<'_, HashMap<String, ViewBinding>> {
+            self.views.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn is_bound(&self, remote_session_id: &str, local_id: &str) -> bool {
+            self.views()
+                .get(remote_session_id)
+                .is_some_and(|view| view.local_id == local_id)
+        }
+
+        /// Removes the session's view only while it is `local_id`'s: another tab
+        /// may have taken the session since.
+        fn unbind(&self, remote_session_id: &str, local_id: &str) -> Option<ViewBinding> {
+            let mut views = self.views();
+            views
+                .get(remote_session_id)
+                .is_some_and(|view| view.local_id == local_id)
+                .then(|| views.remove(remote_session_id))
+                .flatten()
+        }
+
+        fn note_stderr_ended(&self) {
+            *self
+                .stderr_ended
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+            self.stderr_ended.1.notify_all();
+        }
+
+        /// Waits briefly for the last of stderr, which says why ssh ended.
+        fn wait_for_stderr(&self) {
+            let ended = self
+                .stderr_ended
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = self
+                .stderr_ended
+                .1
+                .wait_timeout_while(ended, STDERR_GRACE, |ended| !*ended)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -156,16 +323,20 @@ mod unix_client {
     impl RemotePtydClient {
         /// Spawns a single clean non-TTY `ssh -T` process running
         /// `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"` and
-        /// completes the `PROTOCOL = 6` `Request::Hello` handshake.
+        /// completes the `PROTOCOL = 6` `Request::Hello` handshake. `take_over`
+        /// ends a connection that already serves someone; without it that one
+        /// keeps the runner and this is refused.
         pub fn connect(
             env: &SshEnv,
             alias: &str,
             waylode_ptyd: &str,
+            take_over: bool,
         ) -> Result<Self, RunnerRefusal> {
-            let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
-            let argv = ssh::batch_argv(env, alias, &remote)?;
+            check_not_taken_over(alias, waylode_ptyd)?;
+            let remote = ssh::ptyd_connect_command(waylode_ptyd, take_over)?;
+            let argv = ssh::stream_argv(env, alias, &remote)?;
             let child = ssh::spawn_stream(env, &argv)?;
-            Self::from_child(child, alias, waylode_ptyd)
+            Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
         }
 
         /// Spawns a single clean non-TTY transport process (such as
@@ -176,14 +347,16 @@ mod unix_client {
             alias: &str,
             waylode_ptyd: &str,
         ) -> Result<Self, RunnerRefusal> {
+            check_not_taken_over(alias, waylode_ptyd)?;
             let child = ssh::spawn_transport_stream(spec)?;
-            Self::from_child(child, alias, waylode_ptyd)
+            Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
         }
 
         fn from_child(
             (mut child, registration): ssh::StreamChild,
             alias: &str,
             waylode_ptyd: &str,
+            hello_timeout: Duration,
         ) -> Result<Self, RunnerRefusal> {
             let stdin: ChildStdin = child.stdin.take().ok_or_else(|| {
                 RunnerRefusal::new(
@@ -206,14 +379,18 @@ mod unix_client {
                 next_id: AtomicU64::new(1),
                 pending: Mutex::new(HashMap::new()),
                 views: Mutex::new(HashMap::new()),
+                view_change: Mutex::new(()),
                 stderr_buf: Mutex::new(Vec::new()),
+                stderr_ended: (Mutex::new(false), Condvar::new()),
                 alive: AtomicBool::new(true),
+                frames: AtomicU64::new(0),
+                closed_here: AtomicBool::new(false),
                 child: Mutex::new(Some((child, registration))),
             });
 
             if let Some(mut stderr_pipe) = stderr {
                 let inner_err = Arc::clone(&inner);
-                let _ = crate::supervisor::spawn_one_of_many(
+                let started = crate::supervisor::spawn_one_of_many(
                     format!("ptyd-stderr-{alias}"),
                     "remote terminal host messages",
                     move || {
@@ -234,13 +411,33 @@ mod unix_client {
                                 }
                             }
                         }
+                        inner_err.note_stderr_ended();
                     },
                 );
+                if started.is_err() {
+                    inner.note_stderr_ended();
+                }
+            } else {
+                inner.note_stderr_ended();
             }
 
-            Self::start_reader(Arc::clone(&inner), stdout);
+            Self::start(inner, stdout, hello_timeout)
+        }
+
+        /// Reads the stream and introduces this app. A stream whose hello fails
+        /// is closed here: its threads keep it alive, so nothing else would, and
+        /// the host could still accept it later as its one client.
+        fn start<R: Read + Send + 'static>(
+            inner: Arc<Inner>,
+            reader: R,
+            hello_timeout: Duration,
+        ) -> Result<Self, RunnerRefusal> {
+            Self::start_reader(Arc::clone(&inner), reader);
             let client = Self { inner };
-            client.handshake()?;
+            if let Err(err) = client.handshake(hello_timeout) {
+                client.close();
+                return Err(err);
+            }
             Ok(client)
         }
 
@@ -264,14 +461,16 @@ mod unix_client {
                 next_id: AtomicU64::new(1),
                 pending: Mutex::new(HashMap::new()),
                 views: Mutex::new(HashMap::new()),
+                view_change: Mutex::new(()),
                 stderr_buf: Mutex::new(Vec::new()),
+                stderr_ended: (Mutex::new(false), Condvar::new()),
                 alive: AtomicBool::new(true),
+                frames: AtomicU64::new(0),
+                closed_here: AtomicBool::new(false),
                 child: Mutex::new(None),
             });
-            Self::start_reader(Arc::clone(&inner), reader);
-            let client = Self { inner };
-            client.handshake()?;
-            Ok(client)
+            inner.note_stderr_ended();
+            Self::start(inner, reader, HELLO_TIMEOUT)
         }
 
         fn start_reader<R: Read + Send + 'static>(inner: Arc<Inner>, reader: R) {
@@ -281,6 +480,7 @@ mod unix_client {
                 loop {
                     match proto::read_frame(&mut reader) {
                         Ok(Some((header, payload))) => {
+                            inner.frames.fetch_add(1, Ordering::Relaxed);
                             let frame: HostFrame = match proto::decode(&header) {
                                 Ok(frame) => frame,
                                 Err(err) => {
@@ -304,11 +504,19 @@ mod unix_client {
                     }
                 }
                 inner.alive.store(false, Ordering::SeqCst);
+                let closed_here = inner.closed_here.load(Ordering::SeqCst);
+                if !closed_here {
+                    inner.wait_for_stderr();
+                }
                 let tail = stderr_snapshot(&inner);
+                let taken_over = !closed_here && tail.contains(TAKEN_OVER);
+                if taken_over {
+                    note_taken_over(&inner.alias, &inner.waylode_ptyd);
+                }
                 let disconnect_msg = if tail.is_empty() {
                     "The connection to remote waylode-ptyd was closed.".to_string()
                 } else {
-                    tail
+                    tail.clone()
                 };
                 let waiters: Vec<Waiter> = inner
                     .pending
@@ -320,33 +528,40 @@ mod unix_client {
                 for tx in waiters {
                     let _ = tx.send(Err(disconnect_msg.clone()));
                 }
-                let views: Vec<ViewBinding> = inner
-                    .views
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .drain()
-                    .map(|(_, v)| v)
-                    .collect();
+                // This also runs when Waylode closed the stream itself, so the
+                // words fit both.
+                let why = if taken_over {
+                    "Another Waylode took over this runner's sessions. This session is still \
+                     running there; reconnecting here takes it back."
+                        .to_string()
+                } else {
+                    let said = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" SSH said: {tail}")
+                    };
+                    format!(
+                        "The connection to the runner closed.{said} The remote session may still \
+                         be running; reconnect to it from SSH Runners."
+                    )
+                };
+                let views: Vec<ViewBinding> = inner.views().drain().map(|(_, v)| v).collect();
                 for view in views {
-                    let _ = view.sink.end(&view.local_id);
-                    if let Some(on_exit) = &view.on_exit {
-                        on_exit(&view.local_id);
-                    }
+                    view.end_without_exit(why.clone(), false);
                 }
             });
         }
 
-        fn handshake(&self) -> Result<(), RunnerRefusal> {
+        fn handshake(&self, timeout: Duration) -> Result<(), RunnerRefusal> {
             let hello: Hello = self.call_rpc(
                 Request::Hello {
                     protocol: PROTOCOL,
                     build: env!("CARGO_PKG_VERSION").to_string(),
                 },
                 b"",
-                HELLO_TIMEOUT,
+                timeout,
             )?;
             if hello.protocol != PROTOCOL {
-                self.close();
                 return Err(RunnerRefusal::new(
                     Code::RunnerNotReady,
                     format!(
@@ -361,6 +576,19 @@ mod unix_client {
         /// Whether the underlying `waylode-ptyd connect` stream is still open.
         pub fn is_alive(&self) -> bool {
             self.inner.alive.load(Ordering::Acquire)
+        }
+
+        /// Whether the host still answers. An open stream may be dead (after a
+        /// sleep or a change of network ssh notices only a minute later). One that
+        /// is slow but still delivering is not.
+        pub fn answers(&self) -> bool {
+            self.answers_within(ANSWER_TIMEOUT)
+        }
+
+        fn answers_within(&self, timeout: Duration) -> bool {
+            let before = self.inner.frames.load(Ordering::Relaxed);
+            self.call_raw(Request::List, b"", timeout).is_ok()
+                || (self.is_alive() && self.inner.frames.load(Ordering::Relaxed) != before)
         }
 
         /// Whether this client was opened for the same host alias and binary path.
@@ -474,7 +702,7 @@ mod unix_client {
             }
             let tail = stderr_snapshot(&self.inner);
             if !tail.is_empty() {
-                return ssh::classify_failure(&tail);
+                return refusal_of(&tail);
             }
             RunnerRefusal::new(
                 Code::RunnerUnreachable,
@@ -485,7 +713,7 @@ mod unix_client {
         fn classify_io_error(&self, err: &std::io::Error) -> RunnerRefusal {
             let tail = stderr_snapshot(&self.inner);
             if !tail.is_empty() {
-                return ssh::classify_failure(&tail);
+                return refusal_of(&tail);
             }
             RunnerRefusal::new(
                 Code::RunnerUnreachable,
@@ -499,7 +727,8 @@ mod unix_client {
         }
 
         /// Spawns a new PTY session on the remote `waylode-ptyd` daemon and binds
-        /// its live output/exit stream to `binding`.
+        /// its live output/exit stream to `binding`. A session a tab already shows
+        /// is refused and that tab is left as it was.
         pub fn spawn(
             &self,
             request: SpawnRequest,
@@ -507,11 +736,16 @@ mod unix_client {
         ) -> Result<TerminalSpawned, RunnerRefusal> {
             let remote_id = request.session_id.clone();
             let local_id = binding.local_id.clone();
-            self.inner
-                .views
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(remote_id.clone(), binding);
+            {
+                let mut views = self.inner.views();
+                if views.contains_key(&remote_id) {
+                    return Err(RunnerRefusal::new(
+                        Code::RemoteFailed,
+                        "This session is already shown in a tab.",
+                    ));
+                }
+                views.insert(remote_id.clone(), binding);
+            }
             let res: Result<SpawnReply, RunnerRefusal> =
                 self.call_rpc(Request::Spawn { request }, b"", SPAWN_TIMEOUT);
             match res {
@@ -520,18 +754,15 @@ mod unix_client {
                     Ok(reply.spawned)
                 }
                 Err(err) => {
-                    self.inner
-                        .views
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&remote_id);
+                    self.inner.unbind(&remote_id, &local_id);
                     Err(err)
                 }
             }
         }
 
         /// Attaches a new view to an already-running remote `waylode-ptyd` session
-        /// without spawning a new process.
+        /// without spawning a new process. A tab that already shows the session
+        /// gives it up and is told so.
         pub fn attach(
             &self,
             remote_session_id: &str,
@@ -540,10 +771,23 @@ mod unix_client {
             binding: ViewBinding,
         ) -> Result<TerminalSpawned, RunnerRefusal> {
             let local_id = binding.local_id.clone();
-            self.inner
-                .views
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            let _changing = self.view_change();
+            // The host refuses a session a view still holds. Every view it knows
+            // of is this client's, so let go of it first, also when no tab here
+            // shows the session (a reloaded page, a start that timed out). If this
+            // fails the tab that shows it now keeps it.
+            self.call_raw(
+                Request::Detach {
+                    session: remote_session_id.to_string(),
+                },
+                b"",
+                IO_TIMEOUT,
+            )
+            .map_err(CallError::into_refusal)?;
+            // `None` too when the session ended meanwhile: that tab has its exit.
+            let old = self
+                .inner
+                .views()
                 .insert(remote_session_id.to_string(), binding);
             let res: Result<TerminalSpawned, RunnerRefusal> = self.call_rpc(
                 Request::Attach {
@@ -554,37 +798,73 @@ mod unix_client {
                 b"",
                 CALL_TIMEOUT,
             );
+            if res.is_err() {
+                self.inner.unbind(remote_session_id, &local_id);
+            }
+            if let Some(old) = old {
+                // Ended either way: after the Detach the host sends it nothing.
+                let why = if res.is_ok() {
+                    "This session was opened in another tab."
+                } else {
+                    "This session was being opened in another tab, and that failed. It may still \
+                     be running; reconnect to it from SSH Runners."
+                };
+                old.end_without_exit(why.to_string(), true);
+            }
             match res {
                 Ok(mut spawned) => {
                     spawned.id = local_id;
                     Ok(spawned)
                 }
-                Err(err) => {
-                    self.inner
-                        .views
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(remote_session_id);
-                    Err(err)
-                }
+                Err(err) => Err(err),
             }
         }
 
-        /// Kills a session on the remote `waylode-ptyd` daemon.
-        pub fn kill(&self, remote_session_id: &str) -> Result<(), CallError> {
+        fn view_change(&self) -> MutexGuard<'_, ()> {
             self.inner
-                .views
+                .view_change
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(remote_session_id);
-            let _ = self.call_raw(
+        }
+
+        /// Kills a session on the remote `waylode-ptyd` daemon. Its tab keeps its
+        /// view, because the host's `Exit` frame is what ends the tab; a session
+        /// the host no longer has sends none, so its tab is ended here.
+        pub fn kill(&self, remote_session_id: &str) -> Result<(), CallError> {
+            let shown = self
+                .inner
+                .views()
+                .get(remote_session_id)
+                .map(|view| view.local_id.clone());
+            let result = self.call_raw(
                 Request::Kill {
                     session: remote_session_id.to_string(),
                 },
                 b"",
                 CALL_TIMEOUT,
-            )?;
-            Ok(())
+            );
+            let gone = match &result {
+                Ok(_) => true,
+                Err(CallError::Remote(msg)) => msg.to_ascii_lowercase().contains("not found"),
+                Err(CallError::Transport(_)) => false,
+            };
+            if let Some(local_id) = shown.filter(|_| gone) {
+                let deadline = Instant::now() + EXIT_GRACE;
+                while result.is_ok()
+                    && self.inner.is_bound(remote_session_id, &local_id)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(view) = self.inner.unbind(remote_session_id, &local_id) {
+                    view.end_without_exit(
+                        "The session was stopped, and the runner did not say how it ended."
+                            .to_string(),
+                        true,
+                    );
+                }
+            }
+            result.map(|_| ())
         }
 
         /// Writes raw input bytes to a remote `waylode-ptyd` session.
@@ -629,14 +909,14 @@ mod unix_client {
             .map_err(CallError::into_message)
         }
 
-        /// Detaches the local view from a remote `waylode-ptyd` session without
-        /// killing the remote agent process.
-        pub fn detach(&self, remote_session_id: &str) -> Result<bool, String> {
-            self.inner
-                .views
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(remote_session_id);
+        /// Detaches `local_id`'s view from a remote `waylode-ptyd` session without
+        /// killing the remote agent process. Does nothing when that tab no longer
+        /// shows the session: the view on the host is another tab's.
+        pub fn detach(&self, remote_session_id: &str, local_id: &str) -> Result<bool, String> {
+            let _changing = self.view_change();
+            if self.inner.unbind(remote_session_id, local_id).is_none() {
+                return Ok(false);
+            }
             let val = self
                 .call_raw(
                     Request::Detach {
@@ -649,11 +929,17 @@ mod unix_client {
             Ok(val.as_bool().unwrap_or(true))
         }
 
-        /// Creates a [`RemoteTerminalHandle`] adapter for [`crate::terminal::TerminalSessions`].
-        pub fn handle_for(&self, remote_session_id: String) -> Arc<dyn RemoteTerminalHandle> {
+        /// Creates a [`RemoteTerminalHandle`] adapter for [`crate::terminal::TerminalSessions`]
+        /// that acts only while `local_id` is the tab showing the session.
+        pub fn handle_for(
+            &self,
+            remote_session_id: String,
+            local_id: String,
+        ) -> Arc<dyn RemoteTerminalHandle> {
             Arc::new(RemotePtydHandle {
                 client: self.clone(),
                 remote_session_id,
+                local_id,
             })
         }
     }
@@ -684,23 +970,43 @@ mod unix_client {
     struct RemotePtydHandle {
         client: RemotePtydClient,
         remote_session_id: String,
+        local_id: String,
+    }
+
+    impl RemotePtydHandle {
+        /// A tab that lost the session must not type into it, resize it, or
+        /// acknowledge output another tab is shown.
+        fn check_bound(&self) -> Result<(), String> {
+            if self
+                .client
+                .inner
+                .is_bound(&self.remote_session_id, &self.local_id)
+            {
+                Ok(())
+            } else {
+                Err("This tab no longer shows the remote session.".into())
+            }
+        }
     }
 
     impl RemoteTerminalHandle for RemotePtydHandle {
         fn write(&self, data: &[u8]) -> Result<(), String> {
+            self.check_bound()?;
             self.client.write(&self.remote_session_id, data)
         }
 
         fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
+            self.check_bound()?;
             self.client.resize(&self.remote_session_id, rows, cols)
         }
 
         fn ack(&self, bytes: usize) -> Result<(), String> {
+            self.check_bound()?;
             self.client.ack(&self.remote_session_id, bytes)
         }
 
         fn detach(&self) -> Result<bool, String> {
-            self.client.detach(&self.remote_session_id)
+            self.client.detach(&self.remote_session_id, &self.local_id)
         }
     }
 
@@ -709,7 +1015,17 @@ mod unix_client {
             .stderr_buf
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        ssh::stderr_tail(&guard)
+        without_info_lines(&ssh::stderr_tail(&guard))
+    }
+
+    /// `connect` logs to the same stderr ssh reports a failure on. Its routine
+    /// lines are not a reason for anything.
+    fn without_info_lines(text: &str) -> String {
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.contains(" INFO ["))
+            .collect();
+        kept.join("\n")
     }
 
     fn dispatch_frame(inner: &Inner, frame: HostFrame, payload: Vec<u8>) {
@@ -777,10 +1093,572 @@ mod unix_client {
             HostFrame::Loss { .. } | HostFrame::Notice { .. } | HostFrame::ScanDrops { .. } => {}
         }
     }
+
+    /// What happens to a runner tab when its stream, its session or its view goes
+    /// away, against a scripted host.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::terminal::{Place, TerminalLossPayload};
+        use std::os::unix::net::UnixStream;
+
+        const RUNNER_BIN: &str = "/opt/waylode-ptyd";
+        const REMOTE: &str = "wl-0123456789abcdef";
+
+        /// One tab: how often its output ended, how often it was let go of, and every
+        /// exit it was told.
+        #[derive(Default)]
+        struct Tab {
+            output: Mutex<Vec<u8>>,
+            ends: Mutex<usize>,
+            released: Mutex<usize>,
+            exits: Mutex<Vec<SessionEnded>>,
+        }
+
+        impl SessionEvents for Tab {
+            fn loss(&self, _: TerminalLossPayload) {}
+            fn notice(&self, _: crate::alerts::Notice) {}
+            fn scan_drops(&self, _: u64) {}
+            fn exit(&self, ended: SessionEnded) {
+                // `ptyBus` rejects an exit that was not reaped and does not say why.
+                assert!(ended.payload.reaped || ended.payload.error.is_some());
+                assert_eq!(*self.ends.lock().unwrap(), 1, "the end marker comes first");
+                self.exits.lock().unwrap().push(ended);
+            }
+        }
+
+        impl Tab {
+            fn bind(self: &Arc<Self>, local_id: &str) -> ViewBinding {
+                let (sink, released) = (Arc::clone(self), Arc::clone(self));
+                ViewBinding {
+                    local_id: local_id.into(),
+                    sink: OutputSink::from_fn(move |_, data| {
+                        match data {
+                            Some(bytes) => sink.output.lock().unwrap().extend_from_slice(bytes),
+                            None => *sink.ends.lock().unwrap() += 1,
+                        }
+                        Ok(())
+                    }),
+                    events: Some(Arc::clone(self) as Arc<dyn SessionEvents>),
+                    on_exit: Some(Arc::new(move |_| *released.released.lock().unwrap() += 1)),
+                }
+            }
+
+            fn released(&self) -> usize {
+                *self.released.lock().unwrap()
+            }
+
+            /// The one exit this tab was told, once it has been let go of.
+            fn the_exit(&self) -> SessionEnded {
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(10), || self.released()
+                        > 0),
+                    "the tab was never ended"
+                );
+                let exits = self.exits.lock().unwrap();
+                assert_eq!(exits.len(), 1, "{exits:?}");
+                assert_eq!(self.released(), 1);
+                exits[0].clone()
+            }
+
+            fn untouched(&self) -> bool {
+                self.exits.lock().unwrap().is_empty()
+                    && self.released() == 0
+                    && *self.ends.lock().unwrap() == 0
+            }
+        }
+
+        type Answer = Result<serde_json::Value, String>;
+
+        /// The host's end of a stream, answering with `script`; what it is asked goes to
+        /// `asked`.
+        struct FakeHost {
+            client: RemotePtydClient,
+            out: Arc<Mutex<UnixStream>>,
+            asked: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl FakeHost {
+            fn start(script: impl Fn(&Request) -> Option<Answer> + Send + 'static) -> Self {
+                let (near, far) = UnixStream::pair().unwrap();
+                let out = Arc::new(Mutex::new(far.try_clone().unwrap()));
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let (reply_to, log) = (Arc::clone(&out), Arc::clone(&asked));
+                std::thread::spawn(move || {
+                    let mut far = far;
+                    while let Ok(Some((header, _))) = proto::read_frame(&mut far) {
+                        let Envelope { id, request } = proto::decode(&header).unwrap();
+                        let answer = match &request {
+                            Request::Hello { .. } => Some(Ok(hello())),
+                            other => {
+                                let name = format!("{other:?}");
+                                let name = name.split([' ', '{']).next().unwrap().to_owned();
+                                log.lock().unwrap().push(name);
+                                script(other)
+                            }
+                        };
+                        if let Some(answer) = answer {
+                            send(&reply_to, &reply(id, answer), b"");
+                        }
+                    }
+                });
+                let client = RemotePtydClient::from_streams(
+                    "fake",
+                    RUNNER_BIN,
+                    near.try_clone().unwrap(),
+                    near,
+                )
+                .unwrap();
+                Self { client, out, asked }
+            }
+
+            fn drop_link(&self) {
+                let _ = self.out.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            }
+
+            fn asked(&self) -> Vec<String> {
+                self.asked.lock().unwrap().clone()
+            }
+        }
+
+        fn hello() -> serde_json::Value {
+            serde_json::json!({"protocol": PROTOCOL, "build": "test", "pid": 1, "sessions": 0})
+        }
+
+        fn reply(id: u64, answer: Answer) -> HostFrame {
+            let (ok, error) = match answer {
+                Ok(ok) => (Some(ok), None),
+                Err(error) => (None, Some(error)),
+            };
+            HostFrame::Reply { id, ok, error }
+        }
+
+        fn send(out: &Mutex<UnixStream>, frame: &HostFrame, payload: &[u8]) {
+            proto::write_frame(&mut *out.lock().unwrap(), frame, payload).unwrap();
+        }
+
+        fn exit_frame(session: &str) -> HostFrame {
+            serde_json::from_value(serde_json::json!({
+                "kind": "exit",
+                "ended": {
+                    "payload": {
+                        "id": session, "exit_code": 0, "signal": "", "error": null,
+                        "reaped": true, "ended_by_gitpulse": true,
+                    },
+                    "ended_by_gitpulse": true, "program": "/bin/sh", "cwd": "/", "run_id": null,
+                },
+            }))
+            .unwrap()
+        }
+
+        fn spawned() -> serde_json::Value {
+            serde_json::json!({"id": REMOTE, "shell": "/bin/sh", "cwd": "/", "isolation": null})
+        }
+
+        /// Yes to everything.
+        fn agreeable(request: &Request) -> Option<Answer> {
+            Some(Ok(match request {
+                Request::Attach { .. } => spawned(),
+                _ => serde_json::json!(true),
+            }))
+        }
+
+        fn open(host: &FakeHost, local_id: &str) -> Arc<Tab> {
+            let tab = Arc::new(Tab::default());
+            host.client
+                .attach(REMOTE, 24, 80, tab.bind(local_id))
+                .unwrap();
+            tab
+        }
+
+        #[test]
+        fn a_dropped_link_ends_every_tab_once_and_says_why() {
+            let host = FakeHost::start(agreeable);
+            let (one, two, done) = (
+                Arc::new(Tab::default()),
+                Arc::new(Tab::default()),
+                Arc::new(Tab::default()),
+            );
+            for (remote, local, tab) in
+                [("a", "t-1", &one), ("b", "t-2", &two), ("c", "t-3", &done)]
+            {
+                host.client.attach(remote, 24, 80, tab.bind(local)).unwrap();
+            }
+            // The end marker precedes an exit, as the real host sends it.
+            send(
+                &host.out,
+                &HostFrame::End {
+                    session: "c".into(),
+                },
+                b"",
+            );
+            send(&host.out, &exit_frame("c"), b"");
+            assert!(done.the_exit().payload.reaped);
+
+            host.drop_link();
+            for (tab, id) in [(&one, "t-1"), (&two, "t-2")] {
+                let ended = tab.the_exit();
+                assert_eq!(ended.payload.id, id);
+                assert!(!ended.payload.reaped && !ended.ended_by_gitpulse);
+                assert!(ended.payload.signal.is_empty() && ended.cwd.is_empty());
+                let why = ended.payload.error.unwrap();
+                assert!(why.contains("may still be running"), "{why}");
+            }
+            // A session that already ended is not ended again by the link.
+            done.the_exit();
+        }
+
+        #[test]
+        fn opening_a_shown_session_again_moves_it_and_tells_the_first_tab() {
+            let host = FakeHost::start(agreeable);
+            let first = open(&host, "t-1");
+            let first_handle = host.client.handle_for(REMOTE.into(), "t-1".into());
+            assert_eq!(first_handle.ack(1), Ok(()));
+
+            let second = open(&host, "t-2");
+            let ended = first.the_exit();
+            assert!(ended.ended_by_gitpulse && ended.payload.ended_by_gitpulse);
+            assert!(ended.payload.error.unwrap().contains("another tab"));
+            // The host refuses a held session, so it is let go of before each attach.
+            assert_eq!(
+                host.asked(),
+                ["Detach", "Attach", "Ack", "Detach", "Attach"]
+            );
+
+            // The first tab can no longer reach the session, and closing it does not
+            // take the session from the second.
+            assert!(first_handle.write(b"x").is_err());
+            assert!(first_handle.ack(1).is_err());
+            assert_eq!(first_handle.detach(), Ok(false));
+            assert_eq!(host.asked().len(), 5, "{:?}", host.asked());
+            send(
+                &host.out,
+                &HostFrame::Output {
+                    session: REMOTE.into(),
+                },
+                b"live",
+            );
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || second.output.lock().unwrap().as_slice() == b"live"
+            ));
+            assert!(second.untouched());
+        }
+
+        #[test]
+        fn a_tab_keeps_its_session_when_the_host_will_not_let_go_of_it() {
+            let opened = AtomicBool::new(false);
+            let host = FakeHost::start(move |request| match request {
+                Request::Detach { .. } if opened.swap(true, Ordering::SeqCst) => {
+                    Some(Err("busy".to_string()))
+                }
+                other => agreeable(other),
+            });
+            let first = open(&host, "t-1");
+            let second = Arc::new(Tab::default());
+            host.client
+                .attach(REMOTE, 24, 80, second.bind("t-2"))
+                .unwrap_err();
+            send(
+                &host.out,
+                &HostFrame::Output {
+                    session: REMOTE.into(),
+                },
+                b"still here",
+            );
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || first.output.lock().unwrap().as_slice() == b"still here"
+            ));
+            assert!(first.untouched() && second.untouched());
+        }
+
+        #[test]
+        fn a_failed_move_ends_the_first_tab_and_binds_nothing() {
+            let opened = AtomicBool::new(false);
+            let host = FakeHost::start(move |request| match request {
+                Request::Attach { .. } if opened.swap(true, Ordering::SeqCst) => {
+                    Some(Err("no".to_string()))
+                }
+                other => agreeable(other),
+            });
+            let first = open(&host, "t-1");
+            let second = Arc::new(Tab::default());
+            host.client
+                .attach(REMOTE, 24, 80, second.bind("t-2"))
+                .unwrap_err();
+            assert!(first
+                .the_exit()
+                .payload
+                .error
+                .unwrap()
+                .contains("may still be running"));
+            assert!(host.client.inner.views().is_empty());
+        }
+
+        #[test]
+        fn a_refused_start_leaves_the_tab_that_shows_the_session_alone() {
+            let host = FakeHost::start(agreeable);
+            let first = open(&host, "t-1");
+            let second = Arc::new(Tab::default());
+            let request = SpawnRequest {
+                session_id: REMOTE.into(),
+                place: Place::Task { cwd: "/".into() },
+                rows: 24,
+                cols: 80,
+                program: None,
+                args: None,
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            };
+            host.client.spawn(request, second.bind("t-2")).unwrap_err();
+            assert!(first.untouched());
+            assert!(host.client.inner.is_bound(REMOTE, "t-1"));
+        }
+
+        #[test]
+        fn a_stopped_session_ends_its_tab_with_the_exit_the_host_sent() {
+            let out: Arc<Mutex<Option<Arc<Mutex<UnixStream>>>>> = Arc::default();
+            let script_out = Arc::clone(&out);
+            let host = FakeHost::start(move |request| {
+                if matches!(request, Request::Kill { .. }) {
+                    let out = script_out.lock().unwrap().clone().unwrap();
+                    send(
+                        &out,
+                        &HostFrame::End {
+                            session: REMOTE.into(),
+                        },
+                        b"",
+                    );
+                    send(&out, &exit_frame(REMOTE), b"");
+                }
+                agreeable(request)
+            });
+            *out.lock().unwrap() = Some(Arc::clone(&host.out));
+            let tab = open(&host, "t-1");
+            host.client.kill(REMOTE).unwrap();
+            let ended = tab.the_exit();
+            assert_eq!(ended.payload.exit_code, Some(0));
+            assert_eq!(ended.payload.id, "t-1");
+        }
+
+        /// The host sends no exit for a session it does not have.
+        #[test]
+        fn stopping_a_session_the_host_lost_still_ends_its_tab() {
+            for answer in [
+                Ok(serde_json::Value::Null),
+                Err("Terminal session 'wl' not found".to_string()),
+            ] {
+                let host = FakeHost::start(move |request| match request {
+                    Request::Kill { .. } => Some(answer.clone()),
+                    other => agreeable(other),
+                });
+                let tab = open(&host, "t-1");
+                let _ = host.client.kill(REMOTE);
+                assert!(!tab.the_exit().payload.reaped);
+            }
+        }
+
+        #[test]
+        fn a_stop_that_fails_leaves_the_tab_showing_the_session() {
+            let host = FakeHost::start(|request| match request {
+                Request::Kill { .. } => Some(Err("retry Close".to_string())),
+                other => agreeable(other),
+            });
+            let tab = open(&host, "t-1");
+            assert!(host.client.kill(REMOTE).is_err());
+            assert!(tab.untouched());
+            assert!(host.client.inner.is_bound(REMOTE, "t-1"));
+        }
+
+        /// A stream whose "ssh" is `script`, run by `/bin/sh`.
+        fn stream(script: &str) -> (ssh::StreamChild, i32) {
+            let child = ssh::spawn_transport_stream(&transport::via::TransportCommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                stdio_clean: true,
+                scrubbed_env: Vec::new(),
+                windows_no_window: false,
+            })
+            .unwrap();
+            let pid = i32::try_from(child.0.id()).unwrap();
+            (child, pid)
+        }
+
+        fn is_reaped(pid: i32) -> bool {
+            // SAFETY: signal 0 delivers nothing.
+            unsafe { libc::kill(pid, 0) != 0 }
+        }
+
+        /// A file holding the host's answer to the hello.
+        fn hello_file(dir: &std::path::Path) -> String {
+            let path = dir.join("hello");
+            let mut bytes = Vec::new();
+            proto::write_frame(&mut bytes, &reply(1, Ok(hello())), b"").unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().to_owned()
+        }
+
+        /// Left running, it could still be accepted later as the host's one client.
+        #[test]
+        fn a_stream_that_never_answers_the_hello_is_stopped() {
+            let (child, pid) = stream("exec cat >/dev/null");
+            let error = RemotePtydClient::from_child(
+                child,
+                "silent-hello",
+                RUNNER_BIN,
+                Duration::from_millis(300),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, Code::RunnerUnreachable);
+            assert!(is_reaped(pid), "the stream's process was left running");
+        }
+
+        /// A call blocked on a full pipe holds the writer, which `close` also needs.
+        #[test]
+        fn closing_releases_a_call_blocked_on_a_full_pipe() {
+            let dir = tempfile::tempdir().unwrap();
+            let (child, pid) = stream(&format!(
+                "cat '{}'; exec sleep 1000",
+                hello_file(dir.path())
+            ));
+            let client =
+                RemotePtydClient::from_child(child, "full-pipe", RUNNER_BIN, HELLO_TIMEOUT)
+                    .unwrap();
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    let client = client.clone();
+                    std::thread::spawn(move || client.write(REMOTE, &[0; 60 * 1024]))
+                })
+                .collect();
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || {
+                    client.inner.pending.lock().unwrap().len() == 4
+                        && client.inner.writer.try_lock().is_err()
+                }),
+                "no call is blocked"
+            );
+            let closing = client.clone();
+            let (tell, closed) = mpsc::channel();
+            std::thread::spawn(move || {
+                closing.close();
+                let _ = tell.send(());
+            });
+            closed
+                .recv_timeout(Duration::from_secs(8))
+                .expect("close waited for the blocked call");
+            assert!(is_reaped(pid));
+            for writer in writers {
+                assert!(writer.join().unwrap().is_err());
+            }
+        }
+
+        #[test]
+        fn a_runner_another_waylode_took_over_is_not_taken_back_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let go = dir.path().join("go");
+            let (child, _) = stream(&format!(
+                "cat '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+                 echo 'waylode-ptyd connect: {TAKEN_OVER}' >&2",
+                hello_file(dir.path()),
+                go.display()
+            ));
+            let client =
+                RemotePtydClient::from_child(child, "taken-over", RUNNER_BIN, HELLO_TIMEOUT)
+                    .unwrap();
+            let tab = Arc::new(Tab::default());
+            client.inner.views().insert(REMOTE.into(), tab.bind("t-1"));
+            std::fs::write(&go, "").unwrap();
+            let why = tab.the_exit().payload.error.unwrap();
+            assert!(why.contains("Another Waylode took over"), "{why}");
+
+            let spec = transport::via::TransportCommandSpec {
+                program: "/bin/false".into(),
+                args: Vec::new(),
+                stdio_clean: true,
+                scrubbed_env: Vec::new(),
+                windows_no_window: false,
+            };
+            let refused =
+                RemotePtydClient::connect_transport(&spec, "taken-over", RUNNER_BIN).unwrap_err();
+            assert!(
+                refused.message.contains("Another Waylode took over"),
+                "{}",
+                refused.message
+            );
+            // Only that runner is left alone.
+            let other =
+                RemotePtydClient::connect_transport(&spec, "other", RUNNER_BIN).unwrap_err();
+            assert!(!other.message.contains("took over"), "{}", other.message);
+
+            // A tick leaves it alone at first; the person's own request does not.
+            forget_old_take_over("taken-over", RUNNER_BIN);
+            assert!(check_not_taken_over("taken-over", RUNNER_BIN).is_err());
+            forget_taken_over("taken-over", RUNNER_BIN);
+            assert!(check_not_taken_over("taken-over", RUNNER_BIN).is_ok());
+        }
+
+        /// A link that died in a sleep: the stream is open and says nothing.
+        #[test]
+        fn an_open_stream_that_says_nothing_does_not_answer() {
+            let dir = tempfile::tempdir().unwrap();
+            let (child, _) = stream(&format!(
+                "cat '{}'; exec sleep 1000",
+                hello_file(dir.path())
+            ));
+            let client =
+                RemotePtydClient::from_child(child, "silent", RUNNER_BIN, HELLO_TIMEOUT).unwrap();
+            assert!(!client.answers_within(Duration::from_millis(200)));
+            assert!(client.is_alive(), "the caller decides what to do with it");
+        }
+
+        /// A refresh refused because another computer has the runner says so.
+        #[test]
+        fn a_runner_in_use_elsewhere_is_said_in_words() {
+            let refusal = refusal_of(&format!("waylode-ptyd connect: {IN_USE}"));
+            assert_eq!(refusal.code, Code::RunnerUnreachable);
+            assert!(refusal.message.contains("Another connection is using"));
+        }
+
+        #[test]
+        fn the_bridges_routine_log_lines_are_not_a_reason() {
+            let logged = "2026-12-25T01:05:08Z INFO [setup] open file limit already 20000";
+            assert_eq!(without_info_lines(logged), "");
+            assert_eq!(
+                without_info_lines(&format!("{logged}\nTimeout, server mini not responding.")),
+                "Timeout, server mini not responding."
+            );
+        }
+
+        /// Closing the stream here is not a take-over, whatever ssh said before.
+        #[test]
+        fn a_stream_closed_here_can_be_opened_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let (child, _) = stream(&format!(
+                "echo '{TAKEN_OVER}' >&2; cat '{}'; exec cat >/dev/null",
+                hello_file(dir.path())
+            ));
+            let client =
+                RemotePtydClient::from_child(child, "closed-here", RUNNER_BIN, HELLO_TIMEOUT)
+                    .unwrap();
+            let tab = Arc::new(Tab::default());
+            client.inner.views().insert(REMOTE.into(), tab.bind("t-1"));
+            client.close();
+            tab.the_exit();
+            assert!(check_not_taken_over("closed-here", RUNNER_BIN).is_ok());
+        }
+    }
 }
 
 #[cfg(unix)]
-pub use unix_client::{CallError, RemotePtydClient, ViewBinding};
+pub use unix_client::{
+    forget_old_take_over, forget_taken_over, CallError, RemotePtydClient, ViewBinding,
+};
 
 #[cfg(not(unix))]
 mod non_unix_client {
@@ -794,6 +1672,7 @@ mod non_unix_client {
             _env: &SshEnv,
             _alias: &str,
             _waylode_ptyd: &str,
+            _take_over: bool,
         ) -> Result<Self, RunnerRefusal> {
             Err(RunnerRefusal::new(
                 Code::PlatformUnsupported,
@@ -813,6 +1692,10 @@ mod non_unix_client {
         }
 
         pub fn is_alive(&self) -> bool {
+            false
+        }
+
+        pub fn answers(&self) -> bool {
             false
         }
 

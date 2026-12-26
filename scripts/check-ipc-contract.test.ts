@@ -503,7 +503,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 587 with cmd_get_range_files (the files a branch comparison changes).
     // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
     // 590 with cmd_get_file_history (one file's commits, followed through renames).
-      expect(found.size).toBe(590);
+    // 591 with cmd_runner_rename (a runner's label, without removing it).
+    expect(found.size).toBe(591);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

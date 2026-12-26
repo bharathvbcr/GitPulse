@@ -76,6 +76,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
  * follow-up, named here so it is not forgotten and cannot grow.
  */
 const REMAINING_TEXT_READERS: readonly Entry[] = [
+  { file: "lib/components/runners/reach.ts", line: "return /^\\[([a-z_]+)\\] /.exec(refusal.message)?.[1] ?? null;", why: "reads the bracketed refusal code that RunnerError::into_command_error (runner/error.rs, pinned by its own test) puts first in the message, never a phrase; an unread code shows the generic label. Runner refusals need the code in `detail`" },
   { file: "lib/mavi/changes.ts", line: "const header = /^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@/.exec(line);", why: "parses the hunk header of git's unified diff format (a patch the Mavi host read with `git diff`), not an error message; the format is git's documented output, not text that a kind could replace" },
   { file: "lib/mavi/changes.ts", line: "if (/^Binary files /.test(line)) binary = true;", why: "git's unified diff format marks a binary file with this line; part of the same patch parse as the entry above, not an error message" },
   { file: "lib/mavi/reduce.ts", line: "const id = str(obj(meta?.task)?.id) ?? /^Task #(\\S+) created/.exec(text)?.[1];", why: "reads the number Claude Code gave a new task from the result of a TaskCreate call that succeeded, not an error message; a failed call never gets here" },

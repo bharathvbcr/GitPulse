@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { runnerSessionIdFor } from "./runnerSessions";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -486,6 +487,13 @@ describe("a session start in a repository that is not trusted", () => {
     claimed?.complete();
     await pending;
     expect(ensureTrusted).not.toHaveBeenCalled();
+    // A reconnect names the runner session and the ended tab it replaces.
+    const again = requests.requestAttach("/repo", { terminal: { ...spawned, id: "term-runner-2" }, runnerSessionId: "run-1", replacesTabId: "tab-9" });
+    const second = requests.take("/repo");
+    expect(second?.replacesTabId).toBe("tab-9");
+    expect(runnerSessionIdFor("term-runner-2")).toBe("run-1");
+    second?.complete();
+    await again;
     await expect(requests.requestAttach("/repo", { terminal: { ...spawned, id: " " } })).rejects.toThrow("needs the session");
     expect(requests.take("/repo")).toBeNull();
   });

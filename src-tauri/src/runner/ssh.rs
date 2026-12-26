@@ -205,8 +205,9 @@ pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
 }
 
 /// The options every invocation carries. One list, so none can lose one.
-/// `shared` adds connection sharing (batch calls); an interactive tab passes
-/// `false` so it never becomes, or holds open, a master.
+/// `shared` adds connection sharing (batch calls); an interactive tab and the
+/// terminal host stream pass `false`, so neither ever joins, becomes, or holds
+/// open a master, whatever the person's own config says.
 fn common_options(env: &SshEnv, shared: bool) -> Result<Vec<String>, RunnerRefusal> {
     transport::build_common_options(
         env.config_file.as_deref(),
@@ -229,6 +230,17 @@ fn keepalive_args() -> impl Iterator<Item = String> {
 /// `remote` is one fixed command string made of [`sh_quote`]d words.
 pub fn batch_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String>, RunnerRefusal> {
     let mut args = common_options(env, true)?;
+    args.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
+    args.extend(keepalive_args());
+    args.extend(["--".into(), alias.into(), remote.into()]);
+    Ok(args)
+}
+
+/// The terminal host stream: a non-interactive call on a connection of its own.
+/// It lives as long as the app uses the runner, so on a shared connection it
+/// would hold the master open and put every short call on it, dead or alive.
+pub fn stream_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = common_options(env, false)?;
     args.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
     args.extend(keepalive_args());
     args.extend(["--".into(), alias.into(), remote.into()]);
@@ -365,11 +377,17 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// `terminal::host::takeover::RESPECT_ENV`, which exists only on Unix. A test
+/// holds the two together.
+const RESPECT_ENV: &str = "WAYLODE_CONNECT_NO_TAKEOVER";
+
 /// The remote command for a runner's persistent `waylode-ptyd connect` bridge.
 /// Validates that `waylode_ptyd` is an absolute single-line path and POSIX-quotes
 /// it through [`sh_quote`], ensuring `$HOME/.waylode-runner/ptyd` exists before
-/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`.
-pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal> {
+/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`. Without
+/// `take_over` that `connect` leaves the runner to one already serving someone.
+/// `env` sets that, since the login shell may be csh or fish.
+pub fn ptyd_connect_command(waylode_ptyd: &str, take_over: bool) -> Result<String, RunnerRefusal> {
     if !waylode_ptyd.starts_with('/') || !is_remote_text(waylode_ptyd) {
         return Err(RunnerRefusal::new(
             Code::RunnerNotReady,
@@ -377,8 +395,13 @@ pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal>
         ));
     }
     let quoted_bin = sh_quote(waylode_ptyd)?;
+    let respect = if take_over {
+        String::new()
+    } else {
+        format!("env {}=1 ", RESPECT_ENV)
+    };
     Ok(format!(
-        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
+        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {respect}{quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
         wire::RUNNER_DIR,
         wire::RUNNER_DIR,
     ))
@@ -692,6 +715,23 @@ impl ExecRoute {
         &self,
         argv: &[String],
     ) -> Result<transport::via::TransportCommandSpec, RunnerRefusal> {
+        self.pipe_command(argv, batch_argv)
+    }
+
+    /// [`Self::build_pipe_command`] for the long-lived terminal host stream,
+    /// which over ssh gets a connection of its own ([`stream_argv`]).
+    pub fn build_stream_command(
+        &self,
+        argv: &[String],
+    ) -> Result<transport::via::TransportCommandSpec, RunnerRefusal> {
+        self.pipe_command(argv, stream_argv)
+    }
+
+    fn pipe_command(
+        &self,
+        argv: &[String],
+        ssh_argv: fn(&SshEnv, &str, &str) -> Result<Vec<String>, RunnerRefusal>,
+    ) -> Result<transport::via::TransportCommandSpec, RunnerRefusal> {
         let inner = self.via.build_pipe_command(argv)?;
         let Some(hop) = &self.hop else {
             return Ok(inner);
@@ -708,7 +748,7 @@ impl ExecRoute {
         let remote = transport::via::posix_exec_string(&words);
         Ok(transport::via::TransportCommandSpec {
             program: hop.env.ssh.to_string_lossy().into_owned(),
-            args: batch_argv(&hop.env, &hop.alias, &remote)?,
+            args: ssh_argv(&hop.env, &hop.alias, &remote)?,
             stdio_clean: true,
             scrubbed_env: inner.scrubbed_env,
             windows_no_window: true,
@@ -1022,6 +1062,7 @@ mod tests {
             let all = [
                 batch_argv(&e, "mini", "'true'").unwrap(),
                 tab_argv(&e, "mini", "'true'").unwrap(),
+                stream_argv(&e, "mini", "'true'").unwrap(),
                 config_argv(&e, "mini").unwrap(),
             ];
             for argv in all {
@@ -1032,6 +1073,7 @@ mod tests {
                     "ClearAllForwardings=yes",
                     "PermitLocalCommand=no",
                     "ConnectTimeout=10",
+                    "RemoteCommand=none",
                 ] {
                     assert!(
                         has_option(&argv, required),
@@ -1176,6 +1218,74 @@ mod tests {
         assert!(quote_for_script("a\0b").is_err());
     }
 
+    /// `ControlPath=none` and no other sharing option.
+    fn assert_sharing_is_off(argv: &[String]) {
+        let sharing: Vec<&String> = argv.iter().filter(|a| a.starts_with("Control")).collect();
+        assert_eq!(sharing, ["ControlPath=none"], "{argv:?}");
+    }
+
+    /// The stream lives as long as the app: on the shared connection it would
+    /// hold the master open and every short call would ride it.
+    #[test]
+    fn the_terminal_host_stream_and_a_tab_never_share_a_connection() {
+        let e = env(Some("/tmp/gp-ssh"), None);
+        let stream = stream_argv(&e, "mini", "'true'").unwrap();
+        assert_sharing_is_off(&stream);
+        assert_sharing_is_off(&tab_argv(&e, "mini", "'true'").unwrap());
+        assert!(has_option(&stream, "BatchMode=yes") && stream.contains(&"-T".to_string()));
+        assert!(has_option(&stream, "ServerAliveInterval=15"));
+
+        let route = ExecRoute::over_ssh(
+            transport::via::ViaTransport::oci_exec("podman", "a".repeat(64), None, None).unwrap(),
+            SshEnv {
+                ssh: std::env::current_exe().unwrap(),
+                known_hosts_file: Some(PathBuf::from("/tmp/gp.known_hosts")),
+                ..e
+            },
+            "mini",
+        )
+        .unwrap();
+        let argv = ["true".to_string()];
+        assert_sharing_is_off(&route.build_stream_command(&argv).unwrap().args);
+        assert!(has_option(
+            &route.build_pipe_command(&argv).unwrap().args,
+            "ControlMaster=auto"
+        ));
+    }
+
+    /// Real OpenSSH: neither the person's own sharing nor their `RemoteCommand`
+    /// reaches a call.
+    #[cfg(unix)]
+    #[test]
+    fn a_persons_sharing_and_remote_command_do_not_reach_a_call() {
+        if !Path::new(SSH_PATH).exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host *\n  ControlMaster auto\n  ControlPath /tmp/personal-%C\n  \
+             ControlPersist yes\n  RemoteCommand tmux attach\n",
+        )
+        .unwrap();
+        let e = env(None, config.to_str());
+        for argv in [
+            batch_argv(&e, "mini", "'true'").unwrap(),
+            tab_argv(&e, "mini", "'true'").unwrap(),
+            stream_argv(&e, "mini", "'true'").unwrap(),
+        ] {
+            let mut resolve = vec!["-G".to_string()];
+            // The remote command stays: with a `RemoteCommand` ssh refuses it.
+            resolve.extend(argv);
+            let out = command(&e, &resolve).output_locked().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(out.status.success(), "{out:?}");
+            assert!(!text.contains("personal-"), "{text}");
+            assert!(!text.contains("tmux attach"), "{text}");
+        }
+    }
+
     #[test]
     fn a_long_control_path_turns_multiplexing_off() {
         let base = tempfile::tempdir().unwrap();
@@ -1188,9 +1298,9 @@ mod tests {
         let refusal = control_dir_in(&long).unwrap_err();
         assert!(refusal.contains("over the"), "{refusal}");
         assert!(!long.exists(), "a refused directory is not created");
-        // With no verified directory, no sharing option is in any argv.
+        // With no verified directory, sharing is off, the person's own included.
         let argv = batch_argv(&env(None, None), "mini", "'true'").unwrap();
-        assert!(!argv.iter().any(|a| a.starts_with("Control")), "{argv:?}");
+        assert_sharing_is_off(&argv);
         let shared = batch_argv(&env(Some("/tmp/gp-ssh"), None), "mini", "'true'").unwrap();
         assert!(
             has_option(&shared, "ControlMaster=auto")

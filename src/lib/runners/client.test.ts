@@ -41,6 +41,7 @@ import {
   probeRunner,
   reconnectRunnerSession,
   removeRunner,
+  renameRunner,
   removeRunnerMacSigninToken,
   reviewBranchName,
   reviewRunnerQuarantine,
@@ -119,6 +120,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await probeRunner("r-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_probe", { runnerId: "r-1" });
+
+    await renameRunner("r-1", " Lab Box ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_rename", { id: "r-1", label: "Lab Box" });
 
     await removeRunner("r-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });

@@ -28,6 +28,7 @@ import type {
   MaviAttachmentKind,
   MaviHunk,
   PlanStep,
+  NoticeItem,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -101,6 +102,8 @@ interface Scratch {
    * turns from 1 again; this keeps them after the ones already shown.
    */
   turnBase: number;
+  /** The notice of a dropped connection that is not back yet. */
+  drop: { readonly id: string; readonly interrupted: boolean } | null;
 }
 
 interface Stream {
@@ -131,7 +134,7 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0, drop: null };
     scratch.set(state, s);
   }
   return s;
@@ -163,6 +166,7 @@ export function continueInNewSession(state: ThreadState): void {
   s.costBefore = 0;
   s.streams.clear();
   s.summary = null;
+  s.drop = null;
   state.lastSeq = 0;
   state.ended = null;
   // The old process's background tasks and plan went with it.
@@ -678,6 +682,54 @@ function namesFile(paths: string[], path: string): boolean {
   return paths.some((p) => p === path || (path.startsWith("/") && path.endsWith(`/${p}`)));
 }
 
+/**
+ * The agent's process or its connection is gone: nothing it had open will
+ * finish or can be answered. Returns whether anything was still open.
+ */
+function settleLost(state: ThreadState): boolean {
+  let open = state.activity !== null || state.turnStartedAt !== null;
+  const s = scratchOf(state);
+  s.streams.clear();
+  s.summary = null;
+  state.activity = null;
+  state.turnStartedAt = null;
+  stopWaiting(state);
+  // A background task is a child of the agent's process group, which went
+  // with it: none of them is still running.
+  state.backgroundTasks = [];
+  for (const item of state.items) {
+    if (item.kind === "tool") {
+      if (item.approval?.state === "open") {
+        item.approval.state = "void";
+        open = true;
+      }
+      if (item.status === "running" && !item.background) {
+        item.status = "interrupted";
+        open = true;
+      }
+    } else if (item.kind === "assistant" || item.kind === "thinking") {
+      open ||= item.streaming;
+      item.streaming = false;
+      // Text the loss cut off is as long as it will get: what comes next is new.
+      item.final = true;
+    }
+  }
+  return open;
+}
+
+/** Rewrites the open drop's notice in place, or adds it when it is not there. */
+function showDrop(state: ThreadState, drop: NonNullable<Scratch["drop"]>, tone: NoticeItem["tone"], words: string): void {
+  const text = drop.interrupted ? `${words} The running turn was interrupted.` : words;
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const item = state.items[i]!;
+    if (item.kind === "notice" && item.id === drop.id) {
+      state.items[i] = { ...item, tone, text };
+      return;
+    }
+  }
+  push(state, { kind: "notice", id: drop.id, turn: state.turn, tone, text });
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -762,48 +814,6 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
-    case "mavi_reconnecting": {
-      // The SSH connection took the agent down with it: its requests can no
-      // longer be answered, and nothing it was writing or running will finish.
-      const s = scratchOf(state);
-      s.streams.clear();
-      s.summary = null;
-      state.activity = null;
-      state.turnStartedAt = null;
-      stopWaiting(state);
-      // Children of the agent that is gone: the one started next lists its own.
-      state.backgroundTasks = [];
-      for (const item of state.items) {
-        if (item.kind === "tool") {
-          if (item.approval?.state === "open") item.approval.state = "void";
-          if (item.status === "running" && !item.background) item.status = "interrupted";
-        } else if ((item.kind === "assistant" || item.kind === "thinking") && !item.final) {
-          item.streaming = false;
-          item.final = true;
-        }
-      }
-      const attempt = num(line.attempt);
-      const max = num(line.max);
-      const progress = attempt !== null && max !== null ? ` (attempt ${attempt} of ${max})` : "";
-      push(state, {
-        kind: "notice",
-        id: `reconnect:${uid(state)}`,
-        turn: state.turn,
-        tone: "warn",
-        text: `The SSH connection dropped. Reconnecting${progress}…`,
-      });
-      break;
-    }
-    case "mavi_reconnected":
-      // The host says this once `ssh` runs again, before the far side answers.
-      push(state, {
-        kind: "notice",
-        id: `reconnect:${uid(state)}`,
-        turn: state.turn,
-        tone: "info",
-        text: "Started the agent again over SSH. A request or turn the drop cut off has to be sent again.",
-      });
-      break;
     case "mavi_acp_plan":
       state.plan = planFrom(line.entries);
       break;
@@ -858,17 +868,10 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
-      state.activity = null;
-      state.turnStartedAt = null;
-      stopWaiting(state);
-      // A background task is a child of the agent's process group, which the
-      // exit took down with it: none of them is still running.
-      state.backgroundTasks = [];
-      for (const item of state.items) {
-        if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
-        if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
-        if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
-      }
+      settleLost(state);
+      const s = scratchOf(state);
+      if (s.drop) showDrop(state, s.drop, "warn", "Connection to the host lost.");
+      s.drop = null;
       const clean = line.ok === true;
       const tail = arr(line.stderr).filter((l): l is string => typeof l === "string").join("\n");
       push(state, {
@@ -878,6 +881,26 @@ function onMavi(state: ThreadState, line: Json): void {
         tone: clean ? "info" : "error",
         text: clean ? "The agent ended." : `The agent ${state.ended}.${tail ? `\n${tail}` : ""}`,
       });
+      break;
+    }
+    case "mavi_reconnecting": {
+      // Sent once per attempt: one notice per drop, counting up.
+      const s = scratchOf(state);
+      const interrupted = settleLost(state);
+      s.drop = {
+        id: s.drop?.id ?? `drop:${uid(state)}`,
+        interrupted: interrupted || s.drop?.interrupted === true,
+      };
+      const attempt = num(line.attempt);
+      const max = num(line.max);
+      const count = attempt !== null && max !== null ? ` (${attempt} of ${max})` : "";
+      showDrop(state, s.drop, "warn", `Connection to the host lost; reconnecting${count}.`);
+      break;
+    }
+    case "mavi_reconnected": {
+      const s = scratchOf(state);
+      if (s.drop) showDrop(state, s.drop, "info", "Reconnected to the host.");
+      s.drop = null;
       break;
     }
     case "mavi_history": {

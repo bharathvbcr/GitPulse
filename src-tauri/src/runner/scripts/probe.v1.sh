@@ -137,6 +137,13 @@ main() {
     fi
   fi
 
+  # Whether logind ends a login's processes at logout, which would take the
+  # session's terminal host with it. Only read, and only where busctl exists;
+  # empty when it could not be read. The answer is `b true` or `b false`.
+  if command -v busctl >/dev/null 2>&1; then
+    emit kill_user_processes "$(bounded 5 busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null | one_line)"
+  fi
+
   # Free space under $HOME, in KiB (POSIX df).
   free_kib=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 { print $4 }' | one_line)
   emit free_kib "$free_kib"

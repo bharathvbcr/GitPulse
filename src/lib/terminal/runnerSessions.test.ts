@@ -46,4 +46,25 @@ describe("a remote runner's tab across a page reload", () => {
     const view = readFileSync(new URL("../components/TerminalSession.svelte", import.meta.url), "utf8");
     expect(view).toContain("Boolean(attachSpawned) || isRunnerSession(attachSessionId)");
   });
+
+  it("can still name its runner session, and an older plain id list still marks a runner's tab", async () => {
+    const stored = new Map<string, string>([["gitpulse.terminal.runnerSessions", '["term-old"]']]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    });
+    vi.resetModules();
+    const before = await import("./runnerSessions");
+    before.rememberRunnerSession("term-new", "run-1");
+    // Told again without the id, it keeps the one it had.
+    before.rememberRunnerSession("term-new");
+    vi.resetModules();
+    const reloaded = await import("./runnerSessions");
+    expect(reloaded.runnerSessionIdFor("term-new")).toBe("run-1");
+    expect(reloaded.isRunnerSession("term-new")).toBe(true);
+    expect(reloaded.isRunnerSession("term-old")).toBe(true);
+    expect(reloaded.runnerSessionIdFor("term-old")).toBeNull();
+    // The list an older build reads is still plain ids.
+    expect(JSON.parse(stored.get("gitpulse.terminal.runnerSessions")!)).toEqual(["term-old", "term-new"]);
+  });
 });

@@ -423,6 +423,24 @@ fn reconnect_args(
     claude_args(&req)
 }
 
+/// `args` for an agent on a host, with the id of the conversation it will
+/// hold: the resumed one, or a new one Waylode names, since the agent tells
+/// its own only after the first message. The agent's record on the host is
+/// filed under it (`ssh::RemoteAgent`), where a later resume looks.
+fn with_conversation(
+    mut args: Vec<String>,
+    resume: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
+    if let Some(id) = resume.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((args, id.to_ascii_lowercase()));
+    }
+    let id = ssh::new_uuid()?;
+    args.extend(crate::workbench::terminal_command::session_id_args(
+        "claude", &id,
+    )?);
+    Ok((args, id))
+}
+
 pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
@@ -635,6 +653,8 @@ fn start_inner(
     } else {
         None
     };
+    // Marks every agent this thread starts on a host.
+    let remote_owner = ssh::new_uuid()?;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -694,9 +714,19 @@ fn start_inner(
             }
             let (program, path) = resolve("ssh")?;
             let mut command = ssh_command(&program, path);
+            let (args, conversation) = with_conversation(args.clone(), request.resume.as_deref())?;
             command.args(ssh::ssh_args(
                 host,
-                &ssh::remote_command(&dir, "claude", args),
+                &ssh::remote_agent_command(
+                    &dir,
+                    "claude",
+                    &args,
+                    &ssh::RemoteAgent {
+                        conversation: &conversation,
+                        owner: &remote_owner,
+                    },
+                    false,
+                ),
             ));
             (
                 MaviTarget::Ssh {
@@ -807,6 +837,7 @@ fn start_inner(
                     let host = host.clone();
                     let dir = dir.clone();
                     let base_request = request.clone();
+                    let owner = remote_owner.clone();
                     let _ = args;
                     let factory: session::ReconnectFactory =
                         Arc::new(move |observed_conv_id, current_mode, current_model| {
@@ -816,11 +847,24 @@ fn start_inner(
                                 current_mode,
                                 current_model,
                             )?;
+                            let (args, conversation) = with_conversation(
+                                args,
+                                observed_conv_id.or(base_request.resume.as_deref()),
+                            )?;
                             let (program, path) = resolve("ssh")?;
                             let mut command = ssh_command(&program, path);
                             command.args(ssh::ssh_args(
                                 &host,
-                                &ssh::remote_command(&dir, "claude", &args),
+                                &ssh::remote_agent_command(
+                                    &dir,
+                                    "claude",
+                                    &args,
+                                    &ssh::RemoteAgent {
+                                        conversation: &conversation,
+                                        owner: &owner,
+                                    },
+                                    true,
+                                ),
                             ));
                             Ok(command)
                         });
@@ -831,7 +875,16 @@ fn start_inner(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            let remote_end = match &target {
+                MaviTarget::Local { .. } => None,
+                MaviTarget::Ssh { host, .. } => {
+                    let host = host.clone();
+                    let end: session::RemoteEnd =
+                        Box::new(move || ssh::end_remote_agents(&host, &remote_owner));
+                    Some(end)
+                }
+            };
+            let session = Session::spawn_with_reconnect(
                 id.clone(),
                 target,
                 mode,
@@ -840,7 +893,11 @@ fn start_inner(
                 emit,
                 history,
                 reconnect,
-            )?
+            )?;
+            if let Some(end) = remote_end {
+                session.set_remote_end(end);
+            }
+            session
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
@@ -1572,6 +1629,23 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    /// A new thread's conversation is named by Waylode, so the agent's record
+    /// on the host is filed where a later resume of it looks.
+    #[test]
+    fn a_remote_agent_is_filed_under_the_conversation_it_holds() {
+        let (args, id) = with_conversation(vec!["-p".into()], None).unwrap();
+        assert!(ssh::is_uuid(&id));
+        assert!(args == ["-p", "--session-id", id.as_str()]);
+        assert!(with_conversation(Vec::new(), None).unwrap().1 != id);
+        let (args, id) = with_conversation(
+            vec!["-p".into()],
+            Some(" 0D235A3D-03CF-44A9-AD04-EFFB59321456 "),
+        )
+        .unwrap();
+        assert_eq!(id, "0d235a3d-03cf-44a9-ad04-effb59321456");
+        assert_eq!(args, ["-p"], "a resumed conversation keeps its own id");
     }
 
     #[test]

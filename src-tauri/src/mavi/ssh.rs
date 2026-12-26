@@ -76,20 +76,33 @@ pub(crate) const SSH_RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns `true` when an SSH process exit looks like a transient transport,
 /// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
-/// refusal.
-pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr_tail: &[String]) -> bool {
+/// refusal. `stderr` is what the ssh that just exited printed, no earlier one:
+/// a refusal is recognised only in ssh's own line forms, because the remote
+/// program's stderr shares the pipe and says "Permission denied" for itself.
+pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr: &[String]) -> bool {
     if exit_code != Some(255) {
         return false;
     }
-    let combined = stderr_tail.join("\n").to_ascii_lowercase();
-    let permanent = [
-        "host key verification failed",
-        "remote host identification has changed",
-        "permission denied",
-        "too many authentication failures",
-        "authentication failed",
-    ];
-    !permanent.iter().any(|needle| combined.contains(needle))
+    !stderr.iter().any(|line| is_ssh_refusal(line))
+}
+
+/// Whether `line` is OpenSSH saying it will not sign in or does not trust the
+/// host key: something a retry cannot change.
+fn is_ssh_refusal(line: &str) -> bool {
+    let line = line.trim();
+    // "Permission denied (publickey)." or "me@host: Permission denied (…).".
+    let denied = line
+        .split_once("Permission denied (")
+        .is_some_and(|(before, methods)| {
+            let who = before.strip_suffix(": ");
+            methods.ends_with(").")
+                && (before.is_empty()
+                    || who.is_some_and(|w| w.contains('@') && !w.contains(char::is_whitespace)))
+        });
+    denied
+        || line == "Host key verification failed."
+        || line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || line.ends_with("Too many authentication failures")
 }
 
 /// A non-interactive ssh command does not read the person's login profile,
@@ -158,10 +171,11 @@ pub(crate) fn in_sh(script: &str) -> String {
     format!("exec sh -c {}", quote(script))
 }
 
-/// The POSIX script that runs `program args…` in `dir`.
-pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String {
+/// The POSIX script that runs `program args…` in `dir`. `before` is a complete
+/// piece of script run just before the program, or empty.
+pub(crate) fn remote_script(dir: &str, before: &str, program: &str, args: &[String]) -> String {
     let mut script = format!(
-        "cd {} || exit 97; {REMOTE_PATH_PREFIX}; exec {}",
+        "cd {} || exit 97; {REMOTE_PATH_PREFIX}; {before}exec {}",
         quoted_dir(dir),
         quote(program)
     );
@@ -172,9 +186,125 @@ pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String
     script
 }
 
-/// The remote command (for ssh) that runs `program args…` in `dir`.
-pub(crate) fn remote_command(dir: &str, program: &str, args: &[String]) -> String {
-    in_sh(&remote_script(dir, program, args))
+/// The line a reconnected agent's script prints just before it starts the
+/// agent. Until it arrives ssh may still be connecting, and the agent itself
+/// prints nothing before its first message, so this is the only sign that a
+/// message sent now would be read.
+pub(crate) const REMOTE_UP_MARK: &str = "MAVI_UP";
+
+/// Names one agent Mavi starts on a host, so a later connection can find it.
+pub(crate) struct RemoteAgent<'a> {
+    /// The Claude Code conversation it holds (a UUID). A later thread that
+    /// resumes the conversation ends this agent first, whoever started it.
+    pub conversation: &'a str,
+    /// The Mavi thread that starts it (a UUID). Every agent of the thread
+    /// carries it, and a stop ends only those.
+    pub owner: &'a str,
+}
+
+/// What the agent records on a host are read and acted on with. A record is
+/// `~/.waylode-mavi/<conversation>.agent` (0600, in a 0700 directory), one
+/// line: pid, owner, host name, start identity. One line of script, like every
+/// other here, because csh takes no newline inside quotes, and expands a `!` there
+/// unless a space or `=` follows it.
+///
+/// A pid alone proves nothing (it may have been reused), so an agent is
+/// signalled only while the process's start identity is the recorded one,
+/// checked again right before each signal:
+/// - `mavi_id PID` prints that identity: the boot and start tick from `/proc`,
+///   which also tells one boot from another, or `ps -o lstart=` where there is
+///   no `/proc` (macOS). `gone` for an unreaped process, nothing when it
+///   cannot be read.
+/// - `mavi_end` ends the agent of the record just read: TERM, a bounded wait,
+///   KILL, a bounded wait. 0: not running any more. 1: still running. 2: it may
+///   be running, but could not be confirmed, so nothing was signalled.
+/// - `mavi_sweep` does so for each record of `mavi_conv` or `mavi_owner`, and
+///   removes the records whose process is gone. Sets `mavi_left` or
+///   `mavi_unsure` for the answers 1 and 2.
+const AGENT_RECORDS: &str = concat!(
+    r#"unset IFS; mavi_d="$HOME/.waylode-mavi"; mavi_node=$(uname -n 2>/dev/null); mavi_left=; mavi_unsure=; "#,
+    r#"mavi_id() { if [ -r "/proc/$$/stat" ]; then mavi_s=$(cat "/proc/$1/stat" 2>/dev/null); set -- ${mavi_s##*) }; case "${1:-}" in "") ;; Z|X) echo gone ;; *) echo "${20:-}-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ;; esac; else LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s " " _; fi; }; "#,
+    // A record replaced meanwhile is another agent's: it stays.
+    r#"mavi_drop() { read -r mavi_a mavi_b mavi_b mavi_c 2>/dev/null <"$mavi_f" && [ "$mavi_a $mavi_c" = "$mavi_p $mavi_i" ] && rm -f "$mavi_f"; return 0; }; "#,
+    r#"mavi_wait() { mavi_k=0; while [ "$mavi_k" -lt "$1" ]; do [ "$(mavi_id "$mavi_p")" = "$mavi_i" ] || return 0; sleep 0.2 2>/dev/null || sleep 1; mavi_k=$((mavi_k+1)); done; [ "$(mavi_id "$mavi_p")" != "$mavi_i" ]; }; "#,
+    r#"mavi_end() { [ "$mavi_h" = "$mavi_node" ] || return 2; kill -0 "$mavi_p" 2>/dev/null || { mavi_drop; return 0; }; mavi_now=$(mavi_id "$mavi_p"); if [ -z "$mavi_now" ] || [ -z "$mavi_i" ] || [ "$mavi_i" = unknown ]; then kill -0 "$mavi_p" 2>/dev/null && return 2; mavi_drop; return 0; fi; [ "$mavi_now" = "$mavi_i" ] || { mavi_drop; return 0; }; kill -TERM "$mavi_p" 2>/dev/null; if ! mavi_wait 15; then kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10 || return 1; fi; mavi_drop; return 0; }; "#,
+    r#"mavi_sweep() { for mavi_f in "$mavi_d"/*.agent; do [ -f "$mavi_f" ] || continue; mavi_p=; mavi_t=; mavi_h=; mavi_i=; read -r mavi_p mavi_t mavi_h mavi_i 2>/dev/null <"$mavi_f"; case "$mavi_p" in ""|0*|+*|-*) mavi_p=1 ;; esac; [ "$mavi_p" -gt 1 ] 2>/dev/null || { rm -f "$mavi_f"; continue; }; if [ "$mavi_f" != "$mavi_d/$mavi_conv.agent" ] && [ "$mavi_t" != "$mavi_owner" ]; then [ "$mavi_h" = "$mavi_node" ] && { kill -0 "$mavi_p" 2>/dev/null || mavi_drop; }; continue; fi; mavi_end; case $? in 1) mavi_left=1 ;; 2) mavi_unsure=1 ;; esac; done; }; "#
+);
+
+/// The exit code of a start refused because the conversation's earlier agent
+/// is still running and could not be stopped.
+pub(crate) const EXIT_AGENT_LEFT: i32 = 93;
+
+/// The remote command that starts `agent`. A dropped connection does not end
+/// the agent it carried (there is no terminal to hang up, and the host may not
+/// notice for hours), so an earlier agent of the same conversation is ended
+/// first: two would edit one tree and append to one transcript. Then this
+/// one's pid, which `exec` keeps, is recorded. `announce` prints
+/// [`REMOTE_UP_MARK`] last, on a line of its own.
+pub(crate) fn remote_agent_command(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    agent: &RemoteAgent<'_>,
+    announce: bool,
+) -> String {
+    let up = if announce {
+        format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
+    } else {
+        String::new()
+    };
+    let before = format!(
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
+        quote(agent.conversation),
+        quote(agent.owner),
+    );
+    in_sh(&remote_script(dir, &before, program, args))
+}
+
+/// The remote command that ends every agent `owner` started and left running.
+/// Exit 1 when one is, or may be, still running.
+fn remote_end_command(owner: &str) -> String {
+    in_sh(&format!(
+        r#"{AGENT_RECORDS}mavi_conv=; mavi_owner={}; mavi_sweep; [ -z "$mavi_left$mavi_unsure" ]"#,
+        quote(owner)
+    ))
+}
+
+/// How long ending a stopped thread's agents may take: a connection, then the
+/// waits of `mavi_end`.
+const REMOTE_END_DEADLINE: Duration = Duration::from_secs(18);
+
+/// Ends the agents `owner` left running on `host`. `Err` when the host could
+/// not be asked, or could not say that none is left.
+pub(crate) fn end_remote_agents(host: &str, owner: &str) -> Result<(), String> {
+    let (ended, _, _) = run_remote(
+        host,
+        &remote_end_command(owner),
+        REMOTE_END_DEADLINE,
+        MAX_PROBE_OUTPUT,
+    )?;
+    if ended {
+        Ok(())
+    } else {
+        Err("The host could not confirm that the agent ended.".into())
+    }
+}
+
+/// A random UUID (version 4), for a conversation or a thread on a host.
+pub(crate) fn new_uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("the system's random source failed: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }
 
 /// The remote command that prints one path's patch against `HEAD` in the
@@ -609,7 +739,8 @@ pub(crate) fn list_hosts() -> Vec<String> {
 
 /// [`list_hosts`] for the home directory `home`, or the person's own when it is
 /// `None`. The transport's parser reads the config, so its caps on files,
-/// depth and size hold here too.
+/// depth and size hold here too, and every host passes [`valid_host`]: it
+/// applies the same rules.
 fn list_hosts_in(home: Option<&Path>) -> Vec<String> {
     crate::runner::transport::config_parse::list_user_ssh_hosts(home)
 }
@@ -653,6 +784,27 @@ fn probe_script(dir: &str) -> String {
     ))
 }
 
+/// What to do about a host key that is not the accepted one. It names the
+/// `known_hosts` line ssh did, because an alias or a port can file the key under
+/// another name than the one typed here.
+fn changed_key_message(stderr: &str) -> String {
+    let entry = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("Offending "))
+        .find_map(|l| l.split_once(" key in "))
+        .map(|(_, at)| {
+            at.trim_end_matches('\r')
+                .chars()
+                .take(300)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "in known_hosts".to_owned());
+    format!(
+        "The host key is not the one you accepted before. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator before removing anything. Then remove the old entry ({entry}) and connect once from a terminal."
+    )
+}
+
 /// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
 pub(crate) fn classify_probe(
     exit: Option<i32>,
@@ -661,12 +813,14 @@ pub(crate) fn classify_probe(
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
-        if err.contains("host key verification failed")
-            || err.contains("remote host identification has changed")
-        {
+        // Asked first: ssh ends a changed key with the unknown-key line too.
+        if err.contains("remote host identification has changed") {
+            return (MaviProbeKind::HostKey, changed_key_message(stderr), None);
+        }
+        if err.contains("host key verification failed") {
             return (
                 MaviProbeKind::HostKey,
-                "The host key is unknown or has changed. Connect once from a terminal to confirm it.".into(),
+                "The host key is unknown. Connect once from a terminal to confirm it.".into(),
                 None,
             );
         }
@@ -708,6 +862,22 @@ pub(crate) fn classify_probe(
         return (
             MaviProbeKind::NoSuchDir,
             "That directory does not exist on the host.".into(),
+            None,
+        );
+    }
+    // The script exits 0 whenever it runs to its end, so what is missing from
+    // its answer means nothing unless it did: a forced command or an account
+    // without a shell prints its own words and never checks anything.
+    if exit != Some(0) {
+        let code = exit.map_or_else(|| "stopped".to_owned(), |code| format!("exit {code}"));
+        let said = [stderr, stdout]
+            .iter()
+            .find_map(|text| text.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|line| format!(": {}", line.chars().take(300).collect::<String>()))
+            .unwrap_or_else(|| ".".to_owned());
+        return (
+            MaviProbeKind::Failed,
+            format!("The host accepted the sign-in but the check did not finish ({code}){said}"),
             None,
         );
     }
@@ -890,6 +1060,11 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
 
+    const AGENT: RemoteAgent<'static> = RemoteAgent {
+        conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        owner: "11111111-1111-4111-8111-111111111111",
+    };
+
     #[test]
     fn host_names_cannot_smuggle_options() {
         for ok in ["devbox", "me@devbox.lan", "build-01", "10.0.0.4", "a_b"] {
@@ -923,7 +1098,7 @@ mod tests {
 
     #[test]
     fn the_remote_command_quotes_every_argument() {
-        let script = remote_script("~/my 'app'", "claude", &["-p".into(), "it's".into()]);
+        let script = remote_script("~/my 'app'", "", "claude", &["-p".into(), "it's".into()]);
         assert!(
             script.starts_with(r"cd ~/'my '\''app'\''' || exit 97;"),
             "{script}"
@@ -932,9 +1107,9 @@ mod tests {
             script.ends_with(r"exec 'claude' '-p' 'it'\''s'"),
             "{script}"
         );
-        assert!(remote_script("/srv/$(x)", "claude", &[]).starts_with("cd '/srv/$(x)' ||"));
+        assert!(remote_script("/srv/$(x)", "", "claude", &[]).starts_with("cd '/srv/$(x)' ||"));
         // What the login shell sees is one quoted argument to `sh -c`.
-        let cmd = remote_command("/srv/app", "claude", &[]);
+        let cmd = remote_agent_command("/srv/app", "claude", &[], &AGENT, true);
         assert!(
             cmd.starts_with("exec sh -c '") && cmd.ends_with('\''),
             "{cmd}"
@@ -976,7 +1151,13 @@ mod tests {
             "$HOME".to_string(),
             "".to_string(),
         ];
-        let command = remote_command(dir.to_str().unwrap(), program.to_str().unwrap(), &args);
+        let command = remote_agent_command(
+            dir.to_str().unwrap(),
+            program.to_str().unwrap(),
+            &args,
+            &AGENT,
+            false,
+        );
         let out = Command::new("sh")
             .args(["-c", &command])
             .env("HOME", base.path())
@@ -998,13 +1179,44 @@ mod tests {
             vec!["[--flag]", "[a b]", "[it's]", "[$HOME]", "[]"]
         );
         // A directory that is not there stops before the program runs.
-        let missing = remote_command("/nonexistent/mavi", program.to_str().unwrap(), &[]);
+        let missing = remote_agent_command(
+            "/nonexistent/mavi",
+            program.to_str().unwrap(),
+            &[],
+            &AGENT,
+            true,
+        );
         let out = Command::new("sh")
             .args(["-c", &missing])
             .output_locked()
             .unwrap();
         assert_eq!(out.status.code(), Some(97));
         assert!(out.stdout.is_empty());
+    }
+
+    /// A csh or tcsh login shell reads the quoted script before `sh` does: a
+    /// newline ends its quote, and a `!` before anything but these is history.
+    #[test]
+    fn the_agent_scripts_survive_a_csh_login_shell() {
+        for command in [
+            remote_agent_command("/srv/app", "claude", &[], &AGENT, true),
+            remote_end_command(AGENT.owner),
+            in_sh(&upload_script(
+                Some("/tmp/mavi-attachments.Ab12"),
+                "1-a.txt",
+                5,
+            )),
+            in_sh(&remove_uploads_script("/tmp/mavi-attachments.Ab12")),
+        ] {
+            assert!(!command.contains('\n'), "{command}");
+            for (at, _) in command.match_indices('!') {
+                let next = command[at + 1..].chars().next();
+                assert!(
+                    matches!(next, Some(' ' | '=')),
+                    "history expansion at {at}: {command}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1200,6 +1412,28 @@ mod tests {
         assert_eq!(uploads.close(), None);
     }
 
+    /// The suggestions come from the parser that follows `Include` and quotes
+    /// and survives a byte that is not UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn host_suggestions_follow_includes_and_quotes() {
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            b"# caf\xe9\nInclude config.d/*\nHost \"devbox\" *.lan\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("config.d").join("team"), "Host gpu-1\n").unwrap();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("HOME", home.path().to_str().unwrap());
+        let hosts = list_hosts();
+        assert_eq!(hosts, vec!["gpu-1", "devbox"]);
+        assert!(hosts.iter().all(|h| valid_host(h)));
+    }
+
     #[test]
     fn probe_answers_are_typed() {
         let k = |exit, out: &str, err: &str| classify_probe(exit, out, err).0;
@@ -1225,6 +1459,73 @@ mod tests {
         let (kind, _, root) = classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "");
         assert_eq!(kind, MaviProbeKind::Ok);
         assert_eq!(root.as_deref(), Some("/srv/app"));
+    }
+
+    /// A changed key is not an unknown one: ssh prints both lines for it, and
+    /// connecting from a terminal is refused too until the old entry is gone.
+    #[test]
+    fn a_changed_host_key_is_told_apart_from_an_unknown_one() {
+        let changed = "@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@\nOffending ECDSA key in /home/me/.ssh/known_hosts:12\nHost key verification failed.\n";
+        let (kind, message, _) = classify_probe(Some(255), "", changed);
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(
+            message.contains("not the one you accepted before"),
+            "{message}"
+        );
+        assert!(
+            message.contains("(/home/me/.ssh/known_hosts:12)"),
+            "{message}"
+        );
+        let verify = message.find("Verify the new fingerprint").unwrap();
+        assert!(verify < message.find("remove the old entry").unwrap());
+        let (kind, message, _) = classify_probe(
+            Some(255),
+            "",
+            "No ED25519 host key is known for x and you have requested strict checking.\nHost key verification failed.",
+        );
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(
+            message.contains("unknown") && !message.contains("changed"),
+            "{message}"
+        );
+    }
+
+    /// Nothing is concluded from a check that did not run to its end.
+    #[test]
+    fn a_check_that_did_not_finish_is_not_a_missing_agent() {
+        for (exit, out, err, said) in [
+            (
+                Some(128),
+                "",
+                "\nfatal: Interactive git shell is not enabled.\n",
+                "(exit 128): fatal: Interactive git shell is not enabled.",
+            ),
+            (
+                Some(1),
+                "This account is currently not available.\n",
+                "",
+                "(exit 1): This account is currently not available.",
+            ),
+            (Some(97), "", "", "(exit 97)."),
+            (None, "", "", "(stopped)."),
+        ] {
+            let (kind, message, _) = classify_probe(exit, out, err);
+            assert_eq!(kind, MaviProbeKind::Failed, "{message}");
+            assert!(message.ends_with(said), "{message}");
+        }
+        let long = "x".repeat(5000);
+        assert!(classify_probe(Some(1), "", &long).1.len() < 400);
+        assert_eq!(
+            classify_probe(Some(1), "MAVI_NO_DIR\n", "").0,
+            MaviProbeKind::NoSuchDir
+        );
+    }
+
+    #[test]
+    fn new_uuids_are_uuids_and_differ() {
+        let id = new_uuid().unwrap();
+        assert!(is_uuid(&id) && id.as_bytes()[14] == b'4');
+        assert!(id != new_uuid().unwrap());
     }
 
     #[test]
@@ -1253,6 +1554,28 @@ mod tests {
             Some(255),
             &["Host key verification failed.".into()]
         ));
+        // ssh's own refusals, in each form it prints them.
+        for refusal in [
+            "me@devbox: Permission denied (publickey,password).",
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+            "Received disconnect from 10.0.0.4 port 22:2: Too many authentication failures",
+        ] {
+            let said = ["Broken pipe".to_owned(), format!("{refusal}\r")];
+            assert!(!is_transient_ssh_disconnect(Some(255), &said), "{refusal}");
+        }
+        // The remote program's words on the same pipe.
+        for remote in [
+            "bash: /etc/foo: Permission denied",
+            "git@github.com: Permission denied",
+            "mcp server: authentication failed",
+            "cat: x: Permission denied (os error 13)",
+            "hint: Host key verification failed. Check known_hosts",
+        ] {
+            assert!(
+                is_transient_ssh_disconnect(Some(255), &[remote.to_owned()]),
+                "{remote}"
+            );
+        }
         assert!(!is_transient_ssh_disconnect(Some(1), &[]));
         assert!(!is_transient_ssh_disconnect(Some(0), &[]));
         assert!(!is_transient_ssh_disconnect(None, &[]));
@@ -1334,6 +1657,244 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// The shells a host may have as `sh`, as far as they are here: the system's,
+    /// dash, and busybox's.
+    #[cfg(unix)]
+    fn shells() -> Vec<Vec<&'static str>> {
+        let mut shells = vec![vec!["sh"]];
+        for other in [vec!["dash"], vec!["busybox", "sh"]] {
+            let runs = Command::new(other[0])
+                .args(&other[1..])
+                .args(["-c", "exit 0"])
+                .output_locked()
+                .is_ok_and(|out| out.status.success());
+            if runs {
+                shells.push(other);
+            }
+        }
+        shells
+    }
+
+    /// A host with its own home, where `sh` is `shell` and `agent` is a program
+    /// that prints its pid and runs on, ignoring TERM when `stubborn` exists.
+    #[cfg(unix)]
+    struct FakeHost {
+        base: tempfile::TempDir,
+        children: Vec<std::process::Child>,
+    }
+
+    #[cfg(unix)]
+    impl FakeHost {
+        fn new(shell: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let base = tempfile::tempdir().unwrap();
+            let bin = base.path().join(".local/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // `.local/bin` is where the agent's PATH looks first.
+            let write = |name: &str, body: String| {
+                let path = bin.join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            write(
+                "agent",
+                "#!/bin/sh\n[ -e \"$HOME/stubborn\" ] && trap '' TERM\necho \"pid $$\"\nwhile :; do sleep 0.1; done\n".into(),
+            );
+            if shell != ["sh"] {
+                write(
+                    "sh",
+                    format!("#!/bin/sh\nexec {} \"$@\"\n", shell.join(" ")),
+                );
+            }
+            Self {
+                base,
+                children: Vec::new(),
+            }
+        }
+
+        fn command(&self, remote: &str) -> Command {
+            let bin = self.base.path().join(".local/bin");
+            let path = std::env::var("PATH").unwrap_or_default();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", remote])
+                .env("HOME", self.base.path())
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .stdin(std::process::Stdio::null());
+            command
+        }
+
+        /// Starts an agent and returns the pid it printed, and what came
+        /// before it.
+        fn start(&mut self, agent: &RemoteAgent<'_>, announce: bool) -> (i32, Vec<String>) {
+            use std::io::BufRead;
+            let dir = self.base.path().to_str().unwrap().to_owned();
+            let mut command =
+                self.command(&remote_agent_command(&dir, "agent", &[], agent, announce));
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = command.spawn_locked().unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            self.children.push(child);
+            let mut before = Vec::new();
+            for line in out.lines() {
+                let line = line.unwrap();
+                if let Some(pid) = line.strip_prefix("pid ") {
+                    return (pid.parse().unwrap(), before);
+                }
+                before.push(line);
+            }
+            panic!("the agent did not start: {before:?}");
+        }
+
+        /// Whether the `nth` agent started has ended.
+        fn ended(&mut self, nth: usize) -> bool {
+            self.children[nth].try_wait().unwrap().is_some()
+        }
+
+        fn end(&self, owner: &str) -> Option<i32> {
+            self.command(&remote_end_command(owner))
+                .output_locked()
+                .unwrap()
+                .status
+                .code()
+        }
+
+        fn record(&self) -> std::path::PathBuf {
+            self.base
+                .path()
+                .join(".waylode-mavi")
+                .join(format!("{}.agent", AGENT.conversation))
+        }
+
+        /// Files a record by hand: `pid`, then its owner, host and `identity`.
+        fn file(&self, pid: &str, node: Option<&str>, identity: &str) {
+            let node = node.map(str::to_owned).unwrap_or_else(|| {
+                let out = Command::new("uname").arg("-n").output_locked().unwrap();
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            });
+            std::fs::create_dir_all(self.record().parent().unwrap()).unwrap();
+            std::fs::write(
+                self.record(),
+                format!("{pid} {} {node} {identity}\n", AGENT.owner),
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeHost {
+        fn drop(&mut self) {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Resuming a conversation ends the agent a dropped connection left
+    /// running, whichever thread started it, before the new one starts; the
+    /// mark comes last.
+    #[cfg(unix)]
+    #[test]
+    fn resuming_a_conversation_ends_the_agent_left_running() {
+        use std::os::unix::fs::PermissionsExt;
+        for shell in shells() {
+            let mut host = FakeHost::new(&shell);
+            let (first, before) = host.start(&AGENT, false);
+            assert!(before.is_empty(), "{shell:?}: {before:?}");
+            let record = std::fs::read_to_string(host.record()).unwrap();
+            let expected = format!("{first} {} ", AGENT.owner);
+            assert!(record.starts_with(&expected), "{shell:?}: {record}");
+            assert!(!record.contains("unknown"), "{shell:?}: {record}");
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&host.record()), 0o600);
+            assert_eq!(mode(host.record().parent().unwrap()), 0o700);
+
+            let later = RemoteAgent {
+                owner: "22222222-2222-4222-8222-222222222222",
+                ..AGENT
+            };
+            let (second, before) = host.start(&later, true);
+            assert_eq!(before, vec!["", REMOTE_UP_MARK], "{shell:?}");
+            assert!(host.ended(0), "{shell:?}: two agents hold one conversation");
+            assert_ne!(first, second);
+
+            // A late stop of the first thread leaves the second's agent alone.
+            assert_eq!(host.end(AGENT.owner), Some(0));
+            assert!(!host.ended(1), "{shell:?}");
+            // An agent that ignores TERM is killed.
+            assert_eq!(host.end(later.owner), Some(0));
+            assert!(host.ended(1), "{shell:?}");
+            assert!(!host.record().exists(), "{shell:?}: a stale record stays");
+            std::fs::write(host.base.path().join("stubborn"), "").unwrap();
+            host.start(&AGENT, false);
+            assert_eq!(host.end(AGENT.owner), Some(0));
+            assert!(host.ended(2), "{shell:?}: a stubborn agent was left");
+        }
+    }
+
+    /// A pid is signalled only when it is still the recorded process. One that
+    /// is another's is let be, and one that cannot be told is reported.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_cannot_be_confirmed_is_never_signalled() {
+        for shell in shells() {
+            let mut host = FakeHost::new(&shell);
+            let bystander = Command::new("sleep").arg("60").spawn_locked().unwrap();
+            let pid = bystander.id().to_string();
+            host.children.push(bystander);
+            // Reused: another start identity. Nothing is left, so it is stale.
+            host.file(&pid, None, "1-another-boot");
+            assert_eq!(host.end(AGENT.owner), Some(0), "{shell:?}");
+            assert!(!host.record().exists(), "{shell:?}");
+            // No identity to compare, or another machine sharing the home.
+            for (node, identity) in [(None, "unknown"), (None, ""), (Some("elsewhere"), "1-x")] {
+                host.file(&pid, node, identity);
+                assert_eq!(host.end(AGENT.owner), Some(1), "{shell:?} {node:?}");
+                assert!(host.record().exists(), "{shell:?}");
+            }
+            // The new agent starts all the same.
+            host.start(&AGENT, false);
+            // Not pids at all; 0 and -1 would name whole groups.
+            for bad in ["0", "1", "-1", "12;x", "x"] {
+                host.file(bad, None, "1-x");
+                assert_eq!(host.end(AGENT.owner), Some(0), "{shell:?} {bad}");
+                assert!(!host.record().exists());
+            }
+            assert!(!host.ended(0), "{shell:?}: a bystander was signalled");
+            assert!(
+                !host.ended(1),
+                "{shell:?}: an unrecorded agent was signalled"
+            );
+        }
+    }
+
+    /// An agent that outlives KILL (here: `kill` does nothing) is not joined
+    /// by a second one.
+    #[cfg(unix)]
+    #[test]
+    fn no_second_agent_starts_beside_one_that_cannot_be_stopped() {
+        let mut host = FakeHost::new(&["sh"]);
+        host.start(&AGENT, false);
+        // The profile is read before the records are; `kill -0` still answers.
+        std::fs::write(
+            host.base.path().join(".profile"),
+            "kill() { [ \"$1\" = -0 ]; }\n",
+        )
+        .unwrap();
+        let dir = host.base.path().to_str().unwrap().to_owned();
+        let out = host
+            .command(&remote_agent_command(&dir, "agent", &[], &AGENT, true))
+            .output_locked()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_AGENT_LEFT));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(REMOTE_UP_MARK));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no second one was started"));
+        assert!(!host.ended(0));
     }
 
     /// The remote fingerprint, run in a real shell, names the same paths with
