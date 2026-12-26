@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, develop]
+    branches: [main, master, develop, "release/**"]
   pull_request:
     branches: [main, master, develop]
   # Run by hand on a branch, so a fix is verified before its PR exists.
@@ -84,7 +84,7 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: |
           set -euo pipefail
-          curl -fsSL -o actionlint_1.7.12_linux_amd64.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o actionlint_1.7.12_linux_amd64.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum -c -
           tar -xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint
         shell: bash
@@ -487,11 +487,12 @@ jobs:
   rust-test-linux:
     name: Rust Tests (Linux, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # No debug info, for disk space: these tests ran out of it while linking in
+    # test-parallel.yml (run 51708647892). Backtraces lose file and line; a
+    # panic message keeps its location. The two jobs share a Rust cache.
     env:
-      # As in rust-test-linux-extras: with debug info a shard's test programs can
-      # fill the runner's disk. One value for both jobs keeps their cache shared.
       CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -601,7 +602,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
@@ -656,15 +657,21 @@ jobs:
           path: src-tauri/target/nextest/ci/junit.xml
           if-no-files-found: error
 
+      - name: Disk space used
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh src-tauri/target src-tauri/crates/target src-tauri/crates/waylode-vt/target crates/*/target 2>/dev/null || true
+
   rust-test-linux-extras:
     name: Rust Tests (Linux, doctests and one-off checks)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # No debug info, for disk space: these tests ran out of it while linking in
+    # test-parallel.yml (run 51708647892). Backtraces lose file and line; a
+    # panic message keeps its location. The two jobs share a Rust cache.
     env:
-      # As in coverage.yml: this job builds six workspaces and then every test
-      # program of the app, and with debug info they fill the runner's disk. Set
-      # on the job, so every step shares one build and the cache key names it.
       CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 120
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -816,6 +823,12 @@ jobs:
           path: nextest-list.json
           if-no-files-found: error
 
+      - name: Disk space used
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh src-tauri/target src-tauri/crates/target src-tauri/crates/waylode-vt/target crates/*/target 2>/dev/null || true
+
   rust-test-windows:
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/4)
     runs-on: windows-latest
@@ -914,7 +927,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
@@ -1273,7 +1286,7 @@ jobs:
         run: |
           set -euo pipefail
           manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
-          curl -fsSL --retry 5 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
             --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \

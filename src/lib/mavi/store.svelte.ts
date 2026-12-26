@@ -1604,13 +1604,21 @@ class MaviStore {
     void this.hydrateVisiblePanes();
   }
 
+  /** Who is told when a text they placed is sent, by that text. */
+  readonly #owed = new Map<string, (message: string) => void>();
+
   requestCompose(message: string, options: ComposeOptions = {}): void {
     this.#composeId += 1;
+    // The form adds this below what is unsent, so whoever filled it before is
+    // still owed the call; each looks for its own words in what is sent. The
+    // same words placed again are one text, and are counted by one caller.
+    if (options.onSent) this.#owed.set(message.trim(), options.onSent);
+    const owed = [...this.#owed.values()];
     this.composeRequest = {
       id: this.#composeId,
       message,
       newWorktree: options.newWorktree === true,
-      onSent: options.onSent,
+      onSent: owed.length > 1 ? (sent) => { for (const told of owed) told(sent); } : owed[0],
     };
   }
 

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::protocol::{RawDecision, OP_POLICY_CHECK_COMMAND, OP_POLICY_CHECK_FILE};
 use super::sidecar::{self, HarnessError, Lane, DEFAULT_CALL_TIMEOUT};
+use crate::engine::process::note_repository;
 
 const POLICY_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
 
@@ -452,6 +453,8 @@ fn ask_command(
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
     };
+    // Before a Manvi is picked: none of this repository's own may answer for it.
+    note_repository(std::path::Path::new(root));
     let mut params = serde_json::json!({ "command": command, "root": root });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
@@ -519,6 +522,7 @@ pub(crate) fn apply_capability_grant(
 /// harness rather than guessed at here. Like [`check_command`], the verdict is
 /// retried once on a fresh connection before being reported unchecked.
 pub fn check_file(root: &str, path: &str, op: &str, scope: Option<&HostScope>) -> PolicyVerdict {
+    note_repository(std::path::Path::new(root));
     let mut params = serde_json::json!({ "root": root, "path": path, "op": op });
     if let Some(scope) = scope {
         params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);

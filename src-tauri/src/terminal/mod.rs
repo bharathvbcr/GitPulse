@@ -11,8 +11,8 @@ use crate::coverage_toolchain::{
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
 use crate::engine::process::read_cancel::{is_cancelled_error, ReadCancel};
 use crate::engine::process::{
-    extended_child_path, resolve_spawn_program_with, run_captured, run_captured_cancellable,
-    RunOutcome,
+    extended_child_path, not_startable, program_to_start, run_captured_cancellable,
+    run_captured_with_project, RunOutcome,
 };
 use crate::harness::{guard_command, is_git_program, normalized_program, PolicyVerdict};
 use crate::ipc_error::CommandError;
@@ -3409,6 +3409,11 @@ struct PtyCommand {
     /// Absolute where resolution found it, the requested name where it did
     /// not — never a guess dressed up as a location.
     resolved: String,
+    /// What the command starts: `resolved` where that is a path, and never a
+    /// bare name. See [`program_to_start`].
+    program: String,
+    /// Why there is nothing to start, for a program that was looked for here.
+    refusal: Option<String>,
 }
 
 /// Builds the command for one PTY session.
@@ -3445,9 +3450,15 @@ fn build_pty_command(
         (Some(bin_dir), None) => std::env::join_paths([bin_dir.as_path()]).ok(),
         (None, other) => other,
     };
-    let resolved = resolve_spawn_program_with(shell, child_path.as_deref(), home.as_deref());
+    let program = program_to_start(shell, child_path.as_deref(), home.as_deref(), cwd);
+    let refusal = not_startable(std::ffi::OsStr::new(&program));
+    let resolved = if refusal.is_some() {
+        shell.to_string()
+    } else {
+        program.clone()
+    };
 
-    let mut cmd = CommandBuilder::new(&resolved);
+    let mut cmd = CommandBuilder::new(&program);
     // Only the user's own shell gets the login flag; an agent CLI handed `-l`
     // would fail to start.
     if is_default_shell {
@@ -3466,6 +3477,14 @@ fn build_pty_command(
     }
     if let Some(ref path) = child_path {
         cmd.env("PATH", path);
+    }
+    // An agent, not a shell a person types into.
+    let name = std::path::Path::new(shell).file_stem().unwrap_or_default();
+    if cfg!(windows)
+        && !is_default_shell
+        && !is_interactive_shell_or_editor(&name.to_string_lossy())
+    {
+        cmd.env(crate::engine::process::NOT_IN_CURRENT_FOLDER, "1");
     }
     // Strip parent Claude Code recursion markers and any inherited session
     // capability token, session id, notify socket, or lease marker (both
@@ -3519,7 +3538,12 @@ fn build_pty_command(
         Some(text) => cmd.cwd(crate::engine::process::plain_path_text(text)),
         None => cmd.cwd(cwd),
     }
-    PtyCommand { cmd, resolved }
+    PtyCommand {
+        cmd,
+        resolved,
+        program,
+        refusal,
+    }
 }
 
 /// Why cmd.exe would read this launch as more than one command, or `None`.
@@ -6812,7 +6836,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             #[cfg(not(target_os = "linux"))]
             let (info_fd, block_fd) = (None, None);
             let mut sandbox_cmd = prepare_os_sandbox_pty_command_with_fds(
-                &resolved,
+                &inner_pty.program,
                 is_default_shell,
                 args.as_deref(),
                 env.as_ref(),
@@ -7049,21 +7073,30 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 inner_prog,
             ];
             exec_args.extend(args.as_deref().unwrap_or_default().iter().cloned());
-            build_pty_command(
+            let cli_pty = build_pty_command(
                 cli,
                 false,
                 Some(&exec_args),
                 env.as_ref(),
                 &start,
                 &PtyEnv::from_process(),
-            )
-            .cmd
+            );
+            if let Some(refusal) = cli_pty.refusal {
+                return Err(refusal.into());
+            }
+            cli_pty.cmd
         } else {
             inner_pty.cmd
         }
     } else {
         inner_pty.cmd
     };
+    // A container brings its own program; every other session needs one from here.
+    if container_lane.is_none() {
+        if let Some(refusal) = inner_pty.refusal {
+            return Err(format!("Failed to spawn process '{shell}': {refusal}").into());
+        }
+    }
     // A Waylode OS sandbox applied integration to the inner shell before
     // wrapping; here `cmd` is the wrapper, whose arguments must stay intact.
     if container_lane.is_none()
@@ -9395,17 +9428,16 @@ fn run_terminal_inner(
         Some(cancel) => run_captured_cancellable(
             program,
             &arg_refs[1..],
-            Some(&repo),
+            &repo,
             timeout,
             TERMINAL_TAIL_CAP_BYTES,
             cancel,
         ),
-        None => run_captured(
+        None => run_captured_with_project(
             program,
             &arg_refs[1..],
-            Some(&repo),
+            &repo,
             timeout,
-            &[],
             TERMINAL_TAIL_CAP_BYTES,
         ),
     };
@@ -9619,14 +9651,12 @@ fn cargo_llvm_cov_install_allowed(args: &[String]) -> bool {
 /// to create a virtualenv, and a free-form path would let plan text scatter
 /// interpreters through the checkout.
 /// Resolves a bare program name against the process PATH to its canonical
-/// path. Host-controlled by construction — the repository has no say in it,
-/// which is what makes it usable as a trust anchor.
-fn resolve_on_path(program: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|dir| path_candidates(&dir, program))
-        .filter(|candidate| candidate.is_file())
-        .find_map(|candidate| std::fs::canonicalize(candidate).ok())
+/// path, leaving out what is inside the repository at `repo`: only then does
+/// the repository have no say in it, which is what makes it usable as a trust
+/// anchor.
+fn resolve_on_path(repo: &std::path::Path, program: &str) -> Option<std::path::PathBuf> {
+    let found = crate::engine::process::find_on_path_outside(path_candidates(program), repo)?;
+    std::fs::canonicalize(found).ok()
 }
 
 /// Spellings of `program` to look for in one PATH directory.
@@ -9637,10 +9667,10 @@ fn resolve_on_path(program: &str) -> Option<std::path::PathBuf> {
 /// Only `.exe` is added, deliberately — the wider `PATHEXT` set would let this
 /// resolve a `.bat`/`.cmd` shim, and the only caller is deciding which binary
 /// it is willing to execute.
-fn path_candidates(dir: &std::path::Path, program: &str) -> Vec<std::path::PathBuf> {
-    let direct = dir.join(program);
+fn path_candidates(program: &str) -> Vec<String> {
+    let direct = program.to_string();
     if cfg!(windows) && !program.contains('.') {
-        vec![dir.join(format!("{program}.exe")), direct]
+        vec![format!("{program}.exe"), direct]
     } else {
         vec![direct]
     }
@@ -9723,8 +9753,9 @@ fn is_python_interpreter_name(name: &str) -> bool {
 ///
 /// 1. It IS the Python on PATH — the same canonical path. Exact, and true
 ///    whenever GitPulse runs from a shell.
-/// 2. It resolves somewhere outside the repository. This exists because (1)
-///    silently fails for an installed app: a macOS app launched from Finder
+/// 2. It resolves somewhere outside the repository and its other checkouts.
+///    This exists because (1) silently fails for an installed app: a macOS app
+///    launched from Finder
 ///    inherits launchd's PATH, not the user's shell PATH, so anchoring only on
 ///    (1) made GitPulse refuse the very virtualenv it had just created — but
 ///    only once installed, which is the configuration users actually run.
@@ -9759,21 +9790,19 @@ fn resolves_to_trusted_python(repo: &std::path::Path, interpreter: &std::path::P
     };
     let hosts: Vec<std::path::PathBuf> = ["python3", "python"]
         .iter()
-        .filter_map(|name| resolve_on_path(name))
+        .filter_map(|name| resolve_on_path(repo, name))
         .collect();
     if hosts.contains(&target) {
         return true;
     }
-    let Ok(root) = std::fs::canonicalize(repo) else {
-        return false;
-    };
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     if !is_python_interpreter_name(name) {
         return false;
     }
-    if !target.starts_with(&root) {
+    // The repository's other checkouts count as the repository.
+    if crate::engine::process::is_outside_repository(&target, repo) {
         return true;
     }
     // Repository-resident: admitted only as bytes the trusted host
@@ -13411,6 +13440,66 @@ mod tests {
         );
     }
 
+    /// `PATH` does not make a program from the repository the host's own, neither from
+    /// this checkout nor from another one of the same repository.
+    #[cfg(unix)]
+    #[test]
+    fn an_interpreter_from_the_repository_does_not_qualify_through_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("base");
+        let (repo, lane) = (base.join("repo"), base.join("lane"));
+        let record = repo.join(".git/worktrees/lane");
+        for part in [
+            repo.join(".git/objects"),
+            repo.join(".git/refs"),
+            repo.join(".venv/bin"),
+            record.clone(),
+            lane.clone(),
+        ] {
+            std::fs::create_dir_all(part).expect("folder");
+        }
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(record.join("commondir"), "../..\n").expect("commondir");
+        let own = lane.join(".git");
+        std::fs::write(record.join("gitdir"), format!("{}\n", own.display())).expect("gitdir");
+        std::fs::write(own, format!("gitdir: {}\n", record.display())).expect(".git");
+        std::fs::write(repo.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").expect("cfg");
+
+        let python = |folder: std::path::PathBuf| {
+            std::fs::create_dir_all(&folder).expect("folder");
+            let program = folder.join("python3");
+            // Each its own bytes: a copy of the host's own interpreter qualifies.
+            let text = format!("#!/bin/sh\n# {}\n", program.display());
+            std::fs::write(&program, text).expect("program");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+            program
+        };
+        let here = python(repo.join("tools"));
+        let sibling = python(lane.join("tools"));
+        let outside = python(base.join("usr/bin"));
+        // The rest of PATH stays, for tests in the same process.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders = [&here, &sibling, &outside].map(|program| program.parent().unwrap().into());
+        let folders = folders.into_iter().chain(std::env::split_paths(&path));
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", std::env::join_paths(folders).expect("PATH"));
+        assert_eq!(resolve_on_path(&repo, "python3"), Some(outside.clone()));
+        for (program, accepted) in [(here, false), (sibling, false), (outside, true)] {
+            let link = repo.join(".venv/bin/python");
+            let _ = std::fs::remove_file(&link);
+            symlink(&program, &link).expect("link");
+            assert_eq!(
+                check_venv_interpreter(&repo, ".venv/bin/python").is_ok(),
+                accepted,
+                "{}",
+                program.display()
+            );
+        }
+    }
+
     #[test]
     fn python_interpreter_names_are_recognized_precisely() {
         for good in [
@@ -13514,7 +13603,7 @@ mod tests {
                 .unwrap_or_else(|e| format!("<unreadable: {e}>"));
             let hosts: Vec<String> = ["python3", "python"]
                 .iter()
-                .map(|name| match resolve_on_path(name) {
+                .map(|name| match resolve_on_path(repo, name) {
                     Some(path) => {
                         let len = std::fs::metadata(&path).map(|m| m.len());
                         format!("{name} -> {} ({len:?} bytes)", path.display())
@@ -13563,7 +13652,10 @@ mod tests {
         // Python. The only thing left to refuse on is the bytes. Without a
         // host interpreter there is nothing to compare against and the test
         // would prove nothing, so it says so rather than passing quietly.
-        let Some(host) = resolve_on_path("python3").or_else(|| resolve_on_path("python")) else {
+        let host = ["python3", "python"]
+            .iter()
+            .find_map(|name| resolve_on_path(repo, name));
+        let Some(host) = host else {
             return;
         };
         std::fs::write(
@@ -16297,6 +16389,12 @@ mod tests {
             &gui_launch_env(home.path()),
         );
         assert_eq!(built.resolved, "definitely-not-installed-xyzzy");
+        let refusal = built.refusal.expect("there is nothing to start");
+        assert!(
+            refusal.starts_with("definitely-not-installed-xyzzy is not installed"),
+            "{refusal}"
+        );
+        assert!(std::path::Path::new(&built.program).is_absolute());
     }
 
     /// The flag is applied from a closed set: an unrecognised `$SHELL` handed

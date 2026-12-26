@@ -94,8 +94,8 @@ describe("RunnersPanel", () => {
   });
 
   it("hands a started or reconnected session's terminal to its host to show in a tab", () => {
-    expect(source).toContain("await showTerminalTab(started.session, started.terminal, repo);");
-    expect(source).toContain("await showTerminalTab(session, term, $currentRepoPath ?? \"\");");
+    expect(source).toContain("await showTerminalTab(started.session, started.terminal, repo)) notice");
+    expect(source).toContain("await showTerminalTab(session, term, $currentRepoPath ?? \"\")) notice");
     expect(source).toMatch(/await onOpenTerminalTab\(\{[\s\S]*?terminal,[\s\S]*?\}\);/);
     const read = (name: string) => readFileSync(join(here, "..", name), "utf8");
     // Fleet hosts the panel and passes the session to the repository's dock,
@@ -106,7 +106,7 @@ describe("RunnersPanel", () => {
     // and only a toast: nothing is passed back to the panel's error line.
     const handoff = fleet.slice(fleet.indexOf("async function openRunnerTerminalTab"), fleet.indexOf("The Fleet dashboard:"));
     expect(handoff.indexOf('interfaceStore.setGlobalSurface("repository")')).toBeLessThan(handoff.indexOf("await attached;"));
-    expect(handoff).toMatch(/try \{\s*await attached;\s*\} catch \(err\) \{[\s\S]*?toastStore\.error\(`The runner session is running, but its terminal tab did not open: \$\{reason\}`\);\s*\}/);
+    expect(handoff).toMatch(/try \{\s*await attached;\s*return true;\s*\} catch \(err\) \{[\s\S]*?toastStore\.error\(`The runner session is running, but its terminal tab did not open: \$\{reason\}`\);\s*return false;\s*\}/);
     // whose panel opens a tab on it, and whose session adopts it without
     // asking the host for an attach it would refuse.
     const panel = read("TerminalPanel.svelte");
@@ -114,6 +114,18 @@ describe("RunnersPanel", () => {
     expect(panel).toContain("attachSpawned={tab.attachSpawned}");
     const session = read("TerminalSession.svelte");
     expect(session).toMatch(/if \(adopted\) \{[\s\S]*?return Promise\.resolve\(adopted\);\s*\}\s*if \(attachTo\) \{/);
+  });
+
+  it("names a terminal tab in its notice only once the tab has opened", () => {
+    // Before the tab is known, the notice claims the session and nothing more.
+    expect(source).toContain("notice = `${startedNotice}.`;");
+    expect(source).toContain("notice = `Reconnected session ${sessionId}.`;");
+    for (const claim of ["(tab ${started.terminal.id})", "in terminal tab ${term.id}"]) {
+      const line = source.split("\n").find((entry) => entry.includes(claim));
+      expect(line, claim).toMatch(/if \(await showTerminalTab\(/);
+    }
+    const fleet = readFileSync(join(here, "..", "FleetView.svelte"), "utf8");
+    expect(fleet).toMatch(/await attached;\s*return true;/);
   });
 
   it("does not restart a runner's tab as a local session", () => {

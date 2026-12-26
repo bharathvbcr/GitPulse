@@ -3,6 +3,8 @@
 
 //! Subprocess environment pinning, scrubbing, allowlisting, and tool lookup.
 
+use super::outside::{self, NotFound};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -541,8 +543,16 @@ fn inherited_path_extras(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathSource {
     /// Read from the process environment: searched first, then the fallback
-    /// dirs, and the child's PATH is extended the same way.
+    /// dirs, and the child's PATH is extended the same way. Without what is
+    /// inside the repository the child works in, for both.
     Inherited,
+    /// As [`Self::Inherited`] for the program, but its children see all of the
+    /// folders: an agent works with the tools a repository brings along.
+    ForAgent,
+    /// All of the folders for both: a local CI step, or a command a person has
+    /// run in the repository, is meant to find what is in `node_modules/.bin`.
+    /// Git comes from outside here as well.
+    WithProject,
     /// Supplied by the caller: searched alone, and handed to the child as is.
     Explicit,
 }
@@ -561,9 +571,9 @@ fn tool_search_dirs(
         .map(std::env::split_paths)
         .into_iter()
         .flatten()
-        .filter(|entry| !entry.as_os_str().is_empty())
+        .filter(|entry| entry.is_absolute())
         .collect();
-    if source == PathSource::Inherited {
+    if source != PathSource::Explicit {
         dirs.extend(inherited_path_extras(home));
     }
     dirs
@@ -661,6 +671,30 @@ pub(crate) fn past_xcrun_git_shim(
         .filter(|candidate| candidate.is_absolute() && is_executable_file(candidate))
         .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|target| target != shim))
         .unwrap_or(resolved)
+}
+
+/// [`past_xcrun_git_shim`] with only the folders that are outside the repositories
+/// `roots` are in: `DEVELOPER_DIR` is an environment variable like `PATH`.
+#[cfg(target_os = "macos")]
+pub(crate) fn past_xcrun_git_shim_outside(
+    resolved: PathBuf,
+    roots: &[PathBuf],
+    home: Option<&OsStr>,
+) -> PathBuf {
+    if resolved != Path::new(XCRUN_GIT_SHIM) {
+        return resolved;
+    }
+    let is_outside = |path: &PathBuf| outside::is_outside(path, roots, home);
+    let mut packaged: Vec<PathBuf> = REAL_GIT_DIRS.map(PathBuf::from).into();
+    packaged.retain(is_outside);
+    let mut developer = developer_dirs();
+    developer.retain(is_outside);
+    let git = past_xcrun_git_shim(resolved.clone(), &packaged, &developer);
+    if is_outside(&git) {
+        git
+    } else {
+        resolved
+    }
 }
 
 /// Executable suffixes tried on Windows, in the order `CreateProcess`'
@@ -768,6 +802,12 @@ pub(crate) fn extended_child_path(
     if path_var.is_some_and(|value| value.len() >= MAX_INHERITED_PATH_BYTES) {
         return None;
     }
+    std::env::join_paths(child_path_folders(path_var, home)).ok()
+}
+
+/// The folders of a child's `PATH`: the absolute ones that were inherited, then the
+/// ones Waylode adds unless what was inherited is as long as [`MAX_INHERITED_PATH_BYTES`].
+fn child_path_folders(path_var: Option<&OsStr>, home: Option<&OsStr>) -> Vec<PathBuf> {
     // Only absolute entries survive. An empty entry is POSIX for "the current
     // directory", and `.`, `bin` or `./node_modules/.bin` resolve against the
     // child's cwd, which for git helpers and sidecars is the repository the
@@ -786,6 +826,9 @@ pub(crate) fn extended_child_path(
         entries.push(PathBuf::from("/usr/bin"));
         entries.push(PathBuf::from("/bin"));
     }
+    if path_var.is_some_and(|value| value.len() >= MAX_INHERITED_PATH_BYTES) {
+        return entries;
+    }
     if let Some(waylode_bin_dir) = crate::tool_install::companion::waylode_bin_dir() {
         if !entries.contains(&waylode_bin_dir) {
             entries.push(waylode_bin_dir);
@@ -796,7 +839,251 @@ pub(crate) fn extended_child_path(
             entries.push(dir);
         }
     }
-    std::env::join_paths(entries).ok()
+    entries
+}
+
+/// While this variable is there, Windows and `cmd.exe` look for a program named without a
+/// folder on `PATH` alone, and not in the current folder first. Its value does not matter.
+/// See `NeedCurrentDirectoryForExePathW` in Microsoft's documentation.
+pub(crate) const NOT_IN_CURRENT_FOLDER: &str = "NoDefaultCurrentDirectoryInExePath";
+
+/// Has `cmd`, and what it starts by name, look on `PATH` alone. Not for a terminal, a local
+/// CI step or a command a person runs in a repository: `build.cmd` means the one there.
+pub(crate) fn look_on_path_alone(cmd: &mut Command) {
+    if cfg!(windows) {
+        cmd.env(NOT_IN_CURRENT_FOLDER, "1");
+    }
+}
+
+/// Which folders of `PATH` a child is given when some of them are inside the repository
+/// it works on. The program Waylode starts comes from outside in either case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepositoryFolders {
+    /// None of them. What the program starts by name comes from outside as well.
+    LeftOut,
+    /// All of them, for a child that runs what the repository brings along, such as its
+    /// hooks: those look in `node_modules/.bin`. Only where a person approved that.
+    ForChildren,
+}
+
+/// Where no program is: the path a search answers with instead of a bare name, which the
+/// system would look for on `PATH` once more. Only an administrator can put anything there.
+const NOWHERE: &str = if cfg!(windows) {
+    r"C:\Windows\System32\waylode-not-found"
+} else {
+    "/nonexistent/waylode-not-found"
+};
+/// The same for a program that is only inside. The folder it is in follows.
+const ONLY_INSIDE: &str = if cfg!(windows) {
+    r"C:\Windows\System32\waylode-only-inside\"
+} else {
+    "/nonexistent/waylode-only-inside"
+};
+/// The same when the repository could not be looked at.
+const NOT_CHECKED: &str = if cfg!(windows) {
+    r"C:\Windows\System32\waylode-not-checked"
+} else {
+    "/nonexistent/waylode-not-checked"
+};
+
+/// The path that stands for `program`, which was not found because of `why`.
+fn refused_program(program: &str, why: &NotFound) -> PathBuf {
+    match why {
+        NotFound::Nowhere => Path::new(NOWHERE).join(program),
+        NotFound::OnlyInside(folder) => {
+            let mut path = OsString::from(ONLY_INSIDE);
+            path.push(folder);
+            PathBuf::from(path).join(program)
+        }
+        NotFound::Unreadable(error) => {
+            crate::logging::record_in_file(&format!("looking for {program}: {error}"));
+            Path::new(NOT_CHECKED).join(program)
+        }
+    }
+}
+
+/// Whether `program` stands for one that was looked for and is not there.
+pub(super) fn is_nowhere(program: &OsStr) -> bool {
+    Path::new(program).parent() == Some(Path::new(NOWHERE))
+}
+
+/// What to tell a person about `program`, a path of a command, when it stands for one that
+/// is not started. `None` for a program that is somewhere, or simply not installed.
+pub(super) fn refused_program_message(program: &OsStr) -> Option<String> {
+    let path = Path::new(program);
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if path.parent() == Some(Path::new(NOT_CHECKED)) {
+        let why = format!(
+            "Waylode could not tell whether {name} belongs to this project, so it did not start \
+             it. Check that the project's .git can be read and that PATH names its folders \
+             without \"..\", then try again."
+        );
+        return Some(super::not_used::not_used(&name, why));
+    }
+    let folder = path.parent()?.to_string_lossy().into_owned();
+    let folder = folder.strip_prefix(ONLY_INSIDE)?;
+    let why = format!(
+        "{name} was found only inside this project ({folder}), so Waylode doesn't use it. \
+         Install {name} outside the project, then try again."
+    );
+    Some(super::not_used::not_used(&name, why))
+}
+
+/// The `PATH` made of `folders`. Never an empty one: to many programs that is the current
+/// folder, which is the repository.
+fn joined(folders: &[PathBuf]) -> OsString {
+    let usable = folders
+        .iter()
+        .filter(|folder| std::env::join_paths([folder]).is_ok());
+    match std::env::join_paths(usable) {
+        Ok(path) if !path.is_empty() => path,
+        _ => OsString::from(NOWHERE),
+    }
+}
+
+/// The value for a child's `PATH` when only `folders` were let through, or `None` to let it
+/// inherit. That is for Windows, where the inherited one stays unless a folder has to go.
+/// Setting `PATH` there replaces a `Path`: std compares the names of variables without
+/// regard to case (`EnvKey` in `library/std/src/sys/process/windows.rs`).
+fn child_path_of(folders: &[PathBuf], path_var: Option<&OsStr>) -> Option<OsString> {
+    if !cfg!(windows) {
+        return Some(joined(folders));
+    }
+    let inherited: Vec<PathBuf> = std::env::split_paths(path_var?).collect();
+    let kept: Vec<PathBuf> = inherited
+        .iter()
+        .filter(|folder| folders.contains(folder))
+        .cloned()
+        .collect();
+    (kept.len() != inherited.len()).then(|| joined(&kept))
+}
+
+/// A program from outside the repositories a command is about.
+#[derive(Debug)]
+pub(crate) struct OutsideProgram {
+    /// Its path, always absolute. When there is none, one where nothing is; starting that
+    /// fails, and [`refused_program_message`] knows what to say.
+    pub(crate) program: PathBuf,
+    /// The `PATH` for what it starts, or `None` to let it inherit.
+    pub(crate) child_path: Option<OsString>,
+}
+
+/// The `git` for a command about `roots`, from the folders its own `PATH` will have.
+///
+/// On Windows every folder is asked for `git.exe` first. Up to now std looked for `git`
+/// there, which finds that one alone, in the folders of the parent's `PATH`, relative ones
+/// included (`resolve_exe` and `search_paths` in `library/std/src/sys/process/windows.rs`).
+/// A script named `git` is taken only when there is no program.
+pub(crate) fn git_outside(
+    path_var: Option<&OsStr>,
+    home: Option<&OsStr>,
+    roots: &[PathBuf],
+) -> OutsideProgram {
+    let rounds: &[&[&str]] = if cfg!(windows) {
+        &[&["git.exe"], &["git.com", "git.bat", "git.cmd"]]
+    } else {
+        &[&["git"]]
+    };
+    let rounds: Vec<Vec<String>> = rounds
+        .iter()
+        .map(|names| names.iter().map(|name| (*name).to_string()).collect())
+        .collect();
+    let folders = child_path_folders(path_var, home);
+    let (program, folders) = program_outside("git", &rounds, &folders, home, roots);
+    #[cfg(target_os = "macos")]
+    let program = past_xcrun_git_shim_outside(program, roots, home);
+    OutsideProgram {
+        program,
+        child_path: child_path_of(&folders, path_var),
+    }
+}
+
+/// `program` from outside every repository this process works on, for one that answers for
+/// all of them: one Manvi judges the commands of every repository that is open. In
+/// `PATH` first, then in the [`gui_launch_fallback_dirs`].
+pub(crate) fn find_companion(program: &str) -> Result<String, NotFound> {
+    if program.is_empty() || program.contains('/') || program.contains('\\') {
+        return Err(NotFound::Nowhere);
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let dirs = tool_search_dirs(path_var.as_deref(), home.as_deref(), PathSource::Inherited);
+    find_outside_known(program, &dirs, home.as_deref())
+        .map(|program| program.to_string_lossy().into_owned())
+}
+
+/// The first of `names` on `PATH` itself that is outside the repository `repo` is in.
+pub(crate) fn find_on_path_outside(names: Vec<String>, repo: &Path) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let folders: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let roots = outside::with_working_folder(vec![repo.to_path_buf()]);
+    outside::search(
+        &folders,
+        &[names],
+        &roots,
+        home.as_deref(),
+        is_executable_file,
+    )
+    .program
+    .ok()
+}
+
+/// Whether every step of `path` is outside the repository `repo` is in.
+pub(crate) fn is_outside_repository(path: &Path, repo: &Path) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let roots = outside::with_working_folder(vec![repo.to_path_buf()]);
+    outside::is_outside(path, &roots, home.as_deref())
+}
+
+/// Whether `path`, found earlier, is outside every repository this process works on now.
+pub(crate) fn is_outside_known_repositories(path: &Path) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    outside::is_outside(path, &outside::known_repositories(), home.as_deref())
+}
+
+/// Whether every one of `paths` may still be on the `PATH` of a program that answers for
+/// all repositories: judged as [`companion_child_path`] picks them, so a folder that is not
+/// there is no reason against it.
+pub(crate) fn none_is_inside_known_repositories<P: AsRef<Path>>(paths: &[P]) -> bool {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    outside::none_is_inside(paths, &outside::known_repositories(), home.as_deref())
+}
+
+/// The `PATH` for a child that works on every repository that is open, without the folders
+/// inside any of them. `None` lets it inherit.
+pub(crate) fn companion_child_path() -> Option<OsString> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let roots = outside::known_repositories();
+    child_path_outside(path_var.as_deref(), home.as_deref(), &roots)
+}
+
+/// [`extended_child_path`] without the folders inside the repositories `roots` are in.
+fn child_path_outside(
+    path_var: Option<&OsStr>,
+    home: Option<&OsStr>,
+    roots: &[PathBuf],
+) -> Option<OsString> {
+    let folders = child_path_folders(path_var, home);
+    let found = outside::search(&folders, &[], roots, home, is_executable_file);
+    child_path_of(&found.folders, path_var)
+}
+
+/// The first of `rounds` in `folders` that is outside the repositories `roots` are in, or
+/// the path that stands for `name` when there is none, and the folders let through.
+pub(super) fn program_outside(
+    name: &str,
+    rounds: &[Vec<String>],
+    folders: &[PathBuf],
+    home: Option<&OsStr>,
+    roots: &[PathBuf],
+) -> (PathBuf, Vec<PathBuf>) {
+    let found = outside::search(folders, rounds, roots, home, is_executable_file);
+    let program = found
+        .program
+        .unwrap_or_else(|why| refused_program(name, &why));
+    (program, found.folders)
 }
 
 /// Give a hand-built child the same `PATH` [`build_capture_command`] gives its
@@ -833,10 +1120,9 @@ pub(crate) fn extended_child_path(
 ///   program *and* set `PATH` themselves, so the first condition already
 ///   excludes them.
 ///
-/// Non-Windows only, for the reason [`build_capture_command`] gives: the
-/// Windows environment block is case-insensitive, so setting `"PATH"` through
-/// `.env()` can collide with an inherited `"Path"` and leave the child holding
-/// two different search paths.
+/// The folders inside the repository the child works in are left out. On Windows
+/// the inherited `PATH` stays unless one of them has to go (see
+/// [`child_path_of`]).
 pub(crate) fn default_child_path(cmd: &mut Command) {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -852,9 +1138,6 @@ pub(super) fn default_child_path_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) {
-    if cfg!(windows) {
-        return;
-    }
     // `components()` rather than a `/` scan: it is the same question `std`
     // asks (`program_is_path`), and it answers it identically for "./devmap"
     // and for a `Path`-typed program built without a literal separator.
@@ -867,8 +1150,18 @@ pub(super) fn default_child_path_with_env(
     {
         return;
     }
-    if let Some(child_path) = extended_child_path(path_var, home) {
+    let roots = roots_of(cmd.get_current_dir());
+    if let Some(child_path) = child_path_outside(path_var, home, &roots) {
         cmd.env("PATH", child_path);
+    }
+}
+
+/// The repositories a program must stay outside of: the one `cwd` is in, or without a
+/// folder every one this process works on.
+fn roots_of(cwd: Option<&Path>) -> Vec<PathBuf> {
+    match cwd {
+        Some(dir) => outside::with_working_folder(vec![dir.to_path_buf()]),
+        None => outside::known_repositories(),
     }
 }
 
@@ -878,8 +1171,9 @@ pub(super) fn default_child_path_with_env(
 /// A name containing a path separator is honored verbatim. A bare name is
 /// searched in `path_var` first (preserving normal PATH precedence), then in
 /// the [`gui_launch_fallback_dirs`]. Found anywhere, its path is returned;
-/// found nowhere, the bare name passes through unchanged so the existing
-/// "Failed to spawn …" error keeps naming the tool the caller asked for.
+/// found nowhere, or only inside a repository this process works on, the bare
+/// name passes through unchanged. That is for a message or an `is_absolute`
+/// check; what is started comes from [`program_to_start`].
 ///
 /// Crate-visible so the dependency scanner can quote the resolved location of
 /// a tool that exists but fails to run, under the same injectable seams its
@@ -903,9 +1197,60 @@ pub(crate) fn resolve_spawn_program_in(
     if program.contains('/') || program.contains('\\') {
         return program.to_string();
     }
-    find_in_dirs(program, &tool_search_dirs(path_var, home, source))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| program.to_string())
+    let dirs = tool_search_dirs(path_var, home, source);
+    let found = match source {
+        PathSource::Explicit | PathSource::WithProject => find_in_dirs(program, &dirs),
+        PathSource::Inherited | PathSource::ForAgent => {
+            find_outside_known(program, &dirs, home).ok()
+        }
+    };
+    found.map_or_else(
+        || program.to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
+
+/// `program` in the first of `dirs` that is outside every repository this process works on.
+fn find_outside_known(
+    program: &str,
+    dirs: &[PathBuf],
+    home: Option<&OsStr>,
+) -> Result<PathBuf, NotFound> {
+    let rounds = [spawn_candidate_names(program)];
+    let roots = outside::known_repositories();
+    outside::search(dirs, &rounds, &roots, home, is_executable_file).program
+}
+
+/// The path to start for `program`, for a child that works in `cwd`: always a path, never
+/// a name the system would look for once more. With none to start, [`not_startable`] says
+/// so for the path this answers with. A `program` that is a path is taken as it is.
+pub(crate) fn program_to_start(
+    program: &str,
+    path_var: Option<&OsStr>,
+    home: Option<&OsStr>,
+    cwd: &Path,
+) -> String {
+    if program.contains('/') || program.contains('\\') {
+        return program.to_string();
+    }
+    let dirs = tool_search_dirs(path_var, home, PathSource::ForAgent);
+    let rounds = [spawn_candidate_names(program)];
+    let (path, _) = program_outside(program, &rounds, &dirs, home, &roots_of(Some(cwd)));
+    path.to_string_lossy().into_owned()
+}
+
+/// Why a program that was looked for here cannot be started, or `None` for one that is
+/// there to try.
+pub(crate) fn not_startable(program: &OsStr) -> Option<String> {
+    refused_program_message(program).or_else(|| {
+        is_nowhere(program).then(|| {
+            let name = Path::new(program).file_name().unwrap_or_default();
+            format!(
+                "{} is not installed, or not on the PATH Waylode sees.",
+                name.to_string_lossy()
+            )
+        })
+    })
 }
 
 /// The non-`PATH` directories [`find_external_tool`] searches, for messages
@@ -940,11 +1285,10 @@ pub fn find_external_tool_with(
     if program.is_empty() || program.contains('/') || program.contains('\\') {
         return None;
     }
-    find_in_dirs(
-        program,
-        &tool_search_dirs(path_var, home, PathSource::Inherited),
-    )
-    .map(|p| p.to_string_lossy().into_owned())
+    let dirs = tool_search_dirs(path_var, home, PathSource::Inherited);
+    find_outside_known(program, &dirs, home)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Windows' legacy path limit. Beyond it a path needs the `\\?\` prefix to be
@@ -1042,9 +1386,11 @@ pub(crate) fn plain_path_text(path: &str) -> String {
 /// `Command` performs its PATH walk with it, so a GUI-minimal PATH cannot be
 /// patched from inside the child. The resolved script's own interpreter lookup
 /// (`env node` inside npm) walks the same inherited PATH, so the fallback dirs
-/// are appended to the child's PATH too — non-Windows only, where setting
-/// "PATH" via `.env()` cannot collide with the case-insensitive "Path"
-/// variable in the Windows environment block.
+/// are appended to the child's PATH too (on Windows it stays as inherited).
+///
+/// `source` also says whether folders inside the repository at `cwd` take part.
+/// The program is always a path: a name found nowhere becomes one where nothing
+/// is, because the system would look for a bare one on `PATH` once more.
 pub(crate) fn build_capture_command(
     program: &str,
     args: &[&str],
@@ -1064,9 +1410,48 @@ pub(crate) fn build_capture_command(
     )
 }
 
+/// What to start for `program` in a child that works in `cwd`, and the `PATH` it gets; see
+/// [`PathSource`]. `None` leaves the child's `PATH` to the caller of this.
+fn resolve_for_child(
+    program: &str,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+    home: Option<&OsStr>,
+    source: PathSource,
+) -> (PathBuf, Option<OsString>) {
+    // A path is started as it is given. No name is looked for then, only the folders.
+    let given = program.contains('/') || program.contains('\\');
+    let dirs = match source {
+        PathSource::Explicit => tool_search_dirs(path_var, home, source),
+        _ => child_path_folders(path_var, home),
+    };
+    let git = matches!(program, "git" | "git.exe");
+    let anywhere = source == PathSource::Explicit || (source == PathSource::WithProject && !git);
+    let (found, folders) = if anywhere {
+        let found = (!given).then(|| find_in_dirs(program, &dirs)).flatten();
+        let found = found.unwrap_or_else(|| refused_program(program, &NotFound::Nowhere));
+        (found, dirs)
+    } else {
+        let rounds = (!given).then(|| spawn_candidate_names(program));
+        program_outside(program, rounds.as_slice(), &dirs, home, &roots_of(cwd))
+    };
+    let child_path = match source {
+        // Left as it is on Windows, where the resolved program is enough.
+        PathSource::Explicit if cfg!(windows) => None,
+        PathSource::Explicit => path_var.map(|_| joined(&folders)),
+        PathSource::Inherited => child_path_of(&folders, path_var),
+        PathSource::ForAgent | PathSource::WithProject if cfg!(windows) => {
+            path_var.map(OsStr::to_os_string)
+        }
+        PathSource::ForAgent | PathSource::WithProject => extended_child_path(path_var, home),
+    };
+    let program = if given { PathBuf::from(program) } else { found };
+    (program, child_path)
+}
+
 /// [`build_capture_command`] for a `path_var` of known [`PathSource`]. An
 /// explicit PATH is both the resolution search path and, verbatim apart from
-/// dropped empty entries, the child's PATH — so nothing the child re-resolves
+/// dropped empty and relative entries, the child's PATH — so nothing the child re-resolves
 /// (a shebang interpreter, a nested tool) reaches past it either.
 pub(crate) fn build_capture_command_in(
     program: &str,
@@ -1077,7 +1462,7 @@ pub(crate) fn build_capture_command_in(
     home: Option<&std::ffi::OsStr>,
     source: PathSource,
 ) -> Command {
-    let resolved = resolve_spawn_program_in(program, path_var, home, source);
+    let (resolved, child_path) = resolve_for_child(program, cwd, path_var, home, source);
     let mut cmd = Command::new(&resolved);
     // The same environment [`git_command`] gives git ([`pin_git_environment`]):
     // captured tools shell out to git themselves (`gh pr checkout` fetches and
@@ -1099,25 +1484,20 @@ pub(crate) fn build_capture_command_in(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if !cfg!(windows) {
-        // Applied before `extra_env` so an explicit caller-provided PATH wins.
-        match source {
-            PathSource::Inherited => {
-                if let Some(child_path) = extended_child_path(path_var, home) {
-                    cmd.env("PATH", child_path);
-                }
-            }
-            // Never left to inherit: the process PATH is exactly what an
-            // explicit one replaces.
-            PathSource::Explicit => {
-                match path_var.and_then(|value| {
-                    std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
-                }) {
-                    Some(child_path) => cmd.env("PATH", child_path),
-                    None => cmd.env_remove("PATH"),
-                };
-            }
+    // Applied before `extra_env` so an explicit caller-provided PATH wins.
+    match child_path {
+        Some(child_path) => {
+            cmd.env("PATH", child_path);
         }
+        // Never left to inherit: the process PATH is exactly what an
+        // explicit one replaces.
+        None if source == PathSource::Explicit && !cfg!(windows) => {
+            cmd.env_remove("PATH");
+        }
+        None => {}
+    }
+    if source != PathSource::WithProject {
+        look_on_path_alone(&mut cmd);
     }
     for (key, value) in extra_env {
         cmd.env(key, value);

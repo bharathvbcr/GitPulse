@@ -1146,7 +1146,7 @@ The webview operates under a strict CSP configured in `src-tauri/tauri.conf.json
   keeps Tauri from adding a nonce for the inline `<style>` blocks of
   `index.html` to this directive: a nonce makes the webview ignore
   `'unsafe-inline'`, which in release builds refused every style added at run
-  time (a Mermaid diagram's stylesheet, a mod's CSS) and every inline style of
+  time (a mod's CSS) and every inline style of
   the sandboxed HTML preview, whose `srcdoc` inherits the app's policy.
   `script-src` is not exempted and stays under Tauri's control
   (`scripts/dev-port.test.ts` holds both).

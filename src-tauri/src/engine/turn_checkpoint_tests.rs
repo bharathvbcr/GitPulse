@@ -1762,6 +1762,34 @@ fn an_undo_refuses_an_untracked_file_where_the_snapshot_kept_one() {
     }
 }
 
+/// A restore snapshot recorded before restores saved a commit of their own holds
+/// no stash when the tree was clean. It is still on disk for a week.
+#[test]
+fn a_restore_snapshot_without_a_stash_is_undone() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    std::fs::write(root.join("tracked.txt"), "checkpoint\n").unwrap();
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    git_ok(root, &["checkout", "-q", "--", "tracked.txt"]);
+    let snapshot = GitWriter::record_op_snapshot_with_limits(
+        root.to_str().unwrap(),
+        "turn_checkpoint.restore",
+        None,
+        None,
+        crate::ledger::ids::now_millis(),
+        MAX_OPS,
+        OP_EXPIRY_SECS,
+    )
+    .unwrap();
+    assert!(snapshot.stash_oid.is_none());
+    git_ok(root, &["read-tree", "--reset", "-u", &checkpoint_ref]);
+    assert_eq!(read(root, "tracked.txt"), "checkpoint\n");
+
+    undo(root, snapshot.seq);
+    assert_eq!(read(root, "tracked.txt"), "base\n");
+}
+
 /// What a checkpoint would not take, the undo snapshot does not either.
 #[test]
 fn restore_refuses_what_the_snapshot_cannot_hold() {

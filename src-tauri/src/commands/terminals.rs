@@ -764,10 +764,12 @@ pub async fn cmd_terminal_backend(
     state: State<'_, crate::terminal::TerminalSessions>,
 ) -> Result<crate::terminal::TerminalBackendStatus, String> {
     crate::terminal::control_async(&state, "terminal_backend", |state| {
+        let mut managed = crate::harness::sidecar::managed_hosting();
+        managed.detail = crate::engine::process::for_a_person(managed.detail);
         Ok(crate::terminal::TerminalBackendStatus {
             backend: state.backend().to_owned(),
             trouble: state.host_trouble(),
-            managed: crate::harness::sidecar::managed_hosting(),
+            managed,
         })
     })
     .await

@@ -167,10 +167,12 @@ pub struct IpcError {
 }
 
 impl IpcError {
+    /// Every error for the app's window is made here, so this is where the reason a program
+    /// was not used comes back into the text; an agent never gets an `IpcError`.
     pub fn new(kind: IpcErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
-            message: message.into(),
+            message: process::for_a_person(message.into()),
             detail: None,
         }
     }

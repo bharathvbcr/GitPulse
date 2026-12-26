@@ -75,6 +75,7 @@
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
+  import type { MutationTarget } from "../../repos/storeTypes";
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -210,7 +211,8 @@
       () =>
         initialModel ??
         (heldProvider?.backend === firstAgent ? heldProvider.model : undefined) ??
-        initialDraft?.model ??
+        // A model saved for one agent is not another's.
+        (initialAgent && initialDraft?.agent !== initialAgent ? undefined : initialDraft?.model) ??
         seededModelFor(firstAgent),
     ),
   );
@@ -463,6 +465,8 @@
     if (key === hydratedDraftKey) return;
     hydratedDraftKey = key;
     joinedDraft = false;
+    // A tick for Bypass counts only for the repository and draft it was given in.
+    acknowledged = false;
     const saved = composerDraftStore.get<MaviNewThreadDraft>(key);
     if (saved && saved.kind === "mavi-new-thread") {
       message = saved.message;
@@ -471,21 +475,14 @@
       dir = saved.dir;
       newWorktree = saved.newWorktree || untrack(() => busyHere);
       attachments = [...saved.attachments];
-      if (saved.agent) {
-        agentChosen = true;
-        agent = saved.agent;
-        launcherId = null;
-      }
       const held = newThreadProviders.get(key);
-      if (held) {
-        agentChosen = true;
-        agent = held.backend;
-        launcherId = held.launcherId;
-        model = held.model;
-      }
-      if (saved.model !== undefined) model = saved.model;
+      agentChosen = Boolean(held || saved.agent);
+      const next: MaviAgentKind = held?.backend ?? saved.agent ?? untrack(() => maviPrefs.defaultAgent);
+      agent = next;
+      launcherId = held?.launcherId ?? null;
+      model = held?.model ?? saved.model ?? seededModelFor(next);
       effort = saved.effort ?? "";
-      if (saved.mode) mode = saved.mode;
+      mode = saved.mode ?? seededMode();
       caret = saved.message.length;
     } else {
       message = "";
@@ -495,6 +492,14 @@
       newWorktree = untrack(() => preferWorktree || busyHere);
       attachments = [];
       caret = 0;
+      // Nothing chosen here yet: what was chosen elsewhere does not carry over.
+      agentChosen = false;
+      const next = untrack(() => maviPrefs.defaultAgent);
+      agent = next;
+      launcherId = null;
+      effort = "";
+      model = seededModelFor(next);
+      mode = seededMode();
     }
   });
 
@@ -576,6 +581,9 @@
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     void acpLaunchers.load();
     if (message) fit();
+    if (seed.dropped > 0) {
+      toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${seed.dropped} skipped).`);
+    }
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
     }
@@ -891,57 +899,79 @@
     if (!ready || starting) return;
     starting = true;
     error = null;
+    // Everything the start is made from is read now. Making a worktree takes a
+    // while, and the pane can be refilled meanwhile, or another repository's
+    // draft, with its attachments and permission mode, take over this form.
+    const sent = onSent;
+    const startedDraft = draftKey;
+    const finalMessage = message.trim();
+    const files = [...attachments];
+    // An ACP launcher is not held to a Mavi mode: it starts as Ask, the
+    // mode in which every request the agent makes is shown.
+    const startMode: MaviModeId = hasModes ? mode : "ask";
+    const chosen = {
+      agent,
+      launcherId: selectedAcpLauncher?.id,
+      local: where === "local" || !supportsSsh,
+      host: host.trim(),
+      dir: dir.trim(),
+      mode: startMode,
+      acknowledged: startMode === "bypass" ? acknowledged : false,
+      model: model.trim(),
+      effort: agent === "claude" && effort ? effort : undefined,
+      newWorktree,
+      keepAgyModel: agyModelDiffersFromDefault && applyAgyModelAsDefault,
+    };
+    const branchFrom = message || fallbackTitleForAttachments(attachments);
+    const startedRepo = $currentRepoPath;
+    const startedTarget = repoStore.captureTarget() ?? undefined;
     try {
-      const finalMessage = message.trim();
-      if (agent === "agy") {
-        let repoPath = $currentRepoPath;
+      if (chosen.agent === "agy") {
+        let repoPath = startedRepo;
         if (!repoPath) return;
-        if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
-          await persistAgyModelDefault(model);
+        if (chosen.keepAgyModel) {
+          await persistAgyModelDefault(chosen.model);
         }
-        if (newWorktree) {
-          repoPath = await createWorktree(repoPath);
+        if (chosen.newWorktree) {
+          repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
           if (!repoPath) return;
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
-        const launchPrompt = formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath);
+        const launchPrompt = formatAttachmentsForPlainPrompt(finalMessage, files, repoPath);
         const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
-        onSent?.(finalMessage);
-        clearDraft();
-        message = "";
-        attachments = [];
-        caret = 0;
+        sent?.(finalMessage);
+        if (!settleDraft(startedDraft, finalMessage, files) && draftKey === startedDraft) {
+          message = "";
+          attachments = [];
+          caret = 0;
+        }
         onCancel?.();
         return;
       }
 
-      let repoPath = $currentRepoPath;
-      const local = where === "local" || !supportsSsh;
-      if (local && newWorktree && repoPath) {
-        repoPath = await createWorktree(repoPath);
+      let repoPath = startedRepo;
+      if (chosen.local && chosen.newWorktree && repoPath) {
+        repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
         if (!repoPath) return;
       }
-      // An ACP launcher is not held to a Mavi mode: it starts as Ask, the
-      // mode in which every request the agent makes is shown.
-      const startMode: MaviModeId = hasModes ? mode : "ask";
       const key = await maviStore.create({
-        target: local
+        target: chosen.local
           ? { kind: "local", repoPath: repoPath! }
-          : { kind: "ssh", host: host.trim(), dir: dir.trim() },
-        backend: agent,
-        ...(selectedAcpLauncher ? { launcherId: selectedAcpLauncher.id } : {}),
-        mode: startMode,
-        acknowledged: startMode === "bypass" ? acknowledged : false,
-        model: agent === "acp" ? undefined : model.trim() || undefined,
-        effort: agent === "claude" && effort ? effort : undefined,
+          : { kind: "ssh", host: chosen.host, dir: chosen.dir },
+        backend: chosen.agent,
+        ...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),
+        mode: chosen.mode,
+        acknowledged: chosen.acknowledged,
+        model: chosen.agent === "acp" ? undefined : chosen.model || undefined,
+        effort: chosen.effort,
         firstMessage: finalMessage,
-        onFirstMessageSent: () => onSent?.(finalMessage),
-        attachments: attachments.length > 0 ? [...attachments] : undefined,
+        onFirstMessageSent: () => sent?.(finalMessage),
+        attachments: files.length > 0 ? files : undefined,
       });
-      clearDraft();
+      settleDraft(startedDraft, finalMessage, files);
       onStarted(key);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -950,9 +980,33 @@
     }
   }
 
+  /**
+   * Takes what a start used out of its draft. What was written or attached
+   * while it ran stays; false when nothing did and the draft is gone.
+   */
+  function settleDraft(key: string, sentText: string, sentFiles: readonly MaviAttachmentDraft[]): boolean {
+    const held = composerDraftStore.get<MaviNewThreadDraft>(key);
+    const written = held?.message.trim() ?? "";
+    const rest = written.startsWith(sentText) ? written.slice(sentText.length).trim() : written;
+    const added = held?.attachments.filter((a) => !sentFiles.some((used) => used.id === a.id)) ?? [];
+    if (!held || (!rest && added.length === 0)) {
+      newThreadProviders.delete(key);
+      composerDraftStore.delete(key);
+      return false;
+    }
+    composerDraftStore.set(key, { ...held, message: rest, attachments: added });
+    if (draftKey === key) {
+      message = rest;
+      joinedDraft = false;
+      attachments = added;
+      caret = rest.length;
+    }
+    return true;
+  }
+
   /** Creates the sibling worktree; its path, or null after saying why not. */
-  async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
+  async function createWorktree(repo: string, branchFrom: string, target: MutationTarget | undefined): Promise<string | null> {
+    const plan = planWorktree(repo, slugFromMessage(branchFrom));
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
@@ -969,7 +1023,7 @@
         seedDevmap: true,
         sparsePaths: null,
       },
-      repoStore.captureTarget() ?? undefined,
+      target,
       true,
     );
     if (!outcome.ok) {

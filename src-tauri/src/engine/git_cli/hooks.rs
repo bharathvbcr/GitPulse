@@ -93,6 +93,13 @@ pub(crate) fn is_cancellable(sub: &str) -> bool {
     hooks_run_by(sub).is_some() || waits_on_a_remote(sub)
 }
 
+/// Whether git can run one of the repository's hooks for `sub`, for the `PATH` it hands
+/// them. Wider than [`hooks_run_by`], which also decides how long a command may take and
+/// that a person can cancel it: these three run `post-checkout`, and that is all.
+pub(crate) fn may_run_hooks(sub: &str) -> bool {
+    hooks_run_by(sub).is_some() || matches!(sub, "checkout" | "switch" | "worktree")
+}
+
 /// The deadline a caller that did not choose one gets for `sub`: the hook
 /// budget for a hook-running subcommand, the plumbing default otherwise.
 pub(crate) fn default_timeout_for(sub: &str) -> Duration {

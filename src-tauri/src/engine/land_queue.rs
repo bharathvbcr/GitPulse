@@ -23713,11 +23713,15 @@ exit 0
     }
 
     /// The same for a whole batch, whose hook check, conflict reading and
-    /// already-landed check all run git outside the session.
+    /// already-landed check all run git outside the session. Background work,
+    /// which is what the command line and the daemon do, has a single slot
+    /// under the limits a host of two or three cores gets (4 and 6).
     #[cfg(unix)]
     #[test]
     fn a_batch_with_a_single_process_slot_merges_every_branch() {
-        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        use crate::engine::process::{
+            leak_gate, with_background_processes, with_gate_for_test, SpawnGate,
+        };
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -23746,9 +23750,8 @@ exit 0
             })
         })
         .collect();
-        let registry = LandQueueRegistry::new(LandQueueConfig::default());
-        let attempt = with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
-            registry.run_quarantine_attempt(
+        let land = || {
+            LandQueueRegistry::new(LandQueueConfig::default()).run_quarantine_attempt(
                 repo,
                 "main",
                 &tip,
@@ -23761,11 +23764,30 @@ exit 0
                 false,
                 app_route(),
             )
-        })
-        .unwrap_or_else(|err| panic!("the batch waited for its own stream: {err:?}"));
-        assert_eq!(attempt.members, [0, 2], "all but the conflicting branch");
-        assert!(matches!(attempt.steps[1].1, StepResult::Conflict { .. }));
-        assert!(attempt.quarantine.stream.is_none());
+        };
+        let on = |limit: usize| leak_gate(SpawnGate::new(limit));
+        for (host, attempt) in [
+            (
+                "background, two cores",
+                with_gate_for_test(on(4), || with_background_processes(land)),
+            ),
+            (
+                "background, three cores",
+                with_gate_for_test(on(6), || with_background_processes(land)),
+            ),
+            ("one slot in all", with_gate_for_test(on(1), land)),
+        ] {
+            let attempt = attempt.unwrap_or_else(|err| {
+                panic!("{host}: the batch waited for its own stream: {err:?}")
+            });
+            assert_eq!(
+                attempt.members,
+                [0, 2],
+                "{host}: all but the conflicting branch"
+            );
+            assert!(matches!(attempt.steps[1].1, StepResult::Conflict { .. }));
+            assert!(attempt.quarantine.stream.is_none());
+        }
     }
 
     /// git honours `GIT_REPLACE_REF_BASE` (it is not stripped from git

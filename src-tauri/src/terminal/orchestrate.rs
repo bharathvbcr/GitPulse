@@ -13651,6 +13651,20 @@ pub(crate) mod tests {
             assert!(quiet, "the child kept printing for 20 s");
         }
 
+        /// Waits until `cid`'s shell is done starting. It is also at its line
+        /// for moments between two commands of its start-up files.
+        fn wait_for_first_prompt(state: &TerminalSessions, cid: &str) {
+            let shown = crate::test_support::wait_until(Duration::from_secs(30), || {
+                let _ = settle_screen(state, cid, Duration::ZERO);
+                let inner = state.orchestration.lock();
+                let startup = inner.sessions[cid].startup.as_ref();
+                !startup.is_some_and(Startup::prompt_unreported)
+            });
+            assert!(shown, "the shell never showed its first prompt");
+            wait_for_quiet_child(state, cid);
+            wait_for_line(state, cid);
+        }
+
         let (_trusted, repo) = init_trusted_repo();
         let repo_path = Path::new(&repo);
         let state = TerminalSessions::default();
@@ -13798,6 +13812,9 @@ pub(crate) mod tests {
             None,
             false,
         );
+        if child_shell_is_posix() {
+            wait_for_first_prompt(&state, &cid);
+        }
         // Hosted sessions feed their output through the host path; the in-process
         // sessions Windows runs feed the same screen through observe_output.
         #[cfg(unix)]

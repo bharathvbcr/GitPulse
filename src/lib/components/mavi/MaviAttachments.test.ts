@@ -242,8 +242,8 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain('types.includes("application/x-waylode-filepath")');
     expect(newThreadSource).toContain("terminalDropZones.endInAppDrag()");
     expect(newThreadSource).toContain("extractClipboardImageFiles(event.clipboardData)");
-    expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath)");
-    expect(newThreadSource).toContain("attachments: attachments.length > 0 ? [...attachments] : undefined");
+    expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, files, repoPath)");
+    expect(newThreadSource).toContain("attachments: files.length > 0 ? files : undefined");
     expect(newThreadSource).toContain("Folders are not copied to the host, so the agent there can't read them.");
     expect(newThreadSource).toContain("Attached files are copied to a private temporary directory on the host");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");

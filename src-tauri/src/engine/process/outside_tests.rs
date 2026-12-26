@@ -1,0 +1,831 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The case table of the rule in `outside.rs`, the same as in DevCouncil's
+//! `proc/searchoutside_test.go`, and the cases only Waylode has.
+//!
+//! The repositories here are written as the files Git makes, so nothing is started to
+//! prepare them and no hook is written.
+
+use super::env::{
+    build_capture_command_in, default_child_path_with_env, find_external_tool_with, not_startable,
+    program_outside, program_to_start, refused_program_message, PathSource,
+};
+use super::outside::{
+    disk, is_outside, note_repository, search, with_working_folder, NotFound, Searched,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const TOOL: &str = "tool-under-test";
+
+fn tool_file() -> String {
+    if cfg!(windows) {
+        format!("{TOOL}.exe")
+    } else {
+        TOOL.to_string()
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// The tool in `dir`. Started, it leaves a file `ran` beside itself.
+fn tool_in(dir: &Path) {
+    let file = dir.join(tool_file());
+    write(&file, "#!/bin/sh\n: > \"${0%/*}/ran\"\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn main_checkout(dir: &Path) {
+    write(&dir.join(".git").join("HEAD"), "ref: refs/heads/main\n");
+}
+
+fn git_dir(dir: &Path) {
+    write(&dir.join("HEAD"), "ref: refs/heads/main\n");
+    for part in ["objects", "refs"] {
+        std::fs::create_dir_all(dir.join(part)).unwrap();
+    }
+}
+
+/// What `git worktree add` writes. `names` is the `.git` the record says, `says` the
+/// text of the checkout's own.
+fn linked_checkout(shared: &Path, dir: &Path, names: Option<&str>, says: Option<String>) {
+    let record = shared.join("worktrees").join(dir.file_name().unwrap());
+    write(&record.join("commondir"), "../..\n");
+    if let Some(names) = names {
+        write(&record.join("gitdir"), &format!("{names}\n"));
+    }
+    let says = says.unwrap_or_else(|| format!("gitdir: {}", record.display()));
+    write(&dir.join(".git"), &format!("{says}\n"));
+}
+
+struct Disk {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+}
+
+impl Disk {
+    /// An empty folder, named without links, so that a found path can be compared.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        Self { _dir: dir, base }
+    }
+
+    /// One repository with its checkouts, and two others.
+    fn with_repositories() -> Self {
+        let disk = Self::new();
+        let at = |name: &str| disk.at(name);
+        for name in ["repo", "repo/sub/vendor", "foreign"] {
+            main_checkout(&at(name));
+        }
+        let shared = at("repo/.git");
+        let own = |name: &str| at(name).join(".git").display().to_string();
+        linked_checkout(&shared, &at("linked"), Some(&own("linked")), None);
+        linked_checkout(
+            &shared,
+            &at("relative"),
+            Some("../../../../relative/.git"),
+            Some("gitdir: ../repo/.git/worktrees/relative".into()),
+        );
+        linked_checkout(&shared, &at("unrecorded"), None, None);
+        linked_checkout(
+            &shared,
+            &at("disguised"),
+            Some(&own("disguised")),
+            Some(format!("gitdir: {}", own("foreign"))),
+        );
+        main_checkout(&at("linked/sub/other"));
+        write(&at("unreadable/.git"), "nothing git writes\n");
+        disk
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        name.split('/')
+            .fold(self.base.clone(), |path, part| path.join(part))
+    }
+}
+
+/// `home` is a folder that is not there, as on a machine whose home is elsewhere.
+fn find_from(root: &Path, dirs: &[PathBuf], home: Option<&Path>) -> Searched {
+    search(
+        dirs,
+        &[vec![tool_file()]],
+        &[root.to_path_buf()],
+        home.map(|home| home.as_os_str()),
+        Path::is_file,
+    )
+}
+
+fn find(root: &Path, dirs: &[PathBuf]) -> Searched {
+    find_from(root, dirs, None)
+}
+
+#[track_caller]
+fn assert_found(searched: &Searched, dir: &Path, folders: &[PathBuf]) {
+    assert_eq!(searched.program, Ok(dir.join(tool_file())));
+    assert_eq!(searched.folders, folders, "the PATH for what it starts");
+}
+
+#[test]
+fn a_search_goes_on_past_the_repository() {
+    for inside in [
+        "repo/bin",             // the checkout
+        "repo/sub/vendor/bin",  // another repository inside it
+        "repo/.git/bin",        // its Git directory
+        "linked/bin",           // another checkout of the same repository
+        "linked/sub/other/bin", // another repository inside that one
+        "relative/bin",         // one recorded with relative paths
+        "unrecorded/bin",       // one that only says so itself
+        "disguised/bin",        // one that says otherwise
+        "unreadable/bin",       // nobody knows whose
+    ] {
+        for from in ["repo/sub", "linked"] {
+            let disk = Disk::with_repositories();
+            let (local, foreign, outside) =
+                (disk.at(inside), disk.at("foreign/bin"), disk.at("usr/bin"));
+            for dir in [&local, &foreign, &outside] {
+                tool_in(dir);
+            }
+            let root = disk.at(from);
+            let case = format!("{inside} from {from}");
+
+            let found = find(&root, &[local.clone(), outside.clone()]);
+            assert_eq!(found.program, Ok(outside.join(tool_file())), "{case}");
+            assert_eq!(found.folders, std::slice::from_ref(&outside), "{case}");
+
+            // A checkout of another repository is an installation like any other.
+            let found = find(&root, &[local.clone(), foreign.clone(), outside.clone()]);
+            assert_eq!(found.program, Ok(foreign.join(tool_file())), "{case}");
+            assert_eq!(found.folders, [foreign, outside], "{case}");
+
+            let found = find(&root, std::slice::from_ref(&local));
+            assert_eq!(
+                found.program,
+                Err(NotFound::OnlyInside(local.clone())),
+                "{case}"
+            );
+            assert!(found.folders.is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn without_an_answer_about_the_root_no_checkout_is_trusted() {
+    let disk = Disk::with_repositories();
+    let (foreign, outside) = (disk.at("foreign/bin"), disk.at("usr/bin"));
+    tool_in(&foreign);
+    tool_in(&outside);
+    let found = find(&disk.at("unreadable"), &[foreign.clone(), outside.clone()]);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+
+    // The same when one record of the repository cannot be read.
+    write(&disk.at("repo/.git/worktrees/broken/gitdir"), "\n");
+    let found = find(&disk.at("repo"), &[foreign, outside.clone()]);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+/// A bare repository has no checkout of its own, and worktrees all the same.
+#[test]
+fn the_worktrees_of_a_bare_repository_are_known() {
+    let disk = Disk::new();
+    git_dir(&disk.at("bare.git"));
+    for dir in ["bare.git/hooks", "alone"] {
+        std::fs::create_dir_all(disk.at(dir)).unwrap();
+    }
+    let own = disk.at("recorded/.git").display().to_string();
+    linked_checkout(&disk.at("bare.git"), &disk.at("recorded"), Some(&own), None);
+    linked_checkout(&disk.at("bare.git"), &disk.at("unrecorded"), None, None);
+    let outside = disk.at("usr/bin");
+    let inside = ["bare.git/bin", "recorded/bin", "unrecorded/bin"].map(|name| disk.at(name));
+    for dir in inside.iter().chain([&outside]) {
+        tool_in(dir);
+    }
+    for root in ["bare.git", "bare.git/hooks", "recorded"] {
+        for local in &inside {
+            let found = find(&disk.at(root), &[local.clone(), outside.clone()]);
+            assert_found(&found, &outside, std::slice::from_ref(&outside));
+        }
+    }
+    let dirs = [inside[1].clone(), outside];
+    let found = find(&disk.at("alone"), &dirs);
+    assert_found(&found, &dirs[0], &dirs);
+}
+
+/// The Git directory of a checkout can lie apart from it, and a submodule's in its
+/// superproject's.
+#[test]
+fn from_a_git_directory_its_checkouts_are_known() {
+    let disk = Disk::new();
+    for dir in ["apart.git", "super/.git", "super/.git/modules/sub"] {
+        git_dir(&disk.at(dir));
+    }
+    let apart = format!("gitdir: {}\n", disk.at("apart.git").display());
+    write(&disk.at("apart/.git"), &apart);
+    write(&disk.at("super/sub/.git"), "gitdir: ../.git/modules/sub\n");
+    let own = disk.at("subtree/.git").display().to_string();
+    let sub = disk.at("super/.git/modules/sub");
+    linked_checkout(&sub, &disk.at("subtree"), Some(&own), None);
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    for (root, inside) in [
+        ("apart.git", "apart/bin"),
+        ("apart", "apart/bin"),
+        ("super/.git/modules/sub", "subtree/bin"),
+        ("super/.git/modules/sub", "super/sub/bin"),
+        ("super/.git/modules/sub", "super/bin"),
+        ("super/sub", "subtree/bin"),
+        // Only here: the private folder Git keeps for one worktree.
+        ("super/.git/modules/sub/worktrees/subtree", "super/sub/bin"),
+    ] {
+        let inside = disk.at(inside);
+        tool_in(&inside);
+        let found = find(&disk.at(root), &[inside.clone(), outside.clone()]);
+        let case = format!("{} from {root}", inside.display());
+        assert_eq!(found.program, Ok(outside.join(tool_file())), "{case}");
+        assert_eq!(found.folders, std::slice::from_ref(&outside), "{case}");
+    }
+}
+
+/// A question about no folder at all is a mistake of the caller, not a free pass.
+#[test]
+fn a_search_needs_a_root() {
+    let disk = Disk::new();
+    let dir = disk.at("bin");
+    tool_in(&dir);
+    let dirs = std::slice::from_ref(&dir);
+    let found = search(dirs, &[vec![tool_file()]], &[], None, Path::is_file);
+    assert!(matches!(found.program, Err(NotFound::Unreadable(_))));
+    assert!(found.folders.is_empty());
+    assert!(!is_outside(&dir, &[], None));
+}
+
+/// Started for real: the tool that was found leaves its mark, the one inside does not.
+#[cfg(unix)]
+#[test]
+fn every_link_on_the_way_is_judged() {
+    use crate::procguard::LockedSpawn;
+    use std::os::unix::fs::symlink;
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    for dir in ["repo/bin", "elsewhere", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    std::fs::create_dir_all(disk.at("home")).unwrap();
+    for (link, target) in [
+        ("into", disk.at("repo/bin")),
+        (
+            "home/tool-under-test",
+            PathBuf::from("../repo/bin/tool-under-test"),
+        ),
+        ("repo/out", disk.at("elsewhere")),
+        ("twice", disk.at("repo/out")),
+        ("fine", disk.at("usr/bin")),
+        ("repo/bin/up", PathBuf::from("../../elsewhere")),
+    ] {
+        symlink(target, disk.at(link)).unwrap();
+    }
+    let fine = disk.at("fine");
+    let mut dirs: Vec<PathBuf> = ["into", "home", "repo/out", "twice", "repo/bin/up"]
+        .map(|name| disk.at(name))
+        .into();
+    dirs.push(disk.at("repo/bin").join("..").join("bin"));
+    for dir in dirs {
+        let first = dir.join(TOOL);
+        assert!(first.is_file(), "an ordinary search finds {first:?}");
+        let found = find(&disk.at("repo"), &[dir, fine.clone()]);
+        // Named as on PATH, not as the file it leads to.
+        assert_found(&found, &fine, std::slice::from_ref(&fine));
+        let program = found.program.unwrap();
+        let ended = std::process::Command::new(program).status_locked();
+        assert!(ended.unwrap().success());
+        assert!(disk.at("fine/ran").exists());
+        std::fs::remove_file(disk.at("fine/ran")).unwrap();
+        for inside in ["repo/bin/ran", "elsewhere/ran"] {
+            assert!(!disk.at(inside).exists(), "{inside}");
+        }
+    }
+}
+
+/// A path that goes into the repository and comes out again by `..` depends on what is
+/// in there: whoever writes in the repository can put a link in its place.
+#[cfg(unix)]
+#[test]
+fn a_path_that_only_passes_through_is_inside() {
+    use std::os::unix::fs::symlink;
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    for dir in ["tools", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    std::fs::create_dir_all(disk.at("repo/scripts/x")).unwrap();
+    std::fs::create_dir_all(disk.at("links")).unwrap();
+    let through = disk.at("repo/scripts/x").join("../../../tools");
+    let entry = disk.at("repo/scripts").join("../../tools");
+    symlink(through.join(TOOL), disk.at("links").join(TOOL)).unwrap();
+    symlink(&through, disk.at("folder")).unwrap();
+    let outside = disk.at("usr/bin");
+    for dir in [entry, through, disk.at("links"), disk.at("folder")] {
+        assert!(dir.join(TOOL).is_file(), "an ordinary search finds it");
+        let found = find(&disk.at("repo"), &[dir.clone(), outside.clone()]);
+        assert_found(&found, &outside, std::slice::from_ref(&outside));
+        let found = find(&disk.at("repo"), std::slice::from_ref(&dir));
+        assert_eq!(found.program, Err(NotFound::OnlyInside(dir)));
+    }
+
+    // Outside, `..` is a step like any other.
+    let around = disk.at("usr/bin").join("..").join("bin");
+    let found = find(&disk.at("repo"), std::slice::from_ref(&around));
+    assert_found(&found, &around, std::slice::from_ref(&around));
+}
+
+/// Nothing remembered lets a path through that has changed since.
+#[cfg(unix)]
+#[test]
+fn a_path_that_changes_is_judged_as_it_is_now() {
+    use std::os::unix::fs::symlink;
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    for dir in ["repo/bin", "good", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    let (tools, outside) = (disk.at("tools"), disk.at("usr/bin"));
+    let dirs = [tools.clone(), outside.clone()];
+
+    // Not there yet: it stays on the child's PATH.
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &outside, &dirs);
+
+    symlink(disk.at("good"), &tools).unwrap();
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &tools, &dirs);
+
+    std::fs::remove_file(&tools).unwrap();
+    symlink(disk.at("repo/bin"), &tools).unwrap();
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+
+    // A path that is not there inside the repository is inside.
+    let absent = disk.at("repo/.venv/bin");
+    let found = find(&disk.at("repo"), &[absent, outside.clone()]);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+/// A `..` behind a link goes up from where the link leads, for the root and for a folder
+/// of `PATH`. Taken out of the text it would be another folder.
+#[cfg(unix)]
+#[test]
+fn a_step_up_behind_a_link_goes_up_from_its_target() {
+    use std::os::unix::fs::symlink;
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("repo/inner/deep")).unwrap();
+    std::fs::create_dir_all(disk.at("start")).unwrap();
+    for dir in ["repo/inner/tools", "start/tools", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    symlink(disk.at("repo/inner/deep"), disk.at("start/link")).unwrap();
+    let (inside, outside) = (disk.at("repo/inner/tools"), disk.at("usr/bin"));
+    let up = disk.at("start/link/..");
+
+    let dirs = [inside, outside.clone()];
+    assert_found(&find(&up, &dirs), &outside, std::slice::from_ref(&outside));
+    let dirs = [disk.at("start/link/../tools"), outside.clone()];
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+
+    // One that ends outside all the way is kept, and as it is written.
+    std::fs::create_dir_all(disk.at("else/deep")).unwrap();
+    tool_in(&disk.at("else/tools"));
+    symlink(disk.at("else/deep"), disk.at("start/away")).unwrap();
+    let written = disk.at("start/away/../tools");
+    let dirs = [written.clone(), outside.clone()];
+    assert_found(&find(&disk.at("repo"), &dirs), &written, &dirs);
+
+    // The root's link leads elsewhere from now on: nothing remembered answers for it.
+    let own = [disk.at("start/tools"), outside.clone()];
+    assert_found(&find(&up, &own), &own[0], &own);
+    std::fs::remove_file(disk.at("start/link")).unwrap();
+    std::fs::create_dir_all(disk.at("start/tools/deep")).unwrap();
+    symlink(disk.at("start/tools/deep"), disk.at("start/link")).unwrap();
+    assert_found(&find(&up, &own), &outside, std::slice::from_ref(&outside));
+}
+
+/// The same for a folder that takes the place of one that was judged before.
+#[test]
+fn a_folder_that_takes_anothers_place_is_judged_anew() {
+    let disk = Disk::new();
+    let (tools, outside) = (disk.at("tools/bin"), disk.at("usr/bin"));
+    for dir in ["project/bin", "tools/bin", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    let dirs = [tools.clone(), outside.clone()];
+    assert_found(&find(&disk.at("project"), &dirs), &tools, &dirs);
+    std::fs::rename(disk.at("tools"), disk.at("old")).unwrap();
+    std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
+    let found = find(&disk.at("project"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+/// A checkout added after the first question counts at once, and so does a `.git` that
+/// is there only since then.
+#[test]
+fn a_repository_that_changes_is_read_again() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (side, outside) = (disk.at("side/bin"), disk.at("usr/bin"));
+    tool_in(&side);
+    tool_in(&outside);
+    let dirs = [side.clone(), outside.clone()];
+    assert_found(&find(&disk.at("repo"), &dirs), &side, &dirs);
+    let own = disk.at("side/.git").display().to_string();
+    linked_checkout(&disk.at("repo/.git"), &disk.at("side"), Some(&own), None);
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+
+    // A folder below the root of a repository that is only now made one.
+    let (plain, bin) = (disk.at("project/sub"), disk.at("project/bin"));
+    std::fs::create_dir_all(&plain).unwrap();
+    tool_in(&bin);
+    let dirs = [bin.clone(), outside.clone()];
+    assert_found(&find(&plain, &dirs), &bin, &dirs);
+    main_checkout(&plain);
+    write(&plain.join("bin").join(tool_file()), "#!/bin/sh\n");
+    let dirs = [plain.join("bin"), outside.clone()];
+    let found = find(&plain, &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+#[test]
+fn a_folder_that_depends_on_the_working_folder_is_left_out() {
+    let disk = Disk::new();
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    let mut dirs: Vec<PathBuf> = ["", ".", "bin", "../work"].map(PathBuf::from).into();
+    dirs.push(outside.clone());
+    dirs.push(PathBuf::new());
+    let found = find(&disk.at("absent"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+#[test]
+fn a_search_says_why_nothing_was_found() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let bin = disk.at("repo/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A folder that is left out does not make a program that is not in it "inside".
+    let found = find(&disk.at("repo"), std::slice::from_ref(&bin));
+    assert_eq!(found.program, Err(NotFound::Nowhere));
+    tool_in(&bin);
+    let found = find(&disk.at("repo"), std::slice::from_ref(&bin));
+    assert_eq!(found.program, Err(NotFound::OnlyInside(bin)));
+    let found = find(&disk.at("repo"), &[disk.at("absent")]);
+    assert_eq!(found.program, Err(NotFound::Nowhere));
+}
+
+/// A home folder kept in Git is a repository like any other, with no exception. Below
+/// it, a project of its own does not reach up.
+#[test]
+fn a_home_folder_kept_in_git_is_a_repository() {
+    let disk = Disk::new();
+    let home = disk.at("home");
+    main_checkout(&home);
+    main_checkout(&disk.at("home/project"));
+    std::fs::create_dir_all(disk.at("home/plain/sub")).unwrap();
+    let (local, outside) = (disk.at("home/.local/bin"), disk.at("usr/bin"));
+    tool_in(&local);
+    tool_in(&outside);
+    let dirs = [local.clone(), outside.clone()];
+    let found = find_from(&disk.at("home/project"), &dirs, Some(&home));
+    assert_found(&found, &local, &dirs);
+    for root in ["home", "home/plain", "home/plain/sub"] {
+        let found = find_from(&disk.at(root), &dirs, Some(&home));
+        assert_found(&found, &outside, std::slice::from_ref(&outside));
+    }
+}
+
+/// A folder in no repository stands for itself, but not when it holds the home folder:
+/// an app started from the Dock works in `/`.
+#[test]
+fn a_folder_in_no_repository_is_no_boundary_around_the_home_folder() {
+    let disk = Disk::new();
+    let home = disk.at("users/me");
+    let (local, unpacked) = (
+        disk.at("users/me/.local/bin"),
+        disk.at("users/me/unpacked/bin"),
+    );
+    tool_in(&local);
+    tool_in(&unpacked);
+    let dirs = [unpacked.clone(), local.clone()];
+    let root = home.ancestors().last().unwrap().to_path_buf();
+    for from in [root.clone(), disk.at("users"), home.clone()] {
+        let found = find_from(&from, &dirs, Some(&home));
+        assert_found(&found, &unpacked, &dirs);
+    }
+    let found = find_from(&disk.at("users/me/unpacked"), &dirs, Some(&home));
+    assert_found(&found, &local, std::slice::from_ref(&local));
+
+    // With `/` as one root, the other one counts as it does alone.
+    main_checkout(&disk.at("users/me/unpacked"));
+    let found = search(
+        &dirs,
+        &[vec![tool_file()]],
+        &[root, disk.at("users/me/unpacked")],
+        Some(home.as_os_str()),
+        Path::is_file,
+    );
+    assert_found(&found, &local, std::slice::from_ref(&local));
+}
+
+#[test]
+fn one_round_of_names_is_looked_for_in_every_folder_before_the_next() {
+    let disk = Disk::new();
+    let (first, second) = (disk.at("first"), disk.at("second"));
+    write(&first.join("git.cmd"), "script");
+    write(&second.join("git.exe"), "program");
+    let rounds = [vec!["git.exe".to_string()], vec!["git.cmd".to_string()]];
+    let dirs = [first.clone(), second.clone()];
+    let repo = [disk.at("absent")];
+    let found = search(&dirs, &rounds, &repo, None, Path::is_file);
+    assert_eq!(found.program, Ok(second.join("git.exe")));
+    assert_eq!(found.folders, dirs);
+    let found = search(&dirs[..1], &rounds, &repo, None, Path::is_file);
+    assert_eq!(found.program, Ok(first.join("git.cmd")));
+}
+
+#[test]
+fn a_noted_repository_counts_from_then_on() {
+    let disk = Disk::with_repositories();
+    let bin = disk.at("linked/bin");
+    tool_in(&bin);
+    let program = bin.join(tool_file());
+    let known = |disk: &Disk| {
+        let known = super::outside::known_repositories();
+        assert!(known.contains(&std::env::current_dir().unwrap()));
+        known.contains(&disk.at("repo"))
+    };
+    assert!(!known(&disk));
+    assert!(is_outside(&program, &[disk.at("foreign")], None));
+    note_repository(&disk.at("repo"));
+    assert!(known(&disk));
+    assert!(!is_outside(
+        &program,
+        &super::outside::known_repositories(),
+        None
+    ));
+    assert_eq!(
+        with_working_folder(vec![std::env::current_dir().unwrap()]).len(),
+        1
+    );
+}
+
+/// What a question costs, in file accesses. The first about a repository reads it; the
+/// ones after it look only at what tells that it changed, and at the paths themselves.
+#[cfg(unix)]
+#[test]
+fn a_second_question_does_not_read_the_repository_again() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    for n in 0..30 {
+        let dir = disk.at(&format!("lane-{n}"));
+        let own = dir.join(".git").display().to_string();
+        linked_checkout(&disk.at("repo/.git"), &dir, Some(&own), None);
+    }
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    let ask = || find(&disk.at("repo"), std::slice::from_ref(&outside));
+    let (first, found) = disk::counted(ask);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+    let (second, found) = disk::counted(ask);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+    assert!(first > 60, "every record is read: {first}");
+    // Three for the repository, one for each part of the folder's path, and two for the
+    // program in it.
+    let parts = outside.components().count();
+    assert_eq!(second, 3 + parts + 2);
+}
+
+/// Windows takes a `..` out of the text of a path, and what a link in front of it means
+/// with it. Such a folder is not used, and a program in it does not count as missing.
+#[cfg(windows)]
+#[test]
+fn a_folder_with_a_step_up_is_not_judged_on_windows() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("usr/lib")).unwrap();
+    tool_in(&disk.at("usr/bin"));
+    let up = disk.at("usr/lib").join("..").join("bin");
+    let found = find(&disk.at("repo"), std::slice::from_ref(&up));
+    assert!(matches!(found.program, Err(NotFound::Unreadable(_))));
+    assert!(found.folders.is_empty());
+    let dirs = [up, disk.at("usr/bin")];
+    let found = find(&disk.at("repo"), &dirs);
+    assert_found(&found, &dirs[1], &dirs[1..]);
+}
+
+/// With nothing left there is a path where nothing is, never the bare name: the system
+/// would look for that on `PATH` once more. The person is told which folder it is in.
+#[test]
+fn a_program_that_is_only_inside_is_not_started_and_the_folder_is_named() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let bin = disk.at("repo/tools");
+    tool_in(&bin);
+    let ask = |name: &str, folders: &[PathBuf], roots: &[PathBuf]| {
+        program_outside(name, &[vec![tool_file()]], folders, None, roots)
+    };
+    let repo = [disk.at("repo")];
+    let (program, folders) = ask(TOOL, std::slice::from_ref(&bin), &repo);
+    assert!(program.is_absolute());
+    assert!(!program.exists());
+    assert!(folders.is_empty());
+    let cmd = std::process::Command::new(&program);
+    let error = super::run_bounded(cmd, TOOL, Duration::from_secs(20), None).unwrap_err();
+    let message = error.message().to_string();
+    assert_eq!(
+        message,
+        format!(
+            "Failed to spawn {TOOL}: Waylode didn't use the {TOOL} it found. The app shows why."
+        )
+    );
+    assert_eq!(
+        super::for_a_person(message.clone()),
+        format!(
+            "Failed to spawn {TOOL}: {TOOL} was found only inside this project ({}), so Waylode \
+             doesn't use it. Install {TOOL} outside the project, then try again.",
+            bin.display()
+        )
+    );
+    assert!(!super::is_spawn_not_found(&message));
+    assert!(!bin.join("ran").exists());
+
+    // One that is nowhere is simply not installed, and says so as before.
+    let (program, _) = ask(TOOL, &[disk.at("absent")], &repo);
+    assert!(program.is_absolute());
+    assert!(!program.exists());
+    assert_eq!(refused_program_message(program.as_os_str()), None);
+    // A repository that cannot be read is neither.
+    let (program, _) = ask(TOOL, &[disk.at("absent")], &[]);
+    let message = super::for_a_person(refused_program_message(program.as_os_str()).unwrap());
+    assert!(message.contains("could not tell"), "{message}");
+}
+
+/// The folders a running program was started with are judged as they were picked: one that
+/// is not there is no reason to replace it, unless its place is in a repository.
+#[test]
+fn a_folder_that_is_not_there_is_no_reason_against_a_running_program() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("usr/bin")).unwrap();
+    let roots = [disk.at("repo")];
+    let keeps = |names: &[&str]| {
+        let folders: Vec<PathBuf> = names.iter().map(|name| disk.at(name)).collect();
+        let kept = super::outside::none_is_inside(&folders, &roots, None);
+        let picked = search(&folders, &[], &roots, None, |_| false).folders;
+        assert_eq!(kept, picked == folders, "{names:?}");
+        kept
+    };
+    assert!(keeps(&[]));
+    assert!(keeps(&["usr/bin", "usr/local/go/bin", "gone"]));
+    assert!(!keeps(&["usr/bin", "repo/tools"]));
+    assert!(!keeps(&["repo"]));
+}
+
+/// Which of the folders on `PATH` a child sees, and where its program comes from, for each
+/// kind of child. Git comes from outside for all of them.
+#[test]
+fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (bin, outside) = (disk.at("repo/node_modules/.bin"), disk.at("usr/bin"));
+    let git = if cfg!(windows) { "git.exe" } else { "git" };
+    for dir in [&bin, &outside] {
+        tool_in(dir);
+        std::fs::copy(dir.join(tool_file()), dir.join(git)).unwrap();
+    }
+    let path = std::env::join_paths([&bin, &outside]).unwrap();
+    let (repo, home) = (disk.at("repo"), disk.at("home"));
+    let build = |program: &str, source| {
+        let (path, home) = (Some(path.as_os_str()), Some(home.as_os_str()));
+        let cmd = build_capture_command_in(program, &[], Some(&repo), &[], path, home, source);
+        let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+        let child = child
+            .and_then(|(_, value)| value)
+            .expect("a PATH")
+            .to_owned();
+        let sees = std::env::split_paths(&child).any(|dir| dir == bin);
+        (PathBuf::from(cmd.get_program()), sees)
+    };
+    let (there, project) = (outside.join(tool_file()), bin.join(tool_file()));
+    assert_eq!(build(TOOL, PathSource::Inherited), (there.clone(), false));
+    assert_eq!(build(TOOL, PathSource::ForAgent), (there, true));
+    assert_eq!(build(TOOL, PathSource::WithProject), (project, true));
+    for source in [PathSource::ForAgent, PathSource::WithProject] {
+        assert_eq!(
+            build("git", source),
+            (outside.join(git), true),
+            "{source:?}"
+        );
+    }
+    assert_eq!(
+        build("git", PathSource::Inherited),
+        (outside.join(git), false)
+    );
+}
+
+/// A `.cmd` that starts a program by name, in a repository that has one of that name in its
+/// top folder. A person's own command and a local CI step mean the one that is there.
+#[cfg(windows)]
+#[test]
+fn a_script_does_not_look_in_the_current_folder_first() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
+    write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
+    write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");
+    let path = disk.at("usr/bin").into_os_string();
+    let home = disk.at("home");
+    let said = |source| {
+        let (path, home) = (Some(path.as_os_str()), Some(home.as_os_str()));
+        let repo = disk.at("repo");
+        let cmd = build_capture_command_in("shim.cmd", &[], Some(&repo), &[], path, home, source);
+        let run = super::run_bounded(cmd, "shim", Duration::from_secs(60), None).unwrap();
+        String::from_utf8_lossy(&run.stdout).trim().to_string()
+    };
+    assert_eq!(said(PathSource::Inherited), "outside");
+    assert_eq!(said(PathSource::ForAgent), "outside");
+    assert_eq!(said(PathSource::WithProject), "inside");
+}
+
+/// A program named by its path is started as it is; what it starts by name is not taken
+/// from the repository it works in.
+#[cfg(unix)]
+#[test]
+fn a_program_named_by_its_path_gets_no_folder_of_the_repository() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (bin, outside) = (disk.at("repo/tools"), disk.at("usr/bin"));
+    let path = std::env::join_paths([&bin, &outside]).unwrap();
+    let mut cmd = std::process::Command::new("/usr/bin/true");
+    cmd.current_dir(disk.at("repo"));
+    default_child_path_with_env(&mut cmd, Some(&path), Some(disk.at("home").as_os_str()));
+    let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+    let child = child.and_then(|(_, value)| value).expect("a PATH");
+    let folders: Vec<PathBuf> = std::env::split_paths(child).collect();
+    assert!(folders.contains(&outside), "{folders:?}");
+    assert!(!folders.contains(&bin), "{folders:?}");
+}
+
+/// The program of a terminal session is a path in every case, and with none to start the
+/// person reads why.
+#[test]
+fn a_session_starts_a_path_or_says_why_not() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (bin, outside) = (disk.at("repo/tools"), disk.at("usr/bin"));
+    tool_in(&bin);
+    let start = |folders: &[&PathBuf]| {
+        let path = std::env::join_paths(folders).unwrap();
+        let home = disk.at("home");
+        program_to_start(TOOL, Some(&path), Some(home.as_os_str()), &disk.at("repo"))
+    };
+    let program = start(&[&bin, &outside]);
+    assert!(Path::new(&program).is_absolute());
+    let why = super::for_a_person(not_startable(program.as_ref()).expect("only inside"));
+    assert!(why.contains("only inside this project"), "{why}");
+    let program = start(&[&outside]);
+    assert!(Path::new(&program).is_absolute());
+    let why = not_startable(program.as_ref()).expect("nowhere");
+    assert!(why.contains("is not installed"), "{why}");
+    assert!(!why.contains("os error"), "{why}");
+    tool_in(&outside);
+    let program = start(&[&bin, &outside]);
+    assert_eq!(Path::new(&program), outside.join(tool_file()));
+    assert_eq!(not_startable(program.as_ref()), None);
+    assert_eq!(
+        program_to_start("/bin/sh", None, None, &disk.at("repo")),
+        "/bin/sh"
+    );
+}
+
+/// The lookup without a folder leaves out every repository that is open.
+#[test]
+fn a_tool_is_not_found_inside_a_repository_that_is_open() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let bin = disk.at("repo/tools");
+    tool_in(&bin);
+    let home = disk.at("home");
+    let find = || find_external_tool_with(TOOL, Some(bin.as_os_str()), Some(home.as_os_str()));
+    assert_eq!(find().map(PathBuf::from), Some(bin.join(tool_file())));
+    super::note_repository(&disk.at("repo"));
+    assert_eq!(find(), None);
+}

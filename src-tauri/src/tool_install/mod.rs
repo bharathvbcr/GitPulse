@@ -1101,11 +1101,13 @@ fn resolve_status_in(tool: ExternalTool, manifest: &release::DistManifest) -> To
         path: None,
         lookup: ToolLookup::Missing,
         version: None,
-        reason: Some(format!(
-            "{} is not installed (searched env, saved config, PATH; set {} or run setup)",
-            tool.as_str(),
-            tool.env_bin()
-        )),
+        reason: Some(companion::there_but_not_used(tool).unwrap_or_else(|| {
+            format!(
+                "{} is not installed (searched env, saved config, PATH; set {} or run setup)",
+                tool.as_str(),
+                tool.env_bin()
+            )
+        })),
         source_checkout: source.map(|p| p.display().to_string()),
         install_ready,
         install_block,
