@@ -179,8 +179,11 @@
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
-  /** Whoever filled the form wants to know if it is sent. */
-  let composeSent = $state.raw<((message: string) => void) | undefined>(undefined);
+  /**
+   * Whoever filled the form wants to know if it is sent. A form no request opened
+   * starts from the kept draft, which may have their text in it.
+   */
+  let composeSent = $state.raw<((message: string) => void) | undefined>(maviStore.tellOwed);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
   export function compose(request: MaviComposeRequest) {
@@ -198,7 +201,7 @@
 
   export function startFreshThread() {
     composeId += 1;
-    composeSent = undefined;
+    composeSent = maviStore.tellOwed;
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
@@ -344,7 +347,7 @@
     const chosen = pendingHandoff;
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
     composeId += 1;
-    composeSent = undefined;
+    composeSent = maviStore.tellOwed;
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;

@@ -1349,12 +1349,13 @@ fn refresh_leaving_finished_builds(repo_path: &str) -> LiveRefreshOutcome {
             return outcome;
         }
     }
-    live_refresh_uncollected(
+    live_refresh_collecting(
         repo_path,
         false,
         Instant::now(),
         LiveBuildRun::Detached,
         crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        false,
     )
 }
 
@@ -1793,19 +1794,8 @@ fn live_refresh_gated(
     live_refresh_collecting(repo_path, repo_changed, now, run, edits_refresh, true)
 }
 
-/// [`live_refresh_gated`] without the collecting: an outcome that is parked for
-/// `repo_path` stays parked.
-fn live_refresh_uncollected(
-    repo_path: &str,
-    repo_changed: bool,
-    now: Instant,
-    run: LiveBuildRun,
-    edits_refresh: bool,
-) -> LiveRefreshOutcome {
-    live_refresh_collecting(repo_path, repo_changed, now, run, edits_refresh, false)
-}
-
-/// Both of the above. `collect` says whether a finished build is the answer.
+/// [`live_refresh_gated`], with `collect` off for an ask that must leave an
+/// outcome parked for `repo_path` where it is.
 fn live_refresh_collecting(
     repo_path: &str,
     repo_changed: bool,

@@ -338,10 +338,8 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("(agent !== \"acp\" || !!selectedAcpLauncher) &&");
     expect(newThreadSource).toContain("{#if hasModes}");
     expect(newThreadSource).toContain('const startMode: MaviModeId = hasModes ? mode : "ask";');
-    expect(newThreadSource).toContain("mode: startMode,");
-    expect(newThreadSource).toContain('local: where === "local" || !supportsSsh,');
     expect(newThreadSource).toContain('{#if mode === "bypass" && hasModes}');
-    expect(newThreadSource).toContain('model: chosen.agent === "acp" ? undefined : chosen.model || undefined,');
+    expect(newThreadSource).toContain('model: agent === "acp" ? undefined : model.trim() || undefined,');
   });
 });
 

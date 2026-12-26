@@ -477,7 +477,7 @@
       attachments = [...saved.attachments];
       const held = newThreadProviders.get(key);
       agentChosen = Boolean(held || saved.agent);
-      const next: MaviAgentKind = held?.backend ?? saved.agent ?? untrack(() => maviPrefs.defaultAgent);
+      const next = held?.backend ?? saved.agent ?? untrack(() => maviPrefs.defaultAgent);
       agent = next;
       launcherId = held?.launcherId ?? null;
       model = held?.model ?? saved.model ?? seededModelFor(next);
@@ -497,8 +497,8 @@
       const next = untrack(() => maviPrefs.defaultAgent);
       agent = next;
       launcherId = null;
-      effort = "";
       model = seededModelFor(next);
+      effort = "";
       mode = seededMode();
     }
   });
@@ -581,7 +581,8 @@
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     void acpLaunchers.load();
     if (message) fit();
-    if (seed.dropped > 0) {
+    // A joined draft says this under its message.
+    if (seed.dropped > 0 && !seed.joined) {
       toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${seed.dropped} skipped).`);
     }
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
@@ -917,7 +918,7 @@
       dir: dir.trim(),
       mode: startMode,
       acknowledged: startMode === "bypass" ? acknowledged : false,
-      model: model.trim(),
+      model: agent === "acp" ? undefined : model.trim() || undefined,
       effort: agent === "claude" && effort ? effort : undefined,
       newWorktree,
       keepAgyModel: agyModelDiffersFromDefault && applyAgyModelAsDefault,
@@ -930,7 +931,7 @@
         let repoPath = startedRepo;
         if (!repoPath) return;
         if (chosen.keepAgyModel) {
-          await persistAgyModelDefault(chosen.model);
+          await persistAgyModelDefault(chosen.model ?? "");
         }
         if (chosen.newWorktree) {
           repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
@@ -965,7 +966,7 @@
         ...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),
         mode: chosen.mode,
         acknowledged: chosen.acknowledged,
-        model: chosen.agent === "acp" ? undefined : chosen.model || undefined,
+        model: chosen.model,
         effort: chosen.effort,
         firstMessage: finalMessage,
         onFirstMessageSent: () => sent?.(finalMessage),
@@ -997,7 +998,6 @@
     composerDraftStore.set(key, { ...held, message: rest, attachments: added });
     if (draftKey === key) {
       message = rest;
-      joinedDraft = false;
       attachments = added;
       caret = rest.length;
     }

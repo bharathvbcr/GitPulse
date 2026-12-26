@@ -1607,6 +1607,19 @@ class MaviStore {
   /** Who is told when a text they placed is sent, by that text. */
   readonly #owed = new Map<string, (message: string) => void>();
 
+  /**
+   * Tells whoever placed a text that is in `sent` that it went out. A form
+   * opened without a request may hold the draft their text is in: the request
+   * ended when the first form took it.
+   */
+  readonly tellOwed = (sent: string): void => {
+    for (const [text, told] of [...this.#owed]) {
+      if (!text || !sent.includes(text)) continue;
+      this.#owed.delete(text);
+      told(sent);
+    }
+  };
+
   requestCompose(message: string, options: ComposeOptions = {}): void {
     this.#composeId += 1;
     // The form adds this below what is unsent, so whoever filled it before is

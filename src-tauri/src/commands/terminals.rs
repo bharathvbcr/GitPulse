@@ -71,6 +71,8 @@ pub async fn cmd_terminal_spawn(
                          program, arguments, environment, permission mode or conversation."
                     )));
                 }
+                // The launcher is looked for outside this repository too.
+                crate::engine::process::note_repository(std::path::Path::new(&repo_path));
                 Some(crate::tool_config::terminal_launcher(&id).map_err(CommandError::plain)?)
             }
             None => None,

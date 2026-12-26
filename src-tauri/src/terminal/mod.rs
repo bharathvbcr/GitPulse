@@ -7091,8 +7091,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    // A container brings its own program; every other session needs one from here.
     if container_lane.is_none() {
+        // A container brings its own program; every other session needs one from here.
         if let Some(refusal) = inner_pty.refusal {
             return Err(format!("Failed to spawn process '{shell}': {refusal}").into());
         }
