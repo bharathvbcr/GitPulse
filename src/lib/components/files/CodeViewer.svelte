@@ -21,6 +21,7 @@
   } from "../../files/syntaxHighlight";
   import {
     highlightDocument,
+    MAX_HIGHLIGHT_CHARS,
     usesTreeSitter,
   } from "../../diff/highlight";
   import { copyText } from "../../desktop/clipboard";
@@ -253,12 +254,46 @@
 
   function handleTokenClick(event: MouseEvent, lineText: string, clickedText: string, tokenStartOffset: number) {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const direct = extractIdentifierAt(lineText, tokenStartOffset + 1);
-    const symbolName = direct?.name ?? pickIdentifierOnLine(clickedText, 1);
+    const symbolName =
+      lineText.length > MAX_HIGHLIGHT_CHARS
+        ? identifierUnderPointer(event, lineText)
+        : (extractIdentifierAt(lineText, tokenStartOffset + 1)?.name ?? pickIdentifierOnLine(clickedText, 1));
     if (!symbolName) return;
     event.preventDefault();
     event.stopPropagation();
     void jumpToSymbolDefinition(symbolName);
+  }
+
+  /**
+   * The identifier drawn under the pointer, or null when it is on anything else.
+   *
+   * A line past the highlight limit is one token, so the token says nothing
+   * about which name was clicked. Guessing would open the wrong definition.
+   */
+  function identifierUnderPointer(event: MouseEvent, lineText: string): string | null {
+    // Older WebKit has only the second of these.
+    const position = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+    const range = position ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
+    const node = position?.offsetNode ?? range?.startContainer;
+    let offset = position?.offset ?? range?.startOffset ?? 0;
+    if (!(node instanceof Text) || !(event.currentTarget as Node).contains(node)) return null;
+    if (offset > 0) {
+      // A caret sits in the nearest gap, which is past the character when its right half is clicked.
+      const before = document.createRange();
+      before.setStart(node, offset - 1);
+      before.setEnd(node, offset);
+      if (before.getBoundingClientRect().right > event.clientX) offset -= 1;
+    }
+    if (showWhitespace) {
+      // Each tab is drawn as four characters.
+      let shown = 0;
+      let index = 0;
+      while (index < lineText.length && (shown += lineText[index] === "\t" ? 4 : 1) <= offset) index += 1;
+      offset = index;
+    }
+    const found = extractIdentifierAt(lineText, offset, true);
+    // The lookup also accepts the name that ends just before the offset.
+    return found && offset < found.endCol ? found.name : null;
   }
 
   function tokenOffsetInLine(tokens: readonly SyntaxToken[], tokenIndex: number): number {
@@ -408,6 +443,8 @@
   });
 
   function tokensForLine(line: string, lineIdx: number): SyntaxToken[] {
+    // A span per token of a minified line freezes the view, so it is drawn plain.
+    if (line.length > MAX_HIGHLIGHT_CHARS) return [{ text: line, type: "text" }];
     const cached = treeSitterLines?.[lineIdx];
     if (cached) return cached;
     return tokenizeLineWithCarry(line ?? "", language, carryAt(lineIdx)).tokens;

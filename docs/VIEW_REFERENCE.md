@@ -307,7 +307,7 @@ name in the command palette, which also keeps `Open Search — …` and
 ### 2.1 Explorer
 
 - **IDE File Explorer**: Recursive directory tree navigation with real-time Git status markers (staged, unstaged, untracked, ignored).
-- **Virtualized Code Viewer**: High-performance line-virtualized code viewer. Syntax highlighting has one owner and two backends: MarkDev tree-sitter for Rust / JavaScript / TypeScript / Python / JSON / shell, and the existing regex tokenizer for the rest of the supported set. Virtualized row heights scale proportionally with editor zoom stops (70%–160%) via `scaledRowHeight`, preventing line overlaps and row clipping at compact zoom.
+- **Virtualized Code Viewer**: High-performance line-virtualized code viewer. Syntax highlighting has one owner and two backends: MarkDev tree-sitter for Rust / JavaScript / TypeScript / Python / JSON / shell, and the existing regex tokenizer for the rest of the supported set. A line over 2,000 characters (minified code, an embedded blob) is drawn without colour; the lines around it keep theirs. Virtualized row heights scale proportionally with editor zoom stops (70%–160%) via `scaledRowHeight`, preventing line overlaps and row clipping at compact zoom.
 - **In-File Search & Filter**: Search with case-sensitivity toggle (`Aa`), regular expression support (`.*`), match count badges, and keyboard navigation (`Enter` / `Shift+Enter`).
 - **Go To Line**: Fast modal overlay to jump directly to any line number (1–N).
 - **Line Selection & Range Inspection**: Single-click line selection, shift-click line range highlighting, indentation style detection, and file status bar.

@@ -384,6 +384,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- Opening a file with a very long line, such as a minified bundle, no longer freezes
+  the code viewer. A line over 2,000 characters is drawn without colour, and
+  ⌘-click (Ctrl-click) on it looks up the name under the pointer.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
