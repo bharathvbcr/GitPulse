@@ -353,10 +353,54 @@ export interface GraphState {
 
 /** Initial viewport slice rows requested from `cmd_get_commit_graph`. */
 export const INITIAL_VIEWPORT_ROWS = 250;
-/** Rows prefetched above and below the visible viewport on scroll. */
-const SLICE_OVERSCAN_ROWS = 64;
+/** Rows asked for in one slice: several screens, so most scroll steps need no request. */
+const SLICE_ROWS = 600;
+/** A new slice is fetched once fewer than this many held rows remain past the visible ones. */
+const SLICE_MARGIN_ROWS = 64;
+/**
+ * Rows kept on the side the reader is scrolling away from; the rest of the
+ * slice lies ahead. Wider than {@link SLICE_MARGIN_ROWS}, so that turning
+ * round does not immediately run out of rows and fetch again.
+ */
+const SLICE_BEHIND_ROWS = 160;
 /** Maximum rows retained in the client-side sparse window per repository. */
 const SPARSE_WINDOW_MAX_ROWS = 1_200;
+
+/** Whether rows `[start, end)` hold the visible ones and `margin` more on each side, up to the ends of the graph. */
+function rangeCovers(
+  held: { start: number; end: number },
+  visible: { start: number; end: number },
+  margin: number,
+  totalRows: number,
+): boolean {
+  return (
+    Math.max(0, visible.start - margin) >= held.start &&
+    Math.min(totalRows, visible.end + margin) <= held.end
+  );
+}
+
+/** The slice to ask for: {@link SLICE_ROWS} rows, most of them ahead of the visible ones. */
+function planSlice(
+  visible: { start: number; end: number },
+  upwards: boolean,
+  totalRows: number,
+): { start: number; end: number } {
+  const size = Math.max(SLICE_ROWS, visible.end - visible.start + 2 * SLICE_BEHIND_ROWS);
+  const wanted = upwards ? visible.end + SLICE_BEHIND_ROWS - size : visible.start - SLICE_BEHIND_ROWS;
+  const start = Math.max(0, Math.min(wanted, totalRows - size));
+  return { start, end: Math.min(totalRows, start + size) };
+}
+
+/** A viewport slice request that has not settled. */
+interface SliceFlight {
+  controller: AbortController;
+  /** Session asked; a reload can replace it while the request is out. */
+  handle: string;
+  start: number;
+  end: number;
+  /** The rows last asked for, which later requests move without a new call. */
+  visible: { start: number; end: number };
+}
 
 function isSessionEvictedError(err: unknown): boolean {
   return ipcErrorKind(err) === "graph_session_evicted";
@@ -717,8 +761,8 @@ export function createGraphStore(
    * caller left (unless the newer load joined it).
    */
   const loads = new Map<string, AbortController>();
-  /** In-flight viewport slice request per repository, aborted when a newer scroll lands. */
-  const sliceLoads = new Map<string, AbortController>();
+  /** In-flight viewport slice request per repository, aborted once it no longer covers the visible rows. */
+  const sliceLoads = new Map<string, SliceFlight>();
   /** Monotonic per-repo sequence for viewport slice requests. */
   const sliceSeqs = new Map<string, number>();
   let sliceSeqSource = 0;
@@ -1020,7 +1064,7 @@ export function createGraphStore(
         });
       }
       cache.clear();
-      for (const ctrl of sliceLoads.values()) ctrl.abort();
+      for (const flight of sliceLoads.values()) flight.controller.abort();
       sliceLoads.clear();
       sliceSeqs.clear();
       if (visiblePath !== null) {
@@ -1057,7 +1101,7 @@ export function createGraphStore(
       selections.delete(path);
       loads.get(path)?.abort();
       loads.delete(path);
-      sliceLoads.get(path)?.abort();
+      sliceLoads.get(path)?.controller.abort();
       sliceLoads.delete(path);
       sliceSeqs.delete(path);
       warnedSignatures.delete(path);
@@ -1133,7 +1177,7 @@ export function createGraphStore(
       const controller = new AbortController();
       const olderLoad = loads.get(repoPath);
       loads.set(repoPath, controller);
-      sliceLoads.get(repoPath)?.abort();
+      sliceLoads.get(repoPath)?.controller.abort();
       sliceLoads.delete(repoPath);
       // The token vouches for the page held, so it is offered only for a
       // reload of that very page: same query, branch, scope and window. A
@@ -1506,10 +1550,11 @@ export function createGraphStore(
       }
     },
     /**
-     * Ensures the sparse client-side row window covers `[startRow, startRow + count)`
-     * plus adjacent overscan rows. Cancels stale slice requests via `AbortController`,
-     * prunes distant rows to stay O(viewport), and transparently re-opens the backend
-     * session if its cached handle was evicted.
+     * Ensures the held slice covers `[startRow, startRow + count)` plus a margin.
+     * Asks for nothing while it does, or while a request already out covers those
+     * rows; aborts a request that no longer covers them, prunes distant rows to
+     * stay O(viewport), and transparently re-opens the backend session if its
+     * cached handle was evicted.
      */
     requestViewportRange: async (
       startRow: number,
@@ -1524,45 +1569,40 @@ export function createGraphStore(
 
       const safeStart = Math.max(0, Math.min(Math.floor(startRow), cached.totalRows - 1));
       const safeCount = Math.max(1, Math.floor(count));
-      const desiredStart = Math.max(0, safeStart - SLICE_OVERSCAN_ROWS);
-      const desiredEnd = Math.min(
-        cached.totalRows,
-        Math.max(safeStart + safeCount + SLICE_OVERSCAN_ROWS, desiredStart + INITIAL_VIEWPORT_ROWS),
-      );
-      const desiredCount = Math.max(1, desiredEnd - desiredStart);
+      const visible = {
+        start: safeStart,
+        end: Math.min(cached.totalRows, safeStart + safeCount),
+      };
 
-      // Skip IPC if every row in the desired overscan band is already in the sparse window
-      // and the active slice covers the visible band.
-      let allPresent = true;
-      for (let i = desiredStart; i < desiredEnd; i++) {
-        if (!cached.rowWindow.has(i)) {
-          allPresent = false;
-          break;
-        }
-      }
-      if (
-        allPresent &&
-        safeStart >= cached.sliceStart &&
-        safeStart + safeCount <= cached.sliceStart + cached.rows.length
-      ) {
+      const held = { start: cached.sliceStart, end: cached.sliceStart + cached.rows.length };
+      const enough = rangeCovers(held, visible, SLICE_MARGIN_ROWS, cached.totalRows);
+      const inFlight = sliceLoads.get(path);
+      if (inFlight?.handle === cached.graphHandle && rangeCovers(inFlight, visible, 0, cached.totalRows)) {
+        inFlight.visible = visible;
         return;
       }
+      // Landing now would replace the visible rows with ones out of view.
+      inFlight?.controller.abort();
+      sliceLoads.delete(path);
+      if (enough) return;
 
+      // Rows enough below means the shortage is above: the reader is going up.
+      const upwards = Math.min(cached.totalRows, visible.end + SLICE_MARGIN_ROWS) <= held.end;
+      const wanted = planSlice(visible, upwards, cached.totalRows);
       const seq = ++sliceSeqSource;
       sliceSeqs.set(path, seq);
       const token = generations.get(path) ?? 0;
       const controller = new AbortController();
-      const prevSlice = sliceLoads.get(path);
-      sliceLoads.set(path, controller);
-      prevSlice?.abort();
+      const flight: SliceFlight = { controller, handle: cached.graphHandle, ...wanted, visible };
+      sliceLoads.set(path, flight);
 
       try {
         const rawSlice = await invokeFn<CommitGraphSlice | ArrayBuffer | Uint8Array>(
           "cmd_get_commit_graph_slice",
           {
-            handle: cached.graphHandle,
-            startRow: desiredStart,
-            count: desiredCount,
+            handle: flight.handle,
+            startRow: flight.start,
+            count: flight.end - flight.start,
           },
           { signal: controller.signal },
         );
@@ -1572,12 +1612,13 @@ export function createGraphStore(
           ? decodeBinaryCommitGraphSlice(rawSlice)
           : rawSlice;
         const current = cache.get(path);
-        if (!current) return;
+        // A reload that landed meanwhile owns the rows; these are the old graph's.
+        if (!current || current.graphHandle !== flight.handle) return;
 
         for (let i = 0; i < slice.rows.length; i++) {
           current.rowWindow.set(slice.start_row + i, slice.rows[i]);
         }
-        pruneRowWindow(current.rowWindow, safeStart + Math.floor(safeCount / 2));
+        pruneRowWindow(current.rowWindow, Math.floor((flight.visible.start + flight.visible.end) / 2));
 
         current.rows = slice.rows;
         current.commits = slice.rows;
@@ -1602,6 +1643,10 @@ export function createGraphStore(
       } catch (err: unknown) {
         if (controller.signal.aborted) return;
         if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        // Settled, so the request below must not be taken for one that is still out.
+        sliceLoads.delete(path);
+        const retry = () =>
+          api.requestViewportRange(flight.visible.start, flight.visible.end - flight.visible.start, path, true);
         if (!_retried && isSessionEvictedError(err)) {
           // Backend evicted this handle: transparently re-open the session and retry the slice.
           const current = cache.get(path);
@@ -1611,12 +1656,28 @@ export function createGraphStore(
             refScope: current.refScope,
             withoutToken: true,
           });
-          await api.requestViewportRange(safeStart, safeCount, path, true);
+          await retry();
           return;
         }
         reportFailure("graph-slice", `${path}: ${formatErrorRaw(err)}`);
+        // Scroll steps this request covered asked for nothing themselves, so if
+        // their rows are still missing nobody else will. Once: a second failure
+        // waits for the next step.
+        const current = cache.get(path);
+        if (
+          !_retried &&
+          current &&
+          !rangeCovers(
+            { start: current.sliceStart, end: current.sliceStart + current.rows.length },
+            flight.visible,
+            0,
+            current.totalRows,
+          )
+        ) {
+          await retry();
+        }
       } finally {
-        if (sliceLoads.get(path) === controller) {
+        if (sliceLoads.get(path) === flight) {
           sliceLoads.delete(path);
         }
       }

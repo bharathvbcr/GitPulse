@@ -377,6 +377,23 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("Next change goes to the block of change 150 lines on, not to a nearer line",()=>from>0&&atSecond>from+1500);
  button("Previous change").click();await twoFrames();await wait(250);
  check("Previous change comes back to the first block, above where the reader was",()=>pane.scrollTop<from);
+ // --- a staging drag whose row is scrolled out of the list ---------------
+ // The list drops that row, so its pointerup never comes; the browser says so
+ // with a lostpointercapture on the document. Synthetic pointers cannot be
+ // captured, so the capture itself is stubbed.
+ {
+  await open({text:twoHunks(),truncated:false});
+  const capture=Element.prototype.setPointerCapture;Element.prototype.setPointerCapture=()=>{};
+  let started=false;
+  try{
+    const changed=()=>lineBoxes().map(box=>box.closest('[role="presentation"]'));
+    changed()[0].dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,cancelable:true,pointerId:7}));await tick();
+    started=text().includes("1 line selected");
+    document.dispatchEvent(new PointerEvent("lostpointercapture",{bubbles:true,pointerId:7}));
+    changed().at(-1).dispatchEvent(new PointerEvent("pointerenter",{pointerId:7}));await tick();
+  }finally{Element.prototype.setPointerCapture=capture;}
+  check("a staging drag ends when its pointer capture is lost, so moving over other lines selects nothing more",()=>started&&text().includes("1 line selected"));
+ }
  // --- a refresh does not take the reader's place away --------------------
  await open({text:longHunk(),truncated:false});
  const placed=scroller();

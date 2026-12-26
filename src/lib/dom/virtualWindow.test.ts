@@ -3,7 +3,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import { clampScrollTop, computeWindow, ensureNonEmptyWindow, nextRowSlots, NO_ROW_SLOTS } from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -284,5 +284,50 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("nextRowSlots", () => {
+  const at = (start: number, end: number, prev = NO_ROW_SLOTS) => nextRowSlots(prev, { start, end });
+
+  it("puts the rows that enter in the slots of the rows that left", () => {
+    const first = at(10, 15);
+    expect(first.slots).toEqual([0, 1, 2, 3, 4]);
+    expect(at(12, 17, first).slots).toEqual([2, 3, 4, 0, 1]);
+    expect(at(8, 13, first).slots).toEqual([3, 4, 0, 1, 2]);
+    expect(at(900, 905, first).slots).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("keeps every row that stays in its slot when the window grows or shrinks", () => {
+    const first = at(12, 17, at(10, 15));
+    expect(at(12, 20, first).slots).toEqual([2, 3, 4, 0, 1, 5, 6, 7]);
+    expect(at(10, 18, first).slots).toEqual([5, 6, 2, 3, 4, 0, 1, 7]);
+    expect(at(13, 15, first).slots).toEqual([3, 4]);
+  });
+
+  it("returns the same object for the same window", () => {
+    const first = at(10, 15);
+    expect(at(10, 15, first)).toBe(first);
+  });
+
+  it("keeps slots apart, and rows that stay in theirs, over any run of windows", () => {
+    let seed = 7;
+    const random = (below: number) => (seed = (seed * 48_271) % 2_147_483_647) % below;
+    let held = NO_ROW_SLOTS;
+    for (let step = 0; step < 5000; step++) {
+      const start = random(4) === 0 ? random(1000) : Math.max(0, held.start + random(41) - 20);
+      const next = at(start, start + random(60), held);
+      expect(new Set(next.slots).size).toBe(next.slots.length);
+      next.slots.forEach((slot, i) => {
+        const before = held.slots[start + i - held.start];
+        if (before !== undefined) expect(slot).toBe(before);
+      });
+      held = next;
+    }
+  });
+
+  it("keeps slots apart where row numbers are past exact integers", () => {
+    const far = at(2 ** 53, 2 ** 53 + 6);
+    expect(new Set(at(2 ** 53 + 2, 2 ** 53 + 10, far).slots).size).toBe(8);
   });
 });
