@@ -178,13 +178,13 @@
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
-      if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
+      if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
     }
   });
 
   let where = $state<"local" | "ssh">(
-    // Antigravity runs only here, whatever target the kept draft had.
-    untrack(() => (initialAgent === "agy" ? "local" : (initialDraft?.where ?? "local"))),
+    // Only Claude Code runs over ssh, whatever target the kept draft had.
+    firstAgent === "claude" ? (initialDraft?.where ?? "local") : "local",
   );
   let host = $state(initialDraft?.host ?? "");
   let dir = $state(initialDraft?.dir ?? "~/");
