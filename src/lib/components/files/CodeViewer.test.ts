@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { textOf } from "../../__tests__/markupText";
 import { MAX_HIGHLIGHT_CHARS } from "../../diff/highlight";
 import { tokenClass } from "../../files/syntaxHighlight";
 import CodeViewer from "./CodeViewer.svelte";
@@ -179,7 +180,7 @@ describe("CodeViewer", () => {
       props: { filePath: "src/Main.java", content: "class Main {}\n", readOnly: true },
     });
     // Java is coloured before the backend answers, so its text spans several tags.
-    expect(body.replace(/<[^>]*>/g, "")).toContain("class Main {}");
+    expect(textOf(body)).toContain("class Main {}");
     expect(body).toContain("JAVA");
     expect(body).not.toContain("PLAINTEXT");
   });
