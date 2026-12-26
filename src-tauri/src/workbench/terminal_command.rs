@@ -2028,8 +2028,9 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod permission_default_tests {
     use super::{
-        apply_permission_mode, claude_control_permission_mode, mavi_mode_from_claude_wire,
-        permission_launchers, policy, validate_permission_default, BYPASS_MODE, PERMISSION_MODES,
+        apply_permission_mode, arguments, claude_control_permission_mode,
+        mavi_mode_from_claude_wire, permission_launchers, policy, validate_permission_default,
+        Extras, BYPASS_MODE, PERMISSION_MODES, PLAN_CLASSIFIER_SETTING,
     };
 
     fn args(items: &[&str]) -> Option<Vec<String>> {
@@ -2068,6 +2069,21 @@ mod permission_default_tests {
         );
     }
 
+    /// What `mode` adds for `launcher`: the policy table's flags, and for Claude
+    /// Code's Plan only the setting that keeps its classifier from approving
+    /// commands.
+    fn table_arguments(launcher: &str, mode: &str) -> Vec<String> {
+        let (flags, _) = policy(launcher, mode).expect("a mode applied without a policy arm");
+        let mut out: Vec<String> = flags.into_iter().map(String::from).collect();
+        if (launcher, mode) == ("claude", "inspect") {
+            out.extend([
+                "--settings".to_owned(),
+                r#"{"useAutoModeDuringPlan":false}"#.to_owned(),
+            ]);
+        }
+        out
+    }
+
     #[test]
     fn every_mode_expands_for_every_launcher_that_offers_them() {
         for launcher in permission_launchers() {
@@ -2081,7 +2097,7 @@ mod permission_default_tests {
                 );
                 assert_eq!(
                     out.unwrap(),
-                    policy(&launcher, mode).unwrap().0,
+                    table_arguments(&launcher, mode),
                     "{launcher}/{mode} disagreed with the policy table"
                 );
             }
@@ -2299,10 +2315,8 @@ mod permission_default_tests {
                         continue;
                     }
                     // Anything else that succeeded must be exactly the table's
-                    // flags followed by what the caller passed.
-                    let (flags, _) =
-                        policy(launcher, mode.trim()).expect("a mode applied without a policy arm");
-                    let mut expected: Vec<String> = flags.into_iter().map(String::from).collect();
+                    // arguments followed by what the caller passed.
+                    let mut expected = table_arguments(launcher, mode.trim());
                     expected.push("--carried".into());
                     assert_eq!(out, expected, "{launcher}/{mode}/ack={acknowledged}");
                     // And bypass only ever with an acknowledgement.
@@ -2360,6 +2374,7 @@ mod permission_default_tests {
             false,
             "/c",
             std::path::Path::new("/brief.md"),
+            &Extras::default(),
         )
         .unwrap();
         assert_eq!(off(&task), Some(false), "{task:?}");

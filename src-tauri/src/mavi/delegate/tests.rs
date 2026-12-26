@@ -841,7 +841,10 @@ fn stopping_a_restart_queued_from_a_turns_end_keeps_that_turns_result() {
             break;
         }
         let key = format!("00000000-0000-4000-8000-{n:012}");
-        bench.open(&bench.repo, &key, "ask");
+        // Only one thread works in a worktree at a time.
+        let other = bench.root.join(format!("other-{n}"));
+        new_repo(&other);
+        bench.open(&other, &key, "ask");
     }
     drop(theirs);
     bench.until(&id, |d| d.status == DelegationStatus::Queued);
@@ -1714,6 +1717,9 @@ fn an_answer_fits_the_mailbox_and_what_it_leaves_out_stays_unread() {
             queue: Vec::new(),
             earlier: None,
             on_its_way: None,
+            before: None,
+            told_held: false,
+            untold_withdrawal: false,
             sent_turn: None,
             busy: None,
             idle_since: None,
@@ -1864,7 +1870,10 @@ fn a_result_refused_after_the_child_was_sent_more_comes_with_the_next() {
         let slow = bench.root.join("slow");
         std::fs::write(&slow, "").unwrap();
         std::fs::write(bench.root.join("refuse"), "").unwrap();
-        let id = bench.delegate("HOLDIT");
+        // The person's, so it can go on under a parent that runs another agent.
+        let id = delegate(&bench.host, &Asker::Person, request("HOLDIT"))
+            .unwrap()
+            .id;
         bench.working(&id);
         let parent = bench.state.get(&bench.parent).unwrap();
         parent.stop();

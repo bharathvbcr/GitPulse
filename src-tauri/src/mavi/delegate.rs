@@ -2502,7 +2502,7 @@ fn withdraw(host: &Arc<Host>, id: &str, session: Option<String>) {
         e.d.status = before.status;
         e.d.result = before.result;
         e.d.result_truncated = before.truncated;
-        let said: Vec<&str> = e.notes.drain(..).collect();
+        let said = std::mem::take(&mut e.notes);
         e.d.error = (!said.is_empty()).then(|| said.join(" "));
         let held = e.held();
         e.close(before.delivery);

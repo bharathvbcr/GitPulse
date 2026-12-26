@@ -2036,9 +2036,10 @@ mod tests {
         let first = std::fs::read_to_string(&installed).unwrap();
         assert!(first.contains(HOOK_MARKER_START), "{first}");
         assert!(
-            first.contains("'/opt/waylode/waylode-hook' pre-push"),
+            first.contains("waylode_hook='/opt/waylode/waylode-hook'\n"),
             "{first}"
         );
+        assert!(first.contains("\"$waylode_hook\" pre-push"), "{first}");
         assert!(first.contains("exec \"$orig_hook\" \"$@\""), "{first}");
 
         // Second install is idempotent.
@@ -2161,6 +2162,9 @@ mod tests {
         let passing_hook = trace_dir.path().join("waylode-hook-pass");
         std::fs::write(&passing_hook, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         std::fs::set_permissions(&passing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The hook files keep the program they name while it is there and only
+        // gives no answer, as this one does; one that is gone is replaced.
+        std::fs::remove_file(&failing_hook).unwrap();
 
         let shim_dir = materialize_hooks_shim_dir(&trusted, Some(&passing_hook)).unwrap();
         let ref_line = "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 0000000000000000000000000000000000000000\n";

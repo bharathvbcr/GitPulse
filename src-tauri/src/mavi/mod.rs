@@ -2237,6 +2237,12 @@ mod tests {
         assert_eq!(args[at + 1], wire::AGENT_GUIDANCE);
     }
 
+    /// Whether the agent sends its permission requests to Waylode.
+    fn asks_over_stdio(args: &[String]) -> bool {
+        args.windows(2)
+            .any(|pair| pair == ["--permission-prompt-tool", "stdio"])
+    }
+
     #[test]
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
@@ -2244,7 +2250,7 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == "--allow-dangerously-skip-permissions"));
-        assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
+        assert!(asks_over_stdio(&args), "{args:?}");
         assert!(
             claude_args(&request("bypass", false)).is_err(),
             "bypass needs acknowledgement"
@@ -2570,7 +2576,7 @@ mod tests {
         let isolated = without_bypass_switch(args.clone(), true);
         assert!(!isolated.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
         assert_eq!(isolated.len(), args.len() - 1);
-        assert!(isolated.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
+        assert!(asks_over_stdio(&isolated), "{isolated:?}");
         let prompt = vec![
             ALLOW_BYPASS_SWITCH.to_owned(),
             "--".to_owned(),
@@ -2602,9 +2608,16 @@ mod tests {
             // No hook binary: the thread starts as it did.
             assert_eq!(with_command_gate(plain.clone(), None).unwrap(), plain);
             let gated = with_command_gate(plain.clone(), Some(hook)).unwrap();
-            assert_eq!(gated[2..], plain[..], "{mode}");
-            let hooks = settings_in(&gated)["hooks"].clone();
+            // The gate joins the settings already there and changes nothing else.
+            let mut settings = settings_in(&gated);
+            let hooks = settings.as_object_mut().unwrap().remove("hooks").unwrap();
             assert_eq!(hooks["PreToolUse"][0]["matcher"], "^Bash$");
+            assert_eq!(settings, settings_in(&plain), "{mode}");
+            let rest = |args: &[String]| {
+                let at = args.iter().position(|arg| arg == "--settings").unwrap();
+                [&args[..at], &args[at + 2..]].concat()
+            };
+            assert_eq!(rest(&gated), rest(&plain), "{mode}");
         }
 
         let serial = crate::test_support::env::env_serial();

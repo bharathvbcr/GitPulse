@@ -71,6 +71,9 @@ site | src/codeintel/mod.rs | short_deadlines_registered_behind_a_long_one_all_f
 site | src/codeintel/mod.rs | wait_for | 0 | bounded-poll
 site | src/codeintel/mod.rs | wait_until | 0 | bounded-poll
 
+# src/commands/assets.rs
+site | src/commands/assets.rs | counted | 0 | hold
+
 # src/commands/audit.rs
 site | src/commands/audit.rs | an_unbind_catches_up_what_happened_under_the_binding_it_ends | 0 | mtime-gap
 site | src/commands/audit.rs | an_unbind_catches_up_what_happened_under_the_binding_it_ends | 1 | mtime-gap
@@ -224,6 +227,10 @@ site | src/engine/git_writer_commit_graph_adv_tests.rs | wait_for_flight | 0 | b
 site | src/engine/git_writer_commit_graph_tests.rs | a_cancel_stops_the_write_and_leaves_no_lock_or_graph | 0 | bounded-poll
 site | src/engine/git_writer_commit_graph_tests.rs | a_running_write_is_reported_and_no_second_write_is_planned | 0 | bounded-poll
 site | src/engine/git_writer_commit_graph_tests.rs | concurrent_clicks_in_one_common_dir_are_one_write | 0 | bounded-poll
+
+# src/engine/stash_autostash_tests.rs
+site | src/engine/stash_autostash_tests.rs | a_merge_cancelled_in_post_merge_keeps_the_autostash | 0 | bounded-poll
+site | src/engine/stash_autostash_tests.rs | cancelled_pull | 0 | bounded-poll
 
 # src/github/mod.rs
 site | src/github/mod.rs | tiers_run_up_to_the_concurrency_cap_and_no_further | 0 | hold

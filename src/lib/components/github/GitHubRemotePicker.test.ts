@@ -44,14 +44,16 @@ describe("GitHubPanel remote choice", () => {
 
   it("drops the other repository's listings before it reads the chosen one", () => {
     expect(start).toBeGreaterThan(-1);
-    const dropped = body.indexOf("ctx = null");
+    const dropped = body.indexOf("dropRemoteRows();");
+    const drop = panel.indexOf("function dropRemoteRows(");
+    expect(panel.slice(drop, panel.indexOf("\n  }\n", drop))).toContain("ctx = null;");
     expect(body).toContain("invalidateGitHubContext(repo)");
     expect(dropped).toBeGreaterThan(body.indexOf('"cmd_github_set_default_remote"'));
     expect(dropped).toBeLessThan(body.indexOf("reloadThenNotice("));
   });
 
   it("ignores a background read or run poll that began before the choice", () => {
-    expect(body.indexOf("remoteEpoch += 1")).toBeLessThan(body.indexOf("ctx = null"));
+    expect(body.indexOf("remoteEpoch += 1")).toBeLessThan(body.indexOf("dropRemoteRows();"));
     expect(body).toContain("remoteEpoch += 1");
     for (const [name, applied] of [
       ["pollRunsOnce", "liveRuns = report"],

@@ -221,6 +221,10 @@ fn integration_tests_resolve_state_under_the_per_process_root() {
 /// or it is listed here with a reason.
 const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
+        "DOES_NOT_START",
+        "read only by the stand-in program a Windows test of the Antigravity plugin compiles, which sets it on that one child",
+    ),
+    (
         "GITHUB_STEP_SUMMARY",
         "written to, never read from: a sandbox test that could not run says NOT CHECKED in the CI summary, where a passing test's output is not shown; no result depends on it",
     ),

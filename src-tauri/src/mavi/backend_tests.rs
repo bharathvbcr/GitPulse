@@ -128,6 +128,17 @@ impl Bench {
         }
     }
 
+    /// The person's switch for delegation by agents, as the settings file has it.
+    fn switch_delegation_on(&self) {
+        let path = std::env::var_os(crate::tool_config::TOOL_CONFIG_ENV).unwrap();
+        let mut settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        settings["mcp"]["delegation"] = json!(true);
+        std::fs::write(&path, settings.to_string()).unwrap();
+        crate::tool_config::invalidate_cache();
+        assert!(crate::tool_config::agents_may_delegate());
+    }
+
     fn start(&self, request: StartRequest) -> Result<MaviSummary, CommandError> {
         let sink = Arc::clone(&self.seen);
         let emit: Emit = Arc::new(move |name, value| sink.lock().unwrap().push((name, value)));
@@ -384,10 +395,16 @@ fn a_long_reply_is_cut_in_the_middle_and_says_so() {
 }
 
 /// Neither backend inherits who started Waylode; each is given its own thread's
-/// identity and the guidance.
+/// identity and the guidance, with delegation in it only once the person
+/// switched that on.
 #[test]
 fn codex_and_acp_agents_act_as_their_own_thread_and_are_given_the_guidance() {
-    for backend in ["codex", "acp"] {
+    for (backend, delegates) in [
+        ("codex", false),
+        ("codex", true),
+        ("acp", false),
+        ("acp", true),
+    ] {
         let bench = Bench::new(&match backend {
             "codex" => codex_script(
                 r#"say '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed"}}'"#,
@@ -395,6 +412,9 @@ fn codex_and_acp_agents_act_as_their_own_thread_and_are_given_the_guidance() {
             ),
             _ => acp_script("done_turn", ":"),
         });
+        if delegates {
+            bench.switch_delegation_on();
+        }
         let id = bench.open(backend);
         bench.turn(&id, "hello there");
         let env = bench.file("env");
@@ -412,7 +432,7 @@ fn codex_and_acp_agents_act_as_their_own_thread_and_are_given_the_guidance() {
                 prompt[0]["text"].clone()
             }
         };
-        assert_eq!(told, wire::guidance(true), "{backend}");
+        assert_eq!(told, wire::guidance(delegates), "{backend} {delegates}");
         // The person's line in the timeline is what the person wrote.
         let shown = format!("{:?}", bench.seen.lock().unwrap());
         assert!(shown.contains("hello there"));
