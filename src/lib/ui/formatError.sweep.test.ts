@@ -36,7 +36,7 @@ const SWEPT_FILES = [
   "../components/CommitComposer.svelte",
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
-  "../desktop/nativeShell.ts",
+  "../files/openDropped.ts",
 ];
 
 // Matches String(err), String(reason), String(error), String(e) — the

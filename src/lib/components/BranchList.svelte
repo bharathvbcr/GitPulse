@@ -46,6 +46,10 @@
   import type { BranchFilterTab, BranchSection } from "../branches/types";
   import { escalateDeleteDecision } from "../branches/deleteEscalation";
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import { openPullRequest } from "../github/openPullRequest";
+  import { branchNames, pullRequestForBranch } from "../github/pullRequestMatch";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
   import BranchHealthDot from "./BranchHealthDot.svelte";
@@ -89,8 +93,10 @@
   import GitBranch from "@lucide/svelte/icons/git-branch";
   import GitCompare from "@lucide/svelte/icons/git-compare";
   import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
   import Loader2 from "@lucide/svelte/icons/loader-2";
-  import Link from "@lucide/svelte/icons/link-2";
+  import Link from "@lucide/svelte/icons/link";
+  import Link2 from "@lucide/svelte/icons/link-2";
   import MoreHorizontal from "@lucide/svelte/icons/more-horizontal";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Plus from "@lucide/svelte/icons/plus";
@@ -936,11 +942,21 @@
   // is_current/is_remote while the menu is up; the item list then changes
   // height under the old clamp, so the measure effect must re-run on this
   // signature — not just on mount.
+  // Once per read, not per row.
+  const pullRequestScope = $derived({
+    defaultBranch: $repoStore.defaultBranch,
+    remote: $currentPullRequests.read?.remote,
+    branchNames: branchNames($repoStore.branches),
+  });
+  function pullRequestOf(branch: BranchInfo) {
+    return pullRequestForBranch($currentPullRequests.byHead, branch, pullRequestScope);
+  }
+
   let menuShape = $derived.by(() => {
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
     return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${!!b.upstream}`
+      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${!!b.upstream}|${pullRequestOf(b)?.number ?? ""}`
       : menu.tag
         ? "tag"
         : "";
@@ -1212,6 +1228,7 @@
   {@const selected = $filterStore.selectedBranch === branch.name}
   {@const isPinned = pinnedNames.has(branch.name)}
   {@const leaf = branchLeafName(branch)}
+  {@const pr = pullRequestOf(branch)}
   {@const statsMissing =
     branch.additions === 0 &&
     branch.deletions === 0 &&
@@ -1255,7 +1272,7 @@
         }
       }}
       oncontextmenu={(e) => openBranchMenu(e, branch)}
-      title={branchTooltip(branch, undefined, $interfaceStore.timestampStyle)}
+      title={branchTooltip(branch, undefined, $interfaceStore.timestampStyle, pr)}
       class={rowLines === 3
         ? "flex-1 min-w-0 flex items-start gap-1.5 text-left pr-1"
         : rowLines === 2
@@ -1300,6 +1317,9 @@
             class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2.5"
             style="mask-image: linear-gradient(to right, black calc(100% - 10px), transparent); -webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent);"
           >
+            <!-- First, so a narrow sidebar never clips it. A span: it is inside
+                 the row's button, whose menu holds the way to open it. -->
+            {#if pr}<PullRequestChip {pr} repoPath={$currentRepoPath ?? ""} interactive={false} inline />{/if}
             {@render branchNumbers(branch, statsMissing)}
             <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
             {#if rowLines === 2}
@@ -1345,6 +1365,7 @@
       </div>
     {:else}
       <div class="flex items-center gap-1 shrink-0 opacity-90">
+        {#if pr}<PullRequestChip {pr} repoPath={$currentRepoPath ?? ""} iconOnly inline />{/if}
         {@render branchNumbers(branch, statsMissing)}
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
@@ -1896,6 +1917,7 @@
   >
     {#if menu.branch}
       {@const b = liveBranch(menu.branch)}
+      {@const menuPr = pullRequestOf(b)}
       <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu({ restoreFocus: true }); togglePin(name); }}>
         <Star size={12} class={pinnedNames.has(b.name) ? "fill-warn text-warn" : ""} />
         {pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}
@@ -1917,6 +1939,14 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => void runCompare(b)}>
         <GitCompare size={12} /> Compare with current
       </button>
+      {#if menuPr}
+        <button role="menuitem" class="gp-menu-item" onclick={() => { const { number, url } = menuPr; const repoPath = $currentRepoPath; closeMenu(); void openPullRequest(number, { repoPath, url }); }}>
+          <GitPullRequest size={12} /> Open pull request #{menuPr.number}
+        </button>
+        <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(menuPr.url)}>
+          <Link size={12} /> Copy pull request link
+        </button>
+      {/if}
       {#if !b.is_remote}
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…
@@ -1933,7 +1963,7 @@
           <Download size={12} /> Pull
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => runSetUpstream(b)}>
-          <Link size={12} /> Set upstream…
+          <Link2 size={12} /> Set upstream…
         </button>
         {#if b.upstream}
           <button role="menuitem" class="gp-menu-item" onclick={() => runUnsetUpstream(b)}>

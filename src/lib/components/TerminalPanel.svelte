@@ -32,7 +32,6 @@
     type RecipientCandidate,
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
-  import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { createSplitPublisher, messageSplitAgent, splitPublishPayload, startSplitPeersPolling } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
@@ -174,8 +173,14 @@
     sessionLedgerStore,
     subscribeSessionLedger,
   } from "../terminal/sessionLedger";
-  import { formatDroppedPathsForSession, relativeToRepo } from "../terminal/dropFormatting";
-  import { classifyDropRegion, terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
+  import { relativeToRepo } from "../terminal/dropFormatting";
+  import { terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
+  import { fileDropZone, type FileDropZoneSpec } from "../terminal/fileDropZone";
+  import { describeFileDrop, locateSoleFile, planFileDrop, type FileDropPlan } from "../terminal/fileDropPlan";
+  import { absoluteIn, startFileDrag } from "../files/fileDrag";
+  import { isAtOrUnder, remapPath } from "../files/fileOps";
+  import { hasDraft } from "../files/openDocuments";
+  import { pathMoved } from "../files/pathMoves";
   import {
     agentEvents,
     consumePendingChildSpawns,
@@ -366,7 +371,7 @@
      * panel deliberately cannot see — see `goToSession`.
      */
     onGoToSession?: (session: TerminalSessionRecord) => Promise<FocusOutcome>;
-    onOpenInCodeView?: (path: string, line: number | null) => void;
+    onOpenInCodeView?: (path: string, line: number | null, column?: number | null, keep?: boolean) => void;
     /**
      * Opens a cross-repo or read-only browse-folder file in the main Code view.
      * Supplied by the dock so this panel stays decoupled from repository state.
@@ -376,6 +381,8 @@
       filePath: string,
       line: number | null,
       folderMode: boolean,
+      column?: number | null,
+      keep?: boolean,
     ) => void | Promise<void>;
     /**
      * Shows the full Explorer page in the main window. The docked Explorer's
@@ -681,7 +688,10 @@
     splitDropzone?: boolean;
     mode: TabStripDropMode;
   } | null>(null);
-  let fileDropHint = $state<{ paneId: string; region: DropRegion } | null>(null);
+  let fileDropHint = $state<{ paneId: string; region: DropRegion; label: string } | null>(null);
+  /** The tab a dragged file is held over, and the part of the dock that would open it. */
+  let fileDropTabId = $state<string | null>(null);
+  let dockFileDrop = $state<"strip" | "empty" | null>(null);
   let tabContextMenu = $state<{ tabId: string; x: number; y: number } | null>(null);
   let tabContextMenuOpener: HTMLElement | null = null;
   let splitContextMenu = $state<{
@@ -741,6 +751,29 @@
       if (!holdsCheckout(move.checkout)) return;
       railPin = move.checkout;
       railPinnedFor = tabState.activeId;
+      // The tree is beside the panes, so Agents or Console must not be over them.
+      showShell();
+      oweExplorerFocus();
+    });
+  });
+  // A file the explorer renamed or moved: its panes follow it to its new place.
+  // One with unsaved edits stays: they are kept under the old path, and would vanish from the pane.
+  $effect(() => {
+    const move = $pathMoved;
+    untrack(() => {
+      if (!move || !repoPath) return;
+      const follows = (tab: TerminalTab) =>
+        tab.launcher === "file" &&
+        Boolean(tab.filePath && isAtOrUnder(tab.filePath, move.from)) &&
+        !hasDraft(tab.checkout ?? repoPath ?? "", tab.filePath ?? "") &&
+        sameRepo(tab.checkout ?? repoPath ?? "", move.checkout, pathOpts);
+      if (!tabState.tabs.some(follows)) return;
+      tabState = {
+        ...tabState,
+        tabs: tabState.tabs.map((tab) =>
+          follows(tab) ? { ...tab, filePath: remapPath(tab.filePath ?? "", move.from, move.to), fallbackPath: undefined } : tab,
+        ),
+      };
     });
   });
   // Tell the Explorer page which checkout this dock's rail shows, while it is
@@ -848,6 +881,9 @@
       return;
     }
     terminalExplorerSidebar.setOpen(true);
+    oweExplorerFocus();
+  }
+  function oweExplorerFocus() {
     if (!visible) return;
     explorerFocusOwed = true;
     void tick().then(() => {
@@ -856,7 +892,8 @@
       settleExplorerFocus();
     });
   }
-  let selectedExplorerFile = $state<string | null>(null);
+  /** The file last picked in the dock's tree, and the checkout it is in: the tree can show another one next. */
+  let selectedExplorerFile = $state<{ checkout: string; path: string } | null>(null);
   let lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
   /** Where the docked explorer's last click sent a file, for its double-click. */
   let lastExplorerOpen: {
@@ -1058,7 +1095,21 @@
       (tab) => tab.launcher === "file" && (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
     ),
   );
-  const activeExplorerFile = $derived(selectedExplorerFile ?? visibleFileTab?.filePath ?? null);
+  const visibleFile = $derived(
+    visibleFileTab?.filePath
+      ? { checkout: visibleFileTab.checkout ?? repoPath ?? "", path: visibleFileTab.filePath }
+      : null,
+  );
+  // A file coming into view outranks an older pick in the tree.
+  $effect(() => {
+    void visibleFile?.path;
+    void visibleFile?.checkout;
+    untrack(() => (selectedExplorerFile = null));
+  });
+  const activeExplorerFile = $derived.by(() => {
+    const file = selectedExplorerFile ?? visibleFile;
+    return file && dockTreeCheckout && sameRepo(file.checkout, dockTreeCheckout, pathOpts) ? file.path : null;
+  });
   const stripPairDropTargetId = $derived.by(() => {
     if (!draggedTabId || tabState.tabs.length < 2 || leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) {
       return null;
@@ -3101,8 +3152,12 @@
       showShell();
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
+        if (claimed.referencePaths) {
+          claimed.complete(sendPathsToPreferredSession(claimed.referencePaths, claimed.referenceCheckout || null));
+          return;
+        }
         const reference = claimedReference(claimed);
-        if (reference?.outside) {
+        if (reference?.untrusted) {
           claimed.complete(sendPageTextToAgent(reference.text, reference.checkout || null)?.why);
           return;
         }
@@ -3838,12 +3893,18 @@
   }
 
   function handleAgentOpenFile(payload: TerminalOpenFileRequestPayload) {
-    if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
-    const anchorId = tabIdForBackendSession(payload.caller_session_id) ?? tabState.activeId ?? undefined;
+    if (!repoPath) return;
+    const callerId = tabIdForBackendSession(payload.caller_session_id);
+    // An agent in a worktree names files of that worktree, not of this repository.
+    const hosted = tabState.tabs.find((tab) => tab.id === callerId)?.checkout;
+    const checkout = hosted && sameRepo(payload.repo_path, hosted, pathOpts) ? hosted : undefined;
+    if (!checkout && !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+    const anchorId = callerId ?? tabState.activeId ?? undefined;
     showShell();
     const err = openFileSplitFor(payload.path, payload.line, payload.column, {
       focus: false,
       anchorId,
+      checkout,
     });
     if (err) sessionError = err;
   }
@@ -3939,107 +4000,185 @@
     if (pane) adoptFollowPaneById(pane);
   }
 
-  function handleFileDropOnPane(
-    paneId: string,
-    paths: string[],
-    region: DropRegion,
-    filesOnly = true,
-  ): boolean {
+  /** The checkouts a dropped file may be in, `first` leading: this panel's repository and every worktree its tabs or its tree are in. */
+  function dropCheckouts(first?: string | null): string[] {
+    const known = [first, repoPath, dockTreeCheckout, ...tabState.tabs.map((tab) => (tab.folderMode ? null : tab.checkout))];
+    return [...new Set(known.filter((path): path is string => Boolean(path)))];
+  }
+
+  /** A checkout as a tab spells it: "" for this panel's own repository. */
+  function asTabCheckout(checkout: string): string {
+    return repoPath && sameRepo(checkout, repoPath, pathOpts) ? "" : checkout;
+  }
+
+  function planPaneDrop(tab: TerminalTab, paths: readonly string[], region: DropRegion, filesOnly: boolean): FileDropPlan {
+    return planFileDrop({
+      launcher: tab.launcher,
+      paths,
+      filesOnly,
+      region,
+      checkouts: dropCheckouts(tab.checkout ?? repoPath),
+    });
+  }
+
+  /** Drops files on a pane or on its tab: opens the file, or types the paths into its session. */
+  function handleFileDropOnPane(paneId: string, paths: string[], region: DropRegion, filesOnly: boolean): boolean {
     if (!repoPath || paths.length === 0) return false;
     const tab = tabState.tabs.find((candidate) => candidate.id === paneId);
-    const paneRepo = tab?.checkout ?? repoPath;
-    if (filesOnly && region !== "center" && paths.length === 1) {
-      const rel = relativeToRepo(paths[0], paneRepo);
-      if (rel && rel !== ".") {
-        const direction: SplitDirection = region === "left" || region === "right" ? "row" : "col";
-        const position: "before" | "after" = region === "left" || region === "top" ? "before" : "after";
-        const err = openFileSplitFor(rel, 1, null, {
+    if (!tab) return false;
+    const plan = planPaneDrop(tab, paths, region, filesOnly);
+    switch (plan.kind) {
+      case "split": {
+        const err = openFileSplitFor(plan.path, null, null, {
           focus: true,
           anchorId: paneId,
-          checkout: tab?.checkout,
-          direction,
-          position,
+          checkout: asTabCheckout(plan.checkout),
+          direction: plan.direction,
+          position: plan.position,
+          // The edge asked for a pane of its own; another file's pane is not it.
+          reuseSameFileOnly: true,
         });
         if (err) sessionError = err;
         return true;
       }
-    }
-
-    if (!tab) return false;
-    if (tab.launcher === "file") {
-      const rel = filesOnly && paths.length === 1 ? relativeToRepo(paths[0], paneRepo) : null;
-      if (rel && rel !== ".") {
-        tabState = setTabFile(tabState, tab.id, rel, 1, null);
-        selectTab(tab.id);
-      } else {
-        sendPathsToPreferredSession(paths);
+      case "open": {
+        const ownCheckout = tab.checkout ?? repoPath;
+        if (!sameRepo(plan.checkout, ownCheckout, pathOpts)) {
+          if (canRepointFileTab(tab, plan.path)) {
+            const moved = setTabFile(tabState, tab.id, plan.path, null, null, { checkout: asTabCheckout(plan.checkout) });
+            tabState = activateTab(moved, tab.id);
+            return true;
+          }
+          const err = openFileTabFor(plan.path, null, null, { focus: true, checkout: asTabCheckout(plan.checkout) });
+          if (err) sessionError = err;
+          return true;
+        }
+        const before = tabState.tabs.length;
+        selectInFilePane(tab, plan.path, null, null);
+        if (tabState.tabs.length === before && canRepointFileTab(tab, plan.path)) selectTab(tab.id);
+        return true;
       }
-      return true;
+      case "send":
+        sendPathsToPreferredSession(paths);
+        return true;
+      case "insert":
+        insertPathsInto(tab, paths);
+        return true;
     }
-    if (tab.launcher === "browser") {
+  }
+
+  /** Types dropped paths into a tab's session, as that program reads them from the folder it is in. Returns why it could not. */
+  function insertPathsInto(tab: TerminalTab, paths: readonly string[]): string | undefined {
+    if (tab.launcher === "file" || tab.launcher === "browser") return undefined;
+    const session = sessions[tab.id];
+    selectTab(tab.id);
+    const formatted = session?.formatPaths(paths);
+    const refusal = !session
+      ? "This terminal session is no longer running."
+      : formatted
+        ? session.insertChecked(formatted, { focus: true })
+        : "That name cannot be typed safely into this shell.";
+    if (refusal !== null) sessionError = refusal;
+    return refusal ?? undefined;
+  }
+
+  /** Files dropped on the dock but on no session: each opens in a Files tab; anything else goes to a session. */
+  function dropFilesOnDock(paths: string[], filesOnly: boolean): boolean {
+    if (!repoPath) return false;
+    const checkouts = dropCheckouts();
+    const located = paths.map((path) => locateSoleFile([path], filesOnly, checkouts));
+    if (located.some((file) => file === null)) {
       sendPathsToPreferredSession(paths);
       return true;
     }
-    const formatted = formatDroppedPathsForSession(paths, {
-      launcher: tab.launcher,
-      repoPath: paneRepo,
-    });
-    if (!formatted) return false;
-    selectTab(tab.id);
-    const session = sessions[tab.id];
-    const refusal = session
-      ? session.insertChecked(formatted, { focus: true })
-      : "This terminal session is no longer running.";
-    if (refusal !== null) sessionError = refusal;
+    for (const file of located) {
+      if (!file) continue;
+      const err = openFileTabFor(file.path, null, null, {
+        focus: true,
+        checkout: asTabCheckout(file.checkout),
+        // Several each keep a tab of their own; one is a preview, as a click is.
+        keep: located.length > 1,
+      });
+      if (err) {
+        sessionError = err;
+        break;
+      }
+    }
     return true;
   }
 
-  function canEdgeSplitDrop(paths: readonly string[], paneId?: string): boolean {
-    if (!repoPath || paths.length !== 1 || leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) {
-      return false;
-    }
-    const paneTab = paneId ? tabState.tabs.find((candidate) => candidate.id === paneId) : undefined;
-    const rel = relativeToRepo(paths[0], paneTab?.checkout ?? repoPath);
-    return rel !== null && rel !== ".";
+  /** A tab being moved is not a file being dropped, even when the tab shows one. */
+  const takesFiles = () => Boolean(visible && mode === "shell" && repoPath && !draggedTabId && !draggedGroupId);
+
+  function paneDropZone(id: string): FileDropZoneSpec {
+    return {
+      id,
+      isVisible: () => takesFiles() && (splitIds ? splitIds.includes(id) : activeId === id),
+      canSplitEdges: (paths, filesOnly) => {
+        const tab = tabState.tabs.find((candidate) => candidate.id === id);
+        return (
+          leafPaneIds(splitRoot).length < MAX_SPLIT_PANES &&
+          locateSoleFile(paths, filesOnly, dropCheckouts(tab?.checkout ?? repoPath)) !== null
+        );
+      },
+      onHover: (region, paths, filesOnly) => {
+        const tab = tabState.tabs.find((candidate) => candidate.id === id);
+        if (region && tab) {
+          const plan = planPaneDrop(tab, paths, region, filesOnly);
+          fileDropHint = {
+            paneId: id,
+            region,
+            label: describeFileDrop(plan, paths.length, { launcher: tab.launcher, label: tabLauncherLabel(tab) }),
+          };
+        } else if (fileDropHint?.paneId === id) {
+          fileDropHint = null;
+        }
+      },
+      onDrop: (paths, region, filesOnly) => handleFileDropOnPane(id, paths, region, filesOnly),
+    };
   }
 
-  function paneDropZone(node: HTMLElement, initialPaneId: string) {
-    let currentId = initialPaneId;
-    let unregister = registerFor(currentId);
+  /** Held over a tab this long, a drag brings that tab forward so a place in its pane can be picked. */
+  const TAB_SPRING_MS = 500;
+  let tabSpring: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (tabSpring) clearTimeout(tabSpring);
+  });
 
-    function registerFor(id: string) {
-      return terminalDropZones.register({
-        id,
-        getRect: () => node.getBoundingClientRect(),
-        isVisible: () =>
-          Boolean(
-            visible &&
-              mode === "shell" &&
-              (splitIds ? splitIds.includes(id) : activeId === id),
-          ),
-        canSplitEdges: (paths) => canEdgeSplitDrop(paths, id),
-        onHover: (region) => {
-          if (region) {
-            fileDropHint = { paneId: id, region };
-          } else if (fileDropHint?.paneId === id) {
-            fileDropHint = null;
-          }
-        },
-        onDrop: (paths, region) => handleFileDropOnPane(id, paths, region),
-      });
-    }
-
+  function tabFileDropZone(id: string): FileDropZoneSpec {
     return {
-      update(nextId: string) {
-        if (nextId === currentId) return;
-        unregister();
-        currentId = nextId;
-        unregister = registerFor(currentId);
+      id: `tab:${id}`,
+      isVisible: takesFiles,
+      onHover: (region) => {
+        if (tabSpring) clearTimeout(tabSpring);
+        tabSpring = region ? setTimeout(() => selectTab(id), TAB_SPRING_MS) : null;
+        fileDropTabId = region ? id : null;
       },
-      destroy() {
-        unregister();
-      },
+      onDrop: (paths, _region, filesOnly) => handleFileDropOnPane(id, paths, "center", filesOnly),
     };
+  }
+
+  /** The strip's empty space, and the dock while it has no session. */
+  function dockFileDropZone(part: "strip" | "empty"): FileDropZoneSpec {
+    return {
+      id: `dock-${part}:${repoPath ?? ""}`,
+      isVisible: () => takesFiles() && (part === "strip" || tabState.tabs.length === 0),
+      onHover: (region) => {
+        dockFileDrop = region ? part : null;
+      },
+      onDrop: (paths, _region, filesOnly) => dropFilesOnDock(paths, filesOnly),
+    };
+  }
+
+  /** A tab leaves as a tab; a Files tab leaves as its file too, for the page, a chat or another app's field. */
+  function startTabDrag(event: DragEvent, tab: TerminalTab) {
+    draggedGroupId = null;
+    draggedTabId = tab.id;
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    if (tab.launcher === "file" && tab.filePath && !tab.snippet && repoPath) {
+      startFileDrag(event.dataTransfer, terminalDropZones, tab.checkout ?? repoPath, [{ path: tab.filePath, kind: "file" }], "dock");
+    }
+    event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
   }
 
   function openFileTabFor(
@@ -4062,7 +4201,8 @@
     if (!repoPath) return "Open a repository first";
     const shouldFocus = options?.focus ?? true;
     const activateRepointed = options?.activateRepointed ?? shouldFocus;
-    const checkout = options?.checkout;
+    // "" is this panel's repository: left out, `setTabFile` keeps the pane where it was, in another worktree too.
+    const checkout = options?.checkout?.trim() ?? "";
     // A kept pane keeps its file: the new one opens in a tab of its own.
     const visibleFile =
       tabState.tabs.find(
@@ -4071,7 +4211,7 @@
           !tab.snippet &&
           canRepointFileTab(tab, filePath) &&
           (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId) &&
-          (tab.checkout || undefined) === (checkout?.trim() || undefined),
+          (tab.checkout || undefined) === (checkout || undefined),
       ) ??
       tabState.tabs.find(
         (tab) =>
@@ -4119,20 +4259,26 @@
     }
   }
 
+  /**
+   * Shows a Files tab's file in the tree of its checkout: the sidebar's when
+   * that is the one on screen, else the dock's. The tab stays where it is, in a
+   * split too; only an empty one, which was nothing but a tree, gives way.
+   */
   function dockFileTabToSidebar(id: string) {
     const targetTab = tabState.tabs.find((candidate) => candidate.id === id);
-    if (targetTab?.filePath) {
-      selectedExplorerFile = targetTab.filePath;
+    if (!targetTab || targetTab.launcher !== "file" || !repoPath) return;
+    const checkout = targetTab.checkout ?? repoPath;
+    const inSidebar = Boolean($sidebarExplorerRepo && sameRepo(checkout, $sidebarExplorerRepo, pathOpts));
+    if (!inSidebar) {
+      railPin = checkout;
+      railPinnedFor = tabState.activeId;
+      terminalExplorerSidebar.setOpen(true);
+      showShell();
+      if (targetTab.filePath) selectedExplorerFile = { checkout, path: targetTab.filePath };
     }
-    terminalExplorerSidebar.setOpen(true);
-    if (!targetTab || targetTab.launcher !== "file") return;
-    if (!targetTab.filePath && !targetTab.snippet && tabState.tabs.length > 1) {
-      void requestClose(id);
-      return;
-    }
-    if (findGroupForPane(splitGroups, id)) {
-      removePaneFromSplit(id);
-    }
+    if (targetTab.filePath) requestTreeReveal(targetTab.filePath);
+    if (inSidebar) requestSidebarExplorerFocus();
+    if (!targetTab.filePath && !targetTab.snippet && tabState.tabs.length > 1) void requestClose(id);
   }
 
   function focusFirstContextMenuItem(node: HTMLElement) {
@@ -4188,7 +4334,7 @@
     if (!filePath || !repoPath) return;
     const mods = lastExplorerMod;
     lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
-    selectedExplorerFile = filePath;
+    selectedExplorerFile = dockTreeCheckout ? { checkout: dockTreeCheckout, path: filePath } : null;
     // The checkout the rail shows, which a moved tree pins (`railPin`).
     const checkout = railTabCheckout;
     // The click is inside the dock, so the terminal is the active surface: under
@@ -4208,9 +4354,12 @@
     lastExplorerOpen = { path: filePath, action, at: now };
 
     if (action === "code" && onOpenInCodeView) {
-      // Code owns its tabs: ask it to keep this one rather than preview it.
-      if (keep) requestPin(repoPath, filePath);
-      onOpenInCodeView(filePath, line);
+      if (checkout && onOpenExternalInCodeView) {
+        // Another worktree's file: the page has to show that worktree first.
+        void onOpenExternalInCodeView(checkout, filePath, line, false, column, keep);
+      } else {
+        onOpenInCodeView(filePath, line, column, keep);
+      }
       return;
     }
     if (action === "split") {
@@ -4343,9 +4492,9 @@
   }
 
   /**
-   * Text picked from a web page, or read from GitHub, unsubmitted, to an agent's session: the
-   * person's pick, or the usual suggestion when they have made none. The
-   * session refuses it again itself.
+   * Text strangers wrote (picked from a web page, or read from GitHub), unsubmitted,
+   * to an agent's session: the person's pick, or the usual suggestion when they
+   * have made none, one in `checkout` first. The session refuses it again itself.
    */
   function sendPageTextToAgent(text: string, checkout: string | null = null): PageTextRefusal | undefined {
     const target = pickPageTextRecipient(
@@ -4365,20 +4514,13 @@
   }
 
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
-  function sendPathsToPreferredSession(paths: readonly string[]) {
-    const preferred = preferredRecipientSessionTab();
+  function sendPathsToPreferredSession(paths: readonly string[], checkout: string | null = null): string | undefined {
+    const preferred = preferredRecipientSessionTab(checkout);
     if (!preferred || preferred.launcher === "browser" || preferred.launcher === "file" || !repoPath) {
       sessionError = "Open an agent or shell session first to send a reference.";
-      return;
+      return sessionError;
     }
-    const formatted = formatDroppedPathsForSession(paths, {
-      launcher: preferred.launcher,
-      repoPath: preferred.checkout ?? repoPath,
-    });
-    if (!formatted) return;
-    selectTab(preferred.id);
-    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
-    if (refusal !== null) sessionError = refusal;
+    return insertPathsInto(preferred, paths);
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
@@ -5761,7 +5903,9 @@
              it, so the wrapper itself must not take focus or a role. -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
+          use:fileDropZone={tabFileDropZone(tab.id)}
           data-terminal-tab={tab.id}
+          data-file-drop={fileDropTabId === tab.id ? "true" : undefined}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
           data-in-split={inVisibleSplit ? "true" : "false"}
@@ -5846,7 +5990,7 @@
             tabState = nextState;
             splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
           }}
-          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint === 'pair' ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isActiveTab
+          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint === 'pair' || fileDropTabId === tab.id ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isActiveTab
             ? 'bg-surface border-accent/65 text-textPrimary font-medium'
             : inVisibleSplit
               ? 'bg-surface/60 border-border/65 text-textPrimary'
@@ -5905,12 +6049,7 @@
             aria-selected={isActiveTab}
             tabindex={isActiveTab ? 0 : -1}
             draggable={!isRenamingThisTab}
-            ondragstart={(event) => {
-              draggedGroupId = null;
-              draggedTabId = tab.id;
-              event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
-              if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-            }}
+            ondragstart={(event) => startTabDrag(event, tab)}
             ondragend={() => {
               draggedTabId = null;
               draggedGroupId = null;
@@ -5966,9 +6105,10 @@
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div
         bind:this={tabScroller}
+        use:fileDropZone={dockFileDropZone("strip")}
         data-terminal-tab-scroller
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
-        class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
+        class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden {dockFileDrop === 'strip' ? 'bg-accent/15' : ''}"
         role="tablist"
         aria-label="Terminal sessions"
         ondragover={(event) => {
@@ -6943,7 +7083,7 @@
               <span>Remove from Split</span>
             </button>
           {/if}
-          {#if ctxTab.launcher === "file" && !explorerSidebarOpen}
+          {#if ctxTab.launcher === "file" && !ctxTab.folderMode && !ctxTab.snippet}
             <button
               type="button"
               role="menuitem"
@@ -7966,7 +8106,7 @@
                     data-testid="terminal-explorer-send-file"
                     aria-label={`Send @${activeExplorerFile} to session`}
                     title={`Attach @${activeExplorerFile} to active agent or shell`}
-                    onclick={() => activeExplorerFile && sendReferenceToAgent(`@${activeExplorerFile} `)}
+                    onclick={() => activeExplorerFile && dockTreeCheckout && sendPathsToPreferredSession([absoluteIn(dockTreeCheckout, activeExplorerFile)], dockTreeCheckout)}
                   >
                     <Send size={12} />
                   </button>
@@ -8030,8 +8170,12 @@
           Open a repository to start a shell.
         </div>
       {:else if tabState.tabs.length === 0}
-        <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
-          <span>No sessions open.</span>
+        <div
+          use:fileDropZone={dockFileDropZone("empty")}
+          data-testid="terminal-empty-dock"
+          class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs {dockFileDrop === 'empty' ? 'bg-accent/15' : ''}"
+        >
+          <span>{dockFileDrop === "empty" ? "Open in a Files tab" : "No sessions open."}</span>
           <div class="flex flex-wrap items-center justify-center gap-2 px-4">
             {#each sessionTypes as launcher (launcher.kind)}
               <button
@@ -8089,7 +8233,7 @@
           {@const paneLocation = paneCheckout ?? paneSubdir}
           {@const isRenamingThisPane = inlineRenameTabId === tab.id && inlineRenameSurface === "pane"}
           <div
-            use:paneDropZone={tab.id}
+            use:fileDropZone={paneDropZone(tab.id)}
             class="terminal-pane absolute overflow-hidden flex flex-col {splitRoot && !zoomedPaneId ? (isFocusedPane ? 'ring-1 ring-inset ring-accent/65' : 'ring-1 ring-inset ring-border/35') : ''}"
             style={paneBoxStyle(tab.id)}
             data-pane-id={tab.id}
@@ -8110,29 +8254,12 @@
                 tabDropHint = hint;
                 return;
               }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const isFileDrag = Boolean(
-                inApp || event.dataTransfer?.types.includes("application/x-waylode-filepath"),
-              );
-              if (!isFileDrag) return;
-              event.preventDefault();
-              if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-              const el = event.currentTarget;
-              if (!(el instanceof HTMLElement)) return;
-              const allowEdges = Boolean(inApp?.filesOnly && canEdgeSplitDrop(inApp.paths, tab.id));
-              const region = classifyDropRegion(
-                { x: event.clientX, y: event.clientY },
-                el.getBoundingClientRect(),
-                allowEdges,
-              );
-              fileDropHint = region ? { paneId: tab.id, region } : null;
             }}
             ondragleave={(event) => {
               if (event.currentTarget instanceof HTMLElement && event.currentTarget.contains(event.relatedTarget as Node | null)) {
                 return;
               }
               if (tabDropHint?.paneId === tab.id) tabDropHint = null;
-              if (fileDropHint?.paneId === tab.id) fileDropHint = null;
             }}
             ondrop={(event) => {
               if (draggedTabId) {
@@ -8208,25 +8335,6 @@
                 }
                 return;
               }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
-              const paths = inApp?.paths ?? (transferred ? [transferred] : []);
-              if (paths.length === 0) return;
-              event.preventDefault();
-              const el = event.currentTarget;
-              const filesOnly = inApp?.filesOnly ?? true;
-              const allowEdges = Boolean(filesOnly && canEdgeSplitDrop(paths, tab.id));
-              const region =
-                el instanceof HTMLElement
-                  ? classifyDropRegion(
-                      { x: event.clientX, y: event.clientY },
-                      el.getBoundingClientRect(),
-                      allowEdges,
-                    )
-                  : "center";
-              fileDropHint = null;
-              terminalDropZones.endInAppDrag();
-              handleFileDropOnPane(tab.id, paths, region ?? "center", filesOnly);
             }}
             role="tabpanel"
             tabindex="-1"
@@ -8250,10 +8358,7 @@
                     event.preventDefault();
                     return;
                   }
-                  draggedGroupId = null;
-                  draggedTabId = tab.id;
-                  event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
-                  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                  startTabDrag(event, tab);
                 }}
                 ondragend={() => {
                   draggedTabId = null;
@@ -8577,13 +8682,7 @@
                          : "left:0;top:50%;width:100%;height:50%;"}
               >
                 <span class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm">
-                  {fileDropHint.region !== "center"
-                    ? "Split & open file"
-                    : isPromptLauncher(tab.launcher)
-                      ? `Attach @path to ${tabLauncherLabel(tab)}`
-                      : tab.launcher === "file" && (terminalDropZones.currentInAppDrag()?.filesOnly ?? true)
-                        ? "Open file in pane"
-                        : "Insert path into shell"}
+                  {fileDropHint.label}
                 </span>
               </div>
             {/if}

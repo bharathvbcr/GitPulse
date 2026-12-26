@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const outside = vi.hoisted(() => vi.fn(async (_text: string, _checkout?: string) => true));
 const compose = vi.hoisted(() => vi.fn());
-vi.mock("../terminal/sendFromPage", () => ({ sendOutsideTextToAgent: outside }));
+vi.mock("../terminal/sendFromPage", () => ({ sendUntrustedToAgentFromPage: outside }));
 vi.mock("../mavi/navigate", () => ({ composeMaviThread: compose }));
 
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
@@ -89,7 +89,7 @@ describe("where the hand-off is offered", () => {
   it("the terminal panel gives outside text the page-text rule, before the general one", () => {
     const panel = read("../components/TerminalPanel.svelte");
     const strict = panel.indexOf("claimed.complete(sendPageTextToAgent(reference.text, reference.checkout || null)?.why);");
-    expect(strict).toBeGreaterThan(panel.indexOf("if (reference?.outside) {"));
+    expect(strict).toBeGreaterThan(panel.indexOf("if (reference?.untrusted) {"));
     expect(strict).toBeLessThan(panel.indexOf("claimed.complete(reference ? sendReferenceToAgent("));
   });
 });

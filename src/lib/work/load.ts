@@ -8,7 +8,7 @@ import { invoke } from "../ipc/invoke";
 import { readGitHubContext } from "../ipc/githubContext";
 import { formatError } from "../ui/formatError";
 import type { GitHubContext } from "../github/types";
-import { notePullRequests } from "../github/pullRequestReads";
+import { noteGitHubGlance } from "../github/githubGlance";
 import type { GrantView } from "../grants/types";
 import type { CollisionRisk } from "../insights/types";
 import type { LedgerEvent } from "../ledger/types";
@@ -348,7 +348,6 @@ function extractCollisionsFacet(
 }
 
 function applyGitHub(
-  repoPath: string,
   github: { ok: true; v: GitHubContext } | { ok: false; e: unknown },
   input: WorkInputs,
   sources: WorkSources,
@@ -372,8 +371,6 @@ function applyGitHub(
     ].filter(Boolean);
     sources.github = details.length ? failed(details.join("; ")) : { ...READ };
     input.pullRequests = github.v.pull_requests;
-    // Row 2's glance shows the branch's pull request from this read.
-    notePullRequests(repoPath, github.v);
     input.runs = github.v.workflow_runs;
   }
 }
@@ -402,7 +399,7 @@ export async function loadWork(
     args?: Parameters<typeof invoke>[1],
     options?: Parameters<typeof invoke>[2],
   ): Promise<T> => {
-    if (deps.signal?.aborted) throw new Error("Overview refresh superseded");
+    if (deps.signal?.aborted) throw new Error("Dashboard refresh superseded");
     const read =
       sharesGitHub && command === "cmd_github_context"
         ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
@@ -491,7 +488,15 @@ export async function loadWork(
   }
 
   const github = await githubPromise;
-  applyGitHub(repoPath, github, input, sources);
+  // The Dashboard's cards read the pull requests and issues of this same answer.
+  // A superseded load says nothing about GitHub, so it is not recorded.
+  if (!deps.signal?.aborted) {
+    noteGitHubGlance(
+      repoPath,
+      github.ok ? { ok: true, context: github.v } : { ok: false, error: formatError(github.e) },
+    );
+  }
+  applyGitHub(github, input, sources);
 
   return projectWork(input);
 }

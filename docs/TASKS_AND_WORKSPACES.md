@@ -5,7 +5,7 @@ Waylode is the successor to the deprecated
 not LiquiTask — for new boards and agent handoff.
 
 Profile tasks and briefs are **Manvi** workbench modules. Repository execution
-tasks and leases shown in **Work → Overview** are **DevCouncil** store modules.
+tasks and leases shown in **Work → Dashboard** are **DevCouncil** store modules.
 Waylode presents both; it does not reimplement them.
 
 Use **Tasks**, beside Fleet above the repository tabs, to organize work across
@@ -28,7 +28,7 @@ necessary. Closing its tab does not remove its membership.
 
 A saved task needs at least one linked repository and a primary repository.
 An optional home workspace groups it without replacing those repository links.
-Repository execution tasks and leases shown in **Work → Overview** are separate
+Repository execution tasks and leases shown in **Work → Dashboard** are separate
 from these profile task records.
 
 A workspace with no member repositories still creates tasks. The board says so

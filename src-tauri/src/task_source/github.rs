@@ -178,6 +178,8 @@ impl IssueTransport for GhCliIssueTransport {
                 labels: r.labels.into_iter().map(|l| l.name).collect(),
                 updated_at: r.updated_at,
                 author: r.author.map(|a| a.login).unwrap_or_default(),
+                // This listing does not ask gh for them; its readers don't show them.
+                assignees: Vec::new(),
             })
             .collect();
 
@@ -422,6 +424,7 @@ mod tests {
                     labels: vec!["sync".into(), "security".into()],
                     updated_at: "2026-11-18T10:00:00Z".into(),
                     author: "alice".into(),
+                    assignees: Vec::new(),
                 },
                 IssueInfo {
                     number: 102,
@@ -431,6 +434,7 @@ mod tests {
                     labels: vec!["docs".into()],
                     updated_at: "2026-11-19T12:00:00Z".into(),
                     author: "bob".into(),
+                    assignees: Vec::new(),
                 },
             ],
             recorded_filters: RefCell::new(Vec::new()),

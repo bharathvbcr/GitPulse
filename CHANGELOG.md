@@ -54,6 +54,37 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   ssh config, and see why a check failed and how many places have a session open. The
   host key is optional when ssh already trusts the host: the key ssh verified is
   pinned and shown before you confirm.
+- **Pull requests show up where you work.** Branch rows, worktrees, Work, code
+  stacks, commits, Fleet and the header carry a chip with the pull request's
+  number, toned by its checks. Resting on one shows a card with the title, state,
+  checks, review, branches, author and size, and the age of the read it comes
+  from. A card never calls `gh`: chips appear once Work has read the repository.
+- **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
+  view, `#` and a number in the command palette, and the header chip open it
+  under **Work → Remote**, merged and closed ones included.
+- **A pull request's Conversation tab** shows its comments, reviews and inline
+  threads, with resolved, outdated and hidden ones folded. It is read when the
+  tab is first opened, and says what was left out or couldn't be read.
+- `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
+  asks, commit messages and pull request text are links to the pull request. A
+  bare number is one only when the last read of that conversation's own
+  repository lists it; an address is one whenever it names that repository.
+- **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
+  places one review thread in an agent's prompt. Neither sends anything by
+  itself, and GitHub text is marked as other people's words, never typed into a
+  plain terminal.
+- A pull request's description is rendered as Markdown, and its header shows
+  state, checks, review and merge state as labelled chips.
+
+- **Files move freely between the tree, the dock and Code.** Drag a file to a
+  terminal to type its path, to a pane's edge to open it beside the terminal, or to
+  the tab strip to open it as a tab. With the dock closed, a strip along its edge
+  takes the drop; hold there, or over a tab, and it opens so you can pick a pane. Drag a
+  file, or a Files tab from the dock, to the page to open it in Code. Each target
+  says what a drop will do. The tree's menu has the same moves for the keyboard: **Open
+  in Code**, **Open in the dock** and **Open beside the terminal**.
+- Several files or a folder dropped on the window from Finder or Explorer open
+  together, up to 20. A folder outside any repository is browsed read-only.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -65,6 +96,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - `wl workspace export --no-index` leaves out the code index, which can be rebuilt and
   can be too large for the archive.
 - The headless container image and `bootstrap.sh --from-source` include `wl`.
+- **Work → Overview is now a Dashboard of cards.** Pull requests, issues, tasks
+  with their deadlines, current agents, and local and remote branches each get a
+  card with a count, a bar and up to five rows that expand in place. Pull requests
+  and issues assigned to your GitHub account come first. The rows
+  per worktree and their filters are in the **Work in flight** card, closed until
+  you open it. Searching the command palette for "overview" still finds the page.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -415,7 +452,42 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
   on the host. "Reconnected" shows only once the host has answered, a turn cut off by
   a drop is closed, and a changed host key is told apart from an unknown one.
-
+- The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
+  page refreshes while it is being worked out.
+- A refresh whose pull request listing failed keeps the list and the open pull
+  request on screen, and says how old they are.
+- A pull request with changes requested is no longer shown in green as reviewed,
+  and the author's own replies no longer count as its first review.
+- An open pull request says when newer commits arrived and can be refreshed.
+  Inline comments can't be submitted against a commit other than the one shown.
+- Submitting a code stack no longer takes a fork's pull request for your branch,
+  and its preview says when pull requests couldn't be read.
+- Opening Mavi again no longer brings back a message that was already used, and
+  handing Mavi a message keeps an unsent draft.
+- Text between two `---` lines is no longer dropped from commit messages and
+  conversations.
+- A review comment on a line holding a code fence can no longer run on into the
+  agent's instructions.
+- **Dragging a file onto the terminal dock works on macOS and Windows.** The
+  window's own handler for files from Finder and Explorer also took every drag
+  that began inside Waylode, so a file lifted from the tree, a terminal tab or a
+  pane header could be put down nowhere. Linux was not affected.
+- Clicking a file in the sidebar's Explorer while the dock is expanded shows it.
+  It opened in Code, behind the dock. With **Auto** it now opens beside the
+  terminal, and with **Code** the dock makes room for the page.
+- A click on a file whose pointer moves a few pixels opens the file instead of
+  starting a drag that goes nowhere (macOS and Windows).
+- On a Retina display, a file from Finder lands on the pane under the pointer. It
+  landed at half the distance from the window's corner.
+- Dropping a file of the open repository on the window opens it. It did nothing.
+- A path dropped on a terminal is written relative to the folder the shell is in,
+  or in full when the shell does not report its folder, and quoted for the shell
+  that reads it (`cmd.exe` and PowerShell differ). A file name with a backslash on macOS or Linux is no
+  longer changed.
+- A file from a worktree's tree opens from that worktree in the dock and in Code,
+  not the same path in the repository in front.
+- Files open in the dock follow a file moved or renamed in the tree, unless they
+  have unsaved edits.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not

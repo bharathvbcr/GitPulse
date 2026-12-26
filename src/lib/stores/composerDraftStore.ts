@@ -18,6 +18,7 @@
  *   interrupting typing.
  */
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
+import type { ReviewCommentSide } from "../diff/reviewComments";
 import type { MaviModeId } from "../mavi/client";
 import { movedPathKey } from "../repos/pathKey";
 import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
@@ -92,6 +93,17 @@ export type ComposerDraft =
   | PullRequestReplyDraft
   | DiffCommentDraft;
 
+/** An unsaved inline comment, with the place its key names. */
+export interface StoredDiffComment {
+  readonly key: string;
+  readonly scopeKey: string;
+  readonly filePath: string;
+  readonly side: ReviewCommentSide;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly note: string;
+}
+
 export interface ComposerDraftStore {
   /** Reads the draft stored under `key`, or `undefined` if absent. */
   get<T extends ComposerDraft = ComposerDraft>(key: string): T | undefined;
@@ -101,6 +113,8 @@ export interface ComposerDraftStore {
   delete(key: string): void;
   /** Whether a draft exists for `key`. */
   has(key: string): boolean;
+  /** The inline comments being written in scopes that start with `scopePrefix`. */
+  diffComments(scopePrefix: string): StoredDiffComment[];
   /** Removes all drafts from memory and schedules storage cleanup. */
   clear(): void;
   /** Number of drafts currently held in memory. */
@@ -401,6 +415,25 @@ export function createComposerDraftStore(options: ComposerDraftStoreOptions = {}
     },
     has(key: string): boolean {
       return drafts.has(key);
+    },
+    diffComments(scopePrefix: string): StoredDiffComment[] {
+      const found: StoredDiffComment[] = [];
+      for (const [key, draft] of drafts) {
+        if (draft.kind !== "diff-comment" || !key.startsWith(`diff-comment:${scopePrefix}`)) continue;
+        const [scope, filePath, side, lines] = key.split("\u0000");
+        const range = /^(\d+)-(\d+)$/.exec(lines ?? "");
+        if (!range || !filePath || (side !== "new" && side !== "old" && side !== "ctx")) continue;
+        found.push({
+          key,
+          scopeKey: scope.slice("diff-comment:".length),
+          filePath,
+          side,
+          startLine: Number(range[1]),
+          endLine: Number(range[2]),
+          note: draft.note,
+        });
+      }
+      return found;
     },
     clear(): void {
       if (drafts.size === 0) return;

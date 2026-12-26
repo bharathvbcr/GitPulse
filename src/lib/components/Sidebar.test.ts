@@ -507,7 +507,7 @@ describe("Sidebar change lists", () => {
     // lets a double-click follow its own clicks), unit-tested in
     // layoutStore.test. "Auto" needs the last-used surface and the dock's state.
     expect(explorerPaneSource).toContain("resolveFileOpen(");
-    expect(explorerPaneSource).toContain('terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen');
+    expect(explorerPaneSource).toContain('terminalActive: $repoStore.terminalOpen && ($lastSurface === "terminal" || $terminalDockExpanded)');
     expect(explorerPaneSource).not.toMatch(/altKey \? "split"|metaOrCtrlKey \? /);
     // A double-click (onPinFile) asks to keep the file's tab.
     expect(explorerPaneSource).toContain("onPinFile={(path) => void handleOpenFile(path, null, null, true)}");
@@ -583,14 +583,14 @@ describe("Sidebar change lists", () => {
     );
     // One decision owns which targets count (opensExplorerPage); a row keeps
     // its own double-click, which pins the file where its click opened it.
-    expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
+    expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) showExplorerPage\(\);\s*\}\}/);
     expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
     // Navigation goes through the page owner every other entry point uses.
-    expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
+    expect(explorerPaneSource).toContain('import { showExplorerPage } from "../files/openInCode"');
     // A gesture alone is mouse-only; the same move is one labelled button.
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
-    expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+    expect(explorerPaneSource).toContain("onclick={showExplorerPage}");
   });
 });
 

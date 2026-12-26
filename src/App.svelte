@@ -100,6 +100,7 @@
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
+  import FileDropTargets from "./lib/components/FileDropTargets.svelte";
   import {
     dismissFirstRun,
     onboardingStore,
@@ -325,6 +326,8 @@
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
+  let workspaceEl = $state<HTMLElement | null>(null);
+  let pageEl = $state<HTMLElement | null>(null);
   const macos = isMacOS();
 
   // --- terminal dock --------------------------------------------------------
@@ -1390,6 +1393,10 @@
       focusFilter: () => void focusCommitSearch(),
       openRecent: (path) => void openFromExternal(path),
       openRepo: (path) => void openFromExternal(path),
+      openDropped: (paths) =>
+        void import("./lib/files/openDropped")
+          .then(({ openDroppedPaths }) => openDroppedPaths(paths))
+          .catch((error) => toastStore.error(formatError(error))),
       closeRepoTab: () => void repoStore.closeActiveTab(),
       nextRepoTab: () => void repoStore.nextTab(),
       prevRepoTab: () => void repoStore.prevTab(),
@@ -1934,6 +1941,7 @@
         {/if}
         <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
           <main
+            bind:this={workspaceEl}
             id={VIEW_PANE_ID}
             data-waylode-moddable="true"
             data-waylode-region="workspace"
@@ -1948,7 +1956,7 @@
                  per tab. The {#if} chain alone swaps panes; state lives in
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
-            <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
+            <div bind:this={pageEl} class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
@@ -2123,6 +2131,7 @@
   {#if dropActive}
     <DropOverlay />
   {/if}
+  <FileDropTargets page={pageEl} workspace={workspaceEl} dockOpen={terminalDockOpen} />
 
   <!-- Overlay widgets: repo views stay in the pane boundaries above. Prompt
        and Diagnostics are isolated so a PromptModal render crash cannot take

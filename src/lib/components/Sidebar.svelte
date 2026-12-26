@@ -54,6 +54,9 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import { branchNames, pullRequestForBranch } from "../github/pullRequestMatch";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { repoScope } from "../repos/repoScope.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -439,6 +442,18 @@
   let currentBranchInfo = $derived(
     $branchesStore.find((b) => b.is_current && !b.is_remote) ?? null,
   );
+  // By name while the branch list has not loaded; never for a detached HEAD.
+  let currentPr = $derived(
+    pullRequestForBranch(
+      $currentPullRequests.byHead,
+      currentBranchInfo ?? ($repoStore.currentBranch ? { name: $repoStore.currentBranch } : null),
+      {
+        defaultBranch: $repoStore.defaultBranch,
+        remote: $currentPullRequests.read?.remote,
+        branchNames: branchNames($branchesStore),
+      },
+    ),
+  );
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
 
@@ -660,6 +675,9 @@
             {$repoStore.currentBranch ?? "detached"}
           </span>
           <div class="ml-auto flex items-center gap-1 shrink-0">
+            {#if currentPr}
+              <PullRequestChip pr={currentPr} repoPath={$currentRepoPath ?? ""} inline />
+            {/if}
             {#if aheadCount > 0}
               <span
                 class="text-micro font-mono font-semibold px-1 py-0 rounded-full bg-ok/15 text-ok border border-ok/35"

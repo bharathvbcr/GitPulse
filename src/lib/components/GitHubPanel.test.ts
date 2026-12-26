@@ -144,20 +144,51 @@ describe("GitHubPanel pull request pages beside the background read", () => {
   });
 
   it("keeps the merge order on the bounded context page, not on every page loaded", () => {
-    const load = source.slice(source.indexOf("async function loadPrOrder"), source.indexOf("await invoke<PrOrderReport>"));
-    expect(load).toContain("ctx.pull_requests.length === 0");
+    const at = source.indexOf("orderLoader.sync(repoPath, prs)");
+    const effect = source.slice(source.lastIndexOf("$effect(", at), at);
+    expect(effect).toContain("const prs = ctx?.pull_requests ?? [];");
+    expect(effect).not.toMatch(/activePrs|listedPrs|openPrs|prOverride/);
   });
 });
 
 describe("GitHubPanel pinned detail beside an expanded one", () => {
   it("keeps every action locked while either is busy", () => {
     // A detail reports idle when it mounts and unmounts, so one shared flag
-    // would unlock the panel mid-merge as soon as a row is expanded.
-    const pinned = source.slice(source.indexOf("number={pinnedPrNumber}"));
-    expect(pinned.slice(0, pinned.indexOf("/>"))).toContain("onBusyChange={(busy) => (pinnedBusy = busy)}");
-    const row = source.slice(source.indexOf("number={pr.number}\n"));
-    expect(row.slice(0, row.indexOf("/>"))).toContain("onBusyChange={(busy) => (detailBusy = busy)}");
-    expect(source).toMatch(/const prActionsLocked = \$derived\([^;]*\bdetailBusy \|\| pinnedBusy\);/);
+    // would unlock the panel mid-merge as soon as a row is expanded. Both
+    // details come from one snippet, which reports by pull request number.
+    const detail = source.slice(source.indexOf("{#snippet prDetail("));
+    expect(detail.slice(0, detail.indexOf("/>"))).toContain("onBusyChange={busyReporter(number)}");
+    expect(source.match(/<PullRequestDetail$/gm)).toHaveLength(1);
+    expect(source).toMatch(/\{@render prDetail\(pin\.number, /);
+    expect(source).toMatch(/\{@render prDetail\(pr\.number, /);
+    const reporter = source.slice(source.indexOf("function busyReporter("));
+    expect(reporter.slice(0, reporter.indexOf("\n  }\n"))).toMatch(/busyDetails\.add\(number\);\s*else busyDetails\.delete\(number\);/);
+    expect(source).toMatch(/const prActionsLocked = \$derived\([^;]*\bbusyDetails\.size > 0\);/);
+  });
+});
+
+describe("GitHubPanel's pull requests", () => {
+  // The rules themselves are tested where they live (mergeOrderLoader,
+  // contextMerge, pullRequestPlacement) and on screen in the harness.
+  it("schedules the merge order in the loader, with no teardown that cancels a read", () => {
+    const at = source.indexOf("orderLoader.sync(repoPath, prs)");
+    expect(at).toBeGreaterThan(0);
+    expect(source.slice(at, source.indexOf("});", at))).not.toContain("return");
+  });
+
+  it("drops a background read that a newer asked-for read overtook", () => {
+    const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** \"Couldn't <verb>"));
+    expect(body.indexOf("if (asked !== askedReads) return;")).toBeGreaterThan(0);
+    expect(body.indexOf("if (asked !== askedReads) return;")).toBeLessThan(body.indexOf("showContext(repo, next)"));
+  });
+
+  it("takes a requested pull request only after the effect that hydrates the list", () => {
+    expect(source.indexOf("takePullRequestFocus(repo)")).toBeGreaterThan(source.indexOf("void loadFor(repo, false);"));
+  });
+
+  it("offers one New pull request, and names the browser one for what it does", () => {
+    expect(source.match(/New pull request\s*</g)).toHaveLength(1);
+    expect(source).toContain("Compare on GitHub");
   });
 });
 
@@ -246,29 +277,33 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
   });
 
   it("does not let an unrelated publish cancel the merge-order load behind a memo hit", () => {
-    const effect = effectAround("if (sig === lastPrOrderSig) return;");
+    // The memo and its cancellation live in mergeOrderLoader, tested there.
+    const effect = effectAround("orderLoader.sync(repoPath, prs)");
     expect(effect).toContain("const repoPath = $currentRepoPath;");
     expect(effect).not.toContain("$repoStore");
-    // loadPrOrder runs synchronously inside that effect up to its first await.
-    const load = source.slice(source.indexOf("async function loadPrOrder"), source.indexOf("await invoke<PrOrderReport>"));
-    expect(load).not.toContain("$repoStore");
     // No per-run teardown: a re-run for a fresh but equal listing (the cached
     // context replaced by the loaded one) cancelled the load and the memo hit
-    // started none, so "loading" stuck. The load runs untracked, and only the
-    // panel's own teardown cancels it.
-    expect(effect).toContain("untrack(() => void loadPrOrder());");
+    // started none, so "loading" stuck. The sync runs untracked, and only the
+    // panel's own teardown disposes the loader.
+    expect(effect).toContain("untrack(() => orderLoader.sync(repoPath, prs));");
     expect(effect).not.toContain("return () =>");
-    expect(source).toContain("$effect(() => () => prOrderGuard?.cancel());");
+    expect(source.match(/orderLoader\.dispose\(\)/g)).toHaveLength(1);
   });
 
   it("hands child panels a repository key that notifies only on a switch", () => {
     // A member read passed as a prop is not memoized by the compiler: the
     // child's prop getter reads the whole store, so PullRequestDetail reloaded
     // and reset its Files tab, and FirebasePanel disarmed a deploy, per publish.
-    for (const child of ["PullRequestCreate", "PrOrchestrationPanel", "PullRequestDetail", "FirebasePanel"]) {
+    for (const child of ["PullRequestCreate", "PrOrchestrationPanel", "FirebasePanel"]) {
       const tag = source.slice(source.indexOf(`<${child}`), source.indexOf("/>", source.indexOf(`<${child}`)));
       expect(tag, child).toContain("repoPath={$currentRepoPath}");
     }
+    // PullRequestDetail stands in two places, through one snippet that is given the key.
+    const details = source.match(/\{@render prDetail\([^\n]*\)\}/g) ?? [];
+    expect(details).toHaveLength(2);
+    // The pinned one's `repoPath` is a `@const` of the same key, itself compared by value.
+    expect(source).toContain("{@const repoPath = $currentRepoPath}");
+    for (const use of details) expect(use).toMatch(/, (?:\$currentRepoPath|repoPath), /);
     expect(source).not.toContain("repoPath={$repoStore.currentPath}");
   });
 

@@ -8,7 +8,7 @@ session; use the sections below for controls, prerequisites, and limits.
 
 ## Find a workflow
 
-- [Work: Overview, Remote, and Tasks](#1-work-work)
+- [Work: Dashboard, Remote, and Tasks](#1-work-work)
 - [Tasks and saved workspaces](TASKS_AND_WORKSPACES.md)
 - [Code](#2-code-code), [History](#3-history-history), and [Insights](#4-insights-insights)
 - [Command palette](COMMAND_PALETTE.md), [terminal](TERMINAL.md), and [native menus](MACOS_MENUS.md)
@@ -20,13 +20,13 @@ Waylode has 5 application views with 11 specialized sections. Each view keeps re
 
 | View | What you do here | Sections |
 | --- | --- | --- |
-| **[Work](#1-work-work)** | Track work in flight, resolve conflicts, organize tasks | Overview · Remote · Tasks |
+| **[Work](#1-work-work)** | Track work in flight, resolve conflicts, organize tasks | Dashboard · Remote · Tasks |
 | **[Code](#2-code-code)** | Browse, search and blame files, explore structure | Explorer (with Search and Blame toggles) · Map |
 | **[History](#3-history-history)** | Follow commits, review changes, find recovery points | Graph (commits, HEAD moves — the reflog — or regression suspects) · Diff |
 | **[Insights](#4-insights-insights)** | Inspect activity, coverage, dependencies, secrets, and disk usage | Pulse · Coverage · Health · Storage |
 | **[Mavi](#mavi-mavi)** | Coding agents as conversations, inline approvals, and live per-turn changes (local or SSH) | One pane: threads · conversation · changes |
 
-Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; Overview embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views. Settings that are not a view — runtime isolation, Keep Awake, which views and features stay on, mods, workspace presets, and custom keybindings — are listed in [Features](FEATURES.md).
+Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; the Dashboard embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views. Settings that are not a view — runtime isolation, Keep Awake, which views and features stay on, mods, workspace presets, and custom keybindings — are listed in [Features](FEATURES.md).
 
 Waylode provides 5 application views — **Work**, **Mavi**, **Code**, **History** and **Insights** — all five of them header tabs. Mavi is the one single-pane view: a thread rail, the conversation and its changes, with no sections. Each holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
 
@@ -51,7 +51,7 @@ appearance stay in the panel; Open Waylode restores the main window. See the
 ```mermaid
 flowchart TD
     subgraph ViewGroup["The five views"]
-        Work["<b>Work</b> (<code>work</code>)<br/>Overview · Remote · Tasks"]
+        Work["<b>Work</b> (<code>work</code>)<br/>Dashboard · Remote · Tasks"]
         Mavi["<b>Mavi</b> (<code>mavi</code>)<br/>Threads · Conversation · Live changes"]
         Code["<b>Code</b> (<code>code</code>)<br/>Explorer (Search and Blame toggles) · Map — files, text search, blame and code/docs map"]
         History["<b>History</b> (<code>history</code>)<br/>Graph (commits, HEAD moves or suspects) · Diff — lenses on commit history"]
@@ -71,22 +71,38 @@ flowchart TD
 
 Everything in flight, and the actions that unblock it. Three sections cover
 worktree activity (with the conflict editor, branch chains, cleanup and the
-policy journal folded into Overview), GitHub and the outgoing commits
+policy journal folded into the Dashboard), GitHub and the outgoing commits
 (Remote), and the repository's shared task board. Resolve and Policy were
 sections once; their content now lives with the subject it acts on — see
 [1.3](#13-policy-manvi-across-work-and-settings).
 
-### 1.1 Overview
+### 1.1 Dashboard
+
+The repository at a glance, called Overview before. Its internal id is still
+`section:work:overview`, so saved selections and links keep working. Six cards
+lead the page, and the older per-worktree rows wait in a collapsed **Work in
+flight** card under them.
+
+- **Pull requests**: open pull requests, yours first, then the ones that need someone (failed checks, changes requested) and a bar that shows how they divide.
+- **Issues**: open issues, yours first, then the most recently updated, with a bar of how long ago they were updated.
+- **Tasks and deadlines**: open board tasks linked to this repository, overdue and soonest due first, with a strip of the next 14 days. A task counts as assigned to you when its owner matches your Git name or email.
+- **Agents now**: a snapshot of the agents working in this repository. The Agents plane has the rest.
+- **Local branches** and **Remote branches**: the count, how recently they moved, and the latest five.
+- **Five Rows, Then All**: Each card lists up to five rows and expands in place. The link in its corner opens the view that owns the subject. A card whose view is turned off in Settings is not shown.
+- **Unknown Is Not Zero**: A source that could not be read shows a dash and the reason. A list that was cut short shows its count with a `+`.
+- **Yours First**: Pull requests and issues assigned to the account `gh` is signed in as come first and are counted in the caption. When that account cannot be read, rows name their assignees and nothing is marked as yours. GitHub answers with the newest 50 of each, so an older one assigned to you can be missing; the count then carries a `+`.
+
+**In Work in flight**
 
 - **One Row Per Place Work Is Happening**: Joins linked worktrees, open pull requests, workflow runs, policy verdicts and grants into one row each. Everything else in Waylode shows one of these; this shows how they relate.
 - **Keyed On What Exists Here**: With a DevCouncil store, the unit is the task. Without one — the ordinary case for a repository driven by Claude Code or by hand — the unit is the **worktree**, because that is where a branch, its uncommitted changes, its parked operation and its pull request actually live. Keying on task regardless collapsed the whole repository into a single row labelled "Not bound to a task".
 - **Agent Worktrees Are Named As Such**: A worktree under `/.<agent>/worktrees/` (Claude Code, Cursor, Codex, and any other tool using that layout) is marked, because a stale agent session and a stale hand-made checkout want opposite remedies — resume or merge, versus prune. Detection reads the directory layout, never the branch name, so a human naming a branch `claude/…` is not mislabelled. Git's own `.git/worktrees/` metadata is never labelled an agent session.
-- **Blocked Worktrees Sort First**: A worktree parked mid-merge, rebase, cherry-pick or revert is the one thing on the screen that cannot progress without a person, so it outranks rows with more pull requests, and clicking it opens that worktree, where the conflict editor leads Overview.
+- **Blocked Worktrees Sort First**: A worktree parked mid-merge, rebase, cherry-pick or revert is the one thing on the screen that cannot progress without a person, so it outranks rows with more pull requests, and clicking it opens that worktree, where the conflict editor leads the Dashboard.
 - **Uncommitted Is Counted, Unscanned Is Not Claimed**: A worktree past the scan cap shows nothing rather than `0`, which would report it as verified clean.
 - **Remotes, Submodules And Stash**: Folded in as a collapsed section rather than a separate view — the same repository, reference material rather than work in flight. Remotes can be added, renamed, re-pointed, pruned, or removed; submodules can be initialized, URL-synced, or deinitialized (never force-discarded). A remote, tag, or submodule listing cut by a cap says so, instead of looking complete.
 - **Recorded Joins Only**: A worktree is placed on the task the ledger *bound* it to, never on a branch-name coincidence — two worktrees can hold the same branch. Pull requests and runs join through a worktree's branch, because that is the only link GitHub knows about; one matching no worktree stays in the unbound bucket rather than being guessed at. Verdicts and grants carry their own `task_id`, recorded when the gate judged.
 - **A Branch on Two Tasks Appears on Both**: Assigning it to one would hide the work from the other with nothing on screen to say so.
-- **Where You Are Standing**: A strip above the rows for the checked-out branch itself — tracking state against its upstream, how far behind the default branch it is, and the working tree split into staged, unstaged and conflicted. A branch the progressive branch-stats pass has not reached yet reads *"sync not measured yet"* rather than as `0↑ 0↓`, which is what a pushed, current branch looks like. A parked operation here gets its own line into the conflict editor on Overview, and a probe that could not run says so instead of leaving the same empty space as an idle worktree.
+- **Where You Are Standing**: A strip above the rows for the checked-out branch itself — tracking state against its upstream, how far behind the default branch it is, and the working tree split into staged, unstaged and conflicted. A branch the progressive branch-stats pass has not reached yet reads *"sync not measured yet"* rather than as `0↑ 0↓`, which is what a pushed, current branch looks like. A parked operation here gets its own line into the conflict editor on the Dashboard, and a probe that could not run says so instead of leaving the same empty space as an idle worktree.
 - **The Counts Are Doors**: Each tile in the strip selects exactly the rows it counted, and a filter box matches on branch, path, task and pull request. Strip and list share one predicate, so a tile saying three can never sit above a list showing none of them. A filter matching nothing says so — and offers to clear itself — rather than borrowing the wording of a repository with nothing in flight. Narrowing is dropped on a repository switch.
 - **How Long It Has Been Sitting**: Each row carries the age of the most recent commit on its branches. A worktree nobody has touched in three weeks and one from ten minutes ago read identically without it and want opposite things done; a branch the branch list has not measured shows nothing rather than the epoch.
 - **Verdict Tally**: Per-row counts of every policy status, with `allowed` folded into the total rather than shown as a chip, so the exceptions are what you see.
@@ -108,7 +124,9 @@ sections once; their content now lives with the subject it acts on — see
 ### 1.2 Remote & Local CI
 
 - **Two Columns, Not One Ragged Grid**: Pull requests and issues take the wide column because they are what a reader acts on; workflows, the runs they produce, and releases sit together in a CI rail. The five listings used to share one grid whose rows are as tall as their tallest cell, so twenty pull requests left a screen of white space beside a three-line releases card — and Workflows sat a row away from its own runs.
-- **PR Management**: List open, closed or merged PRs fifty at a time (**Load 50 more** fetches the next page), open any PR by typing its number (`#74`) in the filter box, check one out with one click, and start one with a **New pull request** action that opens GitHub's compare form for the current branch onto the default branch.
+- **PR Management**: List open, closed or merged pull requests fifty at a time (**Load 50 more** fetches the next page), search all of them on GitHub, and open any one by typing its number (`#74`) in the filter box. Each is a row with its title, author, size, checks, review decision, risk and place in the merge order. The chips use the same words and colors as the hover card and the detail, so a pull request with changes requested is never shown as good. The row's title or its arrow opens the detail (description, checks, conversation, files, review, merge); beside it are open in a new worktree, check out in place, and open on GitHub. **New pull request** creates one in the app; **Compare on GitHub** in the page header opens GitHub's compare form for the current branch onto the default branch.
+- **Links Land On The Pull Request**: A `#12` or a pull request chip anywhere in the app opens Remote with that pull request open, scrolled to and focused, with any filter that hid it cleared. A number the list on screen does not hold (in another state, past the pages that are read, or the list not read yet or failed) opens in a card above the list instead, with its own title and Close. One pull request is never open in both places. The numbers in **after #12** and **conflicts with #12** do the same.
+- **A Failed Listing Keeps The Rows**: When only the pull request listing fails on a refresh, the last good rows stay, the detail being read stays open, and a notice says what failed and how old the rows are. A merge or review in flight keeps the other pull request actions disabled until it settles, whichever detail is open.
 - **The Queue's Counts Are The Way Into It**: `All / Awaiting review / Failing / Drafts` chips carry their own counts and filter the list, plus a search across number, title and both refs. Chip and list share one predicate. "Failing" means a red verdict only — a run still going and a repository whose checks never start are neither passing nor failing, and neither is folded into the other.
 - **Issue List**: Open issues the context already fetched, with `issues_error` shown as a failure rather than an empty list, each carrying when it was last updated, and searchable by number, title, author or label.
 - **Actions Dispatch**: View workflow runs and manually trigger `workflow_dispatch` events. Runs carry their age and can be narrowed to the checked-out branch; a run whose timestamp `gh` did not supply carries no age label rather than one dated to the epoch.
@@ -198,9 +216,9 @@ sections once; their content now lives with the subject it acts on — see
       Exec --> Report["Honest Accounting<br/>(Passed / Failed / Skipped · scope named)"]
   ```
 
-#### Branch Stack Hierarchy (in Overview)
+#### Branch Stack Hierarchy (in the Dashboard)
 
-- **The Chain, As A Chain**: The hierarchy renders as a tree — parents above, children indented under them — rather than a flat list with "based on X" on every row, which made the reader rebuild the shape in their head. Embedded directly in Overview as a collapsible card.
+- **The Chain, As A Chain**: The hierarchy renders as a tree — parents above, children indented under them — rather than a flat list with "based on X" on every row, which made the reader rebuild the shape in their head. Embedded directly in the Dashboard as a collapsible card.
 - **Each Branch, Joined To What Is Known About It**: How far it is ahead of its parent and behind the default branch, its tracking state (`↑`/`↓`, `upstream gone`, or `untracked` — never `0↑ 0↓` for a branch with no upstream), and when it last moved and by whom.
 - **Updating A Stack Cascades**: Rebasing one branch moves every branch above it off the commit it was cut from, so a single restack silently strands the rest of the stack. The backend plans the whole subtree *before* the first rewrite — the last moment those fork points exist — shows that plan in one question (every branch that moves, the ones that stay, commits that are not copied, signatures that are lost), and runs the steps in parent-before-child order. Each step is gated on its own and moves all of its branches or none; a cascade that stops part-way reports which branches moved and which are still on their old base, then reloads so a second attempt cannot plan from a stale tree. A branch that is pushed, in the middle of a rebase or bisect, or has a merge commit refuses the whole plan before the question, with what to run instead. So does a branch of which nobody can tell whether it was pushed, because the clone does not follow it on a configured remote (a single-branch clone, or an extra remote added with `git remote add -t main`, even when the other remotes are clear). A push to an address instead of a remote leaves no trace in the clone, and is not noticed. A branch that is locked, under `archive/`, or on the same commit as the one below it stays, is named with the reason, and stops nothing; what sits on a locked branch stays with it. It needs Git 2.53 or newer, and the page says so when the installed one is older.
 - **Restack Onto**: "Restack onto…" takes a line such as `feat/child onto main after <commit>`, which is also what `waylode_stack_restack` hands an agent as `proposal`. It shows the same plan and asks the same question, for a branch that has no recorded parent too. An agent can propose this and not do it.
@@ -216,10 +234,10 @@ visit — agents finish most parked merges — and Policy was a page named after
 the engine underneath rather than a subject, showing GitHub issues and
 releases beside Remote's lists of the same objects. Each piece now lives with
 the subject it acts on, and a saved `resolve` or `policy` selection, a native
-menu build or an old deep link lands on Overview.
+menu build or an old deep link lands on the Dashboard.
 
-**On Overview**
-- **Conflicts Lead While a Merge Is Stopped**: While files are conflicted, a merge, rebase, cherry-pick or revert is parked, or the operation could not be read, the conflict editor leads Overview at full height and the joined rows follow in one scroller; nothing about it shows otherwise. The rows are one instance outside the editor's branch, so a merge an agent parks or finishes while you read does not rebuild them under you. Drafts kept from an earlier operation get a one-line row with **Review drafts** instead of the whole page. Every way that used to open Resolve (the conflicts chip, status bar, tray and its `3` key, merge dialog, blocked rows, the palette's **Resolve conflicts**) lands here and scrolls to the editor.
+**On the Dashboard**
+- **Conflicts Lead While a Merge Is Stopped**: While files are conflicted, a merge, rebase, cherry-pick or revert is parked, or the operation could not be read, the conflict editor leads the Dashboard at full height and the joined rows follow in one scroller; nothing about it shows otherwise. The rows are one instance outside the editor's branch, so a merge an agent parks or finishes while you read does not rebuild them under you. Drafts kept from an earlier operation get a one-line row with **Review drafts** instead of the whole page. Every way that used to open Resolve (the conflicts chip, status bar, tray and its `3` key, merge dialog, blocked rows, the palette's **Resolve conflicts**) lands here and scrolls to the editor.
   - **3-Way Conflict Editor**: Clear visual distinction between *ours*, *theirs*, and *base* revisions.
   - **One-Click Resolution**: Quick actions to accept current, incoming, or combined changes.
   - **Marker Navigation**: Jump directly between unresolved conflict markers across changed files.
@@ -240,7 +258,7 @@ menu build or an old deep link lands on Overview.
 **Underneath**
 - **macOS Background Band Pre-Exec Hook**: Background Git and CLI processes enter Darwin's background scheduling band (`PRIO_DARWIN_PROCESS`) in the child process *before* `exec` via a `pre_exec` hook (`procguard::spawn_background`), ensuring background tasks and their child trees inherit background priority permanently without race conditions.
 
-The header's Manvi chip opens **Settings → Agents → Manvi policy**, its verdict chip opens **Overview → Policy activity**, and Storage's merged-branch count opens **Overview → Branch and tag cleanup** — each names its destination in its tooltip. Quick pull and Quick push were dropped: they called the same pull and push the sidebar, palette and branch menu offer.
+The header's Manvi chip opens **Settings → Agents → Manvi policy**, its verdict chip opens **Dashboard → Policy activity**, and Storage's merged-branch count opens **Dashboard → Branch and tag cleanup** — each names its destination in its tooltip. Quick pull and Quick push were dropped: they called the same pull and push the sidebar, palette and branch menu offer.
 
 ---
 
@@ -320,6 +338,7 @@ name in the command palette, which also keeps `Open Search — …` and
   - **Images & Media**: Visual viewer with dimensions, aspect ratios, and format inspection.
   - **Binary Hex Viewer**: Formatted byte-offset hex dump with ASCII decoded gutters for compiled and binary artifacts.
 - **Preview and kept tabs**: A single click opens a file in a preview tab that the next single click replaces; a double-click keeps the tab. This holds for Explorer's own tree, for the main sidebar's File Explorer at every target, for the terminal's docked explorer, and for the explorer inside a terminal file pane. In the terminal a kept file pane is never pointed at another file by a click elsewhere: that file opens in a tab beside it, which the next click reuses. That includes a click in the kept pane's own explorer; a preview pane's explorer still moves the pane. A kept pane in a split stays kept when the split is restored, and Follow Agent stops driving a pane you keep. Dropping a file onto a pane still points that pane at it.
+- **Dragging files**: A row of any file tree, a Files tab in the dock, and files from Finder or Explorer can be dropped on the same targets, and each target says what it will do. The page opens the file in Code. In the dock, a terminal pane's middle types the path without running it, a pane's edge opens the file beside it, a Files pane shows it, and the tab strip or an empty dock opens a tab. With the dock closed, a strip along its edge opens the file there. Holding over that strip opens the dock, and holding over a tab shows its pane, so the drop can go on to either. Files from another worktree open from that worktree. `Esc` puts the drag back. On macOS and Windows the window claims every native drag, so drags that begin inside Waylode are played from the pointer (`desktop/pageDrag.ts`) and cannot leave the window. The tree's context menu offers **Open in Code**, **Open in the dock** and **Open beside the terminal** for the same moves without a pointer.
 - **File history (the path bar's History menu)**: The commits that changed the open file, newest first (the 20 most recent, saying so when there are more). Choosing one opens that commit's change to this file on History → Diff; the path bar's **Diff** button is the file's uncommitted change. The list goes back through renames, each commit opening at the name the file had then, and a history that could not be read says so rather than reading as empty. Live pulse's "Recent file history" uses the same read.
 - **Live Pulse Dashboard & Commit Composer**: Uncommitted churn overview, active branch status, and instant staging accelerators. Live pulse is a column beside the editor that hides from its own header, the **Live pulse** button in the tab strip, or `⌘⇧D` (`Ctrl+Shift+D` elsewhere); the choice is one app-wide setting, remembered across repositories and launches. The commit composer drafts structured commit briefs classified from the patch (type, scope, subject), falling back to on-device Apple Intelligence for subject phrasing on supported Macs, or pure patch-based phrasing when no model is active. Pre-commit impact shows a **what this commit breaks** summary from `devmap preview` over staged paths (shared with the Diff file rail).
 - **Language Logo Vector Icons**: High-fidelity vector SVG logos for 34+ programming languages, configuration formats, and markup types rendered across the file tree, tab bar, diff toolbar, and dashboard.
@@ -409,7 +428,7 @@ the commit you had just selected.
 - **Branch & Tag Ref Badges**: Visual indicators for local heads, tracking remotes, and release tags. The sidebar tag list names a failed or capped read rather than presenting a partial set as the whole history.
 - **Commit Search**: ⌘F (and native Search Commits) focuses the commit filter in History's section bar, which filters all three sections from one walk. From any other view it switches to History first; in Code, ⌘F still searches the open file — whether the Blame gutter toggle is active or not, because Blame annotates that same file's lines.
 - **Filters That Keep The Graph Connected**: Every filter term — `author:`, `sha:`, `type:` or a `fix:`-style prefix, free text, and `path:` — is applied by the backend before lanes are solved. A commit the filter drops hands its lineage to its children, the way `git log --parents -- path` rewrites parents, so the survivors stay connected to their nearest kept ancestors, a survivor with no kept ancestors becomes a root of the filtered view, and the straight main-branch rail stays straight, anchored on the first surviving commit of the default branch's chain. A fading stub therefore always means one thing: the parent is past the loaded window, and the tooltip says so.
-- **Cherry-pick & Revert**: Context-menu actions on a commit row replay or invert that commit onto the current branch, parking in Work → Overview, with the conflict editor first, if a conflict results. For a merge commit they ask which parent it is replayed against.
+- **Cherry-pick & Revert**: Context-menu actions on a commit row replay or invert that commit onto the current branch, parking in Work → Dashboard, with the conflict editor first, if a conflict results. For a merge commit they ask which parent it is replayed against.
 - **Bisect**: **Start bisect from here…** on a commit row takes that commit as one without the problem, asks which later commit has it (`HEAD` unless you say otherwise), and checks out a commit to test. The banner that follows marks each one good, bad or skipped, and ends the bisect.
 
 ### 3.2 Diff
@@ -789,7 +808,7 @@ stop per checkout.
 | **Agents plane** | `⌘ ⇧ A` | `Ctrl+Shift+A` |
 | **Dock** | `⌃ \`` | `Ctrl+\`` |
 
-Sections within a view — Work's Overview / Remote / Tasks, Code's Explorer / Map, History's Graph /
+Sections within a view — Work's Dashboard / Remote / Tasks, Code's Explorer / Map, History's Graph /
 Diff, Insights' Pulse / Coverage / Health / Storage — are switched by that
 view's segmented control (`⌥` + section digit while the view is active),
 or by name from the command palette. **Go → view → section** also opens every
@@ -844,7 +863,7 @@ alone. Each is an accelerator for something that also has a visible control.
 | `>` | **Commands** (default) | Search Git actions, every view and section, workspace controls, appearance and setup. Clone and Rebase open the existing dialogs. |
 | `/` | **Files** | Fuzzy-search tracked and untracked, non-ignored file paths and open them in Explorer. |
 | `%` | **Repositories** | Switch open tabs, reopen a closed tab, or open a recent repository. Full paths disambiguate names. |
-| `#` | **Jump to Commit** | Search loaded history by SHA, message or author, then open the selected commit's diff. The palette names the history limit and links to History for older commits. |
+| `#` | **Jump to Commit** | Search loaded history by SHA, message or author, then open the selected commit's diff. A number also lists the open pull requests it matches, from the last GitHub read, and opens one in the app. The palette names the history limit and links to History for older commits. |
 | `@` | **Jump to Branch** | Search local and remote branches and checkout with a single keystroke. |
 | `:` | **Symbols (this repo)** | Search the DevMap symbol index for the active repository. |
 | `::` | **Symbols (workspace)** | Cross-repo symbol search over tabs registered in DevMap's workspace. Append `~` for TF-IDF name ranking. Unavailable repos and truncation are named on the result strip. |

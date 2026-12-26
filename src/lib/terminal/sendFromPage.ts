@@ -22,6 +22,8 @@ export interface PageSendDeps {
   currentPath(): string | null;
   openDock(): void;
   request(repoPath: string, text: string, checkout: string): Promise<void>;
+  /** The same for text strangers wrote: an agent's tab takes it, or nothing does. */
+  requestUntrusted(repoPath: string, text: string, checkout: string): Promise<void>;
   report(message: string): void;
 }
 
@@ -29,23 +31,35 @@ const liveDeps: PageSendDeps = {
   currentPath: () => get(repoStore).currentPath,
   openDock: () => repoStore.setTerminalOpen(true),
   request: (repoPath, text, checkout) => terminalLaunchRequests.requestReference(repoPath, text, checkout),
+  requestUntrusted: (repoPath, text, checkout) =>
+    terminalLaunchRequests.requestReference(repoPath, text, checkout, undefined, { untrusted: true }),
   report: (message) => toastStore.error(message),
 };
 
-/** `sendToAgentFromPage` for text other people wrote: it goes to an agent's tab, never to a plain terminal. */
-export function sendOutsideTextToAgent(
-  text: string,
-  checkout?: string,
-  deps: PageSendDeps = {
-    ...liveDeps,
-    request: (repoPath, body, target) => terminalLaunchRequests.requestReference(repoPath, body, target, undefined, { outside: true }),
-  },
-): Promise<boolean> {
-  return sendToAgentFromPage(text, checkout, deps);
-}
-
 /** Resolves true when the panel inserted `text`; false after reporting why it did not. */
 export async function sendToAgentFromPage(text: string, checkout?: string, deps: PageSendDeps = liveDeps): Promise<boolean> {
+  return send(text, checkout, deps, (...args) => deps.request(...args));
+}
+
+/**
+ * `sendToAgentFromPage` for text other people wrote (a GitHub comment, a CI
+ * log, a pull request's description). It reaches only a live agent's tab: the usual send
+ * falls back to a plain shell, where a line of it could run as a command.
+ */
+export async function sendUntrustedToAgentFromPage(
+  text: string,
+  checkout?: string,
+  deps: PageSendDeps = liveDeps,
+): Promise<boolean> {
+  return send(text, checkout, deps, (...args) => deps.requestUntrusted(...args));
+}
+
+async function send(
+  text: string,
+  checkout: string | undefined,
+  deps: PageSendDeps,
+  request: PageSendDeps["request"],
+): Promise<boolean> {
   const repo = deps.currentPath();
   if (!repo) {
     deps.report("Open a repository first to send to an agent.");
@@ -53,7 +67,7 @@ export async function sendToAgentFromPage(text: string, checkout?: string, deps:
   }
   try {
     // Request first, then show the dock: the request waits for a panel that may still be loading.
-    const sent = deps.request(repo, text, checkout || repo);
+    const sent = request(repo, text, checkout || repo);
     deps.openDock();
     await sent;
     return true;

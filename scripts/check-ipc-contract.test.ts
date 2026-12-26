@@ -507,7 +507,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_mavi_delegations, cmd_mavi_delegation_message, cmd_mavi_delegation_stop,
     // cmd_mavi_delegation_deliver and cmd_mavi_delegations_forget).
     // 597 with cmd_runner_rename (a runner's label, without removing it).
-    expect(found.size).toBe(597);
+    // 598 with cmd_github_pr_conversation (a pull request's comments, reviews and threads).
+    expect(found.size).toBe(598);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

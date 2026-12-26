@@ -94,6 +94,9 @@ const fixtures={
  cmd_harness_status:()=>null,
  cmd_ai_status:()=>({harness:{available:false,binary:"",protocol:0,posture:"",ops:[],error:"",error_code:""},endpoints:[],selected:null,model_info:null,model_detail:"",ready:false,detail:"No local model in this fixture."}),
 };
+window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+fixtures.cmd_git_identity??=()=>({name:null,email:null});
+fixtures.cmd_workbench_request??=()=>JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null });
 window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured preview command: ${cmd}`);},transformCallback:cb=>cb};
 const {mount,unmount,tick}=await import("svelte");
 const {get}=await import("svelte/store");
@@ -376,6 +379,8 @@ async function run(){
   await clickPreview("WorktreesPanel",'button[title$="in /workspace/beta"]',other);
   await clickPreview("WorkView",'button[title="Preview staged files and modifications"]');
   await clickPreview("WorkView",'button[title="Preview unstaged files and modifications"]',root,false);
+  // The rows open on request; the view remembers that for the session.
+  await show("WorkView");document.querySelector('[data-testid="work-rows-toggle"]').click();
   await clickPreview("WorkView",'button[title="Preview uncommitted files in /workspace/beta"]',other);
   interfaceStore.setFleetOpen(true);
   await clickPreview("FleetView",'button[title="Preview uncommitted files and modifications in beta"]',other);

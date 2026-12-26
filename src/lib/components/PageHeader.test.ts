@@ -106,7 +106,7 @@ describe("PageHeader", () => {
 describe("every page takes its header from PageHeader", () => {
   const read = (path: string) => readFileSync(join(here, path), "utf8");
   const pages: ReadonlyArray<readonly [string, string]> = [
-    ["WorkView.svelte", 'title="Overview"'],
+    ["WorkView.svelte", 'title="Dashboard"'],
     ["GitHubPanel.svelte", 'title="Remote"'],
     ["TaskBoard.svelte", "<PageHeader {title}"],
     ["pulse/PulseView.svelte", 'title="Repository pulse"'],

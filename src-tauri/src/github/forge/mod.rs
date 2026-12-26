@@ -123,8 +123,14 @@ impl From<ForgePullRequest> for PullRequestInfo {
             review_decision: String::new(),
             first_review_at: String::new(),
             is_cross_repository: false,
-            head_owner: pr.author,
+            head_owner: pr.author.clone(),
             head_oid: String::new(),
+            author: pr.author,
+            // These forges' listings do not say how large the change is.
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            assignees: Vec::new(),
         }
     }
 }
@@ -186,6 +192,7 @@ impl From<ForgeIssue> for IssueInfo {
             labels: issue.labels,
             updated_at: issue.updated_at,
             author: issue.author,
+            assignees: Vec::new(),
         }
     }
 }
@@ -476,6 +483,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 owner: repo.owner.clone(),
                 repo: repo.name.clone(),
                 html_url: repo.html_url(),
+                remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -553,6 +562,8 @@ fn forge_context(provider: &dyn ForgeProvider, repo: &ForgeRepoRef) -> GitHubCon
         owner: repo.owner.clone(),
         repo: repo.name.clone(),
         html_url: repo.html_url(),
+        remote_name: String::new(),
+        viewer_login: None,
         pull_requests,
         prs_truncated,
         prs_end_cursor,

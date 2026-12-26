@@ -59,8 +59,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { toastStore } from "../stores/toastStore";
   import { formatError } from "../ui/formatError";
-  import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "../files/explorerFolder";
-  import { listFolderFiles } from "../files/repoListing";
+  import { openFileInCode, openFolderInCode, showExplorerPage } from "../files/openInCode";
   import { worktreeSetupNotices } from "../branches/types";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import {
@@ -82,7 +81,6 @@
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-  import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
   import { nudgedPaneHeight, nudgedPaneWidth, startPaneDrag } from "../ui/paneHeight";
@@ -344,11 +342,9 @@
     onDismiss: () => onClose(),
   });
 
-  function openInCodeView(path: string, line: number | null) {
-    clearExplorerBrowseFolder();
-    requestReveal(path, line, null);
-    repoStore.selectFilePath(path);
-    repoStore.setActiveTab("code");
+  async function openInCodeView(path: string, line: number | null, column: number | null = null, keep = false) {
+    const root = get(currentRepoPath);
+    if (root) await openExternalInCodeView(root, path, line, false, column, keep);
   }
 
   /**
@@ -361,40 +357,16 @@
     filePath: string,
     line: number | null,
     folderMode: boolean,
+    column: number | null = null,
+    keep = false,
   ): Promise<void> {
     if (!rootPath || !filePath) return;
-    if (folderMode) {
-      try {
-        const listing = await listFolderFiles(rootPath);
-        repoStore.selectFilePath(null);
-        setExplorerBrowseFolder({
-          folderPath: listing.folderPath,
-          sourceRepoPath: $currentRepoPath,
-          truncated: listing.truncated,
-        });
-        if (line !== null) requestReveal(filePath, line, null);
-        repoStore.selectFilePath(filePath);
-        repoStore.setActiveTab("code", "explorer");
-      } catch (err: unknown) {
-        toastStore.error(formatError(err));
-      }
-      return;
+    try {
+      if (folderMode) await openFolderInCode(rootPath, filePath, line);
+      else await openFileInCode({ root: rootPath, path: filePath, line, column, keep });
+    } catch (err: unknown) {
+      toastStore.error(formatError(err));
     }
-    const opened = await repoStore.openRepo(rootPath);
-    if (!opened) return;
-    const activePath = get(currentRepoPath);
-    if (!activePath || !sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })) {
-      return;
-    }
-    clearExplorerBrowseFolder();
-    if (line !== null) requestReveal(filePath, line, null);
-    repoStore.selectFilePath(filePath);
-    repoStore.setActiveTab("code", "explorer");
-  }
-
-  /** The docked Explorer's way to the full Explorer page. */
-  function openExplorerPage() {
-    repoStore.setActiveTab("code", "explorer");
   }
 
   async function addAgentWorktree(
@@ -684,7 +656,7 @@
               onGoToSession: goToSession,
               onOpenInCodeView: openInCodeView,
               onOpenExternalInCodeView: openExternalInCodeView,
-              onOpenExplorerPage: openExplorerPage,
+              onOpenExplorerPage: showExplorerPage,
               onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
                 addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
               checkouts: $repoStore.openTabs,

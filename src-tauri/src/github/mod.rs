@@ -16,6 +16,7 @@ pub mod forge;
 pub mod inbox_sync;
 pub mod orchestrate;
 pub mod outcome;
+pub mod pr_conversation;
 pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
@@ -83,6 +84,20 @@ pub struct PullRequestInfo {
     /// Head commit OID as reported by `gh pr list --json headRefOid`; empty when unavailable.
     #[serde(default)]
     pub head_oid: String,
+    /// Login of the author; empty when gh did not report one (a deleted account).
+    #[serde(default)]
+    pub author: String,
+    /// Diff size as GitHub counts it. All three are absent, never zero, from a
+    /// forge whose listing does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
+    /// Logins of the accounts it is assigned to.
+    #[serde(default)]
+    pub assignees: Vec<String>,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -176,6 +191,9 @@ pub struct IssueInfo {
     pub labels: Vec<String>,
     pub updated_at: String,
     pub author: String,
+    /// Logins of the accounts it is assigned to.
+    #[serde(default)]
+    pub assignees: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -221,6 +239,15 @@ pub struct GitHubContext {
     pub owner: String,
     pub repo: String,
     pub html_url: String,
+    /// The Git remote the repository was found on (`origin`); empty when none
+    /// was. A branch of another remote belongs to another repository.
+    #[serde(default)]
+    pub remote_name: String,
+    /// Login `gh` is signed in as on this host, to tell which `assignees` are
+    /// the reader. None when it could not be read (an app token has no user),
+    /// which means "unknown", never "nothing is assigned to you".
+    #[serde(default)]
+    pub viewer_login: Option<String>,
     pub pull_requests: Vec<PullRequestInfo>,
     /// True when more open pull requests exist than the first page returned.
     #[serde(default)]
@@ -272,7 +299,8 @@ pub struct GitHubContext {
 /// Just the workflow-run listing, for the live poll.
 ///
 /// [`GitHubContext`] answers the same question, but it costs four `gh` round
-/// trips (issues, releases, pull requests, runs) at up to 45s each. A poll
+/// trips (issues, releases, pull requests, runs) at up to 45s each, and a short
+/// one for the signed-in login. A poll
 /// that runs every few seconds while a run is in flight must not pay for the
 /// three sections it is not watching, so this is the narrow read — one `gh`
 /// call, reusing [`list_workflow_runs`] rather than reimplementing it.
@@ -855,8 +883,15 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
 }
 
 pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
+    Ok(discover_named_github_remote(repo_path)?.map(|named| named.github))
+}
+
+/// [`discover_github_remote`], with the Git remote's own name.
+pub fn discover_named_github_remote(
+    repo_path: &str,
+) -> Result<Option<NamedGitHubRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
-    Ok(find_named_github_remote(&repo)?.map(|named| named.github))
+    find_named_github_remote(&repo)
 }
 
 /// The GitHub remote every feature works with: the one chosen with
@@ -1013,6 +1048,16 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: Option<u64>,
+    #[serde(default)]
+    assignees: Option<Vec<GhOwner>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1021,12 +1066,42 @@ struct GhOwner {
     login: String,
 }
 
+/// The logins gh named, without blank ones (a deleted account has none).
+fn assignee_logins(assignees: Option<Vec<GhOwner>>) -> Vec<String> {
+    assignees
+        .unwrap_or_default()
+        .into_iter()
+        .map(|account| account.login)
+        .filter(|login| !login.trim().is_empty())
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 struct GhReview {
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+}
+
+/// The login of a pull request's author; empty when there is none to name. gh
+/// takes an author with no id for an app, so a deleted account arrives as the
+/// bare prefix `app/`.
+fn pr_author_login(author: Option<GhAuthor>) -> String {
+    author
+        .map(|a| a.login)
+        .filter(|login| login != "app/")
+        .unwrap_or_default()
+}
+
+/// Whether two logins gh reported are one account. gh prefixes a bot with
+/// `app/` as a pull request's author but not as a review's.
+fn same_gh_account(a: &str, b: &str) -> bool {
+    let bare = |login: &str| login.strip_prefix("app/").unwrap_or(login).to_string();
+    let (a, b) = (bare(a), bare(b));
+    !a.is_empty() && a.eq_ignore_ascii_case(&b)
 }
 
 /// Earliest submitted review timestamp, or empty when there is none.
@@ -1034,8 +1109,11 @@ struct GhReview {
 /// RFC 3339 timestamps from one source sort correctly as strings, so this
 /// avoids pulling in date parsing for a comparison. PENDING reviews are
 /// excluded: they have not been submitted, and counting one as a review would
-/// report a PR as reviewed when nobody has looked at it.
-fn earliest_review(reviews: &Option<Vec<GhReview>>) -> String {
+/// report a PR as reviewed when nobody has looked at it. The author's own
+/// entries are excluded for the same reason: GitHub records an author's inline
+/// comment or reply as a COMMENTED review. A review whose author is unknown
+/// still counts, since nothing says it is theirs.
+fn earliest_review(reviews: &Option<Vec<GhReview>>, pr_author: &str) -> String {
     let Some(reviews) = reviews else {
         return String::new();
     };
@@ -1046,6 +1124,12 @@ fn earliest_review(reviews: &Option<Vec<GhReview>>) -> String {
                 .state
                 .as_deref()
                 .is_some_and(|state| state.eq_ignore_ascii_case("PENDING"))
+        })
+        .filter(|review| {
+            !review
+                .author
+                .as_ref()
+                .is_some_and(|author| same_gh_account(&author.login, pr_author))
         })
         .filter_map(|review| review.submitted_at.as_deref())
         .filter(|submitted| !submitted.is_empty())
@@ -1192,6 +1276,8 @@ struct GhIssue {
     #[serde(rename = "updatedAt", default)]
     updated_at: String,
     author: Option<GhAuthor>,
+    #[serde(default)]
+    assignees: Option<Vec<GhOwner>>,
 }
 
 fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
@@ -1207,7 +1293,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,url,labels,updatedAt,author",
+            "number,title,state,url,labels,updatedAt,author,assignees",
         ],
         Duration::from_secs(45),
         None,
@@ -1230,9 +1316,28 @@ fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInf
             labels: issue.labels.into_iter().map(|label| label.name).collect(),
             updated_at: issue.updated_at,
             author: issue.author.map(|author| author.login).unwrap_or_default(),
+            assignees: assignee_logins(issue.assignees),
         })
         .collect();
     Ok((issues, truncated))
+}
+
+/// Login `gh` is signed in as on this remote's host.
+///
+/// A short deadline: it runs beside listings that take far longer, and a
+/// context without it is still whole.
+fn viewer_login(remote: &GitHubRepoRef) -> Option<String> {
+    let output = capture_gh_api(remote, "user", Duration::from_secs(10)).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_viewer_login(&output.stdout)
+}
+
+fn parse_viewer_login(stdout: &[u8]) -> Option<String> {
+    let user: GhOwner = serde_json::from_slice(stdout).ok()?;
+    let login = user.login.trim();
+    (!login.is_empty()).then(|| login.to_string())
 }
 
 const OUTBOX_MARKER_PREFIX: &str = "<!-- gitpulse-outbox-idempotency: ";
@@ -1500,6 +1605,15 @@ pub const PR_PAGE_MAX_SIZE: usize = 50;
 /// capped result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = PR_PAGE_MAX_SIZE;
 
+/// What every pull-request listing asks gh for, and exactly what
+/// [`GhPullRequest`] reads. One list, because a field added to one listing only
+/// would be blank in the other with nothing said.
+///
+/// Every name is verified against `gh pr list --json` with no arguments, which
+/// prints the valid set. A field gh does not know fails the WHOLE listing, not
+/// just that column. `scripts/gh-json-fields-contract.test.ts` pins both.
+const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles";
+
 /// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
 /// `closed`, `merged`, `all`) and display cap.
 pub fn list_pull_requests_for_repo(
@@ -1619,7 +1733,7 @@ fn pr_list_leading_args<'a>(
         "--limit",
         fetch_limit,
         "--json",
-        "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+        PR_LIST_JSON_FIELDS,
     ];
     if let Some(search) = search {
         args.extend(["--search", search]);
@@ -1677,7 +1791,9 @@ pub(crate) fn pr_list_graphql_query(state: PrState, page_size: usize, has_cursor
                number title state headRefName headRefOid baseRefName url isDraft \
                createdAt updatedAt reviewDecision isCrossRepository \
                headRepositoryOwner {{ login }} \
-               reviews(first: 100) {{ nodes {{ submittedAt state }} }} \
+               author {{ login }} additions deletions changedFiles \
+               assignees(first: 20) {{ nodes {{ login }} }} \
+               reviews(first: 100) {{ nodes {{ submittedAt state author {{ login }} }} }} \
                commits(last: 1) {{\
                  nodes {{\
                    commit {{\
@@ -1769,9 +1885,25 @@ struct GqlPrNode {
     #[serde(rename = "headRepositoryOwner", default)]
     head_repository_owner: Option<GhOwner>,
     #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: Option<u64>,
+    #[serde(default)]
+    assignees: Option<GqlAssigneeConnection>,
+    #[serde(default)]
     reviews: Option<GqlReviewConnection>,
     #[serde(default)]
     commits: Option<GqlCommitConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAssigneeConnection {
+    #[serde(default)]
+    nodes: Vec<Option<GhOwner>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1867,6 +1999,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
         .map(|pr| {
             let reviews: Option<Vec<GhReview>> =
                 pr.reviews.map(|r| r.nodes.into_iter().flatten().collect());
+            let author = pr_author_login(pr.author);
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -1876,7 +2009,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 url: pr.url,
                 is_draft: pr.is_draft,
                 ci_status: summarize_graphql_rollup(&pr.commits),
-                first_review_at: earliest_review(&reviews),
+                first_review_at: earliest_review(&reviews, &author),
                 created_at: pr.created_at.unwrap_or_default(),
                 updated_at: pr.updated_at.unwrap_or_default(),
                 review_decision: pr.review_decision.unwrap_or_default(),
@@ -1886,6 +2019,14 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                     .map(|o| o.login)
                     .unwrap_or_default(),
                 head_oid: pr.head_ref_oid,
+                author,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changed_files: pr.changed_files,
+                assignees: assignee_logins(
+                    pr.assignees
+                        .map(|a| a.nodes.into_iter().flatten().collect()),
+                ),
             }
         })
         .collect();
@@ -2005,25 +2146,33 @@ fn parse_pr_list(
     prs.truncate(display_limit);
     let prs = prs
         .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
-            head_oid: pr.head_ref_oid,
+        .map(|pr| {
+            let author = pr_author_login(pr.author);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: summarize_checks(&pr.status_check_rollup),
+                first_review_at: earliest_review(&pr.reviews, &author),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+                head_oid: pr.head_ref_oid,
+                author,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changed_files: pr.changed_files,
+                assignees: assignee_logins(pr.assignees),
+            }
         })
         .collect();
     Ok((prs, truncated))
@@ -3044,10 +3193,44 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
+///
+/// The two joining controls stay: without U+200D a joined emoji falls apart
+/// into its parts, and without U+200C Persian and Indic words change shape.
+/// The hidden table drops them because it was made for one-line banners, and
+/// titles still do.
 pub(crate) fn sanitize_gh_body(body: &str) -> String {
-    body.chars()
-        .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
-        .collect()
+    body.chars().filter(|&c| !is_hidden_in_gh_body(c)).collect()
+}
+
+/// Whether [`sanitize_gh_body`] leaves `c` out.
+fn is_hidden_in_gh_body(c: char) -> bool {
+    !matches!(c, '\u{200C}' | '\u{200D}') && is_unsafe_gh_control_or_bidi(c, true)
+}
+
+/// The first `max` bytes of `text`, cut on a char boundary, and whether
+/// anything was cut. For text a person reads from the top; [`bounded_error`]
+/// keeps the end instead, which is where stderr puts the reason.
+pub(crate) fn head_cut(mut text: String, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    (text, true)
+}
+
+/// [`head_cut`] for text shown as Markdown: a hidden comment the cut falls in
+/// stays hidden, rather than its open half being shown.
+pub(crate) fn markdown_cut(text: String, max: usize) -> (String, bool) {
+    let (mut text, cut) = head_cut(text, max);
+    if cut {
+        let kept = crate::markdown::without_cut_comment(&text).len();
+        text.truncate(kept);
+    }
+    (text, cut)
 }
 
 /// The title rule every text payload sent to GitHub shares: non-empty, at
@@ -3660,11 +3843,37 @@ pub struct CheckRunAnnotationsReport {
 /// Maximum number of annotations returned for one Check Run.
 const MAX_CHECK_RUN_ANNOTATIONS: usize = 50;
 
+/// Longest annotation message returned, counted before the note that says it
+/// was cut.
+const MAX_ANNOTATION_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// What a cut annotation ends with, so its end never reads as the whole message.
+const ANNOTATION_CUT_NOTE: &str = "\n[Cut here. The rest is on GitHub.]";
+
+/// An annotation's message for display: its beginning, because the first line
+/// states the problem, with a visible note when the rest was left out.
+fn annotation_message(raw: &str) -> String {
+    let (mut message, cut) = head_cut(sanitize_gh_body(raw), MAX_ANNOTATION_MESSAGE_BYTES);
+    if cut {
+        message.push_str(ANNOTATION_CUT_NOTE);
+    }
+    message
+}
+
 /// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
 /// `https://github.com/owner/repo/actions/runs/111/job/222` or
 /// `https://github.com/owner/repo/runs/222`.
+///
+/// Only a GitHub URL names one: another CI service's `/runs/1234` is a number
+/// of its own, and asking GitHub about it would fetch an unrelated check.
 pub(crate) fn extract_check_run_id_from_url(url: &str) -> Option<u64> {
     let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let host = trimmed
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())?;
+    if !is_github_host(host) {
+        return None;
+    }
     let segments: Vec<&str> = trimmed.split('/').collect();
     // Prefer `/job/<id>` over `/runs/<id>` because Actions URLs carry both
     // the workflow run ID and the check run (job) ID.
@@ -3760,11 +3969,22 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             .and_then(Value::as_str)
             .map(sanitize_gh_title)
             .unwrap_or_default();
-        let check_run_id = entry
-            .get("databaseId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .or_else(|| extract_check_run_id_from_url(&details_url));
+        // A commit status is not a check run, whatever its target URL looks
+        // like. gh names the kind; the key is the fallback for an entry
+        // without it, since only a status has a `context`.
+        let is_status_context = match entry.get("__typename").and_then(Value::as_str) {
+            Some(kind) => kind == "StatusContext",
+            None => entry.get("context").is_some(),
+        };
+        let check_run_id = if is_status_context {
+            None
+        } else {
+            entry
+                .get("databaseId")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)
+                .or_else(|| extract_check_run_id_from_url(&details_url))
+        };
         let bucket = classify_check_bucket(&status, &conclusion);
 
         out.push(PullRequestCheckRun {
@@ -3816,7 +4036,7 @@ pub(crate) fn parse_check_run_annotations(
             end_line: a.end_line,
             annotation_level: a.annotation_level,
             title: sanitize_gh_title(a.title.as_deref().unwrap_or("")),
-            message: bounded_error(sanitize_gh_body(a.message.as_deref().unwrap_or(""))),
+            message: annotation_message(a.message.as_deref().unwrap_or("")),
         })
         .collect();
     Ok(CheckRunAnnotationsReport {
@@ -3968,6 +4188,11 @@ pub struct PullRequestDetail {
     /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
     #[serde(default)]
     pub checks: Vec<PullRequestCheckRun>,
+    /// RFC 3339; empty when gh did not report it.
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4009,6 +4234,10 @@ struct GhPullRequestDetail {
     is_cross_repository: bool,
     #[serde(rename = "headRepositoryOwner", default)]
     head_repository_owner: Option<GhOwner>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -4020,23 +4249,12 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt",
     ]
 }
 
 fn cap_gh_body(raw: &str) -> (String, bool) {
-    let clean_body = sanitize_gh_body(raw);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
-    let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        clean_body[..cut].to_string()
-    } else {
-        clean_body
-    };
-    (body, body_truncated)
+    markdown_cut(sanitize_gh_body(raw), PR_BODY_DISPLAY_BYTES)
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
@@ -4049,7 +4267,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         state: pr.state,
         url: pr.url,
         is_draft: pr.is_draft,
-        author: pr.author.map(|a| a.login).unwrap_or_default(),
+        author: pr_author_login(pr.author),
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
@@ -4068,6 +4286,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
             .map(|owner| owner.login)
             .unwrap_or_default(),
         checks: parse_check_runs(&pr.status_check_rollup),
+        created_at: pr.created_at.unwrap_or_default(),
+        updated_at: pr.updated_at.unwrap_or_default(),
     })
 }
 
@@ -4689,6 +4909,12 @@ pub struct PullRequestDiff {
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    /// The pull request's head, asked for after the patch; empty when it could
+    /// not be read. `gh pr diff` answers for whatever the head is at that
+    /// moment and never names it, so this is what tells a reader holding an
+    /// older detail that these line numbers belong to another commit.
+    #[serde(default)]
+    pub head_oid: String,
 }
 
 /// One changed file as `pulls/{number}/files` lists it. GitHub leaves `patch`
@@ -4898,7 +5124,29 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
         patch: patch.to_string(),
         truncated: patch.len() < raw.len(),
         total_bytes: raw.len(),
+        head_oid: String::new(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPullRequestHead {
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: String,
+}
+
+/// The `gh pr view` arguments for a pull request's current head alone.
+fn pr_head_leading_args(number: &str) -> Vec<&str> {
+    vec!["pr", "view", number, "--json", "headRefOid"]
+}
+
+/// The head oid in `gh pr view --json headRefOid` output; empty for anything
+/// that is not one.
+fn parse_pr_head_oid(stdout: &[u8]) -> String {
+    serde_json::from_slice::<GhPullRequestHead>(stdout)
+        .map(|head| head.head_ref_oid)
+        .ok()
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default()
 }
 
 /// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
@@ -4906,10 +5154,38 @@ pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
-    Ok(parse_pr_diff(
-        number,
-        &read_pull_request_diff(repo_path, number)?,
-    ))
+    let mut diff = parse_pr_diff(number, &read_pull_request_diff(repo_path, number)?);
+    // After the patch, never before: a push between the two then shows as a
+    // newer head here, not as an old head vouching for a newer patch. It can
+    // still be newer than the patch, so it proves the patch only together with
+    // an equal head read before it: the caller's, which asks again otherwise.
+    // Losing this read costs the check, not the diff.
+    diff.head_oid = match read_pull_request_head(repo_path, number) {
+        Ok(oid) => oid,
+        Err(err) => {
+            log::warn!(
+                target: "github",
+                "pull request {number}: the head behind its diff could not be read: {}",
+                err.message()
+            );
+            String::new()
+        }
+    };
+    Ok(diff)
+}
+
+/// The head commit of one pull request as it is now; empty when gh gave none.
+fn read_pull_request_head(repo_path: &str, number: u64) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let stdout = run_gh(
+        &remote,
+        &pr_head_leading_args(&number.to_string()),
+        Duration::from_secs(20),
+        Some(&repo),
+    )?;
+    Ok(parse_pr_head_oid(&stdout))
 }
 
 /// The whole `gh pr diff` output, bounded only by the process output cap.
@@ -5804,9 +6080,10 @@ pub fn fetch_pr_body(
 }
 
 /// The checked state of every task checkbox the Markdown renderer draws for
-/// `body`, in document order: the boxes the reader sees and clicks.
+/// `body`, in document order: the boxes the reader sees and clicks. The
+/// description is shown through the same call, so both count the same boxes.
 fn rendered_task_states(body: &str) -> Result<Vec<bool>, CommandError> {
-    let html = crate::markdown::render(body, None)?.html;
+    let html = crate::markdown::render_github(body)?.html;
     Ok(html
         .split("<input ")
         .skip(1)
@@ -5858,9 +6135,9 @@ pub fn ensure_pr_body_unchanged(
 /// The description to save for an edit of `expected_body` into `edited`,
 /// refusing when GitHub no longer has `expected_body`.
 ///
-/// The reader edits a copy without the hidden characters, among them the
-/// joiners that hold an emoji together. Those outside the changed part are put
-/// back; bidirectional overrides and control characters stay out.
+/// The reader edits a copy without the hidden characters, such as the tag
+/// characters that spell out a flag emoji. Those outside the changed part are
+/// put back; bidirectional overrides and control characters stay out.
 pub fn merge_edited_pr_body(
     remote_body: &str,
     expected_body: &str,
@@ -5885,7 +6162,7 @@ pub fn merge_edited_pr_body(
     // Characters of `expected_body` passed so far.
     let mut shown = 0;
     for c in remote_body.chars() {
-        if is_unsafe_gh_control_or_bidi(c, true) {
+        if is_hidden_in_gh_body(c) {
             if c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c) {
                 continue;
             }
@@ -6606,7 +6883,10 @@ pub fn run_pr_action(
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
+    let NamedGitHubRemote {
+        name: remote_name,
+        github: remote,
+    } = match discover_named_github_remote(repo_path) {
         Ok(Some(r)) => r,
         Ok(None) => {
             return GitHubContext {
@@ -6616,6 +6896,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 owner: String::new(),
                 repo: String::new(),
                 html_url: String::new(),
+                remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -6643,6 +6925,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 owner: String::new(),
                 repo: String::new(),
                 html_url: String::new(),
+                remote_name: String::new(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_end_cursor: None,
@@ -6672,6 +6956,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
             html_url: remote.html_url(),
+            remote_name,
+            viewer_login: None,
             pull_requests: Vec::new(),
             prs_truncated: false,
             prs_end_cursor: None,
@@ -6697,6 +6983,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        viewer,
     ) = std::thread::scope(|s| {
         let issues_handle = s.spawn(|| match list_issues(&remote) {
             Ok((issues, truncated)) => (issues, truncated, None),
@@ -6709,6 +6996,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         let pr_handle =
             s.spawn(|| list_pull_requests_page(&remote, PrState::Open, None, PR_PAGE_DEFAULT_SIZE));
         let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let viewer_handle = s.spawn(|| viewer_login(&remote));
 
         (
             issues_handle
@@ -6723,16 +7011,21 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             runs_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
+            viewer_handle.join().unwrap_or(None),
         )
     });
 
-    assemble_github_context(
-        remote,
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    )
+    GitHubContext {
+        remote_name,
+        ..assemble_github_context(
+            remote,
+            (issues, issues_truncated, issues_error),
+            (releases, releases_truncated, releases_error),
+            pr_outcome,
+            run_outcome,
+            viewer,
+        )
+    }
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
@@ -6745,6 +7038,7 @@ fn assemble_github_context(
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
     pr_outcome: Result<PullRequestPage, CommandError>,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
+    viewer: Option<String>,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
@@ -6823,6 +7117,8 @@ fn assemble_github_context(
         owner: remote.owner,
         repo: remote.name,
         html_url,
+        remote_name: String::new(),
+        viewer_login: viewer,
         pull_requests,
         prs_truncated,
         prs_end_cursor,
@@ -6853,13 +7149,15 @@ mod tests {
             GhReview {
                 submitted_at: Some("2026-03-02T10:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                author: None,
             },
             GhReview {
                 submitted_at: Some("2026-03-01T09:00:00Z".into()),
                 state: Some("COMMENTED".into()),
+                author: None,
             },
         ]);
-        assert_eq!(earliest_review(&reviews), "2026-03-01T09:00:00Z");
+        assert_eq!(earliest_review(&reviews, "author"), "2026-03-01T09:00:00Z");
     }
 
     #[test]
@@ -6870,26 +7168,162 @@ mod tests {
             GhReview {
                 submitted_at: Some("2026-01-01T00:00:00Z".into()),
                 state: Some("pending".into()),
+                author: None,
             },
             GhReview {
                 submitted_at: Some("2026-03-05T00:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                author: None,
             },
         ]);
-        assert_eq!(earliest_review(&reviews), "2026-03-05T00:00:00Z");
+        assert_eq!(earliest_review(&reviews, "author"), "2026-03-05T00:00:00Z");
     }
 
     #[test]
     fn earliest_review_is_empty_when_there_is_none() {
-        assert_eq!(earliest_review(&None), "");
-        assert_eq!(earliest_review(&Some(vec![])), "");
+        assert_eq!(earliest_review(&None, "author"), "");
+        assert_eq!(earliest_review(&Some(vec![]), "author"), "");
         // An entry with no timestamp must not become an empty-string "review".
         let missing = Some(vec![GhReview {
             submitted_at: None,
             state: Some("APPROVED".into()),
+            author: None,
         }]);
-        assert_eq!(earliest_review(&missing), "");
+        assert_eq!(earliest_review(&missing, "author"), "");
     }
+
+    #[test]
+    fn earliest_review_skips_the_authors_own_entries() {
+        let review = |login: Option<&str>, at: &str| GhReview {
+            submitted_at: Some(at.into()),
+            state: Some("COMMENTED".into()),
+            author: login.map(|login| GhAuthor {
+                login: login.into(),
+            }),
+        };
+        // Replying to your own pull request is not a review of it.
+        let own = Some(vec![review(Some("Octo"), "2026-03-01T00:00:00Z")]);
+        assert_eq!(earliest_review(&own, "octo"), "");
+        let bot = Some(vec![review(Some("renovate"), "2026-03-01T00:00:00Z")]);
+        assert_eq!(earliest_review(&bot, "app/renovate"), "");
+
+        let both = Some(vec![
+            review(Some("octo"), "2026-03-01T00:00:00Z"),
+            review(Some("hubot"), "2026-03-02T00:00:00Z"),
+        ]);
+        assert_eq!(earliest_review(&both, "octo"), "2026-03-02T00:00:00Z");
+
+        // Two accounts gh did not name are not one account.
+        let unnamed = Some(vec![review(Some(""), "2026-03-03T00:00:00Z")]);
+        assert_eq!(earliest_review(&unnamed, ""), "2026-03-03T00:00:00Z");
+        let nobody = Some(vec![review(None, "2026-03-04T00:00:00Z")]);
+        assert_eq!(earliest_review(&nobody, "octo"), "2026-03-04T00:00:00Z");
+    }
+
+    #[test]
+    fn a_listing_carries_the_author_and_the_size_of_each_pull_request() {
+        let raw = serde_json::json!([
+            {
+                "number": 5, "title": "Add search", "state": "OPEN",
+                "headRefName": "feat/search", "baseRefName": "main",
+                "url": "https://github.com/acme/repo/pull/5",
+                "statusCheckRollup": [],
+                "author": { "login": "octo", "is_bot": false },
+                "additions": 12, "deletions": 3, "changedFiles": 2,
+                "reviews": [
+                    { "author": { "login": "octo" }, "state": "COMMENTED",
+                      "submittedAt": "2026-03-01T00:00:00Z" }
+                ]
+            },
+            {
+                "number": 6, "title": "No author", "state": "OPEN",
+                "headRefName": "x", "baseRefName": "main", "url": "",
+                "statusCheckRollup": null, "author": { "is_bot": true, "login": "app/" }
+            }
+        ]);
+        let (prs, _) = parse_pr_list(raw.to_string().as_bytes(), 50).unwrap();
+        assert_eq!(prs[0].author, "octo");
+        assert_eq!(
+            (prs[0].additions, prs[0].deletions, prs[0].changed_files),
+            (Some(12), Some(3), Some(2))
+        );
+        assert_eq!(prs[0].first_review_at, "");
+        // A size gh did not give is left off the wire, never sent as zero.
+        assert_eq!(prs[1].author, "");
+        let wire = serde_json::to_value(&prs[1]).unwrap();
+        assert!(wire.get("additions").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn a_third_party_status_url_is_not_a_check_run() {
+        let rollup = Some(serde_json::json!([
+            { "__typename": "StatusContext", "context": "ci/other", "state": "SUCCESS",
+              "targetUrl": "https://ci.example/projects/x/runs/1234" },
+            { "__typename": "StatusContext", "context": "ci/on-github", "state": "SUCCESS",
+              "targetUrl": "https://github.com/acme/repo/runs/77" },
+            { "context": "untyped", "state": "SUCCESS",
+              "targetUrl": "https://github.com/acme/repo/runs/78" },
+            { "__typename": "CheckRun", "name": "app", "status": "COMPLETED",
+              "conclusion": "SUCCESS", "detailsUrl": "https://ci.example/runs/9" },
+            { "__typename": "CheckRun", "name": "actions", "status": "COMPLETED",
+              "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/repo/runs/79" }
+        ]));
+        let ids: Vec<_> = parse_check_runs(&rollup)
+            .into_iter()
+            .map(|check| check.check_run_id)
+            .collect();
+        assert_eq!(ids, [None, None, None, None, Some(79)]);
+        assert_eq!(
+            extract_check_run_id_from_url("https://github.com.evil.example/a/b/runs/5"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_annotation_keeps_its_beginning_and_says_it_was_cut() {
+        let message = format!("error[E0308]: mismatched types\n{}", "é".repeat(4096));
+        let raw = serde_json::json!([{ "path": "a.rs", "message": message }]);
+        let report = parse_check_run_annotations(1, raw.to_string().as_bytes()).unwrap();
+        let shown = &report.annotations[0].message;
+        assert!(shown.starts_with("error[E0308]: mismatched types\n"));
+        assert!(shown.ends_with(ANNOTATION_CUT_NOTE));
+        assert!(shown.len() <= MAX_ANNOTATION_MESSAGE_BYTES + ANNOTATION_CUT_NOTE.len());
+
+        let short = parse_check_run_annotations(1, br#"[{"message":"short"}]"#).unwrap();
+        assert_eq!(short.annotations[0].message, "short");
+    }
+
+    #[test]
+    fn a_body_keeps_its_joining_controls_and_a_title_does_not() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+        let body = format!("{family} {persian}\u{200B}\u{202E}\u{FEFF}\u{E0041}");
+        let raw = serde_json::json!({
+            "number": 7, "title": family, "state": "OPEN", "url": "", "body": body,
+            "createdAt": "2026-03-01T00:00:00Z", "updatedAt": "2026-03-02T00:00:00Z"
+        });
+        let detail = parse_pr_view(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.body, format!("{family} {persian}"));
+        assert_eq!(detail.title, "\u{1F468}\u{1F469}\u{1F467}");
+        assert_eq!(detail.created_at, "2026-03-01T00:00:00Z");
+        assert_eq!(detail.updated_at, "2026-03-02T00:00:00Z");
+    }
+
+    #[test]
+    fn a_diff_names_its_head_only_when_gh_gave_one() {
+        assert_eq!(
+            pr_head_leading_args("42"),
+            ["pr", "view", "42", "--json", "headRefOid"]
+        );
+        let oid = "a".repeat(40);
+        let reply = format!(r#"{{"headRefOid":"{oid}"}}"#);
+        assert_eq!(parse_pr_head_oid(reply.as_bytes()), oid);
+        for unusable in ["", "[]", r#"{"headRefOid":""}"#, r#"{"headRefOid":"main"}"#] {
+            assert_eq!(parse_pr_head_oid(unusable.as_bytes()), "", "{unusable}");
+        }
+        assert_eq!(parse_pr_diff(42, "diff").head_oid, "");
+    }
+
     use super::*;
 
     /// Regression (audit M7): `gh` succeeding but emitting anything other
@@ -6969,7 +7403,62 @@ mod tests {
             (Vec::new(), false, None),
             pr_page,
             Ok((Vec::new(), false)),
+            Some("ada".into()),
         )
+    }
+
+    #[test]
+    fn assignees_are_read_from_both_listings_and_may_be_absent() {
+        let row = |assignees: serde_json::Value| {
+            serde_json::json!([{"number": 1, "title": "t", "state": "OPEN", "url": "u",
+                "headRefName": "f", "baseRefName": "main", "assignees": assignees}])
+            .to_string()
+        };
+        let named =
+            row(serde_json::json!([{"id": "U_1", "login": "ada", "name": "Ada"}, {"login": ""}]));
+        let (prs, _) = parse_pr_list(named.as_bytes(), 50).unwrap();
+        let (issues, _) = parse_issue_list(named.as_bytes(), 50).unwrap();
+        assert_eq!(prs[0].assignees, ["ada"]);
+        assert_eq!(issues[0].assignees, ["ada"]);
+        let none = row(serde_json::Value::Null);
+        assert!(parse_pr_list(none.as_bytes(), 50).unwrap().0[0]
+            .assignees
+            .is_empty());
+        assert!(parse_issue_list(none.as_bytes(), 50).unwrap().0[0]
+            .assignees
+            .is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_signed_in_account_is_none_and_not_a_warning() {
+        assert_eq!(
+            parse_viewer_login(br#"{"login":"ada","id":1}"#).as_deref(),
+            Some("ada")
+        );
+        for bad in [
+            &b""[..],
+            b"{}",
+            br#"{"login":" "}"#,
+            br#"{"message":"Resource not accessible"}"#,
+        ] {
+            assert_eq!(parse_viewer_login(bad), None);
+        }
+        let ctx = assemble_github_context(
+            assembly_remote(),
+            (Vec::new(), false, None),
+            (Vec::new(), false, None),
+            Ok(PullRequestPage {
+                pull_requests: Vec::new(),
+                has_next_page: false,
+                end_cursor: None,
+                total_count: None,
+                state: PrState::Open,
+            }),
+            Ok((Vec::new(), false)),
+            None,
+        );
+        assert!(ctx.available && ctx.warnings.is_empty());
+        assert_eq!(ctx.viewer_login, None);
     }
 
     /// Regression: a failed `gh pr list` became an empty, untruncated list
@@ -7978,8 +8467,9 @@ mod tests {
 
     #[test]
     fn an_edited_pull_request_body_keeps_the_hidden_characters_around_the_edit() {
-        // A joined emoji on each side of the edit, and an override that stays out.
-        let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+        // A joined emoji and a tag character on each side of the edit, and an
+        // override that stays out.
+        let coder = "\u{1F469}\u{200D}\u{1F4BB}\u{E0067}";
         let remote = format!("{coder} one\u{202E}\ntwo\nthree {coder}");
         let shown = sanitize_gh_body(&remote);
         assert_ne!(shown, remote);
@@ -7989,7 +8479,7 @@ mod tests {
                 format!("{coder} one\ntwo\nthree {coder}").replace(old, new)
             );
         }
-        // Half of an emoji taken away leaves no joiner behind.
+        // Half of an emoji taken away leaves nothing hidden behind.
         assert_eq!(
             merge_edited_pr_body(coder, &sanitize_gh_body(coder), "\u{1F469}").unwrap(),
             "\u{1F469}"
@@ -8879,6 +9369,10 @@ mod tests {
         assert!(!detail.is_cross_repository);
         assert_eq!(detail.head_owner, "");
         assert!(parse_pr_view(b"not json").is_err());
+        let hidden = format!("Shown.\n\n<!-- state {} -->", "x".repeat(200));
+        assert_eq!(markdown_cut(hidden, 100), ("Shown.".into(), true));
+        let code = format!("```\n<!-- kept {}", "x".repeat(200));
+        assert_eq!(markdown_cut(code.clone(), 100), (code[..100].into(), true));
     }
 
     /// A fork's `main` must not read as this repository's `main`.
@@ -10100,7 +10594,7 @@ mod tests {
     ///
     /// Writing one file per subcommand pair (`pr_list.log`, `issue_list.log`,
     /// ...) on Windows avoids `ERROR_SHARING_VIOLATION` when
-    /// `load_github_context` spawns four concurrent `gh` calls against `cmd.exe`.
+    /// `load_github_context` spawns five concurrent `gh` calls against `cmd.exe`.
     fn install_fake_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log_dir = dir.join("argv-logs");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -10180,7 +10674,8 @@ mod tests {
 
     /// Every repo-context call against a GHES remote must pin the host through
     /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// `--hostname` flag, so one in the argv fails the whole panel. The
+    /// signed-in login comes from `gh api`, which takes only `--hostname`.
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -10227,6 +10722,19 @@ mod tests {
                 .any(|l| l.starts_with("api graphql") && l.contains("--hostname acme.ghe.com")),
             "`gh api graphql` was not pinned with --hostname acme.ghe.com:\n{calls}"
         );
+        // `gh api` is the other way round: it has no `--repo`, and without
+        // `--hostname` it would name the reader's github.com account.
+        let (api, repo_calls): (Vec<&str>, Vec<&str>) =
+            calls.lines().partition(|l| l.starts_with("api "));
+        assert!(
+            repo_calls.iter().all(|l| !l.contains("--hostname")),
+            "{calls}"
+        );
+        assert!(
+            api.iter()
+                .any(|l| l.starts_with("api user") && l.contains("--hostname acme.ghe.com")),
+            "{calls}"
+        );
     }
 
     #[test]
@@ -10252,8 +10760,12 @@ mod tests {
                                 "reviewDecision": "APPROVED",
                                 "isCrossRepository": false,
                                 "headRepositoryOwner": { "login": "bharathvbcr" },
+                                "author": { "login": "bharathvbcr" },
+                                "additions": 12, "deletions": 3, "changedFiles": 2,
+                                "assignees": { "nodes": [{ "login": "ada" }, null, { "login": "" }] },
                                 "reviews": {
                                     "nodes": [
+                                        { "submittedAt": "2026-12-09T11:00:00Z", "state": "COMMENTED", "author": { "login": "bharathvbcr" } },
                                         { "submittedAt": "2026-12-09T12:00:00Z", "state": "COMMENTED" },
                                         { "submittedAt": "2026-12-09T14:00:00Z", "state": "APPROVED" }
                                     ]
@@ -10287,7 +10799,14 @@ mod tests {
         let pr = &page.pull_requests[0];
         assert_eq!(pr.number, 74);
         assert_eq!(pr.ci_status, "success");
+        // The author's own entry came first and is not a review.
         assert_eq!(pr.first_review_at, "2026-12-09T12:00:00Z");
+        assert_eq!(pr.author, "bharathvbcr");
+        assert_eq!(pr.assignees, ["ada"]);
+        assert_eq!(
+            (pr.additions, pr.deletions, pr.changed_files),
+            (Some(12), Some(3), Some(2))
+        );
         assert_eq!(pr.head_owner, "bharathvbcr");
         assert_eq!(pr.head_oid, "0123456789abcdef0123456789abcdef01234567");
     }

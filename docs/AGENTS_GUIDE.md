@@ -197,7 +197,7 @@ They are off when the `terminal` or the `worktrees` family is off in `tools.json
 Two agents editing one file in different worktrees is the case Waylode warns about before the merge does.
 
 1. **Look.** `waylode_insights` shows worktrees, live sessions and overlapping files. In the UI, Work →
-   Overview and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
+   Dashboard and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
 2. **Radar** (*Whale Song*; it runs on demand and does not warn automatically). `waylode_worktree_radar` combines three layers: file and symbol claims, one-hop call-graph
    neighbours from DevMap (*Whale Sonic*) across dirty worktrees, and a quarantined `git merge-tree` over committed work.
    `waylode_collision_risk` lists files dirty in more than one worktree; pass `path` to ask about one file

@@ -287,15 +287,20 @@ describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
 
   it("blocks static mavi/store.svelte imports from eager shell modules", () => {
     // Only modules behind lazy view/mount boundaries (MaviView, MaviBridge,
-    // AgentsView, CodeView/LivePulseDashboard, CommandPalette) or mavi/navigate
+    // AgentsView, CodeView/LivePulseDashboard, WorkView/Dashboard, CommandPalette) or mavi/navigate
     // (itself dynamically imported from eager callers) may statically import
     // mavi/store.svelte. Eager shell chrome reads via mavi/summaryFacade.svelte.
     const allowed = new Set([
       "lib/mavi/navigate.ts",
       "lib/palette/catalog.ts",
       "lib/components/AgentsView.svelte",
+      "lib/components/dashboard/AgentsCard.svelte",
       "lib/components/files/LivePulseDashboard.svelte",
     ]);
+    // AgentsCard earns its place only while the one way to the cards is a dynamic import.
+    const dashboardImporters = files.filter((file) => /from\s+["'][^"']*\/Dashboard\.svelte["']/.test(file.text));
+    expect(dashboardImporters.map((file) => file.path)).toEqual([]);
+    expect(readFileSync(join(src, "lib/components/WorkView.svelte"), "utf8")).toContain('() => import("./dashboard/Dashboard.svelte")');
     const staticMaviStore = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mavi\/store\.svelte["']/m;
     const offenders = files
       .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
