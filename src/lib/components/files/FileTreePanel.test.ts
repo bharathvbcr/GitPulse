@@ -417,4 +417,35 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("{@const churnTitle = understatedChurnTitle(status)}");
     expect(source).toContain("{#if status.additions > 0 || status.deletions > 0 || churnTitle}");
   });
+
+  it("sends nothing from a browsed folder, and offers host actions only when the host gave one", () => {
+    expect(source).toContain("const canSend = $derived(!isBrowseFolder && Boolean(effectiveRepoPath));");
+    expect(source.match(/\{#if canSend\}/g)).toHaveLength(2);
+    expect(source).toContain("{#if onOpenToSide && (!isBrowseFolder || supportsBrowseFolder)}");
+    expect(source).toContain('{#if onOpenChanges && status && classifyFileChange(status) !== "clean"}');
+    // The panel's checkout, never the repository in front, is what a reference is about.
+    expect(functionBody(source, "sendToAgent")).toContain("const checkout = effectiveRepoPath;");
+    expect(functionBody(source, "addToContextTray")).toContain("addFilesToTray(chosen.map((row) => row.path), repo, checkout)");
+  });
+
+  it("keeps a plain click the open it always was, and a modified click from opening anything", () => {
+    const click = functionBody(source, "handleRowClick");
+    expect(click).toContain("if (event.shiftKey) pickTo(index);");
+    expect(click).toContain("else if (event.ctrlKey || event.metaKey) togglePicked(index);");
+    expect(click).toContain("else rowAction(row);");
+    for (const name of ["pickTo", "togglePicked"]) expect(functionBody(source, name)).not.toContain("chooseFile(");
+  });
+
+  /** The tree is virtualized for very large repositories: per-row work is a lookup, nothing more. */
+  it("reads agent edits once for the tree, and walks the rows for a selection only while there is one", () => {
+    expect(source.match(/\$agentFileActivity/g)).toHaveLength(1);
+    expect(source).toContain("const pickedRows = $derived(picked.size === 0 ? [] : rows.filter((row) => picked.has(row.key)));");
+    const row = source.slice(source.indexOf("{#snippet row(r, index)}"), source.indexOf("</VirtualList>"));
+    expect(row).toContain("agentEdits.files.get(r.path)");
+    expect(row).not.toContain("pickedRows");
+  });
+
+  it("loads the send code only when something is sent", () => {
+    expect(source).not.toMatch(/from "[^"]*(sendFromPage|contextTray)"/);
+  });
 });

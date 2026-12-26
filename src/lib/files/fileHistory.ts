@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { FileHistoryPage } from "./types";
+import type { FileHistoryPage } from "./history/types";
 import { formatError } from "../ui/formatError";
 
 /**
  * The commits that changed one file, newest first: the read behind Live
- * pulse's "Recent file history" and the open file's History menu.
+ * pulse's "Recent file history". The open file's History panel reads the same
+ * command page by page, with each commit's change (`history/client.ts`).
  *
  * It is read from HEAD, the checked-out history, which is the open file's
  * past: a walk of every branch lists commits that were never merged here. It
  * follows the file back through its renames, so a commit's `path` is the name
- * the file had then. The backend hands the path to `git log` as a literal
+ * the file had then. A file made as a copy starts at the commit that copied it:
+ * what came before is the history of the file it was copied from. The backend hands the path to `git log` as a literal
  * pathspec, so spaces, `[`, `*` and `?` in a file name match only themselves.
  *
  * A failed read is `error`, never an empty list: "no commits touch this file"
@@ -20,7 +22,7 @@ import { formatError } from "../ui/formatError";
 export interface FileHistoryCommit {
   id: string;
   author: string;
-  /** Commit time in milliseconds. */
+  /** Author time in milliseconds; 0 when the commit has none that can be read. */
   date: number;
   message: string;
   /** The file's path in this commit. */
@@ -56,18 +58,20 @@ export async function loadFileHistory(
       filePath: path,
       limit: cap,
     });
-    const entries = Array.isArray(page?.entries) ? page.entries : [];
+    const read = Array.isArray(page?.entries) ? page.entries : [];
+    const copiedAt = read.findIndex((entry) => entry.change === "copied");
+    const entries = copiedAt < 0 ? read : read.slice(0, copiedAt + 1);
     return {
       status: "loaded",
       commits: entries.slice(0, cap).map((entry) => ({
-        id: entry.id,
-        author: entry.author_name,
+        id: entry.commit_id,
+        author: entry.author,
         date: entry.timestamp * 1000,
         message: entry.summary,
         path: entry.path,
-        renamedFrom: entry.renamed_from ?? null,
+        renamedFrom: entry.change === "copied" ? null : (entry.previous_path ?? null),
       })),
-      hasMore: entries.length > cap || page?.has_more === true,
+      hasMore: entries.length > cap || (copiedAt < 0 && page?.has_more === true),
     };
   } catch (error) {
     return { status: "error", message: formatError(error) };

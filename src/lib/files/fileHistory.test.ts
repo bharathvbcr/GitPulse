@@ -5,11 +5,15 @@ import { describe, expect, it, vi } from "vitest";
 import { loadFileHistory, MAX_FILE_HISTORY } from "./fileHistory";
 
 const entry = (i: number, over: Record<string, unknown> = {}) => ({
-  id: String(i).padStart(40, "0"),
-  author_name: `author ${i}`,
+  commit_id: String(i).padStart(40, "0"),
+  author: `author ${i}`,
   timestamp: 1_700_000_000 - i,
   summary: `change ${i}`,
   path: "a.ts",
+  previous_path: null,
+  change: "modified",
+  additions: 1,
+  deletions: 1,
   ...over,
 });
 
@@ -23,7 +27,7 @@ function fakeInvoke(result: unknown, fail = false) {
 describe("file history", () => {
   it("lists a path with spaces back through its rename, each commit at its own name", async () => {
     const invoke = fakeInvoke({
-      entries: [entry(0, { path: "docs/new notes.md", renamed_from: "docs/old [1].md" }), entry(1, { path: "docs/old [1].md" })],
+      entries: [entry(0, { path: "docs/new notes.md", change: "renamed", previous_path: "docs/old [1].md" }), entry(1, { path: "docs/old [1].md" })],
       has_more: true,
     });
     const history = await loadFileHistory(invoke, "/r", "docs/new notes.md", 2);
@@ -32,10 +36,20 @@ describe("file history", () => {
       status: "loaded",
       hasMore: true,
       commits: [
-        { id: entry(0).id, author: "author 0", date: entry(0).timestamp * 1000, message: "change 0", path: "docs/new notes.md", renamedFrom: "docs/old [1].md" },
-        { id: entry(1).id, author: "author 1", date: entry(1).timestamp * 1000, message: "change 1", path: "docs/old [1].md", renamedFrom: null },
+        { id: entry(0).commit_id, author: "author 0", date: entry(0).timestamp * 1000, message: "change 0", path: "docs/new notes.md", renamedFrom: "docs/old [1].md" },
+        { id: entry(1).commit_id, author: "author 1", date: entry(1).timestamp * 1000, message: "change 1", path: "docs/old [1].md", renamedFrom: null },
       ],
     });
+  });
+
+  it("starts a copied file at the commit that copied it", async () => {
+    const invoke = fakeInvoke({
+      entries: [entry(0, { path: "copy.ts" }), entry(1, { path: "copy.ts", change: "copied", previous_path: "a.ts" }), entry(2)],
+      has_more: true,
+    });
+    const history = await loadFileHistory(invoke, "/r", "copy.ts", 5);
+    expect(history).toMatchObject({ status: "loaded", hasMore: false, commits: [{ id: entry(0).commit_id }, { id: entry(1).commit_id, renamedFrom: null }] });
+    if (history.status === "loaded") expect(history.commits).toHaveLength(2);
   });
 
   it("caps an oversized answer and reports it as more", async () => {

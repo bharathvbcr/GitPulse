@@ -45,7 +45,11 @@ describe("BlameViewer source contracts", () => {
     const row = viewer.slice(viewer.indexOf("flex-1 flex min-h-0 overflow-hidden relative"));
     const column = row.indexOf("<FileTreeColumn");
     expect(column).toBeGreaterThan(-1);
-    expect(row.indexOf('<LazyView load={loadBlame} name="Blame" />')).toBeGreaterThan(column);
+    expect(row.indexOf("<EditorGroup")).toBeGreaterThan(column);
+    // The editor's groups draw the lens; the page itself draws no second one.
+    const group = readFileSync(join(here, "files/EditorGroup.svelte"), "utf8");
+    expect(group).toContain('<LazyView load={loadBlame} name="Blame" />');
+    expect(group).not.toContain("<FileTreeColumn");
   });
 
   it("provides inline find, inline match slicing, and unified go-to-line over blame lines", () => {

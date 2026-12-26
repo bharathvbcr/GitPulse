@@ -502,8 +502,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 586 with cmd_github_review_requests (pull requests waiting for your review).
     // 587 with cmd_get_range_files (the files a branch comparison changes).
     // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
-    // 590 with cmd_get_file_history (one file's commits, followed through renames).
-      expect(found.size).toBe(590);
+    // 590 with cmd_get_file_history (one file's commits, followed through renames, page by page).
+    // 595 with cmd_get_file_preview (tables, notebooks and archive listings) and the four
+    // cmd_vscode_extensions_* commands (declarative VS Code extensions).
+    // 596 with cmd_check_language_guards (layout checks in the file editor).
+    expect(found.size).toBe(596);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

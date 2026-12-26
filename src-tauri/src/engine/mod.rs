@@ -14,6 +14,8 @@ pub mod dcgrep;
 pub mod deadbranch;
 pub mod discard;
 pub mod discard_lines;
+pub mod file_commits;
+pub mod file_save;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;

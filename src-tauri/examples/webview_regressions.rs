@@ -64,6 +64,8 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/diff.html",
     "/harness/file-tree.html",
     "/harness/file-viewer.html",
+    "/harness/editor-groups.html",
+    "/harness/editor-margin.html",
     "/harness/github-panel.html",
     "/harness/fleet.html",
     "/harness/tab-switch.html",

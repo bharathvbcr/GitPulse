@@ -39,6 +39,29 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   after a restart, work brought back by older versions included. Bringing back the
   same session twice keeps both.
 - Work an agent amended or rebased on a runner can be brought back. It was refused.
+- **Work on files side by side in Code → Explorer.** Split the editor into up to
+  three groups with `⌘\`, open a file's uncommitted change in a tab of its own,
+  and close, pin or move tabs from their menu.
+- **More editing commands**: comment, indent, move, copy, join and delete lines,
+  replace in a file, folding, snippets, and suggestions from the words in the file.
+  The keyboard-shortcuts window lists the keys.
+- **Language checks while you edit.** Waylode marks layout mistakes that a language
+  punishes, such as a Go `{` or `else` on its own line, and offers a fix where there
+  is only one right answer. They cover Go, Python, JavaScript, TypeScript, C, C++,
+  shell, YAML, Makefiles and JSON, and can be turned off.
+- **Changes or blame beside the code.** One side of the editor shows the lines
+  changed since the last commit, or blame as a color strip or with author and age.
+  The other side shows an overview of the whole file. Both can be switched off from
+  **Margin** in the status bar, and the command palette lists what the side can show.
+- **History of the open file.** The path bar's **History** button lists the file's
+  commits, followed across renames. Choosing one shows that version in place, and
+  **Older** and **Newer** step through them. Paths with spaces work.
+- **Viewers for tables (CSV, TSV), Jupyter notebooks, JSON, and zip and tar
+  archives.** Notebooks are not run and archives are not extracted.
+- **Themes, snippets and language settings from VS Code extensions.** Install a
+  local `.vsix` file in **Settings → VS Code extensions**. Waylode never runs
+  extension code, so commands, panels, debuggers and language servers from an
+  extension do not work. An extension stays off until you enable it.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,

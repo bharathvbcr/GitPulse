@@ -369,7 +369,8 @@ pub async fn cmd_get_file_blob(
 /// Writes a file inside the repository, after the write gate has judged the
 /// path. This is the file editor's save path, so it is a real edit and is
 /// gated as one, and it keeps the file's CRLF endings and refuses to replace
-/// bytes the editor could not decode (see `sandbox_write_edited_text`).
+/// bytes the editor could not decode. The gate and the write are
+/// [`save_file`], which the native window saves through too.
 ///
 /// `expected_base` is the `disk_base` of the blob the draft was made from: the
 /// save is refused as `changed_on_disk` when the file no longer has those
@@ -392,14 +393,17 @@ pub async fn cmd_write_file_content(
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
         Ok((|| {
-            let policy = guard_file(&repo_path, &file_path, "modify")?;
-            let save = if overwrite.unwrap_or(false) {
-                sandbox_overwrite_edited_text
-            } else {
-                sandbox_save_edited_text
-            };
-            let output = save(&repo_path, &file_path, &content, expected_base.as_deref())?;
-            Ok(Guarded { policy, output })
+            let done = save_file(
+                &repo_path,
+                &file_path,
+                &content,
+                expected_base.as_deref(),
+                overwrite.unwrap_or(false),
+            )?;
+            Ok(Guarded {
+                policy: done.policy,
+                output: done.saved,
+            })
         })())
     })
     .await
@@ -461,16 +465,6 @@ pub async fn cmd_get_file_blame(
         GitReader::get_file_blame_with(&repo_path, &file_path, revision.as_deref(), options)
     })
     .await
-}
-
-/// The newest commits that changed one file, followed through its renames.
-#[tauri::command(async)]
-pub async fn cmd_get_file_history(
-    repo_path: String,
-    file_path: String,
-    limit: usize,
-) -> Result<FileHistoryPage, IpcError> {
-    off_thread(move || GitReader::get_file_history(&repo_path, &file_path, limit)).await
 }
 
 #[tauri::command(async)]

@@ -25,6 +25,7 @@
   import Layers from "@lucide/svelte/icons/layers";
   import GitBranch from "@lucide/svelte/icons/git-branch";
   import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
@@ -33,6 +34,7 @@
   import { isModalOccupied } from "../keyboard/modalOccupied";
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
+  import { EDITOR_COMMANDS } from "../files/editing/commands";
   import { PALETTE_MODES } from "../palette/modes";
   import { shortcutKeyLabels, shortcutTextLabel } from "../ui/platformCopy";
 
@@ -197,6 +199,26 @@
         description: shortcutTextLabel(item.description, os),
       })),
     ];
+    const editorRows = [
+      { keys: ["⌘", "\\"], description: "Split the editor to the right" },
+      { keys: ["Alt", "⇧", "G"], description: "Go to the next editor group" },
+      { keys: ["Alt", "⇧", "T"], description: "Reopen the last closed tab" },
+      { keys: ["Alt", "⇧", "← / →"], description: "Move the focused tab, or send it to the next group" },
+      { keys: ["Alt", "⇧", "H"], description: "Show or hide the open file's history" },
+      { keys: ["Alt", "⇧", "[ / ]"], description: "Show an older / newer version of the open file" },
+      { keys: ["Alt", "F5"], description: "Next change in the open file (⇧ for previous)" },
+      { keys: ["F7"], description: "Next change in a changes tab (⇧F7 for previous)" },
+      { keys: ["⌘", "F"], description: "Find in the open file" },
+      { keys: ["⌘", "G"], description: "Go to line" },
+    ].map((item) => ({
+      keys: shortcutKeyLabels(item.keys, os),
+      description: shortcutTextLabel(item.description, os),
+    })).concat(
+      EDITOR_COMMANDS.filter((command) => command.keys !== "").map((command) => ({
+        keys: [shortcutTextLabel(command.keys, os)],
+        description: `${command.label}, while editing`,
+      })),
+    );
     const agentRows = liveRowsForCategories(["Agents & Triage"], os);
 
     return [
@@ -227,6 +249,11 @@
         title: "Git Operations",
         icon: GitBranch,
         shortcuts: gitRows,
+      },
+      {
+        title: "Code editor",
+        icon: FileCode2,
+        shortcuts: editorRows,
       },
       {
         title: "Diff",

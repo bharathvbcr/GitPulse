@@ -115,7 +115,7 @@ describe("runner panel reads", () => {
 describe("open file after HEAD moves", () => {
   it("reads the open file again when HEAD moves under an unchanged status", () => {
     const viewer = read("FileViewer.svelte");
-    const effect = between(viewer, "const activeStatusCode = $derived(", "void loadDocument(repo, path, { force: true });");
+    const effect = between(viewer, "const loadKeys = new Map", "void loadDocument(repo, path, { force: true })");
     expect(effect).toContain("$currentHeadTip");
     expect(effect).toContain("${head}");
   });

@@ -159,6 +159,7 @@
         }),
         // No mods installed, so nothing is injected into the shell under test.
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/tmp/gitpulse-harness-mods", stateError: null, mods: [] }),
+        cmd_vscode_extensions_list: () => ({ safe_mode: false, extensions_dir: "/tmp/waylode-harness-extensions", state_error: null, extensions: [] }),
         // No other agents in either repository.
         cmd_agent_peers: (a) => ({ ok: true, repo_path: a.repoPath, peers: [], handoffs: [] }),
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
