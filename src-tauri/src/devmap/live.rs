@@ -686,11 +686,34 @@ fn run_probe(repo_path: &str, id: u64, answer: &mpsc::Sender<CliStatus>) {
     // The ask may have stopped waiting; the result is in the slot either way.
     let _ = answer.send(status);
     if follow_up {
-        let outcome = follow_up_refresh(repo_path);
-        log::info!(
+        log_follow_up(repo_path);
+    }
+}
+
+fn log_follow_up(repo_path: &str) {
+    let outcome = follow_up_refresh(repo_path);
+    log::info!(
+        target: "devmap",
+        "seeded worktree {repo_path}: index refresh {:?} on asking again",
+        outcome.decision
+    );
+}
+
+/// [`follow_up_refresh`] on a thread of its own, for a caller that was turned
+/// away and has no running probe to leave its request with.
+fn follow_up_detached(repo_path: &str) {
+    let repo = repo_path.to_string();
+    let started = crate::supervisor::spawn_once(
+        "devmap-live-follow-up",
+        "devmap-live-follow-up",
+        move || {
+            crate::engine::process::with_background_processes(|| log_follow_up(&repo));
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(
             target: "devmap",
-            "seeded worktree {repo_path}: index refresh {:?} after its status probe answered",
-            outcome.decision
+            "seeded worktree {repo_path}: could not start the thread that asks for its index refresh again: {error}"
         );
     }
 }
@@ -701,7 +724,8 @@ fn run_probe(repo_path: &str, id: u64, answer: &mpsc::Sender<CliStatus>) {
 ///
 /// A busy repository is asked again for [`FOLLOW_UP_BUSY`]: whoever holds it
 /// may be an ask that found the probe pending and is about to answer that,
-/// without a build. One that holds it longer is building.
+/// without a build. One that holds it longer is building. A probe this starts
+/// that is slower than [`PROBE_GRACE`] asks again itself.
 fn follow_up_refresh(repo_path: &str) -> LiveRefreshOutcome {
     let give_up = Instant::now() + FOLLOW_UP_BUSY;
     loop {
@@ -712,7 +736,12 @@ fn follow_up_refresh(repo_path: &str) -> LiveRefreshOutcome {
             LiveBuildRun::Detached,
             crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
         );
-        if outcome.decision != LiveRefreshDecision::SkipBuilding || Instant::now() >= give_up {
+        let again = if outcome.probe_pending {
+            !follow_pending_probe(repo_path)
+        } else {
+            outcome.decision == LiveRefreshDecision::SkipBuilding
+        };
+        if !again || Instant::now() >= give_up {
             return outcome;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1388,11 +1417,13 @@ fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefr
         // keep serving the main checkout's generation.
         SeededRefresh::Background => loop {
             let asked = start_refresh(path, false);
-            // Turned away by an ask that may itself only be waiting for the
-            // probe: that probe's thread is told, if there is one. Otherwise
-            // the other caller is building.
+            // Turned away by an ask that may itself only have been waiting for
+            // the probe: that probe's thread is told, or, where it has just
+            // answered, a thread that asks again.
             if asked.decision == LiveRefreshDecision::SkipBuilding {
-                follow_pending_probe(path);
+                if !follow_pending_probe(path) {
+                    follow_up_detached(path);
+                }
                 break asked;
             }
             if !asked.probe_pending || follow_pending_probe(path) {
@@ -3713,7 +3744,11 @@ exit 2
     #[cfg(unix)]
     fn a_seeded_refresh_outlasts_an_ask_that_holds_the_repository_and_builds_nothing() {
         let _lock = crate::harness::sidecar::test_serial();
-        for turned_away_first in [false, true] {
+        for case in [
+            "probe thread",
+            "caller, probe running",
+            "caller, probe done",
+        ] {
             clear_all_live_echo_cooldowns();
             let _reset = std::mem::DropGuard::new((), |()| {
                 clear_all_live_echo_cooldowns();
@@ -3740,33 +3775,46 @@ exit 2
                 Ok(permit) => permit,
                 Err(_) => panic!("nothing else holds the stub repository"),
             };
-            let held = if turned_away_first {
-                assert!(start_refresh(&path, false).probe_pending);
-                let held = hold();
+            let turned_away = || {
                 let asked = refresh_seeded(&path, SeededRefresh::Background, false);
-                assert_eq!(asked.decision, LiveRefreshDecision::SkipBuilding);
-                held
-            } else {
+                assert_eq!(asked.decision, LiveRefreshDecision::SkipBuilding, "{case}");
+            };
+            let answer = || {
+                release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(30), || matches!(
+                        lock_live_probes().get(&path),
+                        Some(ProbeSlot::Done { .. })
+                    )),
+                    "the probe never answered ({case})"
+                );
+            };
+            let held = if case == "probe thread" {
                 let asked = refresh_seeded(&path, SeededRefresh::Background, false);
                 assert!(asked.probe_pending, "{asked:?}");
-                hold()
+                let held = hold();
+                answer();
+                held
+            } else {
+                assert!(start_refresh(&path, false).probe_pending);
+                let held = hold();
+                if case == "caller, probe running" {
+                    turned_away();
+                    answer();
+                } else {
+                    answer();
+                    turned_away();
+                }
+                held
             };
-            release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
-            assert!(
-                crate::test_support::wait_until(Duration::from_secs(30), || matches!(
-                    lock_live_probes().get(&path),
-                    Some(ProbeSlot::Done { .. })
-                )),
-                "the probe never answered"
-            );
-            // Long enough for its thread to have been turned away.
+            // Long enough for the thread that asks again to be turned away too.
             std::thread::sleep(Duration::from_millis(300));
             let ran = repo.path().join("build-ran");
             assert!(!ran.exists(), "built while another ask held the repository");
             drop(held);
             assert!(
                 crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
-                "never built (turned away first: {turned_away_first})"
+                "never built (turned away: {case})"
             );
         }
     }
