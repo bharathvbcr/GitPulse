@@ -11,9 +11,9 @@ use crate::enterprise_policy::{
     PolicyLoadOutcome, ENTERPRISE_POLICY_FILE,
 };
 use crate::isolation::effective::{
-    effective_isolation_policy_in_dirs, enforced, load_active_verified_floor_in_dirs,
-    managed_dirs_for, managed_enterprise_dirs, EnforcedIsolationPolicy, FloorTrustLevel,
-    ENTERPRISE_FLOOR_FILE,
+    effective_isolation_policy_in_dirs, enforced, ignored_managed_files,
+    load_active_verified_floor_in_dirs, managed_dirs_for, managed_enterprise_dirs,
+    EnforcedIsolationPolicy, FloorTrustLevel, ENTERPRISE_FLOOR_FILE,
 };
 use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
 use serde::{Deserialize, Serialize};
@@ -75,13 +75,29 @@ impl EnterprisePolicyStatus {
 pub fn current() -> EnterprisePolicyStatus {
     let dirs = managed_enterprise_dirs();
     let config_dir = crate::path_layout::config_dir();
-    report(
+    let mut status = report(
         &dirs,
         &load_enterprise_policy(),
         floor_in(
             &managed_dirs_for(ENTERPRISE_FLOOR_FILE),
             config_dir.as_deref(),
         ),
+    );
+    for file in [ENTERPRISE_POLICY_FILE, ENTERPRISE_FLOOR_FILE] {
+        let ignored = ignored_managed_files(file);
+        status
+            .problems
+            .extend(ignored.iter().map(|path| ignored_problem(path)));
+    }
+    status
+}
+
+/// An administrator who copied the file without the right owner would
+/// otherwise read "none installed" and find nothing to correct.
+fn ignored_problem(path: &Path) -> String {
+    format!(
+        "\"{}\" is ignored: it does not belong to an administrator",
+        path.display()
     )
 }
 
@@ -286,5 +302,12 @@ mod tests {
         assert_eq!(status.reason.as_deref(), Some("is a symlink"));
         assert_eq!(status.floor.error.as_deref(), Some("bad signature"));
         assert!(!status.is_healthy());
+    }
+
+    #[test]
+    fn an_ignored_file_is_named_as_a_problem() {
+        let problem = ignored_problem(&dirs()[0].join(ENTERPRISE_POLICY_FILE));
+        assert!(problem.contains(ENTERPRISE_POLICY_FILE), "{problem}");
+        assert!(problem.contains("is ignored"), "{problem}");
     }
 }

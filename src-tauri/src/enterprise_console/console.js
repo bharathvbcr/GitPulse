@@ -302,10 +302,36 @@ async function openFile(file) {
 
 const quoted = (path) => `'${path.replaceAll("'", "'\\''")}'`;
 
+/** For PowerShell. Accounts are SIDs because their names are translated: 544 is
+ *  Administrators, 545 Users and S-1-5-18 SYSTEM. Any user can add folders to
+ *  ProgramData, so a link there is refused and nothing is changed recursively. */
+function windowsInstall(path) {
+  const literal = (text) => `'${text.replaceAll("'", "''")}'`;
+  const folder = path.slice(0, path.lastIndexOf("\\"));
+  const parent = folder.slice(0, folder.lastIndexOf("\\"));
+  return `& {
+  $ErrorActionPreference = 'Stop'
+  function Set-Access { icacls @args | Out-Null; if ($LASTEXITCODE) { throw "icacls failed: $args" } }
+  foreach ($dir in ${literal(parent)}, ${literal(folder)}) {
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    if ((Get-Item -Force $dir).LinkType) { throw "$dir is a link" }
+    Set-Access $dir /setowner '*S-1-5-32-544'
+    Set-Access $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+  }
+  $file = ${literal(path)}
+  if (Test-Path $file) { Remove-Item -Force $file }
+  Copy-Item ${fileName} $file
+  Set-Access $file /setowner '*S-1-5-32-544'
+  Set-Access $file /reset
+}
+wl policy status`;
+}
+
 function renderInstall() {
   const path = state.install_path;
   $("install").hidden = !path;
   if (!path) return;
+  if (state.windows) return void ($("commands").textContent = windowsInstall(path));
   const group = state.macos ? "wheel" : "root";
   const folder = path.slice(0, path.lastIndexOf("/"));
   const parent = folder.slice(0, folder.lastIndexOf("/"));

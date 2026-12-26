@@ -28,6 +28,7 @@ lets every user add files: turn off inheritance on `Waylode` and give `Users` re
 access only. The file must not be a symbolic link. A `policy.json` that fails this,
 or is not valid, is **rejected**. One exception: on Windows a file that does not
 belong to an administrator is ignored, so a user cannot refuse the policy for everyone.
+Waylode lists such a file as not in force.
 
 ## `policy.json`
 

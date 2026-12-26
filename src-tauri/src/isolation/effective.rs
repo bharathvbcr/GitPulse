@@ -163,6 +163,15 @@ pub(crate) fn managed_dirs_for(file: &str) -> Vec<PathBuf> {
     dirs
 }
 
+/// The managed `file`s that [`managed_dirs_for`] passes over.
+pub(crate) fn ignored_managed_files(file: &str) -> Vec<PathBuf> {
+    managed_enterprise_dirs()
+        .into_iter()
+        .map(|dir| dir.join(file))
+        .filter(|path| is_a_users_file(path))
+        .collect()
+}
+
 /// Whether `path` is named here for the first time. The managed files are asked
 /// about on every settings read, so each ignored one is logged once.
 fn first_mention(path: &Path) -> bool {
