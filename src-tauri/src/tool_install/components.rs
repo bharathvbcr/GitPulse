@@ -1671,7 +1671,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn verified_store_binary_caches_by_path_mtime_len_and_fails_closed_on_replacement() {
+        use crate::procguard::LockedSpawn as _;
         use std::os::unix::fs::PermissionsExt;
+
+        // The shim is named to the whole process, and every sidecar a test
+        // beside this one starts verifies it too, which adds to the count. The
+        // body runs in a process that runs nothing else.
+        const CHILD: &str = "GITPULSE_VERIFIED_STORE_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "tool_install::components::tests::verified_store_binary_caches_by_path_mtime_len_and_fails_closed_on_replacement",
+            );
+            let run = command
+                .env(CHILD, "1")
+                .output_locked()
+                .expect("run the isolated test process");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
 
         let serial = crate::test_support::env::env_serial();
         clear_verified_store_binary_cache();
