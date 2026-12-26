@@ -105,6 +105,14 @@ const MAX_INSIGHTS_HANDLERS: usize = 4;
 /// at once, counted in their own budget so blocking `Wait` calls can neither
 /// starve hooks nor block app relaunches.
 const MAX_ORCHESTRATE_HANDLERS: usize = 8;
+/// Thread delegation requests ([`Request::MaviOrchestrate`]) in flight at once.
+/// A budget of their own, so parents waiting for delegated threads take no
+/// place from the terminals', the hooks' or a relaunch's.
+const MAX_MAVI_HANDLERS: usize = 16;
+/// How many of [`MAX_MAVI_HANDLERS`] waits may hold: one for each Mavi thread
+/// the app runs at most. The rest stay free, so that a thread can be stopped or
+/// read while every parent waits.
+const MAX_MAVI_WAITS: usize = 12;
 /// Agent A2A deliveries/kickoffs in flight at once: a share of
 /// [`MAX_GATE_HANDLERS`], bounded inside [`HANDLER_TIMEOUT`].
 const MAX_DELIVER_HANDLERS: usize = 4;
@@ -218,6 +226,21 @@ pub enum Request {
         id: String,
         call: crate::terminal::orchestrate::OrchestrateCall,
     },
+    /// A Mavi thread's `waylode-mcp` handing work to other Mavi threads, or
+    /// asking after it (`waylode_thread_*`). Answered on its connection by the
+    /// sink [`Primary::attach_mavi_orchestrate`] put there. The app runs those
+    /// threads, so unlike a terminal's there is nothing to fall back to. An
+    /// owner that predates this request refuses the unknown `kind`; the
+    /// protocol version is deliberately not bumped for it (see
+    /// [`Request::InsightsRead`]).
+    MaviOrchestrate {
+        /// Echoed in the answer, as for [`Request::GateCommand`].
+        id: String,
+        /// The repository (absolute) the caller says its thread works in. The
+        /// owner refuses the call when that is not so.
+        repo: String,
+        call: crate::delegation::ThreadCall,
+    },
     /// A `gitpulse-mcp` process asking the running desktop owner to wake an
     /// idle hosted agent tab (`TerminalSession.svelte`), forward a peer turn to
     /// a Managed run (`managed_run::follow_up_with`), or spawn an unattended
@@ -309,6 +332,7 @@ impl Request {
             | Request::CollisionScan { id, .. }
             | Request::InsightsRead { id, .. }
             | Request::TerminalOrchestrate { id, .. }
+            | Request::MaviOrchestrate { id, .. }
             | Request::AgentDeliver { id, .. }
             | Request::RecordGitOp { id, .. }
             | Request::RecordTurnCheckpoint { id, .. }
@@ -472,6 +496,19 @@ impl Request {
             Request::TerminalOrchestrate { id, call } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("orchestrate request id is empty, too long or not printable".into());
+                }
+                call.validate()
+            }
+            Request::MaviOrchestrate { id, repo, call } => {
+                if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
+                    return Err("delegation request id is empty, too long or not printable".into());
+                }
+                if repo.is_empty()
+                    || repo.len() > MAX_PATH_BYTES
+                    || repo.contains('\0')
+                    || !Path::new(repo).is_absolute()
+                {
+                    return Err("delegation repository must be an absolute path".into());
                 }
                 call.validate()
             }
@@ -977,6 +1014,32 @@ impl Secondary {
         self.answered(&request, within)
     }
 
+    /// Asks the owner to run one [`crate::delegation::ThreadCall`]. A failure is
+    /// worded for the agent that asked: an app too old for it, and a call whose
+    /// outcome nobody knows, each need something different from it.
+    pub fn mavi_orchestrate(
+        self,
+        id: &str,
+        repo: &str,
+        call: crate::delegation::ThreadCall,
+    ) -> Result<serde_json::Value, String> {
+        let within = call.reply_deadline();
+        let acts = !call.only_reads();
+        let request = Request::MaviOrchestrate {
+            id: id.to_owned(),
+            repo: repo.to_owned(),
+            call,
+        };
+        let ack = self
+            .exchange_reaching(&request, within, None)
+            .map_err(|failure| delegation_failure(failure, acts))?;
+        if ack.id.as_deref() != Some(id) {
+            return Err("the answer names another request".into());
+        }
+        ack.reply
+            .ok_or_else(|| "the answer carries no reply".into())
+    }
+
     /// Asks the owner to deliver an A2A peer message or spawn an unattended
     /// kickoff session: the owner's reply to [`Request::AgentDeliver`], on the
     /// same terms as [`Secondary::gate`].
@@ -1158,6 +1221,22 @@ impl AskFailure {
     }
 }
 
+/// What an agent is told when its delegation call (`acts`: one that changes
+/// something) got no answer it can use.
+fn delegation_failure(failure: AskFailure, acts: bool) -> String {
+    match failure.reached {
+        // How an app that predates the request refuses its `kind`.
+        Reached::Refused if failure.why.contains("unknown variant") => {
+            "The running Waylode app is older than this tool and cannot delegate to other threads. The person has to update or restart Waylode.".to_owned()
+        }
+        Reached::SentUnanswered if acts => format!(
+            "Waylode did not answer, so it is not known whether this was done: read waylode_thread_status before you ask again ({})",
+            failure.why
+        ),
+        _ => failure.why,
+    }
+}
+
 /// How a hook reaches the running app: `dir` is the profile directory its
 /// owner claimed. `None` when there is no owner to ask — the ordinary case when
 /// GitPulse is closed, which is why this never claims anything.
@@ -1177,6 +1256,18 @@ pub type InsightsSink = Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + 
 /// Executes an authenticated [`crate::terminal::orchestrate::OrchestrateCall`].
 pub type OrchestrateSink = Arc<
     dyn Fn(crate::terminal::orchestrate::OrchestrateCall) -> Result<serde_json::Value, String>
+        + Send
+        + Sync,
+>;
+/// Runs a parent agent's [`crate::delegation::ThreadCall`] for the repository
+/// it named. The last argument tells whether the asker has gone, for a wait to
+/// ask while it lasts: what nobody hears must not count as read.
+pub type MaviOrchestrateSink = Arc<
+    dyn Fn(
+            &str,
+            crate::delegation::ThreadCall,
+            &dyn Fn() -> bool,
+        ) -> Result<serde_json::Value, String>
         + Send
         + Sync,
 >;
@@ -1226,6 +1317,11 @@ struct Shared {
     /// Insights reads in flight, a share of `gating` of their own.
     reading: AtomicUsize,
     orchestrate: Mutex<Option<OrchestrateSink>>,
+    /// Thread delegation requests in flight.
+    delegating: AtomicUsize,
+    /// How many of them are waits.
+    delegation_waits: AtomicUsize,
+    mavi_orchestrate: Mutex<Option<MaviOrchestrateSink>>,
     /// Agent deliveries in flight, a share of `gating` of their own.
     delivering: AtomicUsize,
     /// Turn checkpoint captures in flight, a share of `gating` of their own.
@@ -1257,6 +1353,9 @@ impl Shared {
             awake_session: Mutex::new(None),
             reading: AtomicUsize::new(0),
             orchestrate: Mutex::new(None),
+            delegating: AtomicUsize::new(0),
+            delegation_waits: AtomicUsize::new(0),
+            mavi_orchestrate: Mutex::new(None),
             delivering: AtomicUsize::new(0),
             checkpointing: AtomicUsize::new(0),
             inbox: Mutex::new(Inbox::default()),
@@ -1355,6 +1454,17 @@ impl Primary {
         *self
             .shared
             .orchestrate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Where parent agents' calls about their delegated threads are answered
+    /// from now on. Until this is called a [`Request::MaviOrchestrate`] is
+    /// refused.
+    pub fn attach_mavi_orchestrate(&self, sink: MaviOrchestrateSink) {
+        *self
+            .shared
+            .mavi_orchestrate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
@@ -1458,7 +1568,8 @@ struct PoolState {
 }
 
 impl HandlerPool {
-    const MAX_WORKERS: usize = MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS;
+    const MAX_WORKERS: usize =
+        MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS + MAX_MAVI_HANDLERS;
 
     fn new(shared: Arc<Shared>) -> Arc<Self> {
         Arc::new(Self {
@@ -1745,6 +1856,12 @@ fn answer(stream: &mut TransportStream, shared: &Shared) -> Result<(), Ended> {
     if let Request::TerminalOrchestrate { id, call } = request {
         return answer_orchestrate(stream, shared, &id, call).map_err(|reason| {
             Ended::after_ask(stream, "the terminal orchestration", false, started, reason)
+        });
+    }
+    if let Request::MaviOrchestrate { id, repo, call } = request {
+        let reads = call.only_reads();
+        return answer_mavi_orchestrate(stream, shared, &id, &repo, call).map_err(|reason| {
+            Ended::after_ask(stream, "the thread delegation", reads, started, reason)
         });
     }
     if let Request::AgentDeliver { id, .. } = &request {
@@ -2065,6 +2182,17 @@ fn answer_asked(
     } else {
         call()
     };
+    write_answer(stream, id, name, outcome)
+}
+
+/// Writes what an asked request (`name`) came to: its reply, or its error as a
+/// refusal. A reply that would not fit one frame is a refusal too.
+fn write_answer(
+    stream: &mut TransportStream,
+    id: &str,
+    name: &str,
+    outcome: Result<serde_json::Value, String>,
+) -> Result<(), String> {
     let ack = match outcome {
         Ok(reply) => Ack {
             accepted: true,
@@ -2227,6 +2355,75 @@ impl<'a> OrchestrateSlot<'a> {
 impl Drop for OrchestrateSlot<'_> {
     fn drop(&mut self) {
         self.0.orchestrating.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn answer_mavi_orchestrate(
+    stream: &mut TransportStream,
+    shared: &Shared,
+    id: &str,
+    repo: &str,
+    call: crate::delegation::ThreadCall,
+) -> Result<(), String> {
+    const NAME: &str = "thread delegation";
+    let slot = MaviSlot::take(shared, call.is_wait());
+    let sink = shared
+        .mavi_orchestrate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let reads = call.only_reads();
+    let outcome = if shared.closing.load(Ordering::Acquire) {
+        Err("Waylode is quitting".to_string())
+    } else if slot.is_none() {
+        Err(format!("{NAME} is busy"))
+    } else if reads && stream.peer_hung_up_silently() {
+        // Reading a result counts it as read, so nothing is read for nobody.
+        return Err(ASKER_GONE.to_string());
+    } else {
+        match sink {
+            Some(sink) => sink(repo, call, &|| reads && stream.peer_hung_up_silently()),
+            None => Err(format!("{NAME} is not attached")),
+        }
+    };
+    write_answer(stream, id, NAME, outcome)
+}
+
+/// One of the [`MAX_MAVI_HANDLERS`] delegation requests in flight, and for a
+/// wait one of the [`MAX_MAVI_WAITS`] too. Released on drop.
+struct MaviSlot<'a> {
+    shared: &'a Shared,
+    waits: bool,
+}
+
+impl<'a> MaviSlot<'a> {
+    fn take(shared: &'a Shared, waits: bool) -> Option<Self> {
+        if shared.delegating.fetch_add(1, Ordering::AcqRel) >= MAX_MAVI_HANDLERS {
+            shared.delegating.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        // From here on the drop gives back what was taken.
+        let mut slot = Self {
+            shared,
+            waits: false,
+        };
+        if waits {
+            if shared.delegation_waits.fetch_add(1, Ordering::AcqRel) >= MAX_MAVI_WAITS {
+                shared.delegation_waits.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            slot.waits = true;
+        }
+        Some(slot)
+    }
+}
+
+impl Drop for MaviSlot<'_> {
+    fn drop(&mut self) {
+        if self.waits {
+            self.shared.delegation_waits.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.shared.delegating.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

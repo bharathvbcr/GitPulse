@@ -105,6 +105,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
         "waylode_terminal_adopt_pool" => json!({
             "pool_id": "pool-probe", "pool_token": "gpst_probe_0123456789abcdef"
         }),
+        "waylode_thread_delegate" => json!({ "task": "probe", "agent": "claude" }),
         "waylode_worktree_merge_batch" => json!({ "lanes": [{ "branch": "feat/untrusted" }] }),
         "waylode_pr_review" => json!({ "number": 1, "verdict": "approve", "body": "lgtm" }),
         "waylode_pr_merge" => {
@@ -254,6 +255,7 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         "waylode_land_proposals",
         "waylode_merge_tasks",
         "waylode_terminal_adopt_pool",
+        "waylode_thread_delegate",
         "waylode_worktree_merge_batch",
         "waylode_pr_review",
         "waylode_pr_merge",

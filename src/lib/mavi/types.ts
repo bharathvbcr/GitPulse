@@ -38,6 +38,12 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** The page's `ThreadRecord.key` this session runs for; null when it was started without one. */
+  readonly thread_key: string | null;
+  /** The thread that delegated this one, set by the host only. */
+  readonly parent_key: string | null;
+  /** The custom launcher profile an ACP thread runs. */
+  readonly launcher_id: string | null;
 }
 
 export interface MaviEntry {
@@ -254,6 +260,18 @@ export interface NoticeItem {
   readonly text: string;
 }
 
+/**
+ * Results of threads this one delegated, sent to its agent by the host. Not
+ * the person's words, so never shown as their message.
+ */
+export interface DelegationResultsItem {
+  readonly kind: "delegation_results";
+  readonly id: string;
+  readonly turn: number;
+  readonly text: string;
+  readonly at: number | null;
+}
+
 export interface TurnSummary {
   /** `post_turn_summary.status_category`: completed, review_ready, blocked… */
   readonly category: string;
@@ -277,7 +295,14 @@ export interface TurnEndItem {
   readonly history: boolean;
 }
 
-export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
+export type TimelineItem =
+  | UserItem
+  | AssistantItem
+  | ThinkingItem
+  | ToolItem
+  | NoticeItem
+  | DelegationResultsItem
+  | TurnEndItem;
 
 /** A path that moved in the worktree during a turn (`Moved` in worktree.rs). */
 export interface MovedPath {

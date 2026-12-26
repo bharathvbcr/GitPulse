@@ -28,6 +28,9 @@ function mavi(overrides: Partial<MaviSummary>): MaviSummary {
     exit: null,
     exit_ok: false,
     last_turn: null,
+    thread_key: null,
+    parent_key: null,
+    launcher_id: null,
     ...overrides,
   };
 }

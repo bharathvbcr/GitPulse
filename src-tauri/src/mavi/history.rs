@@ -426,6 +426,13 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
                         if !prompt.attachments.is_empty() {
                             obj["attachments"] = json!(prompt.attachments);
                         }
+                        // The host sent this turn (`mavi::delegate`). The
+                        // transcript records it as a prompt like any other, and
+                        // other agents' output must not come back as the
+                        // person's words.
+                        if prompt.text.starts_with(super::delegate::RESULTS_HEADER) {
+                            obj["origin"] = json!("delegation");
+                        }
                         obj
                     };
                     if let Some(at) = timestamp_ms(&entry) {
@@ -530,6 +537,28 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn delegated_results_do_not_come_back_as_the_persons_words() {
+        let sent = format!(
+            "{}\n\n### Fix it [completed] (delegation dlg-1)\nResult:\n> Done.\n",
+            crate::mavi::delegate::RESULTS_HEADER
+        );
+        let transcript = [sent.as_str(), "Now merge it"]
+            .map(|text| {
+                json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": text}})
+                    .to_string()
+            })
+            .join("\n");
+        let turns: Vec<Value> = parsed(&convert(&transcript, false))
+            .into_iter()
+            .filter(|line| line["type"] == "mavi_user")
+            .collect();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[0]["origin"], "delegation");
+        assert_eq!(turns[0]["text"], sent.trim_end());
+        assert!(turns[1].get("origin").is_none(), "{:?}", turns[1]);
     }
 
     #[test]

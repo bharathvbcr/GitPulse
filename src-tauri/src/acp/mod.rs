@@ -32,7 +32,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,10 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const MAX_STDERR_LINES: usize = 200;
+/// Events held for a reader that has fallen behind. The stdout reader never
+/// waits, so an event past this is lost: a burst of text chunks is far more
+/// than a few hundred.
+const EVENT_QUEUE: usize = 4096;
 
 /// Launch specification for an ACP-capable agent subprocess.
 #[derive(Debug, Clone)]
@@ -507,7 +511,7 @@ impl AcpClient {
             }
         };
 
-        let (events_tx, events_rx) = mpsc::channel(256);
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(AcpShared {
             config,
             writer: Arc::new(tokio::sync::Mutex::new(Box::pin(stdin))),
@@ -671,6 +675,14 @@ impl AcpClient {
         self.events_rx.lock().await.recv().await
     }
 
+    /// How many events are queued that [`Self::next_event`] has not returned.
+    /// A turn's answer and its last text arrive on different paths, so the
+    /// answer is not the end of the turn until this is 0.
+    pub(crate) fn events_waiting(&self) -> usize {
+        let events = &self.shared.events_tx;
+        events.max_capacity() - events.capacity()
+    }
+
     /// Lists currently queued manual permission requests.
     pub fn open_permissions(&self) -> Vec<AcpPendingPermission> {
         self.shared
@@ -701,6 +713,20 @@ impl AcpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|(_, registration)| registration.pid())
+    }
+
+    /// How the child ended, once: `None` while it runs, and after its end has
+    /// been told. Never blocks and never stops anything.
+    pub(crate) fn poll_exit(&self) -> Option<std::io::Result<ExitStatus>> {
+        let mut held = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, registration) = held.as_mut()?;
+        let ended = registration.poll(|| child.try_wait()).transpose()?;
+        // Reaped, or lost track of: either way there is nothing left to stop.
+        held.take();
+        Some(ended)
     }
 
     /// Shuts down the ACP child process (if spawned) and closes pending calls.
@@ -842,7 +868,7 @@ mod tests {
             R: AsyncRead + Unpin + Send + 'static,
             W: AsyncWrite + Unpin + Send + 'static,
         {
-            let (events_tx, events_rx) = mpsc::channel(256);
+            let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
             let shared = Arc::new(AcpShared {
                 config,
                 writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),

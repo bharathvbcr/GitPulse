@@ -3794,7 +3794,7 @@ fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String>
 
 /// Returns `true` when two checkout paths are identical or belong to the same
 /// Git repository family (identical canonical `git-common-dir`).
-fn same_repo_family(a: &str, b: &str) -> bool {
+pub(crate) fn same_repo_family(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }

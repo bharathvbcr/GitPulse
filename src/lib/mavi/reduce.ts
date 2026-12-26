@@ -698,6 +698,12 @@ function onMavi(state: ThreadState, line: Json): void {
       state.turn = Math.max(state.turn, turn);
       state.turnStartedAt = state.lineAt;
       stopWaiting(state);
+      if (line.origin === "delegation") {
+        // The host handing over what delegated threads reported: other agents'
+        // output, folded on its own, never a bubble in the person's voice.
+        push(state, { kind: "delegation_results", id: `deleg:${turn}:${uid(state)}`, turn, text: str(line.text) ?? "", at: num(line.at) });
+        break;
+      }
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.

@@ -23,6 +23,7 @@ the configured executable and restarting it.
 | Test-path classification (`role_of`) | DevCouncil `dc-glob` (`is_test_path`, `protocols/test-paths/v1.json`) | Vendored Rust library; commit drafting delegates test-path classification instead of keeping a private copy |
 | Profile workspaces, tasks, briefs and run records | DevCouncil `dc-store` workbench API (wrapped by Manvi for hosted runs) | `cmd_workbench_request` calls vendored `dc-store` in-process against a separate profile database; DevCouncil owns `WORKBENCH_SCHEMA`, revisions, and receipts, while Manvi wraps `dc-store` for managed sidecar runs |
 | Task suggestions and managed agent hosting | Profile Manvi host | Waylode presents proposals and run controls; Manvi owns provider execution and request/decision delivery |
+| Mavi delegation: launch check, code brief, affected tests, board run, redaction | DevCouncil `devmap-query`, `dc-store`, `dc-redact` | `src-tauri/src/mavi/delegate/council.rs` calls the vendored crates through `codeintel`, the workbench and the ledger. A delegated Claude Code or Codex thread is recorded as a run of kind `mavi`, only in a repository already on the board; the board shows such a run but cannot start one |
 | Policy, local-model discovery and chat preparation | Manvi `serve` | Protocol v1 in `src-tauri/src/harness/`; advertised `hello.ops` capabilities |
 | Code intelligence through a process boundary | Manvi `serve.DevmapModule` | Available to other hosts through `devmap.status` and `devmap.query`; Waylode retains its in-process readers |
 
@@ -61,7 +62,7 @@ flowchart TD
     subgraph WaylodeHost["Waylode Desktop Host"]
         direction TB
         UIHost["Svelte 5 UI (Work · Mavi · Code · History · Insights)"]
-        RustIPC["Rust Core (590 Handlers, Tauri 2 IPC)"]
+        RustIPC["Rust Core (596 Handlers, Tauri 2 IPC)"]
         InProcessReaders["In-process Vendored Readers<br/>(<code>src-tauri/vendored/</code>)"]
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
