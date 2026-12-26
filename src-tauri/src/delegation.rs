@@ -581,10 +581,8 @@ fn known_child_mode(mode: &str) -> Result<usize, String> {
         return Err("A delegated thread never runs in bypass.".into());
     }
     mode_rank(mode).ok_or_else(|| {
-        format!(
-            "Unknown permission mode; use one of {}.",
-            MODES[..MODES.len() - 1].join(", ")
-        )
+        let known: Vec<&str> = MODES.into_iter().filter(|m| *m != "bypass").collect();
+        format!("Unknown permission mode; use one of {}.", known.join(", "))
     })
 }
 

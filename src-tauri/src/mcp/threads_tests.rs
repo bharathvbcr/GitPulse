@@ -178,7 +178,8 @@ fn each_tool_reaches_the_app_as_the_thread_it_runs_in() {
     let serial = env_serial();
     let _env = as_a_mavi_thread(&serial);
     for (name, arguments) in calls(&bench.repo) {
-        let answer = handle_tool_call(name, &arguments).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let answer =
+            handle_tool_call(name, &arguments).unwrap_or_else(|_| panic!("{name} was refused"));
         assert_eq!(super::misfit(name, &answer), Vec::<String>::new());
         let seen = bench.seen();
         assert_eq!(seen.len(), 1, "{name}");
@@ -195,7 +196,7 @@ fn what_is_asked_arrives_as_it_was_asked() {
     let _env = as_a_mavi_thread(&serial);
     let sent = |name: &str, mut arguments: Value| {
         arguments["repo_path"] = json!(bench.repo);
-        handle_tool_call(name, &arguments).unwrap_or_else(|e| panic!("{name}: {e}"));
+        handle_tool_call(name, &arguments).unwrap_or_else(|_| panic!("{name} was refused"));
         bench.seen().remove(0).1
     };
     let caller = CALLER.to_owned();
@@ -305,7 +306,7 @@ fn without_the_app_nothing_is_started_elsewhere() {
     let _env = as_a_mavi_thread(&serial);
     for (name, arguments) in calls(&bench.repo) {
         let told = handle_tool_call(name, &arguments).expect_err(name);
-        assert!(told.contains("could not be reached"), "{name}: {told}");
+        assert!(told.contains("could not be reached"), "{name}");
     }
 }
 
@@ -315,11 +316,11 @@ fn a_child_is_never_offered_bypass_and_the_caller_is_never_an_argument() {
     let _env = as_a_mavi_thread(&serial);
     let bypass = json!({ "repo_path": "/r", "task": "t", "agent": "claude", "mode": "bypass" });
     let told = handle_tool_call("waylode_thread_delegate", &bypass).unwrap_err();
-    assert!(told.starts_with("invalid arguments for"), "{told}");
+    assert!(told.starts_with("invalid arguments for"), "bypass");
     for (name, mut arguments) in calls("/r") {
         arguments["caller"] = json!(CALLER);
         let told = handle_tool_call(name, &arguments).unwrap_err();
-        assert!(told.starts_with("invalid arguments for"), "{name}: {told}");
+        assert!(told.starts_with("invalid arguments for"), "{name}");
     }
 }
 
