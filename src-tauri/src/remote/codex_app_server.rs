@@ -352,13 +352,14 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
         for name in &config.env_remove {
             cmd.env_remove(name);
         }
         for (name, value) in &config.env {
             cmd.env(name, value);
         }
+        // Last: it puts the lease links in front of the PATH set above.
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
         cmd
     }
 
