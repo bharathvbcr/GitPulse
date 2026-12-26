@@ -15,8 +15,6 @@ use crate::terminal::session_ledger::{
 };
 use crate::terminal::TerminalSessions;
 use crate::workbench::conversation;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
@@ -99,7 +97,7 @@ impl Drop for EarlierHost {
         // A child another test has forked keeps a copy of the listener until
         // its exec, and the socket answers until then.
         for _ in 0..100 {
-            if nobody_listens(&self.socket) {
+            if crate::test_support::nobody_listens(&self.socket) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -107,65 +105,24 @@ impl Drop for EarlierHost {
     }
 }
 
-/// Whether a connect to `socket` is refused, without ever waiting: where nobody
-/// accepts and the queue is full, a blocking connect waits on Linux.
-fn nobody_listens(socket: &Path) -> bool {
-    // SAFETY: all zeroes is a valid `sockaddr_un`.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let path = socket.as_os_str().as_bytes();
-    assert!(path.len() < addr.sun_path.len(), "{}", socket.display());
-    for (to, from) in addr.sun_path.iter_mut().zip(path) {
-        *to = *from as libc::c_char;
-    }
-    let probe = crate::procguard::with_inheritance_lock(|| {
-        // SAFETY: `socket` has no memory preconditions, and the descriptor it
-        // returns is owned by nobody else.
-        let probe = unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-            OwnedFd::from_raw_fd(fd)
-        };
-        // SAFETY: `probe` is open.
-        let set = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-        probe
-    });
-    // SAFETY: `probe` is open, and `addr` is initialised, ends in a NUL and is
-    // as long as stated.
-    let connected = unsafe {
-        let set = libc::fcntl(probe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
-        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-        libc::connect(
-            probe.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast(),
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        )
-    };
-    connected != 0
-        && matches!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECONNREFUSED | libc::ENOENT)
-        )
-}
-
 /// macOS refuses a connect to a full queue instead of making it wait.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_queue_nobody_accepts_from_does_not_hold_up_the_probe() {
+    use std::os::fd::AsRawFd as _;
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("s");
     let listener = crate::procguard::with_inheritance_lock(|| UnixListener::bind(&socket)).unwrap();
     // SAFETY: `listener` is open; this only shortens its queue.
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
     for _ in 0..10 {
-        assert!(!nobody_listens(&socket));
+        assert!(!crate::test_support::nobody_listens(&socket));
     }
     drop(listener);
     // Another test's child may hold a copy until its exec.
     assert!(crate::test_support::wait_until(
         std::time::Duration::from_secs(30),
-        || nobody_listens(&socket)
+        || crate::test_support::nobody_listens(&socket)
     ));
 }
 

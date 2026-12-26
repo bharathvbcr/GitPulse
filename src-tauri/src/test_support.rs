@@ -1056,14 +1056,76 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Whether a connect to `socket` is refused, without ever waiting: where nobody
+/// accepts and the queue is full, a blocking connect waits on Linux.
+#[cfg(unix)]
+pub(crate) fn nobody_listens(socket: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: all zeroes is a valid `sockaddr_un`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path = socket.as_os_str().as_bytes();
+    assert!(path.len() < addr.sun_path.len(), "{}", socket.display());
+    for (to, from) in addr.sun_path.iter_mut().zip(path) {
+        *to = *from as libc::c_char;
+    }
+    let probe = crate::procguard::with_inheritance_lock(|| {
+        // SAFETY: `socket` has no memory preconditions, and the descriptor it
+        // returns is owned by nobody else.
+        let probe = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: `probe` is open.
+        let set = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        probe
+    });
+    // SAFETY: `probe` is open, and `addr` is initialised, ends in a NUL and is
+    // as long as stated.
+    let connected = unsafe {
+        let set = libc::fcntl(probe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        libc::connect(
+            probe.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    connected != 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECONNREFUSED | libc::ENOENT)
+        )
+}
+
+/// Leaves at `path` the socket file of a listener that is gone, once nothing
+/// answers there: see [`wait_refused`].
+#[cfg(unix)]
+pub(crate) fn dead_socket(path: &Path) {
+    let listener =
+        crate::procguard::with_inheritance_lock(|| std::os::unix::net::UnixListener::bind(path));
+    drop(listener.expect("bind"));
+    assert!(
+        wait_until(Duration::from_secs(10), || nobody_listens(path)),
+        "something still listens at {}",
+        path.display()
+    );
+}
+
 /// Waits until nothing answers at `addr`. Closing a listener is not enough at
 /// once: a child another test has just forked keeps a copy until its exec.
 pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
+    // Bounded: with its queue full, a listener nobody accepts from leaves a
+    // connect hanging, and that is not a refusal either.
+    let refused = || {
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::TimedOut)
+    };
     assert!(
-        wait_until(Duration::from_secs(10), || std::net::TcpStream::connect(
-            addr
-        )
-        .is_err()),
+        wait_until(Duration::from_secs(10), refused),
         "something still listens at {addr}"
     );
 }

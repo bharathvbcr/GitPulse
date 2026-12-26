@@ -404,7 +404,7 @@ fn a_socket_nobody_answers_on_is_gone_and_a_file_that_is_not_a_socket_is_not() {
     assert_eq!(connection.hosted_view(), hosted::View::Gone);
 
     // A socket file whose server was killed: still nothing to adopt.
-    drop(UnixListener::bind(&plan.paths.socket).unwrap());
+    crate::test_support::dead_socket(&plan.paths.socket);
     assert_eq!(connection.hosted_view(), hosted::View::Gone);
 
     // Something else at the path is never removed and never read as "gone".
