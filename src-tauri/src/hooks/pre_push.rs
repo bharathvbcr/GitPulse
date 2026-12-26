@@ -2036,9 +2036,10 @@ mod tests {
         let first = std::fs::read_to_string(&installed).unwrap();
         assert!(first.contains(HOOK_MARKER_START), "{first}");
         assert!(
-            first.contains("'/opt/waylode/waylode-hook' pre-push"),
+            first.contains("waylode_hook='/opt/waylode/waylode-hook'\n"),
             "{first}"
         );
+        assert!(first.contains("\"$waylode_hook\" pre-push"), "{first}");
         assert!(first.contains("exec \"$orig_hook\" \"$@\""), "{first}");
 
         // Second install is idempotent.
