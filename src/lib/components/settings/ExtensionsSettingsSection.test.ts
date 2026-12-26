@@ -7,6 +7,7 @@ import { render } from "svelte/server";
 const host = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../ipc/invoke", () => ({ invoke: host.invoke }));
 
+import { withoutComments } from "../../__tests__/markupText";
 import { extensionStore } from "../../vscode/extensionStore";
 import type { ExtensionsSnapshot, InstalledExtensionView } from "../../vscode/types";
 import ExtensionsSettingsSection from "./ExtensionsSettingsSection.svelte";
@@ -25,7 +26,7 @@ const view = (extra: Partial<InstalledExtensionView> = {}): InstalledExtensionVi
 async function draw(extensions: InstalledExtensionView[], extra: Partial<ExtensionsSnapshot> = {}) {
   host.invoke.mockResolvedValueOnce({ safe_mode: false, extensions_dir: "/ext", state_error: null, extensions, ...extra });
   await extensionStore.refresh();
-  return render(ExtensionsSettingsSection).body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+  return withoutComments(render(ExtensionsSettingsSection).body).replace(/\s+/g, " ");
 }
 const themeButton = (body: string) => /<button[^>]*aria-label="Use this theme: Paper Light"[^>]*>/.exec(body)?.[0] ?? "";
 
