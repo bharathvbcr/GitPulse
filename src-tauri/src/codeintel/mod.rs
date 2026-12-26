@@ -14,8 +14,8 @@ use devmap_query::devmap_analyze::{
     DeadClusterReport, DeadEvidence, DeadSymbolReport, ExcludedPopulation, TestReachability,
 };
 use devmap_query::{
-    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
+    model::RecoveryKind, Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung,
+    RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{CoverageGaps, Store, CURRENT_SCHEMA_VERSION};
@@ -216,7 +216,8 @@ pub struct CodeintelResponse<T> {
     /// list. Present means the answer is not a plain index read; it is not an early stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_note: Option<String>,
-    /// Population across the resolution ladder before any `min_rung` filter.
+    /// Population across the resolution ladder before any `min_rung` filter. For
+    /// a trace, which is a whole path or none, the links of the path returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
     /// Groups of symbols that reference only each other. Set by `dead_symbols`:
@@ -2408,6 +2409,9 @@ pub fn trace_between(
 }
 
 /// Trace narrowed to a named resolution rung.
+///
+/// The answer is a whole path made only of links at or above `min_rung`, or no
+/// path. It is never a wider path with its weak links taken out.
 pub fn trace_between_at_rung(
     repo_path: &str,
     from: &str,
@@ -2443,18 +2447,97 @@ pub fn trace_between_at_rung(
         max_depth,
     };
 
-    match engine.trace_between(req) {
-        Ok(mut res) => {
-            if rung.is_some() {
-                let (kept, histogram) =
-                    devmap_query::rung::narrow(std::mem::take(&mut res.items), rung);
-                res.items = kept;
-                res.rungs = Some(histogram);
-            }
-            from_engine(res, map_edge)
-        }
+    let answer = match rung {
+        Some(rung) => trace_whole_path_at_rung(&engine, req, rung),
+        None => engine.trace_between(req).map_err(|e| e.to_string()),
+    };
+    match answer {
+        Ok(res) => from_engine(res, map_edge),
         Err(e) => CodeintelResponse::unavailable(format!("Trace between failed: {e}")),
     }
+}
+
+/// Finds a path whose every link is at or above `rung`.
+///
+/// The search over all links runs first, because it tells "nothing connects
+/// these" from "only weaker links connect them". The links are searched again at
+/// the rung's floor only when that first answer does not settle the question.
+fn trace_whole_path_at_rung(
+    engine: &StoreQueryEngine<'_>,
+    req: Request<(String, String)>,
+    rung: Rung,
+) -> Result<Response<ResolvedEdge>, String> {
+    let narrowed = Request {
+        query: req.query.clone(),
+        token_budget: req.token_budget,
+        // The engine compares confidences in thousandths, as the rungs do, so a
+        // floor of 700 survives the trip through `f32`.
+        min_confidence: req.min_confidence.max(rung.floor_millis() as f32 / 1000.0),
+        max_depth: req.max_depth,
+    };
+    let same_links = narrowed.min_confidence <= req.min_confidence;
+    let mut any = engine.trace_between(req).map_err(|e| e.to_string())?;
+    let weaker_path = match any.resolution {
+        // The rung leaves out nothing `min_confidence` had not already.
+        _ if same_links => {
+            if !any.items.is_empty() {
+                any.rungs = Some(devmap_query::rung::histogram(&any.items, Some(rung)));
+            }
+            return Ok(any);
+        }
+        ResolutionAvailability::Available => {
+            let counts = devmap_query::rung::histogram(&any.items, Some(rung));
+            // A path over budget comes back without its links, so whether they
+            // pass is not known yet.
+            if !any.truncated && counts.filtered_out == 0 {
+                any.rungs = Some(counts);
+                return Ok(any);
+            }
+            Some(any.total)
+        }
+        // A walk that hit a limit may finish over fewer links. Any other refusal
+        // holds at every rung.
+        ResolutionAvailability::Unavailable { .. } => {
+            let hit_a_limit = any
+                .recovery
+                .as_ref()
+                .is_some_and(|hint| hint.kind == RecoveryKind::PathExhausted);
+            if !hit_a_limit {
+                return Ok(any);
+            }
+            None
+        }
+    };
+
+    let mut res = engine.trace_between(narrowed).map_err(|e| e.to_string())?;
+    match &mut res.resolution {
+        ResolutionAvailability::Available => {
+            if !res.truncated {
+                res.rungs = Some(devmap_query::rung::histogram(&res.items, Some(rung)));
+            }
+        }
+        ResolutionAvailability::Unavailable { reason } => {
+            reason.push_str(&format!(
+                "; only links at min_rung {} or stronger were followed",
+                rung.label()
+            ));
+            reason.push_str(&match weaker_path {
+                Some(links) => format!(
+                    "; a path of {links} link(s) exists through weaker ones: ask without \
+                     min_rung to see it"
+                ),
+                None => "; whether weaker ones connect the two is unknown, because the search \
+                         that included them stopped at its limit"
+                    .to_string(),
+            });
+            // A walk with no strong link to follow visits nothing, so it has no
+            // unread calls to report. The wider walk saw them.
+            if res.walk_incomplete.is_none() {
+                res.walk_incomplete = any.walk_incomplete;
+            }
+        }
+    }
+    Ok(res)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2806,7 +2889,7 @@ pub(crate) fn affected_tests_on_base(
 ///
 /// Content decides, not the commit id the map carries: a map built from edited
 /// files carries the id of a commit it does not match.
-fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<String> {
+fn map_differs_from_commit(repo: &Path, store: &Store, base: &str, role: &str) -> Option<String> {
     let listed = |args: &[&str]| -> Result<Vec<String>, String> {
         let out = crate::engine::git_cli::git_captured(repo, args)
             .and_then(|out| out.require_complete("git"))
@@ -2869,10 +2952,12 @@ fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<Str
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
-            format!("the code map is of a checkout that differs from {short}, the commit being landed on, in {first}{more}")
+            format!(
+                "the code map is of a checkout that differs from {short}, {role}, in {first}{more}"
+            )
         }),
         Err(error) => Some(format!(
-            "could not compare the code map with {short}, the commit being landed on: {error}"
+            "could not compare the code map with {short}, {role}: {error}"
         )),
     }
 }
@@ -2965,7 +3050,7 @@ fn affected_tests_checked(
                                         .to_string(),
                                 );
                             }
-                            map_differs_from_commit(&repo, store, base)
+                            map_differs_from_commit(&repo, store, base, LANDING_BASE)
                         })
                         .map(|reason| (true, reason))
                 }
@@ -3068,7 +3153,7 @@ fn affected_tests_checked(
     if let Some(base) = base {
         let moved = match opened.store().latest_generation_id() {
             Ok(now) if now == base_generation => {
-                map_differs_from_commit(&repo, opened.store(), base)
+                map_differs_from_commit(&repo, opened.store(), base, LANDING_BASE)
             }
             Ok(_) => Some("the code map was rebuilt while it was being read".to_string()),
             Err(error) => Some(format!("code map freshness check failed: {error}")),
@@ -3097,6 +3182,59 @@ fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAf
         fail_closed: true,
         fail_closed_reason: Some(reason),
     }
+}
+
+/// How `base` is named in a refusal of [`affected_tests_on_base`].
+const LANDING_BASE: &str = "the commit being landed on";
+
+/// What a map cannot say about a change that ends at one commit.
+pub(crate) struct MapGaps {
+    /// The changed files the map does not hold.
+    ///
+    /// `unmatched_targets` cannot answer this. A file nothing uses is unmatched
+    /// although the map knows it, and an unknown `lib.rs` is matched when the map
+    /// holds `src/lib.rs`.
+    pub(crate) missing: std::collections::HashSet<String>,
+    /// How the files the map was built from differ from the commit's.
+    pub(crate) differs: Option<String>,
+}
+
+/// Compares the latest map with `commit`, which `role` names in the answer, and
+/// with the files a change to it touches.
+pub(crate) fn map_gaps(
+    repo_path: &str,
+    paths: &[String],
+    commit: &str,
+    role: &str,
+) -> Result<MapGaps, String> {
+    let repo = resolve_repo(repo_path).map_err(CommandError::into_message)?;
+    let (store, stacked) = open_indexed_store_any(&repo)?.into_store_and_stacked();
+    let mut missing = std::collections::HashSet::new();
+    match &stacked {
+        Some(stacked) => {
+            for path in paths {
+                if stacked
+                    .latest_file(path)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    missing.insert(path.clone());
+                }
+            }
+        }
+        None => {
+            let held: std::collections::HashSet<String> = store
+                .latest_indexed_file_paths()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            missing.extend(paths.iter().filter(|path| !held.contains(*path)).cloned());
+        }
+    }
+    Ok(MapGaps {
+        missing,
+        differs: map_differs_from_commit(&repo, &store, commit, role),
+    })
 }
 
 fn affected_tests_from_store(
@@ -3246,7 +3384,7 @@ fn omitted_layered_impact(target: &str) -> CodeintelLayeredImpact {
     }
 }
 
-fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
+pub(crate) fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
     *target = fold_qualification_reason(
         [target.take(), incoming].into_iter().flatten(),
         QUALIFICATION_MAX_CHARS,

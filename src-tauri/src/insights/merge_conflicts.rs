@@ -666,6 +666,15 @@ fn merge_with_streams(
             #[cfg(test)]
             note_merge_tree_execution();
             let verdict = stream.merge_candidate_until(pairs[pair].0, pairs[pair].1, overall);
+            // Where each merge is a process of its own the refusal comes here, not
+            // at the opening. Going on would spend the other pairs on more of them.
+            if let MergeCandidate::Unknown { reason } = &verdict {
+                if crate::engine::process::is_deferred_under_load(reason) {
+                    let mut refusal = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    refusal.get_or_insert_with(|| reason.clone());
+                    return;
+                }
+            }
             merged.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(verdict);
             held = (!stream.is_spent()).then_some(stream);
         }
