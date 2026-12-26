@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { withoutComments } from "../../../__tests__/markupText";
 import { clearRememberedPreviewModes, rememberPreviewMode } from "../../../files/preview/formats";
 import { clearReveal, requestReveal } from "../../../files/revealRequests";
 import { preloadMountForTests } from "../../LazyMount.svelte";
@@ -100,7 +101,7 @@ describe("JsonTreeView", () => {
     render(JsonTreeView, { props: { filePath, repoPath: "/r", text: json, onGoToLine: () => {} } }).body;
   it("shows a parse error with its place", () => {
     const body = tree('{\n "a": nope }');
-    expect(body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ")).toContain("Line 2, column 7");
+    expect(withoutComments(body).replace(/\s+/g, " ")).toContain("Line 2, column 7");
     expect(body).toContain("The tree shows what could be read.");
   });
   it("notes comments in a .json file but not in a .jsonc one", () => {
@@ -111,7 +112,7 @@ describe("JsonTreeView", () => {
 
 describe("TableGrid", () => {
   const table = { delimiter: ",", header: ["a"], rows: [["1"], ["2"]], total_rows: 90, truncated: true, ragged_rows: 1 };
-  const plain = (body: string) => body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+  const plain = (body: string) => withoutComments(body).replace(/\s+/g, " ");
   it("reports the row bound and uneven rows", () => {
     const body = plain(render(TableGrid, { props: { table, name: "a.csv" } }).body);
     expect(body).toContain("Showing the first 2 of at least 90 rows");

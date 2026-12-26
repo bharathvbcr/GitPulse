@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { textOf } from "../../__tests__/markupText";
 import EditorSurface from "./EditorSurface.svelte";
 
 const surface = (value: string, props: Record<string, unknown> = {}) =>
@@ -20,7 +21,6 @@ const surface = (value: string, props: Record<string, unknown> = {}) =>
       ...props,
     },
   }).body;
-const textOf = (html: string) => html.replace(/<!--.*?-->/g, "").replace(/<[^>]*>/g, "");
 const backdropOf = (body: string) => body.slice(body.indexOf('data-testid="code-editor-backdrop"'), body.indexOf("<textarea"));
 
 describe("EditorSurface", () => {
