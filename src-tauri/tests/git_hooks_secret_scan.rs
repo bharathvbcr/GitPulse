@@ -12,6 +12,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 use waylode_lib::hooks::git_hooks::SKIP_SCAN_ENV;
+use waylode_lib::logging::LOG_DIR_ENV;
 use waylode_lib::procguard::LockedSpawn;
 
 const HOOK: &str = env!("CARGO_BIN_EXE_waylode-hook");
@@ -20,10 +21,18 @@ fn token() -> String {
     format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5")
 }
 
+/// Where the hook logs, whether a test or git starts it: this process's own home.
+fn log_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("logs")
+}
+
 /// Whether `program` succeeded, and what it said on stderr.
 fn run(program: &str, repo: &Path, args: &[&str], skip: bool) -> (bool, String) {
     let mut command = Command::new(program);
-    command.args(args).current_dir(repo);
+    command
+        .args(args)
+        .current_dir(repo)
+        .env(LOG_DIR_ENV, log_dir());
     if skip {
         command.env(SKIP_SCAN_ENV, "1");
     }
@@ -100,6 +109,7 @@ fn a_scan_that_cannot_run_exits_non_zero() {
         .args(["git-pre-commit", "--repo"])
         .arg(std::ffi::OsStr::from_bytes(b"/not-utf8-\xff"))
         .current_dir(folder.path())
+        .env(LOG_DIR_ENV, log_dir())
         .output_locked()
         .expect("spawn")
         .status;
