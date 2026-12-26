@@ -2697,7 +2697,7 @@ fn why_gone(body: &Value) -> Gone {
 /// A live task by key or item id; a deleted one is named as deleted, with
 /// where its work went, rather than reported as never having existed. An
 /// agent launched on a task that was merged or deleted under it is told so.
-fn find_live_task(
+pub(crate) fn find_live_task(
     store: &Store,
     repository_id: &str,
     task: &str,

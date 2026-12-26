@@ -8102,6 +8102,8 @@ struct RadarScanInternal {
     layer1_holders: Vec<AgentLaneClaim>,
     overlays: Vec<(String, Option<String>, RoaringBitmap)>,
     csr_opt: Option<(devmap_store::CsrGraphReader, u64)>,
+    /// `report.truncated`, had the list of semantic conflicts not been cut.
+    truncated_elsewhere: bool,
     deadline: Instant,
 }
 
@@ -8208,10 +8210,8 @@ fn scan_parallel_agent_radar_internal(
         &overlays,
         csr_opt.as_ref().map(|(csr, _)| csr),
     );
-    if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
-        semantic_conflicts.truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
-        truncated = true;
-    }
+    let semantic_cut = semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER;
+    semantic_conflicts.truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
 
     let mut active_paths: HashSet<String> = overlays.iter().map(|(wt, _, _)| wt.clone()).collect();
     for lane in &lanes {
@@ -8240,7 +8240,7 @@ fn scan_parallel_agent_radar_internal(
         claim_conflicts,
         semantic_conflicts,
         odb_merge_conflicts,
-        truncated,
+        truncated: truncated || semantic_cut,
         scan_errors,
         semantic_unchecked: crate::codeintel::semantic_layer_unchecked(
             &anchor_path,
@@ -8251,6 +8251,7 @@ fn scan_parallel_agent_radar_internal(
 
     Ok(RadarScanInternal {
         report,
+        truncated_elsewhere: truncated,
         anchor_path,
         worktrees,
         layer1_holders,
@@ -9070,6 +9071,12 @@ struct DirtyPaths {
     truncated: bool,
 }
 
+impl DirtyPaths {
+    fn is_clean(&self) -> bool {
+        self.tracked.is_empty() && self.untracked.is_empty() && !self.truncated
+    }
+}
+
 /// Whether gix could take `core.excludesFile` or another setting from config a
 /// git child would not, and so leave out a file git lists. Git children do not
 /// see this process's `GIT_CONFIG_*`, and the pooled gix repository is not
@@ -9142,6 +9149,73 @@ fn unanswered_pair(
     })
 }
 
+/// The `overlays` that hold work a new worktree would not have.
+///
+/// An overlay is a checkout compared with the commit the graph was made for, not with
+/// the one a launch starts from. So once the graph is older than HEAD, every checkout
+/// of HEAD counts as work under way, with nothing in it. One is left out only where that
+/// is certain: it has no uncommitted path, and the launch starts from a commit that has
+/// its own. Whatever cannot be read keeps its overlay. `clean` says of the checkouts
+/// already read whether they have no uncommitted path: reading one twice would spend
+/// the time the comparison itself needs.
+fn overlays_beyond_launch(
+    req: &LaunchPreflightRequest,
+    checkout_ref: &str,
+    worktrees: &[&WorktreeInfo],
+    overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    clean: &HashMap<&str, bool>,
+    deadline: Instant,
+) -> Vec<(String, Option<String>, RoaringBitmap)> {
+    let repo = Path::new(&req.repo_path);
+    // A branch that exists is launched from its own commit, which can be an older one.
+    if let Some(branch) = req.target_branch.as_deref().map(str::trim) {
+        let absent = crate::engine::git_cli::git_captured(
+            repo,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok_and(|run| !run.cancelled && run.status_code == 1);
+        if !branch.is_empty() && !absent {
+            return overlays;
+        }
+    }
+    // Callers start the new worktree from the repository they name or from the checkout,
+    // which are mostly the same: what is left out must be in both.
+    let head_of = |path: &str| {
+        worktrees
+            .iter()
+            .find(|w| same_worktree_path(&w.path, path))
+            .map(|w| w.head.as_str())
+    };
+    let (Some(ours), Some(theirs)) = (head_of(&req.repo_path), head_of(checkout_ref)) else {
+        return overlays;
+    };
+    let holds_nothing = |path: &str| {
+        let known = clean.get(path).copied();
+        let path = Path::new(path);
+        let clean = known
+            .unwrap_or_else(|| read_worktree_dirty_paths(path).is_ok_and(|dirty| dirty.is_clean()));
+        // Read after the paths: a commit made between the two moves it.
+        clean
+            && crate::engine::handoff::head_oid(path).is_ok_and(|head| {
+                [ours, theirs].into_iter().all(|base| {
+                    head == base
+                        || crate::harness::review::contains(repo, base, &head).unwrap_or(false)
+                })
+            })
+    };
+    overlays
+        .into_iter()
+        .filter(|(path, _, bits)| {
+            bits.is_empty() || Instant::now() >= deadline || !holds_nothing(path)
+        })
+        .collect()
+}
+
 /// Evaluates all 3 radar layers plus worktree dirtiness and target branch divergence
 /// for a candidate launch before any worktree, branch, or task state is mutated.
 ///
@@ -9151,15 +9225,28 @@ fn unanswered_pair(
 pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
+    let scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    judge_launch(req, scan)
+}
+
+/// What a finished radar scan means for the launch `req`.
+fn judge_launch(
+    req: &LaunchPreflightRequest,
+    scan: RadarScanInternal,
+) -> Result<LaunchPreflightVerdict, CommandError> {
     let RadarScanInternal {
         mut report,
         anchor_path,
         worktrees,
         layer1_holders,
-        overlays,
+        mut overlays,
         csr_opt,
+        truncated_elsewhere,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    } = scan;
+    // Whether the pairs were cut is judged below, once it is known which count.
+    let mut pairs_cut = report.truncated;
+    report.truncated = truncated_elsewhere;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
     let mut candidate_file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -9317,6 +9404,7 @@ pub fn evaluate_launch_preflight(
     }
 
     // Dirty worktree check (within remaining radar budget).
+    let mut clean: HashMap<&str, bool> = HashMap::new();
     for wt in &non_bare {
         if Instant::now() >= deadline {
             report.truncated = true;
@@ -9334,7 +9422,9 @@ pub fn evaluate_launch_preflight(
         {
             continue;
         }
-        match read_worktree_dirty_paths(Path::new(&wt.path)) {
+        let dirty = read_worktree_dirty_paths(Path::new(&wt.path));
+        clean.insert(&wt.path, dirty.as_ref().is_ok_and(DirtyPaths::is_clean));
+        match dirty {
             Ok(DirtyPaths {
                 tracked,
                 untracked,
@@ -9387,11 +9477,31 @@ pub fn evaluate_launch_preflight(
         }
     }
 
+    // A new worktree meets only work its commit does not have.
+    if let (true, Some((csr, _))) = (req.isolate_worktree, &csr_opt) {
+        let before = overlays.len();
+        overlays = overlays_beyond_launch(req, checkout_ref, &non_bare, overlays, &clean, deadline);
+        if overlays.len() < before {
+            report.semantic_conflicts = compute_semantic_conflicts(&overlays, csr);
+            pairs_cut = report.semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER;
+            report
+                .semantic_conflicts
+                .truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
+        }
+    }
+    report.truncated |= pairs_cut;
+
     // Layer 2: 1-hop DevMap CSR semantic collisions (gracefully skipped if no `.devmap`).
     if let Some((ref csr, _)) = csr_opt {
-        if (!candidate_files.is_empty() || !candidate_symbols.is_empty())
-            && Instant::now() < deadline
-        {
+        let scoped = !candidate_files.is_empty() || !candidate_symbols.is_empty();
+        if scoped && Instant::now() >= deadline {
+            // Not compared is not free of conflicts.
+            report.truncated = true;
+            report.scan_errors.push(RadarScanError {
+                worktree: anchor_path.to_string_lossy().into_owned(),
+                error: "semantic check skipped: radar budget exhausted".to_string(),
+            });
+        } else if scoped {
             if let Some(cand_bits) =
                 map_candidate_scope_to_csr_nodes(&anchor_path, &candidate_files, &candidate_symbols)
             {
@@ -9494,7 +9604,26 @@ pub fn evaluate_launch_preflight(
                     .paths
                     .iter()
                     .any(|p| candidate_files.iter().any(|cf| paths_overlap(cf, p))));
+        // Where one side has every commit of the other there is nothing to merge, so git
+        // not saying so (its merge took too long, say) leaves nothing open.
+        let nothing_to_merge = || {
+            let head = |path: &str| {
+                non_bare
+                    .iter()
+                    .find(|w| w.path == path)
+                    .map(|w| w.head.as_str())
+            };
+            let (Some(a), Some(b)) = (head(&odb.worktree_a), head(&odb.worktree_b)) else {
+                return false;
+            };
+            [(a, b), (b, a)].into_iter().any(|(tip, commit)| {
+                crate::harness::review::contains(&anchor_path, tip, commit).unwrap_or(false)
+            })
+        };
         if touches_target && odb.state != "conflict" {
+            if req.isolate_worktree && nothing_to_merge() {
+                continue;
+            }
             let whole_history = || {
                 *whole_history.get_or_insert_with(|| {
                     crate::engine::provenance::is_shallow(&anchor_path)
@@ -10698,6 +10827,266 @@ mod tests {
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected cross-file 1-hop caller/callee semantic conflict, got: {radar:?}"
         );
+    }
+
+    /// Parallel worktrees of one repository whose graph is a commit behind.
+    struct FanOut {
+        anchor: PathBuf,
+        lanes: PathBuf,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    impl FanOut {
+        /// The graph knows the first commit. The parent has committed to both files since.
+        fn new() -> Self {
+            use crate::engine::process::canonicalize_plain;
+            let anchor_dir = seed_clean_indexed_anchor_with_csr();
+            let anchor = canonicalize_plain(anchor_dir.path()).unwrap();
+            let lanes_dir = tempfile::tempdir().unwrap();
+            let lanes = canonicalize_plain(lanes_dir.path()).unwrap();
+            let fan = Self {
+                anchor,
+                lanes,
+                _dirs: [anchor_dir, lanes_dir],
+            };
+            // Leases the graph of the first commit. The later ones can no longer, and are
+            // compared with the parent's.
+            let leased = fan.lane("leased");
+            provision_worktree_devmap_zero_copy(&fan.anchor, &leased).unwrap();
+            fan.commit(
+                &fan.anchor,
+                "src/caller.rs",
+                "pub fn probe_caller() { probe_callee(1); }",
+            );
+            fan.commit(
+                &fan.anchor,
+                "src/callee.rs",
+                "pub fn probe_callee(a: u8) {}",
+            );
+            fan
+        }
+
+        fn write(&self, at: &Path, file: &str, text: &str) {
+            fs::write(at.join(file), format!("{text}\n")).unwrap();
+        }
+
+        fn commit(&self, at: &Path, file: &str, text: &str) {
+            self.write(at, file, text);
+            git(at, &["add", file]);
+            git(
+                at,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    file,
+                ],
+            );
+        }
+
+        /// Brings the first lane to the parent's commit.
+        fn follow(&self) -> PathBuf {
+            let path = self.lanes.join("leased");
+            git(&path, &["merge", "-q", "--ff-only", "main"]);
+            path
+        }
+
+        /// A worktree of its own at the parent's commit.
+        fn lane(&self, name: &str) -> PathBuf {
+            let path = self.lanes.join(name);
+            git(
+                &self.anchor,
+                &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&path);
+            path
+        }
+
+        fn launch(&self, isolate: bool, branch: &str, file: &str) -> LaunchPreflightVerdict {
+            let repo = self.anchor.to_str().unwrap().to_string();
+            evaluate_launch_preflight(&LaunchPreflightRequest {
+                repo_path: repo.clone(),
+                checkout_path: Some(repo),
+                target_branch: Some(branch.into()),
+                candidate_files: vec![file.into()],
+                isolate_worktree: isolate,
+                ..Default::default()
+            })
+            .unwrap()
+        }
+    }
+
+    /// Launching one worktree after another from a parent that commits as it goes. None of
+    /// the earlier ones holds anything the next would not have, so none may refuse it,
+    /// whatever files it is for.
+    #[test]
+    fn worktrees_with_nothing_of_their_own_do_not_refuse_an_isolated_launch() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        fan.lane("behind");
+        let merged = fan.lane("merged");
+        fan.commit(&merged, "src/callee.rs", "pub fn probe_callee(b: u8) {}");
+        git(&fan.anchor, &["merge", "-q", "--ff-only", "merged"]);
+        fan.lane("idle");
+        fan.follow();
+        for file in ["src/caller.rs", "src/callee.rs", ".gitignore"] {
+            let next = fan.launch(true, "next", file);
+            assert!(next.csr_graph_available, "{next:?}");
+            assert!(next.ok, "{file}: {next:?}");
+        }
+        // A launch into the checkout itself is judged as before, and so is one onto a
+        // branch that is there: it need not start from the parent's commit.
+        assert!(!fan
+            .launch(false, "next", "src/caller.rs")
+            .semantic_hits
+            .is_empty());
+        assert!(!fan
+            .launch(true, "behind", "src/caller.rs")
+            .semantic_hits
+            .is_empty());
+    }
+
+    /// Enough idle worktrees that their pairs alone fill the list of conflicts, which
+    /// used to count as a scan cut short.
+    #[test]
+    fn many_idle_worktrees_do_not_cut_the_scan_of_an_isolated_launch() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        for at in 0..17 {
+            fan.lane(&format!("idle-{at}"));
+        }
+        let next = fan.launch(true, "next", "src/caller.rs");
+        assert!(next.ok, "{next:?}");
+    }
+
+    /// Work the next worktree would not have refuses it, committed or not.
+    #[test]
+    fn unmerged_and_uncommitted_work_still_refuses_an_isolated_launch() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let refused_by = |fan: &FanOut, lane: &str| {
+            let next = fan.launch(true, "next", "src/caller.rs");
+            assert!(next.blocked, "{next:?}");
+            assert!(
+                next.semantic_hits
+                    .iter()
+                    .any(|hit| hit.branch_b.as_deref() == Some(lane)),
+                "{next:?}"
+            );
+        };
+        let fan = FanOut::new();
+        fan.lane("idle");
+        let works = fan.follow();
+        assert!(fan.launch(true, "next", "src/caller.rs").ok);
+        // Not the file itself: one the graph binds it to.
+        fan.write(&works, "src/callee.rs", "pub fn probe_callee(c: u8) {}");
+        refused_by(&fan, "leased");
+        fan.commit(&works, "src/callee.rs", "pub fn probe_callee(c: u8) {}");
+        refused_by(&fan, "leased");
+        git(&fan.anchor, &["merge", "-q", "--ff-only", "leased"]);
+        assert!(fan.launch(true, "next", "src/caller.rs").ok);
+        // A file Git does not know yet is work too.
+        fan.write(&works, "src/new.rs", "pub fn fresh() {}");
+        refused_by(&fan, "leased");
+    }
+
+    /// Time that runs out just before the semantic comparison leaves the launch undecided.
+    #[test]
+    fn a_semantic_check_out_of_time_degrades_the_verdict() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        let works = fan.follow();
+        fan.write(&works, "src/callee.rs", "pub fn probe_callee(c: u8) {}");
+        let repo = fan.anchor.to_str().unwrap().to_string();
+        let judged = |deadline: Instant| {
+            let mut scan = scan_parallel_agent_radar_internal(&repo, &[]).unwrap();
+            scan.deadline = deadline;
+            // Nothing before the comparison may notice the time, nor stand in for it.
+            scan.worktrees.clear();
+            scan.report.semantic_conflicts.clear();
+            judge_launch(
+                &LaunchPreflightRequest {
+                    repo_path: repo.clone(),
+                    candidate_files: vec!["src/caller.rs".into()],
+                    isolate_worktree: true,
+                    ..Default::default()
+                },
+                scan,
+            )
+            .unwrap()
+        };
+        let in_time = judged(Instant::now() + Duration::from_secs(600));
+        assert!(!in_time.semantic_hits.is_empty(), "{in_time:?}");
+        assert!(!in_time.degraded, "{in_time:?}");
+        let late = judged(Instant::now());
+        assert!(late.semantic_hits.is_empty(), "{late:?}");
+        assert!(!late.ok && late.degraded && late.truncated, "{late:?}");
+        assert!(
+            late.scan_errors
+                .iter()
+                .any(|e| e.error.starts_with("semantic check skipped")),
+            "{late:?}"
+        );
+    }
+
+    /// The status of each worktree is read once for a launch, whatever asks for it.
+    #[test]
+    fn an_isolated_launch_reads_the_status_of_a_worktree_once() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        let idle = fan.lane("idle");
+        // Makes the read a git process, which is counted.
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_CONFIG_GLOBAL", fan.lanes.join("no-config"));
+        let reads = || {
+            crate::engine::process::spawn_log::spawns_in(&idle)
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "--untracked-files=normal"))
+                .count()
+        };
+        let before = reads();
+        let next = fan.launch(true, "next", "src/caller.rs");
+        assert!(next.ok, "{next:?}");
+        assert_eq!(reads() - before, 1);
+    }
+
+    /// Not knowing whether a worktree's commits are merged is not that they are.
+    #[test]
+    fn an_unanswered_question_about_a_worktree_keeps_it_in_the_preflight() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        fan.lane("behind");
+        fan.commit(
+            &fan.anchor,
+            "src/caller.rs",
+            "pub fn probe_caller() { probe_callee(2); }",
+        );
+        assert!(fan.launch(true, "next", "src/caller.rs").ok);
+        let unanswered = crate::engine::process::with_forced_spawn_failure_of("merge-base", || {
+            fan.launch(true, "next", "src/caller.rs")
+        });
+        assert!(!unanswered.semantic_hits.is_empty(), "{unanswered:?}");
+    }
+
+    /// A merge that could not be tried is no gap where one side holds all of the other.
+    #[test]
+    fn a_merge_that_was_not_tried_matters_only_between_diverged_worktrees() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        let launch = || {
+            crate::engine::process::with_forced_spawn_failure_of("merge-tree", || {
+                fan.launch(true, "next", "src/caller.rs")
+            })
+        };
+        let behind = launch();
+        assert!(behind.ok, "{behind:?}");
+        let leased = fan.lanes.join("leased");
+        fan.commit(&leased, "src/callee.rs", "pub fn probe_callee(d: u8) {}");
+        let diverged = launch();
+        assert!(!diverged.scan_errors.is_empty(), "{diverged:?}");
     }
 
     #[test]

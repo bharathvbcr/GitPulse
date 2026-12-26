@@ -13,11 +13,12 @@ use crate::acp::protocol::{
 };
 use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
 use crate::remote::codex_app_server::{
-    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexLaunchConfig,
+    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexError, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use waylode_protocol::wire::ApprovalDecisionKind;
 
 /// Maps a Mavi permission mode onto immutable Codex host-owned policy settings.
@@ -36,10 +37,9 @@ pub fn codex_policy_for_mode(
     }
     match mode {
         "inspect" => Ok((CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly)),
-        "ask" => Ok((
-            CodexApprovalPolicy::OnRequest,
-            CodexSandboxMode::WorkspaceWrite,
-        )),
+        // Read-only, as `terminal_command`'s table has it: with a writable
+        // sandbox Codex edits files without asking anyone.
+        "ask" => Ok((CodexApprovalPolicy::OnRequest, CodexSandboxMode::ReadOnly)),
         "plan" => Ok((CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)),
         "edit" => Ok((
             CodexApprovalPolicy::OnFailure,
@@ -531,6 +531,8 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
+        /// Told whether the agent took the turn, when someone waits to know.
+        taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     },
     Answer {
         request_id: String,
@@ -538,6 +540,46 @@ pub(crate) enum BackendControl {
     },
     Interrupt,
     Stop,
+}
+
+/// Answers whoever waits to know whether a turn was taken.
+fn tell_taken(
+    taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    outcome: Result<(), String>,
+) {
+    if let Some(taken) = taken {
+        let _ = taken.send(outcome);
+    }
+}
+
+/// How long an agent's last output is waited for once it has exited, and its
+/// exit once it has closed its output.
+const EXIT_DRAIN: Duration = Duration::from_millis(1500);
+/// How often a driver looks whether its agent has exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
+/// Waits until the agent has exited by itself, and says how. The process is
+/// asked, not only its output: a program it started can hold that open.
+async fn agent_exit(
+    poll: impl Fn() -> Option<std::io::Result<std::process::ExitStatus>>,
+) -> (String, bool) {
+    loop {
+        match poll() {
+            Some(Ok(status)) => return (super::session::describe_exit(status), status.success()),
+            Some(Err(e)) => return (format!("could not be waited on: {e}"), false),
+            None => tokio::time::sleep(EXIT_POLL).await,
+        }
+    }
+}
+
+/// [`agent_exit`] for an agent whose output has closed. One that still runs
+/// can do nothing more for the thread; its driver stops it.
+async fn exit_after_output(
+    poll: impl Fn() -> Option<std::io::Result<std::process::ExitStatus>>,
+) -> (String, bool) {
+    tokio::time::timeout(EXIT_DRAIN, agent_exit(poll))
+        .await
+        .unwrap_or_else(|_| ("closed its output while still running".into(), false))
 }
 
 /// Spawns a background driver thread running a `CodexAppServerClient` session
@@ -585,7 +627,11 @@ pub(crate) fn spawn_codex_driver(
                 return;
             }
             let thread_res = match resume_thread_id.as_deref() {
-                Some(id) => client.thread_resume(id).await,
+                Some(id) => {
+                    client
+                        .thread_resume_with_options(id, model.as_deref())
+                        .await
+                }
                 None => client.thread_start_with_options(model.as_deref()).await,
             };
             let thread_id = match thread_res {
@@ -612,7 +658,7 @@ pub(crate) fn spawn_codex_driver(
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
             let notif_turn = Arc::clone(&active_turn_id);
-            let notif_task = tokio::spawn(async move {
+            let mut notif_task = tokio::spawn(async move {
                 while let Some(notif) = notif_client.next_notification().await {
                     let translated = translate_codex_notification(&notif);
                     if let Some(tid) = translated.started_turn_id {
@@ -640,14 +686,28 @@ pub(crate) fn spawn_codex_driver(
                 }
             });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
+            let exit = loop {
+                let cmd = tokio::select! {
+                    cmd = ctrl_rx.recv() => cmd,
+                    exit = agent_exit(|| client.poll_exit()) => {
+                        // What it said last still goes ahead of its end.
+                        let _ = tokio::time::timeout(EXIT_DRAIN, &mut notif_task).await;
+                        break exit;
+                    }
+                    _ = &mut notif_task => {
+                        break exit_after_output(|| client.poll_exit()).await;
+                    }
+                };
+                let Some(cmd) = cmd else {
+                    break ("ended".to_owned(), false);
+                };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
                         match client.turn_start(&thread_id, &text, None).await {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
+                                tell_taken(taken, Ok(()));
                             }
                             Err(err) => {
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -660,6 +720,13 @@ pub(crate) fn spawn_codex_driver(
                                     })
                                     .to_string(),
                                 ));
+                                // Without an answer in time the turn may have
+                                // begun all the same.
+                                let outcome = match err {
+                                    CodexError::RpcTimeout(_) => Ok(()),
+                                    refused => Err(refused.to_string()),
+                                };
+                                tell_taken(taken, outcome);
                             }
                         }
                     }
@@ -686,20 +753,14 @@ pub(crate) fn spawn_codex_driver(
                             }
                         }
                     }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                    BackendControl::Stop => break ("stopped".to_owned(), true),
                 }
-            }
+            };
 
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            let _ = msg_tx.send(super::session::Msg::Exit(exit));
         });
     })
     .map_err(|e| e.to_string())?;
@@ -714,6 +775,7 @@ pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    guidance: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -731,6 +793,8 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
+            // ACP has no field for it, so it goes ahead of the first message.
+            let mut guidance = guidance;
             let client = match AcpClient::spawn(config, None) {
                 Ok(c) => {
                     if let Some(group) = c.pid() {
@@ -776,7 +840,7 @@ pub(crate) fn spawn_acp_driver(
 
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
-            let ev_task = tokio::spawn(async move {
+            let mut ev_task = tokio::spawn(async move {
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
                     let translated = translate_acp_event(&ev);
@@ -791,15 +855,45 @@ pub(crate) fn spawn_acp_driver(
                 }
             });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
+            let exit = loop {
+                let cmd = tokio::select! {
+                    cmd = ctrl_rx.recv() => cmd,
+                    exit = agent_exit(|| client.poll_exit()) => {
+                        // What it said last still goes ahead of its end.
+                        let _ = tokio::time::timeout(EXIT_DRAIN, &mut ev_task).await;
+                        break exit;
+                    }
+                    _ = &mut ev_task => {
+                        break exit_after_output(|| client.poll_exit()).await;
+                    }
+                };
+                let Some(cmd) = cmd else {
+                    break ("ended".to_owned(), false);
+                };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
+                        // Its answer comes only when the turn is over.
+                        tell_taken(taken, Ok(()));
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
+                        let prompt: Vec<ContentBlock> = guidance
+                            .take()
+                            .into_iter()
+                            .chain([text])
+                            .map(ContentBlock::text)
+                            .collect();
                         tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
+                            let answer = c.prompt(sid, prompt).await;
+                            // The turn is over once its last text is in the
+                            // thread, not when the answer overtakes it.
+                            let _ = tokio::time::timeout(EXIT_DRAIN, async {
+                                while c.events_waiting() > 0 {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            })
+                            .await;
+                            let line = match answer {
                                 Ok(res) => {
                                     let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
                                     let subtype = match res.stop_reason {
@@ -868,19 +962,13 @@ pub(crate) fn spawn_acp_driver(
                     BackendControl::Interrupt => {
                         let _ = client.cancel(&session_id).await;
                     }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                    BackendControl::Stop => break ("stopped".to_owned(), true),
                 }
-            }
+            };
 
             ev_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            let _ = msg_tx.send(super::session::Msg::Exit(exit));
         });
     })
     .map_err(|e| e.to_string())?;
@@ -965,10 +1053,7 @@ mod tests {
     fn codex_policy_mapping_enforces_bypass_acknowledgement() {
         assert_eq!(
             codex_policy_for_mode("ask", false).unwrap(),
-            (
-                CodexApprovalPolicy::OnRequest,
-                CodexSandboxMode::WorkspaceWrite
-            )
+            (CodexApprovalPolicy::OnRequest, CodexSandboxMode::ReadOnly)
         );
         assert_eq!(
             codex_policy_for_mode("plan", false).unwrap(),

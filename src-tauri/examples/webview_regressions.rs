@@ -75,6 +75,7 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/settings.html",
     "/harness/appearance.html",
     "/harness/hidden-pane.html",
+    "/harness/mavi.html",
     "/harness/overview.html",
 ];
 

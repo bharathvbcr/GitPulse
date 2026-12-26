@@ -19,13 +19,13 @@ import {
   clipSharedText,
   composeWithSharedContext,
   sharedContextBytes,
-  splitSharedContext,
   type SharedContext,
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  backendOf,
   readThreadRecords,
   STATUS_PRIORITY,
   threadStatus,
@@ -35,8 +35,22 @@ import {
   type ThreadStatus,
 } from "./threads";
 import { maviSummary } from "./summaryFacade.svelte";
+import { buildClientTranscript } from "./transcript";
+import { attachmentsNote, canResumeConversation, providerLabel, takesAttachments } from "./providers";
+import { acpLaunchers } from "./launchers.svelte";
+import {
+  childStatus,
+  delegationClient,
+  isUnfinished,
+  onMaviDelegation,
+  sortDelegations,
+  type DelegateAgent,
+  type DelegateRequest,
+  type Delegation,
+} from "./delegation";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -44,70 +58,9 @@ import type {
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
-  ToolItem,
 } from "./types";
 
-const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
-
-function toolPrimaryArg(tool: ToolItem): string | null {
-  const input = tool.input;
-  for (const key of ["file_path", "notebook_path", "path", "command", "pattern", "description", "url", "query"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim()) {
-      const compact = value.trim().replace(/\s+/g, " ");
-      return compact.length > 240 ? `${compact.slice(0, 239)}…` : compact;
-    }
-  }
-  return null;
-}
-
-/** Extracts a concise, bounded transcript from a thread's loaded timeline. */
-export function buildClientTranscript(timeline: ThreadState | null | undefined): string {
-  if (!timeline?.items.length) return "";
-  const lines: string[] = [];
-  let totalChars = 0;
-  for (const item of timeline.items) {
-    let line: string | null = null;
-    if (item.kind === "user") {
-      // Context shared in from another thread is that thread's, not this one's:
-      // naming it keeps a share back from nesting one transcript in another.
-      const { contexts, body } = splitSharedContext(item.text);
-      const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
-      const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
-      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
-      const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
-      if (text) {
-        const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
-        line = attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
-      } else if (attNote) {
-        line = `User: ${attNote}`;
-      }
-    } else if (item.kind === "assistant") {
-      const text = item.text.trim();
-      if (text) line = `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
-    } else if (item.kind === "tool") {
-      const arg = toolPrimaryArg(item);
-      line = arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
-    } else if (item.kind === "turn_end") {
-      if (item.summary?.detail || item.summary?.needsAction) {
-        const parts = [`Turn summary [${item.summary.category || (item.ok ? "ok" : "failed")}]`];
-        if (item.summary.detail) parts.push(item.summary.detail.trim());
-        if (item.summary.needsAction) parts.push(`(needs action: ${item.summary.needsAction.trim()})`);
-        line = parts.join(": ");
-      } else if (!item.ok) {
-        line = `Turn ${item.turn} ended (${item.subtype})`;
-      }
-    } else if (item.kind === "notice" && item.tone === "error") {
-      line = `Notice: ${item.text.trim()}`;
-    }
-    if (!line) continue;
-    const nextLen = totalChars + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextLen > MAX_CLIENT_TRANSCRIPT_CHARS) break;
-    lines.push(line);
-    totalChars = nextLen;
-  }
-  return lines.join("\n");
-}
+export { buildClientTranscript } from "./transcript";
 
 function storage(): Storage | null {
   try {
@@ -190,15 +143,28 @@ function newKey(): string {
   }
 }
 
-export interface NewThreadOptions {
+/** Starting an agent in a new thread, without sending it anything yet. */
+export interface StartThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
-  firstMessage: string;
-  attachments?: readonly MaviAttachmentDraft[];
+  /** Which agent; Claude Code when absent. */
+  backend?: MaviBackend;
+  /** The custom launcher profile, for an ACP agent. */
+  launcherId?: string | null;
+  title: string;
+  /** The thread this one continues, when another agent takes over. */
+  handedOffFrom?: string;
+  /** Puts what the thread starts with beside its composer, before it is shown. */
+  beforeShown?: (key: string) => void;
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+}
+
+export interface NewThreadOptions extends Omit<StartThreadOptions, "title" | "handedOffFrom" | "beforeShown"> {
+  firstMessage: string;
+  attachments?: readonly MaviAttachmentDraft[];
   /** Called once the host has taken `firstMessage`; not when the send fails and it waits in the composer. */
   onFirstMessageSent?: () => void;
 }
@@ -245,6 +211,19 @@ class MaviStore {
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
+  /** Threads delegated by any thread here, by the host's id. Empty after an app restart: the host keeps none. */
+  delegations = $state<Record<string, Delegation>>({});
+  /** The agents work can be delegated to, as the host last listed them. */
+  delegateAgents = $state<DelegateAgent[]>([]);
+  /** Whether the host's list has been read. Until then "no delegations" is not known. */
+  delegationsState = $state<"loading" | "ready" | "failed">("loading");
+  delegationsError = $state<string | null>(null);
+  /** Counts `mavi-delegation` events, so an answer older than the newest event never overwrites it. */
+  #delegationSerial = 0;
+  #delegationSeen = new Map<string, number>();
+  /** Threads removed from the list this run: their delegations do not bring them back. */
+  #forgotten = new Set<string>();
+  #delegationsListening = false;
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
@@ -316,6 +295,8 @@ class MaviStore {
       if (record.sessionId && !known.has(record.sessionId)) record.sessionId = null;
     }
     for (const summary of live) this.#onSummary(summary);
+    // After the sessions, so a child's session is known when its record is linked.
+    await this.refreshDelegations();
     this.#persist();
     // If Mavi is already on screen when metadata finishes, replay visible panes now.
     if (this.viewing) {
@@ -336,7 +317,166 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    const open = this.isShown(record.key);
+    const base = threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, open);
+    return record.delegationId ? childStatus(base, this.delegations[record.delegationId] ?? null, record.seenAt, open) : base;
+  }
+
+  /** What `key` delegated, as the host knows it: needing the person first, then running, then finished. */
+  delegationsFor(key: string): Delegation[] {
+    return sortDelegations(Object.values(this.delegations).filter((d) => d.parent_key === key));
+  }
+
+  /** `key`'s delegated threads that have not settled: ending `key` ends these too. */
+  unfinishedDelegations(key: string): Delegation[] {
+    return Object.values(this.delegations).filter((d) => d.parent_key === key && isUnfinished(d));
+  }
+
+  /**
+   * Whether `key` may have delegated threads this page does not know of: the
+   * host's list has not been read. Only a local thread that is not itself
+   * delegated can have any.
+   */
+  delegationsUnknown(key: string): boolean {
+    const record = this.record(key);
+    return this.delegationsState !== "ready" && record?.target.kind === "local" && !record.parentKey;
+  }
+
+  /** The delegation a child thread belongs to, while the host still knows it. */
+  delegationOf(record: Pick<ThreadRecord, "delegationId">): Delegation | null {
+    return record.delegationId ? (this.delegations[record.delegationId] ?? null) : null;
+  }
+
+  /** Child threads of `key` the host no longer tracks (it was restarted since). */
+  untrackedChildren(key: string): ThreadRecord[] {
+    return this.records.filter((r) => r.parentKey === key && !this.delegationOf(r));
+  }
+
+  /** Delegations with no thread of their own yet: still queued, or failed before a worktree existed. */
+  delegationsWithoutThread(): Delegation[] {
+    return Object.values(this.delegations).filter((d) => !this.record(d.child_key) && !this.#forgotten.has(d.child_key));
+  }
+
+  /**
+   * Reads what the host knows about delegations and which agents it can
+   * delegate to. Never throws: threads work without it, and the panel says
+   * what could not be read.
+   */
+  async refreshDelegations(): Promise<void> {
+    const issued = this.#delegationSerial;
+    try {
+      if (!this.#delegationsListening) {
+        await onMaviDelegation((delegation) => {
+          this.#delegationSerial += 1;
+          this.#delegationSeen.set(delegation.id, this.#delegationSerial);
+          this.#onDelegation(delegation);
+        });
+        this.#delegationsListening = true;
+      }
+      const list = await delegationClient.list();
+      this.delegateAgents = [...(list?.agents ?? [])];
+      for (const delegation of list?.delegations ?? []) this.#acceptDelegation(delegation, issued);
+      this.delegationsState = "ready";
+      this.delegationsError = null;
+    } catch (error) {
+      this.delegationsState = "failed";
+      this.delegationsError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** Applies a command's answer, unless an event about the same delegation came after the call went out. */
+  #acceptDelegation(delegation: Delegation, issued: number): Delegation {
+    if ((this.#delegationSeen.get(delegation.id) ?? 0) <= issued) this.#onDelegation(delegation);
+    return this.delegations[delegation.id] ?? delegation;
+  }
+
+  #onDelegation(delegation: Delegation): void {
+    // Its parent left the list: the host is ending it, and nothing here shows it.
+    if (this.#forgotten.has(delegation.parent_key)) return;
+    const before = this.delegations[delegation.id] ?? null;
+    this.delegations[delegation.id] = delegation;
+    // A finished child removed from the list and then sent another message is
+    // at work again, and its requests can only be answered in a thread. One
+    // removed while it ran is being stopped, and stays away.
+    if (before && !isUnfinished(before) && isUnfinished(delegation)) this.#forgotten.delete(delegation.child_key);
+    this.#adoptChild(delegation, before);
+  }
+
+  /**
+   * Keeps a delegated thread's record: made once the host has given it a
+   * worktree, in the rail but in no pane and without taking focus, since the
+   * person did not ask to look at it.
+   */
+  #adoptChild(delegation: Delegation, before: Delegation | null): void {
+    if (!delegation.worktree || this.#forgotten.has(delegation.child_key)) return;
+    const record = this.record(delegation.child_key);
+    if (!record) {
+      this.records = [
+        {
+          key: delegation.child_key,
+          sessionId: delegation.session_id,
+          title: delegation.title || titleFrom(delegation.task),
+          target: { kind: "local", root: delegation.worktree },
+          mode: delegation.mode,
+          model: delegation.model,
+          conversationId: delegation.conversation_id,
+          createdAt: delegation.created_at_ms,
+          lastActivityAt: delegation.finished_at_ms ?? delegation.started_at_ms ?? delegation.created_at_ms,
+          seenAt: delegation.created_at_ms,
+          movedToTerminalAt: null,
+          ...(delegation.backend === "claude" ? {} : { backend: delegation.backend, launcherId: delegation.launcher_id }),
+          parentKey: delegation.parent_key,
+          delegationId: delegation.id,
+        },
+        ...this.records,
+      ];
+      this.#persist();
+      return;
+    }
+    let changed = false;
+    if (delegation.conversation_id && record.conversationId !== delegation.conversation_id) {
+      record.conversationId = delegation.conversation_id;
+      changed = true;
+    }
+    // The host starts a new session when it sends a settled child another
+    // message. A session the person started here themselves is left alone, also
+    // once it has ended: only a move the host makes is followed.
+    const next = delegation.session_id;
+    const current = this.summaryOf(record);
+    const live = !!current && current.phase !== "ended";
+    if (next && next !== record.sessionId && (!record.sessionId || (before ? before.session_id !== next : !live))) {
+      record.sessionId = next;
+      changed = true;
+      const timeline = this.timelines[record.key];
+      if (timeline) {
+        if (backendOf(record) === "claude" && record.conversationId) this.timelines[record.key] = emptyThread();
+        else continueInNewSession(timeline);
+        void this.#load(record);
+      }
+    }
+    if (changed) this.#persist();
+  }
+
+  /** Starts a thread for `request.parent_key`'s work. Throws what the host refused with. */
+  async delegate(request: DelegateRequest): Promise<Delegation> {
+    const issued = this.#delegationSerial;
+    return this.#acceptDelegation(await delegationClient.delegate(request), issued);
+  }
+
+  async messageDelegation(id: string, text: string, interrupt: boolean): Promise<void> {
+    const issued = this.#delegationSerial;
+    this.#acceptDelegation(await delegationClient.message(id, text, interrupt), issued);
+  }
+
+  async stopDelegation(id: string): Promise<void> {
+    const issued = this.#delegationSerial;
+    this.#acceptDelegation(await delegationClient.stop(id), issued);
+  }
+
+  /** Sends a held result to the parent's agent, on the person's word. */
+  async deliverDelegation(id: string): Promise<void> {
+    const issued = this.#delegationSerial;
+    this.#acceptDelegation(await delegationClient.deliver(id), issued);
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -618,7 +758,8 @@ class MaviStore {
     }
   }
 
-  async create(options: NewThreadOptions): Promise<string> {
+  /** Starts an agent and its thread, and shows it in a pane. Nothing is sent to it. */
+  async startThread(options: StartThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
     const request: StartRequest =
@@ -627,6 +768,9 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    const backend = options.backend ?? "claude";
+    if (backend !== "claude") request.backend = backend;
+    if (backend === "acp" && options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -636,7 +780,7 @@ class MaviStore {
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
-      title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
+      title: options.title,
       target,
       mode: options.mode,
       model: options.model ?? null,
@@ -645,27 +789,41 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(backend === "claude" ? {} : { backend, launcherId: options.launcherId ?? null }),
+      ...(options.handedOffFrom ? { handedOffFrom: options.handedOffFrom } : {}),
     };
     this.records = [record, ...this.records];
+    if (options.handedOffFrom) {
+      const source = this.record(options.handedOffFrom);
+      if (source) source.handedOffTo = threadKey;
+    }
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
     this.#persist();
+    // Before a pane shows it: a composer reads its draft once, when it mounts.
+    options.beforeShown?.(threadKey);
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
+    return threadKey;
+  }
+
+  async create(options: NewThreadOptions): Promise<string> {
+    const { firstMessage, attachments, onFirstMessageSent, ...start } = options;
+    const key = await this.startThread({ ...start, title: titleFrom(firstMessage || fallbackTitleForAttachments(attachments)) });
     try {
-      await this.send(record.key, options.firstMessage, options.attachments);
-      options.onFirstMessageSent?.();
+      await this.send(key, firstMessage, attachments);
+      onFirstMessageSent?.();
     } catch (error) {
       // The thread exists either way: a retry from the form would start a
       // second agent (and, with a new worktree, a second worktree). The
       // message waits in the thread's composer with the reason beside it.
-      if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
-      if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
+      if (firstMessage) this.drafts[key] = firstMessage;
+      if (attachments?.length) this.draftAttachments[key] = [...attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = error instanceof Error ? error.message : String(error);
     }
-    return record.key;
+    return key;
   }
 
   /** Starts a new agent for a record whose agent is not running, resuming its conversation. */
@@ -676,7 +834,13 @@ class MaviStore {
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
-    if (record.conversationId) base.resume = record.conversationId;
+    const backend = backendOf(record);
+    if (backend !== "claude") base.backend = backend;
+    if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
+    // An ACP agent's conversation ended with its process; asking for it back
+    // would be refused, so a new start says what it is.
+    const resumes = !!record.conversationId && canResumeConversation(backend);
+    if (resumes) base.resume = record.conversationId!;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
@@ -684,7 +848,7 @@ class MaviStore {
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    if (record.conversationId) {
+    if (resumes && backend === "claude") {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.
@@ -701,8 +865,13 @@ class MaviStore {
         id: `resume:${summary.id}`,
         turn: timeline.turn,
         tone: "info",
-        text: "Started a new agent for this thread.",
+        text: resumes
+          ? "Resumed this conversation."
+          : timeline.items.length > 0 && !canResumeConversation(backend)
+            ? "Started a new agent for this thread. It has not read the messages above."
+            : "Started a new agent for this thread.",
       });
+      if (!resumes) record.conversationId = null;
       // What it printed before this record pointed at it (a startup hook).
       await this.#load(record);
     }
@@ -728,6 +897,7 @@ class MaviStore {
     // otherwise the key minted here becomes the new thread's.
     const known = this.records.find(
       (r) =>
+        backendOf(r) === "claude" &&
         r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === options.root,
@@ -738,6 +908,7 @@ class MaviStore {
     const startedIn = summary.target.kind === "local" ? summary.target.root : null;
     const existing = this.records.find(
       (r) =>
+        backendOf(r) === "claude" &&
         r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === startedIn,
@@ -791,6 +962,10 @@ class MaviStore {
     const record = this.record(key);
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
+    // Refused here rather than queued: the host would refuse the whole turn later.
+    if (items.length > 0 && !takesAttachments(backendOf(record))) {
+      throw new Error(attachmentsNote(providerLabel(backendOf(record), record.launcherId, acpLaunchers.profiles)));
+    }
     const summary = this.summaries[record.sessionId];
     if (summary && (summary.phase === "working" || summary.phase === "approval")) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
@@ -804,6 +979,20 @@ class MaviStore {
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
     this.#dropDelivered(key, shared);
+  }
+
+  /** A thread's timeline, replayed from the host first if this run has not shown it. */
+  async loadTimeline(key: string): Promise<ThreadState | null> {
+    const record = this.record(key);
+    if (!record) return null;
+    await this.#ensureLoaded(record);
+    return this.timelines[key] ?? null;
+  }
+
+  /** Holds context beside a thread's composer, to go with its next message. */
+  holdContext(key: string, context: Omit<SharedContext, "id" | "createdAt">): void {
+    const held: SharedContext = { ...context, id: newKey(), createdAt: Date.now() };
+    this.sharedContext[key] = [...(this.sharedContext[key] ?? []), held];
   }
 
   /**
@@ -1020,6 +1209,16 @@ class MaviStore {
 
   forget(key: string): void {
     const record = this.record(key);
+    this.#forgotten.add(key);
+    // Threads it delegated end with it, the queued ones too. Asked when the
+    // list could not be read as well: the host then knows better than we do.
+    const delegated = Object.values(this.delegations).filter((d) => d.parent_key === key);
+    if (delegated.length > 0 || this.delegationsUnknown(key)) {
+      void delegationClient.forget(key).catch(() => {});
+      for (const delegation of delegated) delete this.delegations[delegation.id];
+    }
+    const own = record ? this.delegationOf(record) : null;
+    if (own && isUnfinished(own)) void delegationClient.stop(own.id).catch(() => {});
     if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
     // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
     if (record) {

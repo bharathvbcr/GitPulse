@@ -472,7 +472,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
     // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
-    expect(found.size).toBe(552);
+    // 558 with work a Mavi thread hands to other threads (cmd_mavi_delegate,
+    // cmd_mavi_delegations, cmd_mavi_delegation_message, cmd_mavi_delegation_stop,
+    // cmd_mavi_delegation_deliver and cmd_mavi_delegations_forget).
+    expect(found.size).toBe(558);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

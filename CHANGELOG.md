@@ -13,6 +13,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **A Mavi thread can hand work to other Mavi threads.** Its agent starts them with
+  `waylode_thread_delegate` on any agent you have set up, each in a worktree of its
+  own and with no more permission than its parent, or has one review what another
+  finished. Results come back to the parent as messages, and only you answer a
+  delegated thread's questions. The other tools are `waylode_thread_status`,
+  `waylode_thread_wait`, `waylode_thread_message` and `waylode_thread_stop`; they
+  need the running app. See [Mavi](docs/MAVI.md#delegating-to-other-agents).
+- **Codex and your custom ACP agents run in Mavi.** Choose the agent when you start
+  a thread. **Continue with another agent** in a thread's header moves the work to
+  a different one in the same worktree, with a recap for its first message. Only
+  Claude Code runs on an SSH host. See [Mavi](docs/MAVI.md#agents-you-can-run).
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,

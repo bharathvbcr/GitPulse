@@ -57,9 +57,15 @@ fn init_repo(trust: bool) -> tempfile::TempDir {
 }
 
 fn call_mcp_tool_raw(name: &str, arguments: Value) -> Value {
+    call_mcp_tool_raw_with(&[], name, arguments)
+}
+
+/// `env` is what the agent that starts the server would hand down to it.
+fn call_mcp_tool_raw_with(env: &[(&str, &str)], name: &str, arguments: Value) -> Value {
     let logs = tempfile::tempdir().expect("log dir");
     let mut child = Command::new(MCP_BIN)
         .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -104,7 +110,10 @@ fn call_mcp_tool_raw(name: &str, arguments: Value) -> Value {
 }
 
 fn call_mcp_tool(name: &str, arguments: Value) -> Result<Value, String> {
-    let envelope = call_mcp_tool_raw(name, arguments);
+    tool_outcome(call_mcp_tool_raw(name, arguments))
+}
+
+fn tool_outcome(envelope: Value) -> Result<Value, String> {
     if envelope["result"]["isError"].as_bool() == Some(true) {
         let text = envelope["result"]["content"][0]["text"]
             .as_str()
@@ -171,6 +180,45 @@ fn terminal_orchestrate_reaches_desktop_owner_on_non_macos_hosts() {
     );
 
     drop(owner);
+}
+
+/// The variable the app sets on a Mavi thread's agent is what makes its
+/// `waylode-mcp` that thread's, and nothing else does.
+#[test]
+fn a_mavi_threads_server_reaches_the_app_as_that_thread() {
+    use waylode_lib::delegation::{ThreadCall, NOT_A_MAVI_THREAD};
+    const CALLER: &str = "ext-mavi-0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
+    let _profile = own_profile();
+    let repo_dir = init_repo(true);
+    let repo = repo_dir.path().to_str().unwrap();
+    let profile_dir = waylode_lib::path_layout::runtime_dir().expect("hermetic runtime dir");
+    let Claim::Primary(owner) = claim(&profile_dir, Duration::from_secs(2)) else {
+        panic!("must claim the mailbox at {}", profile_dir.display());
+    };
+    let seen = Arc::new(Mutex::new(Vec::<ThreadCall>::new()));
+    let seen_sink = Arc::clone(&seen);
+    owner.attach_mavi_orchestrate(Arc::new(move |_, call, _| {
+        seen_sink.lock().unwrap().push(call);
+        Ok(json!({ "delegations": [], "results_not_shown": [], "not_listed": 0, "note": "n" }))
+    }));
+    let ask = |env: &[(&str, &str)]| {
+        tool_outcome(call_mcp_tool_raw_with(
+            env,
+            "waylode_thread_status",
+            json!({ "repo_path": repo }),
+        ))
+    };
+    assert_eq!(ask(&[]), Err(NOT_A_MAVI_THREAD.to_owned()));
+    let thread = [(
+        waylode_lib::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+        CALLER,
+    )];
+    assert_eq!(ask(&thread).expect("answered")["delegations"], json!([]));
+    let status = ThreadCall::Status {
+        caller: CALLER.into(),
+        delegation_id: None,
+    };
+    assert_eq!(*seen.lock().unwrap(), [status]);
 }
 
 #[test]

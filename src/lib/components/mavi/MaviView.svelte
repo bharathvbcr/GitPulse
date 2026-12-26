@@ -18,7 +18,7 @@
    * column opens by itself the first time a thread changes a file when enabled
    * in Mavi preferences, and from any file chip or turn footer.
    */
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -37,6 +37,11 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
+  import MaviContinueDialog from "./MaviContinueDialog.svelte";
+  import { canResumeConversation } from "../../mavi/providers";
+  import { backendOf } from "../../mavi/threads";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -65,6 +70,10 @@
   let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
+  let delegateOpen = $state(false);
+  let delegateRequest = $state<DelegateFormRequest | null>(null);
+  let continueOpen = $state(false);
+  let continueTarget = $state<{ key: string; paneId: string } | null>(null);
 
   let viewEl: HTMLDivElement | undefined = $state();
 
@@ -168,6 +177,8 @@
   }
 
   onMount(() => {
+    // Threads are named by their agent, and a custom one's name is in the config.
+    void acpLaunchers.load();
     maviStore.initMetadata().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
@@ -226,6 +237,36 @@
     paneRefs[id]?.resetView();
   }
 
+  /**
+   * Shows a delegated thread beside its parent. One that needs an answer is
+   * shown even when every pane is taken, in place of the parent: the request
+   * is answered there and nowhere else.
+   */
+  async function openChild(paneId: string, key: string, toRequest: boolean) {
+    maviStore.focusPane(paneId);
+    let id = await maviStore.split(key);
+    if (id === null) {
+      if (!toRequest) {
+        toastStore.info(`Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`);
+        return;
+      }
+      await maviStore.open(key, paneId);
+      id = paneId;
+    }
+    await tick();
+    paneRefs[id]?.resetView();
+    if (!toRequest) return;
+    await tick();
+    paneRefs[id]?.reviewApproval();
+  }
+
+  /** From a child to the thread that delegated it: where it is shown, else in the child's pane. */
+  async function openThread(paneId: string, key: string) {
+    await maviStore.open(key, paneId);
+    await tick();
+    paneRefs[maviStore.focusedPaneId]?.resetView();
+  }
+
   function closePane(paneId: string) {
     maviStore.closePane(paneId);
     delete composingPanes[paneId];
@@ -235,6 +276,7 @@
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
+  let endRecord = $derived(endDialogTarget ? maviStore.record(endDialogTarget.key) : undefined);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
 
   let laneMax = $derived(MAVI_CHAT_WIDTH_CSS[maviPrefs.chatWidth]);
@@ -374,6 +416,16 @@
             endDialogTarget = target;
             endDialogOpen = true;
           }}
+          onOpenChild={(key, toRequest) => void openChild(pane.id, key, toRequest)}
+          onOpenThread={(key) => void openThread(pane.id, key)}
+          onDelegate={(request) => {
+            delegateRequest = request;
+            delegateOpen = true;
+          }}
+          onContinueWith={(key) => {
+            continueTarget = { key, paneId: pane.id };
+            continueOpen = true;
+          }}
           onComposing={(on) => {
             if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
           }}
@@ -430,6 +482,9 @@
     title={endDialogTarget?.title ?? ""}
     working={endDialogTarget?.working ?? false}
     hasActivity={endDialogTarget?.hasActivity ?? false}
+    delegated={endDialogTarget ? maviStore.unfinishedDelegations(endDialogTarget.key).length : 0}
+    delegatedUnknown={!!endDialogTarget && maviStore.delegationsUnknown(endDialogTarget.key)}
+    canResume={endRecord ? canResumeConversation(backendOf(endRecord)) : true}
     onConfirm={(opts) => {
       const target = endDialogTarget;
       endDialogTarget = null;
@@ -437,6 +492,22 @@
     }}
     onclose={() => {
       endDialogTarget = null;
+    }}
+  />
+  <MaviDelegateForm
+    bind:open={delegateOpen}
+    request={delegateRequest}
+    onDone={(request) => {
+      const pane = maviStore.paneShowing(request.parentKey);
+      if (pane && !request.reviewOf) paneRefs[pane.id]?.taskDelegated(request.task);
+    }}
+  />
+  <MaviContinueDialog
+    bind:open={continueOpen}
+    threadKey={continueTarget?.key ?? null}
+    paneId={continueTarget?.paneId}
+    onDone={() => {
+      if (continueTarget) paneRefs[continueTarget.paneId]?.resetView();
     }}
   />
 </div>

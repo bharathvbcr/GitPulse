@@ -8,6 +8,7 @@
    * parent textarea so typing is never interrupted.
    */
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import Eraser from "@lucide/svelte/icons/eraser";
   import FileCode2 from "@lucide/svelte/icons/file-code-2";
   import FileDiff from "@lucide/svelte/icons/file-diff";
@@ -16,6 +17,7 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Power from "@lucide/svelte/icons/power";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Shuffle from "@lucide/svelte/icons/shuffle";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Square from "@lucide/svelte/icons/square";
@@ -23,7 +25,7 @@
   import Wrench from "@lucide/svelte/icons/wrench";
   import X from "@lucide/svelte/icons/x";
   import { LAYERS } from "../../ui/layers";
-  import LauncherIcon from "../LauncherIcon.svelte";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
 
   let {
@@ -71,6 +73,8 @@
     changes: FileDiff,
     terminal: Terminal,
     handoff: ArrowUpRight,
+    delegate: CornerDownRight,
+    continue: Shuffle,
     stop: Square,
     customize: SlidersHorizontal,
     clear: Eraser,
@@ -265,7 +269,7 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              <MaviProviderIcon backend={opt.agent} size={13} />
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

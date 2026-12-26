@@ -29,7 +29,11 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+// Fake agents are shell scripts, so unix only.
+#[cfg(all(test, unix))]
+mod backend_tests;
 pub mod codex;
+pub(crate) mod delegate;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -44,11 +48,11 @@ use crate::engine::lane_hooks::edit_refusal;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
-use session::{MaviSummary, MaviTarget, Session};
+use session::{MaviSummary, MaviTarget, Session, ThreadTies};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
@@ -125,6 +129,11 @@ pub struct MaviState {
     /// Worktrees and conversations a start in progress has claimed, so two
     /// quick starts (a double click) cannot both pass the checks.
     starting: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The app is closing: no start gets past its claim. Set and read under
+    /// `starting`.
+    closing: Arc<AtomicBool>,
+    /// The threads these threads handed work to.
+    delegates: Arc<delegate::Registry>,
 }
 
 /// Releases a start's claims however the start ends.
@@ -176,11 +185,74 @@ impl MaviState {
             .map_err(CommandError::plain)
     }
 
+    /// [`send_prompt`](Self::send_prompt), refused while the agent is in a turn
+    /// of its own.
+    pub(crate) fn send_between_turns(&self, id: &str, text: &str) -> Result<u64, CommandError> {
+        self.get(id)?
+            .send_between_turns(text)
+            .map_err(CommandError::plain)
+    }
+
     /// Politely stops a running Mavi session if present.
     pub(crate) fn stop_session(&self, id: &str) {
         if let Ok(session) = self.get(id) {
             session.stop();
         }
+    }
+
+    pub(crate) fn summary(&self, id: &str) -> Result<MaviSummary, CommandError> {
+        Ok(self.get(id)?.summary())
+    }
+
+    /// The session of the thread the page knows as `thread_key`: the live one,
+    /// or else the one that started last.
+    pub(crate) fn summary_for_thread(&self, thread_key: &str) -> Option<MaviSummary> {
+        Some(self.session_for_thread(thread_key)?.0)
+    }
+
+    /// [`summary_for_thread`](Self::summary_for_thread), with its session.
+    fn session_for_thread(&self, thread_key: &str) -> Option<(MaviSummary, Arc<Session>)> {
+        let wanted = canonical_thread_key(thread_key);
+        self.all()
+            .into_iter()
+            .filter(|s| s.ties.thread_key.as_deref() == Some(wanted.as_str()))
+            .map(|s| (s.summary(), s))
+            .max_by_key(|(s, _)| (s.phase != session::MaviPhase::Ended, s.started_at_ms))
+    }
+
+    /// Asks the agent to end its running turn.
+    pub(crate) fn interrupt(&self, id: &str) -> Result<(), CommandError> {
+        self.get(id)?.interrupt().map_err(CommandError::plain)
+    }
+
+    /// See [`Session::last_reply`].
+    pub(crate) fn last_reply(&self, id: &str) -> Result<Option<session::LastReply>, CommandError> {
+        Ok(self.get(id)?.last_reply())
+    }
+
+    /// Sends a thread what its delegated threads returned, as a new turn marked
+    /// as not the person's. Refused while a turn runs, like any other, and when
+    /// `proceed` says no (see [`Session::send_delegation_results`]).
+    pub(crate) fn send_delegation_results(
+        &self,
+        id: &str,
+        text: &str,
+        proceed: &dyn Fn() -> bool,
+    ) -> Result<u64, CommandError> {
+        self.get(id)?
+            .send_delegation_results(text, proceed)
+            .map_err(CommandError::plain)
+    }
+
+    /// Whether the agent of session `id` is in a turn of its own, which its
+    /// phase does not show.
+    pub(crate) fn in_own_turn(&self, id: &str) -> bool {
+        self.get(id).is_ok_and(|session| session.in_own_turn())
+    }
+
+    /// The process the agent of session `id` runs as.
+    pub(crate) fn process_id(&self, id: &str) -> Option<u32> {
+        self.get(id).ok()?.process_id()
     }
 
     /// What tells when everything session `id` started has ended.
@@ -201,25 +273,49 @@ impl MaviState {
     }
 }
 
+/// How long the exit waits for what delegated threads held to be let go of.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
 /// Stops every agent. Called when the app exits, so no agent outlives it:
 /// the grace period is waited here (a detached thread would not outlive the
 /// app), then whatever is left is killed.
 pub fn stop_all(state: &MaviState) {
-    let live: Vec<Arc<Session>> = state
-        .all()
-        .into_iter()
-        .filter(|s| !s.has_exited())
-        .collect();
-    for session in &live {
-        session.stop();
+    // First, so no delegated thread starts behind this.
+    let held = state.delegates.close();
+    // Nor any other. A start that holds its claim by now is waited for below.
+    {
+        let _claims = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+        state.closing.store(true, Ordering::Release);
     }
     let deadline = std::time::Instant::now() + session::STOP_GRACE;
-    while std::time::Instant::now() < deadline && live.iter().any(|s| !s.has_exited()) {
+    let mut live: Vec<Arc<Session>> = Vec::new();
+    loop {
+        // Looked at again each time: a start under way when this began adds its
+        // agent only when it is done. The starts first: one that ends between
+        // the two looks has added its agent by then.
+        let starting = !state
+            .starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        for session in state.all() {
+            if !session.has_exited() && !live.iter().any(|known| known.id == session.id) {
+                session.stop();
+                live.push(session);
+            }
+        }
+        live.retain(|session| !session.has_exited());
+        if (live.is_empty() && !starting) || std::time::Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     for session in &live {
         session.kill_now();
     }
+    // Last: it waits for files other processes may hold, and until the agents
+    // are gone they still work on what is claimed.
+    state.delegates.let_go(held, RELEASE_WAIT);
 }
 
 #[derive(Clone, Deserialize)]
@@ -255,6 +351,25 @@ pub struct StartRequest {
     /// proof of a person's consent; the page cannot send it.
     #[serde(skip)]
     worktree_edits: bool,
+    /// The thread that delegated this one. Set only by [`Self::for_delegate`];
+    /// the page cannot send it.
+    #[serde(skip)]
+    parent_key: Option<String>,
+}
+
+/// What a delegated thread starts with. Its mode has already been judged
+/// against its parent's (`delegation::child_mode`).
+pub(crate) struct DelegateStart {
+    /// The child's own worktree.
+    pub path: String,
+    pub backend: MaviBackend,
+    pub launcher_id: Option<String>,
+    pub model: Option<String>,
+    pub mode: String,
+    pub child_key: String,
+    pub parent_key: String,
+    /// A conversation of this child's to continue.
+    pub resume: Option<String>,
 }
 
 impl StartRequest {
@@ -283,6 +398,7 @@ impl StartRequest {
             backend,
             launcher_id: None,
             worktree_edits,
+            parent_key: None,
         }
     }
 
@@ -312,8 +428,77 @@ impl StartRequest {
             backend,
             launcher_id: None,
             worktree_edits,
+            parent_key: None,
         }
     }
+}
+
+impl StartRequest {
+    /// Builds the local start of a delegated thread, in the mode the delegation
+    /// was given.
+    ///
+    /// `_consent` is the proof, minted only by `mavi::delegate`, that the host
+    /// accepted the delegation. It covers no more than the mode says: bypass is
+    /// refused, since `acknowledged` stays `false`, the agent is not given the
+    /// switch into it, and no edit is allowed ahead of being asked.
+    pub(crate) fn for_delegate(start: DelegateStart, _consent: &delegate::DelegateConsent) -> Self {
+        Self {
+            repo_path: Some(start.path),
+            host: None,
+            dir: None,
+            mode: start.mode,
+            acknowledged: false,
+            model: start.model,
+            resume: start.resume,
+            thread_key: Some(start.child_key),
+            backend: start.backend,
+            launcher_id: start.launcher_id,
+            worktree_edits: false,
+            parent_key: Some(start.parent_key),
+        }
+    }
+
+    fn ties(&self) -> ThreadTies {
+        ThreadTies {
+            thread_key: self.thread_key.as_deref().map(canonical_thread_key),
+            parent_key: self.parent_key.as_deref().map(canonical_thread_key),
+            launcher_id: match self.backend {
+                MaviBackend::Acp => self.launcher_id.as_deref().map(|s| s.trim().to_owned()),
+                _ => None,
+            },
+        }
+    }
+
+    /// What this thread's agent is told up front. Only a local thread with an
+    /// identity can delegate, and a delegated one cannot.
+    fn guidance(&self) -> String {
+        wire::guidance(
+            self.host.is_none() && self.parent_key.is_none() && owner_key_for(self).is_some(),
+        )
+    }
+}
+
+/// A thread key in one spelling: a UUID as its owner key has it, and any other
+/// key (an older page's) as it is.
+fn canonical_thread_key(key: &str) -> String {
+    let owner = crate::terminal::orchestrate::mavi_owner_key(key);
+    owner
+        .as_deref()
+        .and_then(crate::terminal::orchestrate::mavi_thread_of_owner)
+        .unwrap_or_else(|| key.trim())
+        .to_owned()
+}
+
+/// Said when bypass is asked for in a delegated thread.
+const DELEGATE_BYPASS_REFUSAL: &str = "A delegated thread never runs in bypass.";
+
+/// Refuses bypass in a delegated thread, whoever asks: the parent's reach over
+/// it would go past what the person let the parent do.
+fn refuse_delegate_bypass(parent_key: Option<&str>, mode: &str) -> Result<(), String> {
+    if parent_key.is_some() && mode.trim() == "bypass" {
+        return Err(DELEGATE_BYPASS_REFUSAL.into());
+    }
+    Ok(())
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -385,18 +570,17 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
     }
     // An unanswered question is not consent, and a terminal agent waiting on
     // the person must be named to them: said to the agent up front.
-    let mut args: Vec<String> = vec![
-        "--append-system-prompt".to_owned(),
-        wire::AGENT_GUIDANCE.to_owned(),
-    ];
+    let mut args: Vec<String> = vec!["--append-system-prompt".to_owned(), request.guidance()];
     // A remote agent never gets the switch that lets a live control request
     // move it into bypass: the mode refusal is Waylode's, this is the agent's
     // own second wall (spec 004 [T-06]).
+    // Nor does a delegated one, which never runs in bypass.
     let remote = request.host.is_some();
+    let no_bypass = remote || request.parent_key.is_some();
     args.extend(
         CLAUDE_STRUCTURED
             .iter()
-            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .filter(|flag| !(no_bypass && **flag == ALLOW_BYPASS_SWITCH))
             .map(|s| (*s).to_owned()),
     );
     if let Some(id) = request
@@ -462,15 +646,21 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    // A GitPulse started from inside an agent session must not make the
-    // child believe it is nested in that session.
-    for name in crate::agent_env::CLAUDE_CODE_ENV {
+    for name in inherited_identity() {
         command.env_remove(name);
     }
-    // Nor may a Waylode started from one of its own terminals hand the agent
-    // that terminal's id without its token (or the reverse), or an owner key
-    // of its own: the agent's identity is the one `start` sets, or none.
-    for name in [
+    command
+}
+
+/// The variables that say who a process is, which no agent of any backend
+/// inherits.
+fn inherited_identity() -> impl Iterator<Item = &'static str> {
+    // A GitPulse started from inside an agent session must not make the
+    // child believe it is nested in that session.
+    crate::agent_env::CLAUDE_CODE_ENV.into_iter().chain([
+        // Nor may a Waylode started from one of its own terminals hand the agent
+        // that terminal's id without its token (or the reverse), or an owner key
+        // of its own: the agent's identity is the one `start` sets, or none.
         crate::terminal::TERMINAL_SESSION_ENV,
         crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
         crate::terminal::orchestrate::SESSION_TOKEN_ENV,
@@ -479,10 +669,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
         crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
-    ] {
-        command.env_remove(name);
-    }
-    command
+    ])
 }
 
 /// The command that runs a remote agent: [`command_for`], then the
@@ -508,12 +695,29 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
-fn start(
+/// The person starts a thread, or resumes one: threads it delegated before and
+/// that still run are then held to the mode it has now.
+fn person_starts(
     state: &MaviState,
     request: StartRequest,
     emit: session::Emit,
+    program_override: Option<String>,
+    policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
 ) -> Result<MaviSummary, CommandError> {
-    start_inner(state, request, emit, None, None)
+    let request = state.delegates.reopened(request);
+    // Read first: afterwards the new session is the one that is found. One that
+    // is no longer remembered may have allowed anything.
+    let widest = request.thread_key.as_deref().map(|key| {
+        state
+            .session_for_thread(key)
+            .map_or_else(|| "bypass".to_owned(), |(_, last)| last.widest_mode())
+    });
+    let started = start_inner(state, request, emit, program_override, policy_override)?;
+    if let (Some(widest), Ok(session)) = (widest, state.get(&started.id)) {
+        session.continues(&widest);
+        state.delegates.poke();
+    }
+    Ok(started)
 }
 
 fn start_inner(
@@ -530,6 +734,25 @@ fn start_inner(
     }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
+    }
+    refuse_delegate_bypass(request.parent_key.as_deref(), &request.mode)?;
+    if request.backend == MaviBackend::Acp {
+        // No provider's flags carry the mode to an ACP agent, but it is still
+        // the shared table that says which modes there are and that bypass
+        // needs its acknowledgement.
+        crate::workbench::terminal_command::claude_control_permission_mode(
+            &request.mode,
+            request.acknowledged,
+        )?;
+        if request
+            .resume
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(CommandError::plain(
+                "Waylode cannot resume a custom ACP agent's conversation. Start a new thread.",
+            ));
+        }
     }
     let claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
@@ -628,6 +851,9 @@ fn start_inner(
     let _claim = {
         let sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut starting = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closing.load(Ordering::Acquire) {
+            return Err(CommandError::plain("Waylode is closing."));
+        }
         if keys.iter().any(|key| starting.contains(key)) {
             return Err(CommandError::plain(
                 "A thread is already starting for this worktree or conversation.",
@@ -682,6 +908,7 @@ fn start_inner(
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
     let mode = request.mode.trim().to_owned();
+    let ties = request.ties();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
@@ -728,14 +955,15 @@ fn start_inner(
                 emit,
                 history,
                 reconnect,
+                ties,
             )?
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let program = match program_override {
-                Some(custom) => custom,
-                None => resolve("codex")?.0,
+            let (program, path) = match program_override {
+                Some(custom) => (custom, None),
+                None => resolve("codex")?,
             };
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
@@ -756,8 +984,19 @@ fn start_inner(
             cfg.args = isolated_args;
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
+            cfg.developer_instructions = Some(request.guidance());
+            cfg.env_remove = inherited_identity().map(str::to_owned).collect();
+            if let Some(path) = path {
+                cfg.env.push(("PATH".into(), path));
+            }
+            if let Some(owner) = owner_key_for(&request) {
+                cfg.env.push((
+                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.into(),
+                    owner.into(),
+                ));
+            }
             let session =
-                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?;
+                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id, ties)?;
             if let Some(reason) = isolation_spec.and_then(|spec| spec.effective().degraded_reason) {
                 session.notice(&reason);
             }
@@ -787,9 +1026,32 @@ fn start_inner(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            // The profile names a program and its settings, not who it acts as.
+            for name in inherited_identity() {
+                cfg.env.remove(name);
+            }
+            if let Some(owner) = owner_key_for(&request) {
+                cfg.env.insert(
+                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_owned(),
+                    owner,
+                );
+            }
             session::apply_acp_isolation(&mut cfg, &mode, policy_override)
                 .map_err(CommandError::plain)?;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            // After isolation, which sets the list. A name set above stays.
+            cfg.env_remove
+                .extend(inherited_identity().map(str::to_owned));
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                Some(request.guidance()),
+                emit,
+                ties,
+            )?
         }
     };
     let summary = session.summary();
@@ -853,11 +1115,14 @@ fn earlier_turns(
     }
 }
 
-fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
+/// Delivers a thread's events to the page, and tells the delegations that a
+/// thread changed: they follow their threads by it.
+fn tauri_emit(app: tauri::AppHandle, state: &MaviState) -> session::Emit {
     use tauri::Emitter;
-    Arc::new(move |name, payload| {
+    let page: session::Emit = Arc::new(move |name, payload| {
         let _ = app.emit(name, payload);
-    })
+    });
+    delegate::watching(state, page)
 }
 
 /// Starts a Mavi thread's agent.
@@ -868,8 +1133,9 @@ pub async fn cmd_mavi_start(
     request: StartRequest,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
-    let emit = tauri_emit(app);
-    off_thread(move || start(&state, request, emit)).await
+    delegate::attach(&app, &state);
+    let emit = tauri_emit(app, &state);
+    off_thread(move || person_starts(&state, request, emit, None, None)).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -882,7 +1148,17 @@ pub async fn cmd_mavi_send(
 ) -> Result<u64, IpcError> {
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
-    off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await
+    off_thread(move || {
+        let session = state.get(&id)?;
+        // Results of delegated threads wait while the person sends.
+        let sending = state
+            .delegates
+            .person_sends(session.ties.thread_key.as_deref());
+        let sent = session.send_with_attachments(&text, &attachments)?;
+        sending.accepted();
+        Ok(sent)
+    })
+    .await
 }
 
 /// Opens the native multi-file picker and inspects the selected files/folders.
@@ -955,7 +1231,17 @@ pub async fn cmd_mavi_interrupt(
     id: String,
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
-    off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
+    off_thread(move || {
+        let session = state.get(&id)?;
+        session.interrupt()?;
+        // The person stopped this thread: what its delegated threads return
+        // does not start it again.
+        state
+            .delegates
+            .person_interrupted(session.ties.thread_key.as_deref());
+        Ok(())
+    })
+    .await
 }
 
 /// Changes a running thread's permission mode live over the control stream.
@@ -967,17 +1253,28 @@ pub async fn cmd_mavi_set_mode(
     acknowledged: Option<bool>,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let trimmed = mode.trim().to_owned();
-        let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
-    })
-    .await
+    off_thread(move || person_sets_mode(&state, &id, &mode, acknowledged.unwrap_or(false))).await
+}
+
+/// The person changes the mode of session `id`. Threads it delegated that would
+/// then be allowed more than it is go down with it.
+fn person_sets_mode(
+    state: &MaviState,
+    id: &str,
+    mode: &str,
+    acknowledged: bool,
+) -> Result<MaviSummary, CommandError> {
+    let mode = mode.trim().to_owned();
+    let session = state.get(id)?;
+    check_mode_for(&session.target, &mode)?;
+    refuse_delegate_bypass(session.ties.parent_key.as_deref(), &mode)?;
+    let wire_mode =
+        crate::workbench::terminal_command::claude_control_permission_mode(&mode, acknowledged)?;
+    // One the agent confirms after this gave up is seen by the thread that
+    // watches the delegations.
+    let now = session.set_mode(mode, wire_mode)?;
+    delegate::parent_mode_changed(state, id);
+    Ok(now)
 }
 
 /// Ends a thread's agent.
@@ -985,7 +1282,9 @@ pub async fn cmd_mavi_set_mode(
 pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        state.get(&id)?.stop();
+        let session = state.get(&id)?;
+        delegate::person_stops(&state, &id, session.ties.thread_key.as_deref());
+        session.stop();
         Ok(())
     })
     .await
@@ -1152,6 +1451,7 @@ mod tests {
             backend: MaviBackend::Claude,
             launcher_id: None,
             worktree_edits: false,
+            parent_key: None,
         }
     }
 
@@ -1233,6 +1533,91 @@ mod tests {
     }
 
     #[test]
+    fn a_delegated_claude_thread_has_no_way_into_bypass_and_no_edits_ahead() {
+        let start = |mode: &str| {
+            StartRequest::for_delegate(
+                DelegateStart {
+                    path: "/r".into(),
+                    backend: MaviBackend::Claude,
+                    launcher_id: None,
+                    model: None,
+                    mode: mode.into(),
+                    child_key: "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into(),
+                    parent_key: "1f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into(),
+                    resume: None,
+                },
+                &delegate::DelegateConsent::for_test(),
+            )
+        };
+        for mode in ["inspect", "ask", "edit", "auto_review", "preapproved"] {
+            let args = claude_args(&start(mode)).unwrap();
+            assert!(!args.iter().any(|a| a == ALLOW_BYPASS_SWITCH), "{mode}");
+            assert!(!args.iter().any(|a| a == "--allowedTools"), "{mode}");
+            assert!(args.iter().any(|a| a == "--permission-prompt-tool"));
+        }
+        assert!(claude_args(&start("bypass")).is_err());
+        // Nor by a switch while it runs, whoever makes it.
+        assert!(refuse_delegate_bypass(Some("p"), " bypass ").is_err());
+        assert!(refuse_delegate_bypass(Some("p"), "preapproved").is_ok());
+        assert!(refuse_delegate_bypass(None, "bypass").is_ok());
+        // The page cannot name a parent.
+        assert!(serde_json::from_value::<StartRequest>(
+            serde_json::json!({ "repoPath": "/r", "mode": "ask", "parentKey": "p" })
+        )
+        .is_err());
+        assert!(serde_json::from_value::<StartRequest>(
+            serde_json::json!({ "repoPath": "/r", "mode": "ask", "parent_key": "p" })
+        )
+        .is_err());
+    }
+
+    /// The delegation tools are named only to a thread they work for.
+    #[test]
+    fn only_a_local_thread_with_an_identity_is_told_it_can_delegate() {
+        let told = |request: &StartRequest| {
+            let args = claude_args(request).unwrap();
+            args.iter().any(|a| a.contains("waylode_thread_delegate"))
+        };
+        let mut req = request("ask", false);
+        assert!(!told(&req), "a campaign's or a race's thread");
+        req.thread_key = Some("0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into());
+        assert!(told(&req));
+        req.host = Some("devbox".into());
+        assert!(!told(&req));
+        req.host = None;
+        req.parent_key = Some("1f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into());
+        assert!(!told(&req));
+    }
+
+    /// The same mode name means the same authority in a Codex thread and a
+    /// Codex terminal, in the two modes that do not let it write.
+    #[test]
+    fn codex_reads_only_in_the_modes_a_codex_terminal_does() {
+        for mode in ["inspect", "ask"] {
+            let flags = crate::workbench::terminal_command::apply_permission_mode(
+                Some("codex"),
+                Some(mode),
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let (approval, sandbox) = codex::codex_policy_for_mode(mode, false).unwrap();
+            assert_eq!(
+                flags,
+                [
+                    "--sandbox",
+                    sandbox.as_wire_str(),
+                    "--ask-for-approval",
+                    approval.as_wire_str()
+                ],
+                "{mode}"
+            );
+            assert_eq!(sandbox.as_wire_str(), "read-only");
+        }
+    }
+
+    #[test]
     fn a_reconnect_runs_in_the_threads_current_mode_not_its_start_mode() {
         let mut start = request("edit", false);
         start.host = Some("devbox".into());
@@ -1309,7 +1694,7 @@ mod tests {
                 let mut req = request(mode, acknowledged);
                 req.host = Some("devbox".into());
                 req.dir = Some("~/repo".into());
-                let err = start(&state, req, emit.clone()).expect_err(mode);
+                let err = person_starts(&state, req, emit.clone(), None, None).expect_err(mode);
                 assert_eq!(
                     err.message(),
                     SSH_UNGATED_REFUSAL,

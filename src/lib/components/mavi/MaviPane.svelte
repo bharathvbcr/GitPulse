@@ -25,6 +25,7 @@
   import { onMount, tick, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import Columns2 from "@lucide/svelte/icons/columns-2";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import Laptop from "@lucide/svelte/icons/laptop";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
@@ -34,11 +35,12 @@
   import Play from "@lucide/svelte/icons/play";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Server from "@lucide/svelte/icons/server";
+  import Shuffle from "@lucide/svelte/icons/shuffle";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Square from "@lucide/svelte/icons/square";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import X from "@lucide/svelte/icons/x";
-  import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
+  import { bringBackToMavi, canContinueInTerminal, canContinueWithAgent, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
@@ -56,12 +58,18 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
+  import MaviDelegates from "./MaviDelegates.svelte";
+  import type { DelegateFormRequest } from "./MaviDelegateForm.svelte";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
@@ -88,6 +96,10 @@
     onShowTurn,
     onOpenCustomize,
     onRequestEnd,
+    onOpenChild,
+    onOpenThread,
+    onDelegate,
+    onContinueWith,
     onComposing,
   }: {
     paneId: string;
@@ -109,6 +121,12 @@
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
     onRequestEnd: (request: EndRequest) => void;
+    /** Shows a delegated thread beside this one; `toRequest` goes to its open request. */
+    onOpenChild: (key: string, toRequest: boolean) => void;
+    /** Shows another thread: the one that delegated this, or the other side of a hand-off. */
+    onOpenThread: (key: string) => void;
+    onDelegate: (request: DelegateFormRequest) => void;
+    onContinueWith: (key: string) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
     onComposing?: (on: boolean) => void;
   } = $props();
@@ -117,7 +135,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: MaviAgentKind; launcherId?: string; label: string; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -145,7 +163,8 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviAgentKind | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -159,6 +178,7 @@
     composeSent = request.onSent;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -171,6 +191,7 @@
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -198,6 +219,12 @@
 
   async function moveToTerminal() {
     if (!record || moving) return;
+    // Asked before the question: a refusal after "Move to terminal" reads as a failure.
+    const can = canContinueInTerminal(record);
+    if (!can.ok) {
+      toastStore.info(can.reason);
+      return;
+    }
     // The thread is fixed now: the pane can change thread while the dialog is up.
     const key = record.key;
     const bypass = record.mode === "bypass";
@@ -274,6 +301,12 @@
       case "handoff":
         void moveToTerminal();
         break;
+      case "delegate":
+        if (record) onDelegate({ parentKey: record.key, task: (maviStore.drafts[record.key] ?? "").trim() });
+        break;
+      case "continue":
+        if (record) onContinueWith(record.key);
+        break;
       case "stop":
         if (record) void maviStore.interrupt(record.key);
         break;
@@ -286,8 +319,13 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(option: AgentModelOption) {
+    pendingHandoff = {
+      agent: option.agent,
+      launcherId: option.launcherId,
+      label: option.agent === "agy" ? "Antigravity" : providerLabel(option.agent, option.launcherId, acpLaunchers.profiles),
+      model: option.model,
+    };
   }
 
   function confirmHandoff() {
@@ -299,6 +337,7 @@
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
+    initialLauncherId = chosen.launcherId;
     initialModel = chosen.model ?? "";
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
@@ -329,7 +368,15 @@
     return rec?.target.kind === "local" ? rec.target.root : $currentRepoPath;
   }
 
+  /** Says why this thread's agent takes no files; true when it was said. */
+  function refusesFiles(): boolean {
+    if (!filesNote) return false;
+    toastStore.info(filesNote);
+    return true;
+  }
+
   async function pickFilesForThread(key: string) {
+    if (refusesFiles()) return;
     try {
       const picked = await maviClient.pickFiles(root ?? $currentRepoPath);
       if (picked.length === 0) return;
@@ -344,7 +391,7 @@
   }
 
   async function attachPathsToThread(key: string, paths: readonly string[]) {
-    if (paths.length === 0) return;
+    if (paths.length === 0 || refusesFiles()) return;
     const existing = maviStore.draftAttachments[key] ?? [];
     const { toInspect, skipped } = planPathAttachments(existing, paths);
     if (toInspect.length === 0) {
@@ -367,6 +414,7 @@
   }
 
   async function attachBrowserFilesToThread(key: string, files: FileList | readonly File[]) {
+    if (refusesFiles()) return;
     try {
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
@@ -453,6 +501,15 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let backend = $derived(record ? backendOf(record) : "claude");
+  let agentName = $derived(providerLabel(backend, record?.launcherId, acpLaunchers.profiles));
+  /** Why this thread's agent takes no files, or null when it does. */
+  let filesNote = $derived(record && !takesAttachments(backend) ? attachmentsNote(agentName) : null);
+  let resumable = $derived(!!record?.conversationId && canResumeConversation(backend));
+  let parentThread = $derived(record?.parentKey ? (maviStore.record(record.parentKey) ?? null) : null);
+  let cameFrom = $derived(record?.handedOffFrom ? (maviStore.record(record.handedOffFrom) ?? null) : null);
+  let wentTo = $derived(record?.handedOffTo ? (maviStore.record(record.handedOffTo) ?? null) : null);
+  let continuable = $derived(record ? canContinueWithAgent(record) : { ok: false as const, reason: "" });
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
@@ -535,7 +592,7 @@
   }
 
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
-  function reviewApproval() {
+  export function reviewApproval() {
     if (!paneEl) return;
     const target =
       [...paneEl.querySelectorAll<HTMLElement>(PENDING_PROMPT)].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
@@ -544,13 +601,18 @@
     target?.focus({ preventScroll: true });
   }
 
+  /** The task was given to another agent, so the draft it came from is done with. */
+  export function taskDelegated(task: string) {
+    composerRef?.clearIf(task);
+  }
+
   async function resume() {
     if (!record || resuming) return;
     resuming = true;
     resumeError = null;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
-      if (record.conversationId) {
+      if (record.conversationId && backend === "claude") {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
@@ -613,8 +675,9 @@
       {/if}
       {#if record && !showNew}
         <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+          <div class="flex items-center gap-2 min-w-0 overflow-hidden">
+            <span class="text-xs font-medium text-textPrimary truncate min-w-0">{record.title}</span>
+            <MaviProviderIcon {backend} size={13} label={agentName} />
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -624,19 +687,52 @@
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
-            <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            <span class="truncate font-mono min-w-0" class:mavi-meta-target={!!record.parentKey || !!cameFrom} title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if record.parentKey}
+              {#if parentThread}
+                <button
+                  type="button"
+                  class="mavi-crumb inline-flex items-center gap-1 min-w-0"
+                  title="Open the thread that delegated this one"
+                  data-testid="mavi-delegated-by"
+                  onclick={() => onOpenThread(parentThread.key)}
+                >
+                  <CornerDownRight size={10} class="shrink-0" aria-hidden="true" />
+                  <span class="truncate">Delegated by {parentThread.title}</span>
+                </button>
+              {:else}
+                <span class="truncate">Delegated by a thread no longer in the list</span>
+              {/if}
+            {:else if cameFrom}
+              <button type="button" class="mavi-crumb inline-flex items-center gap-1 min-w-0" title="Open the thread this one continues" onclick={() => onOpenThread(cameFrom.key)}>
+                <Shuffle size={10} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">Continues from {providerLabel(backendOf(cameFrom), cameFrom.launcherId, acpLaunchers.profiles)}</span>
+              </button>
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           {#if record.target.kind === "local"}
-            <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
+            <button class="mavi-head-extra gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
             </button>
             {#if !moved}
               <button
-                class="gp-btn"
+                class="mavi-head-extra gp-icon-btn"
+                disabled={!continuable.ok}
+                aria-label="Continue with another agent"
+                title={continuable.ok ? "Continue with another agent, in the same worktree" : continuable.reason}
+                data-testid="mavi-continue-with"
+                onclick={() => onContinueWith(record.key)}
+              >
+                <Shuffle size={14} aria-hidden="true" />
+              </button>
+            {/if}
+            {#if !moved && backend === "claude"}
+              <button
+                class="mavi-head-extra gp-btn"
                 data-variant="ghost"
                 data-size="sm"
                 disabled={!movable.ok || moving}
@@ -650,11 +746,11 @@
           {/if}
           {#if running}
             <button
-              class="gp-btn"
+              class="mavi-head-extra gp-btn"
               data-variant="ghost"
               data-size="sm"
               aria-label="End agent"
-              title="End this thread's agent process; the conversation can be resumed"
+              title={canResumeConversation(backend) ? "End this thread's agent process; the conversation can be resumed" : "End this thread's agent process; it can't resume the conversation"}
               onclick={openEndDialog}
             >
               <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">End agent</span>
@@ -723,7 +819,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -736,6 +832,7 @@
               onSent={composeSent}
               {preferWorktree}
               {initialAgent}
+              {initialLauncherId}
               {initialModel}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
@@ -783,6 +880,12 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
+      <MaviDelegates
+        threadKey={record.key}
+        {running}
+        onOpen={onOpenChild}
+        onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
+      />
       {#if running}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
@@ -808,6 +911,8 @@
             repoPath={root ?? $currentRepoPath}
             touchedFiles={summary?.touched ?? []}
             {pendingHandoff}
+            claude={backend === "claude"}
+            attachmentsNote={filesNote}
             onConfirmHandoff={confirmHandoff}
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
@@ -856,7 +961,20 @@
           <div class="mavi-resume-wrap">
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <span>
+                  {#if wentTo}
+                    {providerLabel(backendOf(wentTo), wentTo.launcherId, acpLaunchers.profiles)} took this over in another thread.
+                  {:else if !canResumeConversation(backend)}
+                    {noResumeNote(agentName)}
+                  {:else if record.conversationId}
+                    This thread's agent is not running.
+                  {:else}
+                    This thread's agent ended before it saved a conversation.
+                  {/if}
+                </span>
+                {#if wentTo}
+                  <button type="button" class="gp-btn" onclick={() => onOpenThread(wentTo.key)}>Open that thread</button>
+                {/if}
                 <MaviModePicker
                   mode={record.mode as MaviModeId}
                   place="above"
@@ -894,8 +1012,13 @@
                     <Sparkles size={12} aria-hidden="true" /> Summarize work
                   </button>
                 {/if}
+                {#if continuable.ok && !wentTo}
+                  <button type="button" class="gp-btn" onclick={() => onContinueWith(record.key)}>
+                    <Shuffle size={12} aria-hidden="true" /> Continue with another agent
+                  </button>
+                {/if}
                 <button class="gp-btn" data-variant="primary" disabled={resuming || (record.mode === "bypass" && !resumeAck)} onclick={resume}>
-                  {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> Start again{/if}
+                  {#if resumable}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> {canResumeConversation(backend) ? "Start again" : "Start a new agent here"}{/if}
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
               </div>
@@ -919,6 +1042,15 @@
   .mavi-pane-focused .mavi-head {
     box-shadow: inset 0 2px 0 rgb(var(--c-accent) / 0.7);
   }
+  /* A pane beside others: the title and who delegated it come first. What is
+     hidden is still a command (/terminal, /handoff, /continue, /end), and a
+     thread with no composer offers its next step in the card below. */
+  @container (max-width: 480px) {
+    .mavi-head-extra,
+    .mavi-meta-target {
+      display: none;
+    }
+  }
   @container (max-width: 740px) {
     .mavi-head-label {
       display: none;
@@ -929,6 +1061,15 @@
     height: 44px;
     min-height: 44px;
     border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-crumb {
+    border-radius: var(--gp-r-sm);
+    text-decoration: underline;
+    text-decoration-color: rgb(var(--c-text-faint));
+    text-underline-offset: 2px;
+  }
+  .mavi-crumb:hover {
+    color: rgb(var(--c-text));
   }
   .mavi-new-wrap {
     padding: 36px 28px 48px;
