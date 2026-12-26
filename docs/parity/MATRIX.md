@@ -142,7 +142,7 @@
 | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ? | ? | ? | ? |
-| Import from other tools | ◐† | ? | ? | ? | ? | ? | ? |
+| Import from other tools | ✅† | ? | ? | ? | ? | ? | ? |
 
 ### Pricing, licensing and privacy: Git clients
 
@@ -266,7 +266,7 @@
 | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-| Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 
 ### Pricing, licensing and privacy: agent workbenches
 
@@ -390,7 +390,7 @@
 | Windows | ❌ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ |
 | Settings sync | ◐† | ✅ | ? |
-| Import from other tools | ◐† | ✅ | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ |
 
 ### Pricing, licensing and privacy: code editors
 
@@ -472,7 +472,7 @@ One table per product. Unverified cells are listed by name under it.
 | Windows | ❌ | The published release holds macOS files only; Windows installers are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Linux | ❌ | The published release holds macOS files only; Linux packages are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Settings sync | ◐† | Settings move between machines only by manually exporting and importing JSON. | [Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Import from other tools | ◐† | Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
+| Import from other tools | ✅† | Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
 | Usable at no cost | ✅ | Free, with no paid tier needed for the desktop app; agent plans are paid for separately. | [Licence file](../../LICENSE) 2026-12-25<br>[Package manifest with licence and version](../../package.json) 2026-12-25 |
 | Free for commercial and private repositories | ✅ | The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories. | [Licence file](../../LICENSE) 2026-12-25 |
 | Works without an account | ✅ | The desktop app opens and works without a vendor account; GitHub features use the user's own gh sign-in. | [README release status](../../README.md) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |

@@ -15,11 +15,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done for the pages:** the download links in `docs/README.md`, `docs/INSTALLATION.md` and `wiki/Installation.md` now come from the release record that `README.md` already used, so they change when that record does. `bun run check:docs` fails if one of those pages links to the unpublished release, and a test in `scripts/gen-docs.test.mjs` proves it for each page without the network.
 - **Done when:** the installers can be downloaded. Only then do the `platform.windows` and `platform.linux` cells change.
 
-### P2. Import opens repositories one at a time
+### P2. Import reads five tools
 
-- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. The window opens one repository per click and imports no groups or settings. Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code and Orca are not sources.
-- **Spec:** first, select several found repositories and open them together, keeping each source's groups as a saved workspace. Then add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
-- **Done when:** a preview of N repositories opens the chosen ones in one action, a missing folder is skipped and named, and nothing outside Waylode's own state is written.
+- **Done:** several found repositories open in one action, each source's groups become tab groups and saved workspaces, and a missing folder is skipped and named. The import grants no trust: a repository you have not approved opens as a tab that asks, and a group is saved once all its members are approved.
+- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code and Orca are not sources. No settings or sessions are imported.
+- **Spec:** add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
+- **Done when:** each source on that list is read, or the reason it is not is recorded here.
 
 ### P3. Some shortcuts cannot be changed
 

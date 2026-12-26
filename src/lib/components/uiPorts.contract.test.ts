@@ -108,9 +108,9 @@ describe("screen reader mode terminal keys", () => {
 });
 
 describe("workspace import list keys", () => {
-  it("keys rows as the backend de-duplicates them", () => {
+  it("keys a repository by its folder and a server as the backend de-duplicates it", () => {
     const modal = read("settings/WorkspaceImportModal.svelte");
-    expect(modal).toContain("(`${repo.source}\\u0000${repo.path}`)");
+    expect(modal).toContain("{#each rows as row (row.path)}");
     expect(modal).toContain("(`${mcp.source}\\u0000${mcp.name}\\u0000${mcp.command}`)");
   });
 });
