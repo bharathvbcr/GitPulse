@@ -36,9 +36,10 @@ fn child_limit() -> Duration {
 }
 
 /// Held by the tests here that start many banded children, and by the one that
-/// owns `NEXT_ERRNO`. A small host has one background slot for the whole
-/// process, and the band runs only on CPU that normal-priority threads leave
-/// free, so side by side they time each other out.
+/// owns `NEXT_ERRNO`. A small host has one background slot for the whole process,
+/// and the band runs only on CPU that normal-priority threads leave free, so side
+/// by side they time each other out. The hammer's churning threads below run at
+/// normal priority: beside them a probe would not run at all.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {

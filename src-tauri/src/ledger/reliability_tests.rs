@@ -610,3 +610,26 @@ fn writers_racing_to_create_one_ledger_all_open_it() {
         }
     }
 }
+
+/// SQLite deletes the `-wal` when the last connection closes. A writer whose
+/// check of that file meets the deletion finds no file, not an unreadable one.
+#[test]
+fn a_wal_deleted_while_it_is_checked_counts_as_absent() {
+    let (_dir, repo) = repo_dir();
+    let state = Path::new(&repo).join(".devcouncil");
+    std::fs::create_dir_all(&state).unwrap();
+    let wal = state.join("ledger.sqlite-wal");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&wal, b"").unwrap();
+                let _ = std::fs::remove_file(&wal);
+            }
+        });
+        let failed = (0..20_000)
+            .find_map(|_| checked_state_file_metadata(&wal, Some(Path::new(&repo))).err());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
+}

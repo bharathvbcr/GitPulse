@@ -1682,7 +1682,9 @@ mod tests {
             let (mut command, _harness) = crate::test_support::isolated_libtest_command(
                 "tool_install::components::tests::verified_store_binary_caches_by_path_mtime_len_and_fails_closed_on_replacement",
             );
-            // It inherits the environment, which another test may have changed.
+            // The child keeps the variables it is started with, so none may be
+            // one another test has set for a moment. Only the start needs this:
+            // waiting for the child would hold up every test that sets one.
             let serial = crate::test_support::env::env_serial();
             let child = command
                 .env(CHILD, "1")

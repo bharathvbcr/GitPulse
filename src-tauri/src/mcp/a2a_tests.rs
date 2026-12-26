@@ -46,8 +46,8 @@ fn trusted_git_repo() -> (tempfile::TempDir, String) {
 #[test]
 fn register_and_peers_reconcile_live_and_exited_sessions() {
     let (_dir, repo) = trusted_git_repo();
-    let live_sid = "11111111-2222-4333-8444-555555555555";
-    let dead_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let live_sid = "b0b0b0b0-0000-4000-8000-000000000001";
+    let dead_sid = "b0b0b0b0-0000-4000-8000-000000000002";
 
     let reg_live = handle_tool_call(
         "waylode_agent_register",
@@ -147,8 +147,8 @@ fn register_and_peers_reconcile_live_and_exited_sessions() {
 #[test]
 fn send_fails_closed_on_ambiguous_provider_and_routes_explicit_selector() {
     let (_dir, repo) = trusted_git_repo();
-    let sid_a = "11111111-1111-4111-8111-111111111111";
-    let sid_b = "22222222-2222-4222-8222-222222222222";
+    let sid_a = "b0b0b0b0-0000-4000-8000-000000000003";
+    let sid_b = "b0b0b0b0-0000-4000-8000-000000000004";
 
     for (sid, role) in [(sid_a, "planner"), (sid_b, "verifier")] {
         handle_tool_call(
@@ -198,7 +198,7 @@ fn send_fails_closed_on_ambiguous_provider_and_routes_explicit_selector() {
 #[test]
 fn large_payload_hydrates_from_bus_without_duplication_and_cross_acks_mailbox() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "33333333-3333-4333-8333-333333333333";
+    let sid = "b0b0b0b0-0000-4000-8000-000000000005";
 
     handle_tool_call(
         "waylode_agent_register",
@@ -584,7 +584,7 @@ fn cursor_provider_registers_lists_and_fans_out() {
 #[test]
 fn antigravity_provider_alias_canonicalizes_in_register_and_peers_filter() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666666";
+    let sid = "b0b0b0b0-0000-4000-8000-000000000006";
 
     let reg = handle_tool_call(
         "waylode_agent_register",
@@ -884,7 +884,7 @@ fn no_mcp_message_tool_accepts_a_name_reserved_for_a_person() {
 #[test]
 fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "77777777-7777-4777-8777-777777777778";
+    let sid = "b0b0b0b0-0000-4000-8000-000000000007";
     register_forgery_target(&repo, sid, "hop-victim");
 
     // A caller that names hop 0 must still be a hop-1 peer message.
@@ -2041,7 +2041,7 @@ fn a_non_acking_wait_resumes_past_a_pending_human_envelope_with_the_returned_cur
 #[test]
 fn two_acking_reads_of_limit_one_return_both_a_bus_row_and_a_persons_envelope() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
+    let sid = "b0b0b0b0-0000-4000-8000-000000000008";
     register_inbox_peer(&repo, sid, "ack-exact");
     send_to_role(&repo, "ack-exact", "from a peer");
     Mailbox::at_default()
@@ -3687,7 +3687,7 @@ fn a_peer_listing_whose_worktree_listing_failed_is_not_ok_and_says_why() {
 #[test]
 fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666668";
+    let sid = "b0b0b0b0-0000-4000-8000-000000000009";
     handle_tool_call(
         "waylode_agent_register",
         &json!({

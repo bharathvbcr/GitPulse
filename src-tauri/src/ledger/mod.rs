@@ -1722,6 +1722,10 @@ fn checked_state_directory(
     Ok(Some(resolved))
 }
 
+/// The metadata of a state file, or `None` if there is none. SQLite deletes
+/// `-wal` and `-shm` when the last connection closes, and the next writer makes
+/// new ones, so a file that goes between two looks is looked at afresh: absent,
+/// back, or a link planted in its place, which is refused as ever.
 fn checked_state_file_metadata(
     path: &Path,
     allowed_root: Option<&Path>,
@@ -1740,7 +1744,7 @@ fn checked_state_file_metadata_with(
     // can fall between the look and the resolution. The file is then looked at
     // again from the start: gone is absent, and whatever took its place gets
     // the same validation. The bound is for a file that never settles.
-    const LOOKS: usize = 8;
+    const LOOKS: usize = 32;
     for _ in 0..LOOKS {
         match look_at_state_file(path, allowed_root, &mut resolve)? {
             StateFileLook::Seen(metadata) => return Ok(metadata),
