@@ -867,10 +867,20 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
             .scan
             .as_ref()
             .is_some_and(|scan| scan.probes_unresolved());
+        // One scanner of the family answered in time: the others' own probes
+        // say what became of them.
+        let one_answered = match family.as_str() {
+            "cargo" => cargo_audit_present || cargo_deny_present || cargo_crev_installed,
+            "go" => govulncheck_present,
+            "python" => pip_audit_present,
+            "php" => composer_present,
+            "ruby" => bundler_audit_present,
+            _ => false,
+        };
         let note = match family.as_str() {
             // A scanner the deadline never let us look for is not a missing
             // one: no "install it" advice for what may well be installed.
-            "cargo" | "go" | "python" | "php" | "ruby" if probes_unresolved => {
+            "cargo" | "go" | "python" | "php" | "ruby" if probes_unresolved && !one_answered => {
                 "The scan deadline passed before the scanners for this ecosystem could be checked, so whether they are installed is unknown".into()
             }
             "cargo" => cargo_family_note(
@@ -9576,6 +9586,36 @@ mod fail_closed_tests {
             probe_tool_version("npm", &["--version"], &env, VERSION_TIMEOUT),
             ToolProbe::NotRun(_)
         ));
+    }
+
+    /// One scanner answered, and the next one was still being asked at the
+    /// deadline: only that one is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn a_scanner_that_answered_is_not_unknown_because_another_was_cut_off() {
+        let repo = npm_and_cargo_repo();
+        let logs = tempfile::TempDir::new().unwrap();
+        let mut stubs = logging_stubs(&logs.path().join("ran"), &[]);
+        stubs.push((
+            "cargo-crev".into(),
+            "#!/bin/sh\nexec /bin/sleep 30\n".into(),
+        ));
+        let report = scan_with_deadline(
+            repo.path(),
+            &stubs,
+            crate::deadline::ScanDeadline::after(Duration::from_secs(3)),
+        );
+        assert!(report.cargo_audit_present, "{:?}", report.issues);
+        assert!(!report.audit_complete);
+        let note = report
+            .ecosystems
+            .iter()
+            .find(|hint| hint.family == "cargo")
+            .map(|hint| hint.note.clone())
+            .expect("cargo");
+        assert!(note.contains("cargo audit"), "{note}");
+        assert!(note.contains("cargo-crev could not be checked"), "{note}");
+        assert!(!note.contains("is unknown"), "{note}");
     }
 
     /// A command that failed for its own reason is not "cut off at the

@@ -4346,7 +4346,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_spawn",
             "Spawn a scoped child terminal session",
-            "Spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Supports alias names, key=value labels, worktree isolation (isolate_worktree / worktree_branch), outlive_parent pools (pool_id + pool_token), and conversation resume. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN; standalone callers spawn under mcp-<pid>. A shell given a command waits up to 15 s for its first prompt before the command is typed; if it was not typed, command_sent is false, command_error says why and spawn leaves the shell as it is. When no desktop GUI window is running, falls back headlessly to waylode-ptyd",
+            "Spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Supports alias names, key=value labels, worktree isolation (isolate_worktree / worktree_branch), outlive_parent pools (pool_id + pool_token), and conversation resume. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN; standalone callers spawn under mcp-<pid>. A POSIX shell that is not isolated is given its command at its first prompt, waited for up to 15 s; any other gets it at once. If it was not typed, command_sent is false, command_error says why and spawn leaves the shell as it is. When no desktop GUI window is running, falls back headlessly to waylode-ptyd",
             TerminalSpawnArgs::properties(),
             &TerminalSpawnArgs::required(),
             json!({

@@ -467,13 +467,25 @@ pub(crate) const MAX_FINISHED_BUILDS: usize = 256;
 /// parked entry (LRU/FIFO). Dropping one is safe: an ask that finds nothing
 /// parked probes `devmap status` and decides from that, exactly as it does for
 /// a repository no background build ever ran for, so the cost is one extra probe.
-fn park_finished_build(repo_path: &str, outcome: LiveRefreshOutcome) {
-    park_bounded(
-        &mut lock_finished_builds(),
-        repo_path,
-        outcome,
-        MAX_FINISHED_BUILDS,
-    );
+///
+/// An outcome still parked when a second build ends is replaced by it. If the
+/// first published a new index and the second only echoed it, the ask that
+/// collects the second is still told to read again.
+fn park_finished_build(repo_path: &str, mut outcome: LiveRefreshOutcome) {
+    let mut parked = lock_finished_builds();
+    let published = |outcome: &LiveRefreshOutcome| {
+        outcome.artifacts_restored
+            || outcome
+                .build
+                .as_ref()
+                .is_some_and(|build| !build_is_echo_or_failure(build))
+    };
+    if parked.entries.get(repo_path).is_some_and(published)
+        && outcome.build.as_ref().is_some_and(|build| build.ok)
+    {
+        outcome.artifacts_restored = true;
+    }
+    park_bounded(&mut parked, repo_path, outcome, MAX_FINISHED_BUILDS);
 }
 
 /// [`park_finished_build`]'s rule over any [`ParkedBuilds`] and cap, so it is
@@ -1062,7 +1074,9 @@ pub struct LiveRefreshOutcome {
     /// is collected. Absent from the JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_pending: bool,
-    /// This build wrote consumer artifacts that were absent before it ran.
+    /// This build wrote consumer artifacts that were absent before it ran, or
+    /// an earlier one whose outcome nobody collected published a new index
+    /// ([`park_finished_build`]).
     ///
     /// Needed because such a build reports `unchanged: true` whenever the
     /// store itself was already current — the artifacts are rewritten from the
@@ -2891,6 +2905,45 @@ exit 2
             after_wait.is_none(),
             "cooldown must expire after 1s, leaving the repository open for the user edit"
         );
+    }
+
+    /// The app reads the index again only for an outcome that published one, so
+    /// an echo must not hide the build it replaces.
+    #[test]
+    fn an_echo_parked_over_an_uncollected_build_still_says_to_read_again() {
+        let ended = |ok: bool, unchanged: bool| LiveRefreshOutcome {
+            build: Some(BuildOutcome {
+                ok,
+                binary: "/bin/devmap".into(),
+                lookup: cli::DevmapLookup::PathSearch,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                report: Some(json!({"ok": ok, "unchanged": unchanged})),
+            }),
+            ..skip_deferred_outcome(UNEXAMINED, String::new())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, first, second, again) in [
+            ("published", ended(true, false), ended(true, true), true),
+            ("echo", ended(true, true), ended(true, true), false),
+            ("failed", ended(false, false), ended(true, true), false),
+            (
+                "then failed",
+                ended(true, false),
+                ended(false, false),
+                false,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let path = path.to_str().unwrap();
+            park_finished_build(path, first);
+            park_finished_build(path, second);
+            let kept = lock_finished_builds().remove(path).unwrap();
+            assert_eq!(kept.artifacts_restored, again, "{name}");
+        }
     }
 
     #[test]

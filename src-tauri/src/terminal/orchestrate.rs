@@ -3358,6 +3358,9 @@ fn shell_at_line_after(state: &TerminalSessions, session_id: &str, prompted: boo
 thread_local! {
     /// What this thread's calls find of any shell being at its line.
     static AT_LINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Types into this thread's new shells as into contained ones, which need
+    /// a container runtime to start.
+    static AS_CONTAINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Text is typed only where Waylode can tell what will receive it.
@@ -4498,6 +4501,20 @@ struct SpawnResult {
     /// Whether a shell's first command was typed; none without one.
     command_sent: Option<bool>,
     command_error: Option<String>,
+    /// Whether what is in front of the new shell can be told, so that typing
+    /// into it waits for its first prompt.
+    waits_for_prompt: bool,
+}
+
+/// How a command is typed into a shell.
+#[derive(Clone, Copy)]
+enum Typing {
+    /// One that has been running: refused unless it waits at its line.
+    Running,
+    /// One that was just started: asked again until this time.
+    New { prompt_by: Instant },
+    /// A new one nobody can look into, such as a contained one: at once.
+    Blind,
 }
 
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
@@ -5005,6 +5022,8 @@ fn spawn_child_internal(
     // Nobody can tell what is in front of a contained shell or of one that is
     // not a POSIX shell, so their first command is typed at once.
     let waits_for_prompt = child_isolation.is_none() && child_shell_is_posix();
+    #[cfg(test)]
+    let waits_for_prompt = waits_for_prompt && !AS_CONTAINED.with(std::cell::Cell::get);
     // A contained shell is started without the integration.
     let prompt_key = if launcher == "shell"
         && child_isolation.is_none()
@@ -5183,6 +5202,7 @@ fn spawn_child_internal(
         baseline_seq,
         command_sent,
         command_error,
+        waits_for_prompt,
     })
 }
 
@@ -5218,7 +5238,7 @@ fn type_first_command(
         session_id,
         canonical_repo,
         &line,
-        Some(prompt_by),
+        Typing::New { prompt_by },
     );
     let answer = match typed {
         Ok(None) => Ok(()),
@@ -5268,15 +5288,14 @@ fn await_new_shell(
 }
 
 /// Types `wire` into a shell once it is seen waiting for it. `Ok(Some(why))`:
-/// refused before anything was typed. `prompt_by` is given for a shell that was
-/// just started, which is asked again until then.
+/// refused before anything was typed.
 fn type_command(
     state: &TerminalSessions,
     parent_key: &str,
     session_id: &str,
     canonical_repo: &str,
     wire: &str,
-    prompt_by: Option<Instant>,
+    typing: Typing,
 ) -> Result<Option<String>, String> {
     let run_write = || {
         let wire = wire.to_owned();
@@ -5290,10 +5309,13 @@ fn type_command(
                 enter_endings(wire, cfg!(windows)).as_bytes(),
                 None,
                 || {
+                    if matches!(typing, Typing::Blind) {
+                        return Ok(());
+                    }
                     let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
                     // Its start-up files may be asking the person something,
                     // and the command would answer it.
-                    let judged = if prompt_by.is_some() {
+                    let judged = if matches!(typing, Typing::New { .. }) {
                         refuse_new_shell(&state_cloned, &parent_key, &write_to, &repo)
                     } else {
                         refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
@@ -5326,7 +5348,7 @@ fn type_command(
             // Nothing was typed, so asking again types it once.
             Ok(Some(why))
                 if may_come_to_its_prompt(why)
-                    && prompt_by.is_some_and(|by| Instant::now() < by) =>
+                    && matches!(typing, Typing::New { prompt_by } if Instant::now() < prompt_by) =>
             {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -6362,7 +6384,9 @@ pub(crate) fn execute_with_shell_reads(
             refuse_definition(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
+            let (target_id, spawned_new, looks_first, effective_cwd) = if let Some(cid) =
+                child_session_id
+            {
                 let resolved_cid = {
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
@@ -6387,7 +6411,7 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, dir)
+                (resolved_cid, false, false, dir)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -6414,7 +6438,7 @@ pub(crate) fn execute_with_shell_reads(
                         pool_id: None,
                     },
                 )?;
-                (res.child_session_id, true, res.cwd)
+                (res.child_session_id, true, res.waits_for_prompt, res.cwd)
             };
 
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
@@ -6437,7 +6461,7 @@ pub(crate) fn execute_with_shell_reads(
             // Before the baseline: what the start-up files print is not the
             // command's.
             let prompt_by = Instant::now() + NEW_SHELL_WAIT;
-            if spawned_new {
+            if looks_first {
                 await_new_shell(
                     state,
                     caller.parent_key(),
@@ -6461,7 +6485,11 @@ pub(crate) fn execute_with_shell_reads(
                 &target_id,
                 &canonical_repo,
                 &wire,
-                spawned_new.then_some(prompt_by),
+                match (spawned_new, looks_first) {
+                    (true, true) => Typing::New { prompt_by },
+                    (true, false) => Typing::Blind,
+                    (false, _) => Typing::Running,
+                },
             );
             let failed = match written {
                 Ok(None) => None,
@@ -8476,6 +8504,51 @@ pub(crate) mod tests {
                 left.is_empty(),
                 "the shell nobody can name is open: {left:?}"
             );
+        });
+    }
+
+    /// A contained shell runs behind its container's client, so it is never seen
+    /// at its line.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_contained_shell_is_typed_into_without_being_seen_at_its_line() {
+        with_start_up_file("", |_home| {
+            struct Contained;
+            impl Drop for Contained {
+                fn drop(&mut self) {
+                    AS_CONTAINED.with(|on| on.set(false));
+                }
+            }
+            AS_CONTAINED.with(|on| on.set(true));
+            let _contained = Contained;
+            let _never = ShellsAtLine::answer(false);
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let started = Instant::now();
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "echo it-ran"),
+            )
+            .expect("the command runs");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            assert!(ran.to_string().contains("it-ran"), "{ran}");
+            // It would run in the end even so: this thread's answer about the
+            // line does not reach the thread that types.
+            assert!(
+                started.elapsed() < NEW_SHELL_WAIT,
+                "waited for a prompt that is never seen"
+            );
+            let spawned = execute(&state, &ui, shell_spawn(&repo, &token, "echo hi")).unwrap();
+            assert_eq!(spawned["command_sent"], true, "{spawned}");
+            for child in [&ran, &spawned] {
+                let child = child["child_session_id"].as_str().unwrap();
+                let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+            }
         });
     }
 
