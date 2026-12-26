@@ -12,7 +12,7 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -23,6 +23,10 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  /** The agent runtime; absent on a Claude Code thread. */
+  backend?: MaviBackend;
+  /** The custom launcher an `acp` thread runs. */
+  launcherId?: string;
   mode: string;
   model: string | null;
   conversationId: string | null;
@@ -92,6 +96,8 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        ...(r.backend === "codex" || r.backend === "acp" ? { backend: r.backend } : {}),
+        ...(r.backend === "acp" && typeof r.launcherId === "string" && r.launcherId ? { launcherId: r.launcherId.slice(0, 64) } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
         conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,

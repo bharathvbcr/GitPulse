@@ -15,7 +15,14 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **New thread**: choose where the agent runs (this repository, or an SSH host
   and a directory on it), what it may do (the same permission modes as agent
   terminals, least authority first; **Ask first** is the default), and the
-  first message.
+  first message. The agent pill chooses who runs the thread: Claude Code,
+  **Codex** (`codex app-server`), or a custom launcher set to ACP in
+  Settings. A Codex or ACP thread runs only in a local worktree and takes
+  text only (no attachments), and its mode is fixed when it starts. An ACP
+  launcher is not held to a Mavi mode: it asks through its own permission
+  requests, and resuming it starts a new agent rather than continuing the
+  conversation. A resumed Codex thread continues its conversation, with the
+  earlier turns shown only as this page kept them.
 - **The conversation**: your messages are boxed; the agent's prose is not.
   Runs of tool calls collapse into one row that says what they did
   ("Read 3 files · Edited 2 files · Ran 1 command"). Failed or denied calls
@@ -288,9 +295,9 @@ CI runs no sshd.
 
 ## Not yet
 
-Choosing Codex or an ACP agent for a thread (the backends exist, but the new-thread
-form does not offer them), restoring files to a turn from the conversation,
-and a remote daemon that keeps the agent alive across disconnects.
+Codex or ACP threads on an SSH host, with attachments, or chosen from the
+`&` menu; restoring files to a turn from the conversation, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 

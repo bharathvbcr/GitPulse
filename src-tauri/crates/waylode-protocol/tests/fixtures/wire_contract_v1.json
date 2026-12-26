@@ -1,0 +1,246 @@
+{
+  "handshake_frames": {
+    "msg1": {
+      "v": 1,
+      "frame_id": "host-mac-1:7:hs1",
+      "stream_id": "host-mac-1:7",
+      "seq": 0,
+      "from_device": "ios-dev-1",
+      "to_devices": ["host-mac-1"],
+      "ttl_sec": 30,
+      "class": "control",
+      "ciphertext_b64": "bm9pc2VfbXNnMV9wYXlsb2Fk"
+    },
+    "msg2": {
+      "v": 1,
+      "frame_id": "host-mac-1:7:hs2",
+      "stream_id": "host-mac-1:7",
+      "seq": 0,
+      "from_device": "host-mac-1",
+      "to_devices": ["ios-dev-1"],
+      "ttl_sec": 30,
+      "class": "control",
+      "ciphertext_b64": "bm9pc2VfbXNnMl9wYXlsb2Fk"
+    }
+  },
+  "events": {
+    "inbox_snapshot": {
+      "type": "inbox_snapshot",
+      "host_id": "host-mac-1",
+      "host_epoch": 7,
+      "seq": 42,
+      "sessions": [
+        {
+          "session_key": "agy:repo:1",
+          "repo_path": "/Users/dev/GitPulse",
+          "repo_label": "GitPulse",
+          "worktree_path": "/Users/dev/GitPulse",
+          "branch": "main",
+          "harness": "agy",
+          "title": "Antigravity IDE Session",
+          "presence": "live",
+          "fully_idle": true,
+          "capabilities": {
+            "harness": "agy",
+            "approval_channel": "native_only",
+            "supports_remote_approval": false,
+            "supports_active_steering": true,
+            "supports_idle_wake": false,
+            "ungated": true,
+            "queued_steering_ttl_sec": 7200,
+            "pty_input_enabled": false
+          },
+          "updated_at_ms": 1700000000000
+        }
+      ],
+      "open_approvals": [
+        {
+          "ticket_id": "tkt-101",
+          "host_id": "host-mac-1",
+          "session_id": "claude:repo:1",
+          "dedup_key": "claude:repo:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "harness": "claude",
+          "channel": "presence_gated_hook",
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "cargo test"
+          },
+          "cwd": "/Users/dev/GitPulse",
+          "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "summary": "Run cargo test",
+          "repo_label": "GitPulse",
+          "issued_at": 1700000000,
+          "expires_at": 1700001800
+        }
+      ],
+      "generated_at_ms": 1700000000500
+    },
+    "session_delta": {
+      "type": "session_delta",
+      "host_id": "host-mac-1",
+      "session": {
+        "session_key": "claude:repo:1",
+        "repo_path": "/Users/dev/GitPulse",
+        "repo_label": "GitPulse",
+        "worktree_path": "/Users/dev/GitPulse",
+        "branch": "feat/sync",
+        "harness": "claude",
+        "title": "Claude Code Session",
+        "presence": "live",
+        "fully_idle": false,
+        "capabilities": {
+          "harness": "claude",
+          "approval_channel": "presence_gated_hook",
+          "supports_remote_approval": true,
+          "supports_active_steering": true,
+          "supports_idle_wake": true,
+          "ungated": false,
+          "pty_input_enabled": false
+        },
+        "pending_approval_ids": ["tkt-101"],
+        "updated_at_ms": 1700000001000
+      }
+    },
+    "approval_created": {
+      "type": "approval_created",
+      "ticket": {
+        "ticket_id": "tkt-102",
+        "host_id": "host-mac-1",
+        "session_id": "claude:repo:1",
+        "dedup_key": "claude:repo:1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "harness": "claude",
+        "channel": "presence_gated_hook",
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "/Users/dev/GitPulse/README.md"
+        },
+        "cwd": "/Users/dev/GitPulse",
+        "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "summary": "Edit README.md",
+        "repo_label": "GitPulse",
+        "issued_at": 1700000010,
+        "expires_at": 1700001810
+      }
+    },
+    "approval_decide": {
+      "type": "approval_decide",
+      "decision": {
+        "host_id": "host-mac-1",
+        "ticket_id": "tkt-102",
+        "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "decision": "allow_once",
+        "nonce": "nonce-decide-1",
+        "issued_at": 1700000015,
+        "expires_at": 1700000315,
+        "device_id": "ios-dev-1",
+        "sig_p256_der_b64": "MEUCIQDfakep256sig=="
+      }
+    },
+    "approval_resolved": {
+      "type": "approval_resolved",
+      "resolved": {
+        "ticket_id": "tkt-102",
+        "host_id": "host-mac-1",
+        "outcome": "not_applied",
+        "reason": "user_returned_to_desk",
+        "resolved_at": 1700000020
+      }
+    },
+    "steering_preview_req": {
+      "type": "steering_preview_req",
+      "req": {
+        "request_id": "steer-prev-1",
+        "session_key": "agy:repo:1",
+        "text": "Run tests after saving"
+      }
+    },
+    "steering_preview_resp": {
+      "type": "steering_preview_resp",
+      "resp": {
+        "request_id": "steer-prev-1",
+        "session_key": "agy:repo:1",
+        "expect_route": "queued_next_turn",
+        "delivery_mode": "queued_next_turn",
+        "queued_ttl_sec": 7200,
+        "warning": "Session is idle; message will wait until next turn."
+      }
+    },
+    "steering_confirm_req": {
+      "type": "steering_confirm_req",
+      "req": {
+        "request_id": "steer-prev-1",
+        "session_key": "agy:repo:1",
+        "expect_route": "queued_next_turn",
+        "text": "Run tests after saving",
+        "signed": {
+          "host_id": "host-mac-1",
+          "session_key": "agy:repo:1",
+          "request_id": "steer-prev-1",
+          "expect_route": "queued_next_turn",
+          "text_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "issued_at": 1700000030,
+          "expires_at": 1700000330,
+          "nonce": "nonce-steer-1",
+          "device_id": "ios-dev-1",
+          "sig_p256_der_b64": "MEUCIQDsteering=="
+        }
+      }
+    },
+    "steering_confirm_resp": {
+      "type": "steering_confirm_resp",
+      "resp": {
+        "request_id": "steer-prev-1",
+        "session_key": "agy:repo:1",
+        "status": "queued",
+        "route_used": "queued_next_turn",
+        "expires_at": 1700007230
+      }
+    },
+    "steering_expired": {
+      "type": "steering_expired",
+      "request_id": "steer-prev-1",
+      "session_key": "agy:repo:1",
+      "expired_at": 1700007230
+    },
+    "cursor_gap": {
+      "type": "cursor_gap",
+      "current_epoch": 8,
+      "oldest_available_seq": 100,
+      "latest_seq": 120
+    },
+    "snapshot_resync_req": {
+      "type": "snapshot_resync_req",
+      "request_id": "resync_1"
+    },
+    "pty_output": {
+      "type": "pty_output",
+      "session_key": "agy:repo:1",
+      "chunk_seq": 1,
+      "data_b64": "aGVsbG8gcHR5Cg=="
+    },
+    "pty_input": {
+      "type": "pty_input",
+      "session_key": "agy:repo:1",
+      "consent_grant_id": "grant-42",
+      "data_b64": "bHMK"
+    },
+    "revocation_list_update": {
+      "type": "revocation_list_update",
+      "list": {
+        "version": 3,
+        "issued_at": 1700000000,
+        "expires_at": 1700003600,
+        "revoked_device_ids": ["old-phone-9"],
+        "identity_sig_b64": "ed25519RevSig=="
+      }
+    },
+    "ping": {
+      "type": "ping",
+      "ts_ms": 1700000040000
+    },
+    "pong": {
+      "type": "pong",
+      "ts_ms": 1700000040001
+    }
+  }
+}

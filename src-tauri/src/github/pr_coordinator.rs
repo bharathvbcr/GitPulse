@@ -663,6 +663,25 @@ fn coordinator_registry() -> &'static Mutex<HashMap<PathBuf, Arc<PrCoordinator>>
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Applies the repository's agent-output review gate to a pull request merge.
+///
+/// `gh pr merge` lands the pull request's head on the remote with no local
+/// `git merge` for [`crate::harness::review::gate`] to read, so the merge gate
+/// asks with the head branch its preflight read. A refusal is recorded in the
+/// ledger like any other gate decision. No preflight override reaches this.
+fn enforce_merge_review_gate(
+    repo_path: &str,
+    number: u64,
+    head_ref: &str,
+    head_oid: &str,
+) -> Result<(), CommandError> {
+    let number = number.to_string();
+    let argv = ["gh", "pr", "merge", number.as_str()];
+    let target = crate::harness::render_command(&argv);
+    crate::harness::review::gate_pr_head(repo_path, &target, head_ref, head_oid)
+        .map_err(|refused| crate::harness::record_review_refusal(repo_path, &argv, &refused).into())
+}
+
 impl PrCoordinator {
     /// Returns the shared repo-scoped coordinator for `repo_path`.
     pub fn for_repo(repo_path: &str) -> Arc<Self> {
@@ -768,6 +787,14 @@ impl PrCoordinator {
             override_preflight,
             override_reason,
         )?;
+        // After the preflight verdict and outside it: `override_preflight`
+        // admits a blocked preflight, never an unreviewed agent attempt.
+        let landing_oid = if expected_head_oid.trim().is_empty() {
+            report.head_oid.as_str()
+        } else {
+            expected_head_oid
+        };
+        enforce_merge_review_gate(repo_path, number, &report.head_ref, landing_oid)?;
         if eval.overridden {
             self.record_override(
                 "merge",
@@ -1769,6 +1796,53 @@ mod tests {
         assert!(
             coord.get_cached_check_run_logs(111, "head1").is_some(),
             "newest log entry should remain cached"
+        );
+    }
+
+    /// The merge gate refuses a pull request whose head is an unreviewed agent
+    /// attempt while the review gate is on, and says so as the command gate
+    /// would; any other head, or the gate off, is not its business.
+    #[test]
+    fn merge_review_gate_refuses_an_unreviewed_attempt_head_only_when_on() {
+        let config_lock = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&config_lock)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = crate::test_support::git_repo();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = crate::workbench::review::use_test_profile(&profile);
+        let repo = dir.path().to_str().unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let key = crate::harness::review::common_dir(dir.path()).unwrap();
+
+        crate::tool_config::set_review_gate(Some(&key), Some(false)).unwrap();
+        enforce_merge_review_gate(repo, 42, "gitpulse/fix-1234abcd", oid)
+            .expect("the review gate is off");
+
+        crate::tool_config::set_review_gate(Some(&key), Some(true)).unwrap();
+        enforce_merge_review_gate(repo, 42, "feature/normal-pr", oid)
+            .expect("a head that is not an attempt is not judged");
+        let refused = enforce_merge_review_gate(repo, 42, "gitpulse/fix-1234abcd", oid)
+            .expect_err("an unreviewed attempt was merged through its pull request");
+        assert!(
+            refused
+                .message()
+                .contains(crate::harness::review::RULE_UNREVIEWED),
+            "{}",
+            refused.message()
+        );
+        let unread = enforce_merge_review_gate(repo, 42, "", oid)
+            .expect_err("an unread head branch was merged with the gate on");
+        assert!(
+            unread
+                .message()
+                .contains(crate::harness::review::RULE_UNAVAILABLE),
+            "{}",
+            unread.message()
         );
     }
 }

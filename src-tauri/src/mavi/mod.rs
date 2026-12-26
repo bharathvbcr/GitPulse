@@ -358,6 +358,42 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
     }
 }
 
+/// Refuses a live switch into bypass while the posture is Contained or
+/// Container. A start in bypass is already refused there
+/// ([`session::apply_local_isolation`]); without this a thread started in
+/// another mode could be moved into it afterwards.
+fn refuse_live_bypass(
+    mode: &str,
+    posture: crate::isolation::policy::IsolationPosture,
+) -> Result<(), String> {
+    if mode.trim() == "bypass" && posture != crate::isolation::policy::IsolationPosture::Native {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// A local agent's arguments without the switch that lets a live control
+/// request move it into bypass, when `isolated`: the refusal in
+/// [`refuse_live_bypass`] is Waylode's, this is the agent's own second wall,
+/// as for a remote agent.
+fn without_bypass_switch(mut args: Vec<String>, isolated: bool) -> Vec<String> {
+    if isolated {
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        let mut at = 0;
+        args.retain(|arg| {
+            at += 1;
+            at > end || arg != ALLOW_BYPASS_SWITCH
+        });
+    }
+    args
+}
+
 /// The agent's arguments for re-establishing a dropped ssh thread. The mode is
 /// the one the thread is in now, not the one it started in: a live
 /// `set_mode` may have tightened it (edit to inspect, say), and a transport
@@ -553,6 +589,7 @@ fn start_inner(
                     policy_override,
                 )
                 .map_err(CommandError::plain)?;
+                let isolated_args = without_bypass_switch(isolated_args, isolation_spec.is_some());
                 let (program, path) = match program_override.as_deref() {
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
@@ -971,6 +1008,12 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
+        // Read only for bypass, so a policy that cannot be read never stops a
+        // thread from being moved to a tighter mode.
+        if trimmed == "bypass" {
+            let policy = crate::isolation::effective::effective_isolation_policy()?;
+            refuse_live_bypass(&trimmed, policy.posture)?;
+        }
         let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
             &trimmed,
             acknowledged.unwrap_or(false),
@@ -1352,6 +1395,53 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| a == ALLOW_BYPASS_SWITCH));
+    }
+
+    #[test]
+    fn a_local_thread_cannot_be_switched_into_bypass_under_an_isolated_posture() {
+        use crate::isolation::policy::IsolationPosture;
+        assert_eq!(
+            refuse_live_bypass("bypass", IsolationPosture::Native),
+            Ok(())
+        );
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            for mode in ["bypass", " bypass "] {
+                let err = refuse_live_bypass(mode, posture).expect_err(mode);
+                assert!(
+                    err.contains("bypass") && err.contains(posture.as_str()),
+                    "{err}"
+                );
+            }
+            // Every other mode stays reachable, tighter ones above all.
+            for mode in [
+                "inspect",
+                "ask",
+                "plan",
+                "edit",
+                "preapproved",
+                "auto_review",
+            ] {
+                assert_eq!(refuse_live_bypass(mode, posture), Ok(()), "{mode}");
+            }
+        }
+        // An isolated local agent is not given the switch into bypass either;
+        // a prompt that happens to spell the flag is left alone.
+        let args = claude_args(&request("ask", false)).unwrap();
+        assert!(args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(without_bypass_switch(args.clone(), false), args);
+        let isolated = without_bypass_switch(args.clone(), true);
+        assert!(!isolated.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(isolated.len(), args.len() - 1);
+        assert!(isolated.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
+        let prompt = vec![
+            ALLOW_BYPASS_SWITCH.to_owned(),
+            "--".to_owned(),
+            ALLOW_BYPASS_SWITCH.to_owned(),
+        ];
+        assert_eq!(
+            without_bypass_switch(prompt, true),
+            ["--", ALLOW_BYPASS_SWITCH]
+        );
     }
 
     #[test]

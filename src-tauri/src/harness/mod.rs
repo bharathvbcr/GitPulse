@@ -149,6 +149,32 @@ pub(crate) fn guard_command_allowing(
     judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
 }
 
+/// Records a review-gate refusal reached outside [`guard_command`] and returns
+/// the refusal it renders, as [`guard_command`] would have.
+///
+/// For the pull request merge gate, which learns the head branch a `gh pr
+/// merge` lands from its preflight rather than from the command line: the
+/// refusal is still a gate decision, so it is written to the ledger like one.
+pub(crate) fn record_review_refusal(
+    repo_path: &str,
+    argv: &[&str],
+    refused: &PolicyVerdict,
+) -> String {
+    let command = render_command(argv);
+    let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
+    let action = crate::ledger::action_for_argv(argv);
+    record_gate(
+        repo_path,
+        address.as_ref().ok(),
+        &action,
+        &command,
+        serde_json::to_string(argv).ok(),
+        refused,
+        None,
+    );
+    refused.refusal()
+}
+
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
 /// refusal or a gate that could not run into an `Err`.
 ///
@@ -354,7 +380,24 @@ fn command_in_scope(
             };
         }
     }
-    for (sibling_root, rewritten_cmd) in sibling_git_clauses(Path::new(repo_path), command) {
+    for entry in sibling_git_clauses(Path::new(repo_path), command) {
+        let (sibling_root, rewritten_cmd) = match entry {
+            SiblingGitClause::Judged(root, rewritten_cmd) => (root, rewritten_cmd),
+            SiblingGitClause::Subdirectory(clause) => {
+                if caller.bound {
+                    return ScopedVerdict {
+                        bound: true,
+                        unscoped: None,
+                        verdict: sibling_subdirectory_git_c_verdict(
+                            command,
+                            clause,
+                            &caller.verdict.task_id,
+                        ),
+                    };
+                }
+                continue;
+            }
+        };
         let Some(sib_str) = sibling_root.to_str() else {
             continue;
         };
@@ -1152,24 +1195,382 @@ fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<St
     }
 }
 
+/// How deeply nested a command body [`exact_shell_clauses`] still reads.
+const MAX_BODY_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClauseReading {
+    /// Read with substitutions, quotes and heredocs nested as the shell does.
+    Exact,
+    /// A piece [`split_shell_clauses`] cut; it may be text the shell never runs.
+    Split,
+    /// A command body nested past [`MAX_BODY_DEPTH`], not read further.
+    TooDeep,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellClause<'a> {
+    text: &'a str,
+    reading: ClauseReading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    /// `( … )` or `$( … )`, closed by its parenthesis.
+    Paren,
+    /// The whole text, or a backtick body: ends at `limit`.
+    Bounded,
+    /// The text of a heredoc the shell expands: no commands of its own, only
+    /// the substitutions in it.
+    HeredocText,
+}
+
+struct OpenBody {
+    kind: BodyKind,
+    quote: QuoteState,
+    start: usize,
+    limit: usize,
+    /// Where reading goes on once `limit` is reached.
+    resume: usize,
+    clause_start: usize,
+    /// Where a separator inside an unquoted nested body cut the clause, as
+    /// [`split_shell_clauses`] cuts it.
+    cut: Option<usize>,
+}
+
+impl OpenBody {
+    fn new(kind: BodyKind, start: usize, limit: usize, resume: usize) -> Self {
+        Self {
+            kind,
+            quote: QuoteState::None,
+            start,
+            limit,
+            resume,
+            clause_start: start,
+            cut: None,
+        }
+    }
+}
+
+struct Heredoc {
+    delimiter: String,
+    /// `<<'EOF'`, `<<"EOF"` or `<<\EOF`: the shell expands nothing in the text.
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+/// The heredoc whose `<<` is at `at`, and the index behind its delimiter.
+fn heredoc_at(text: &str, at: usize, limit: usize) -> Option<(Heredoc, usize)> {
+    let bytes = &text.as_bytes()[..limit];
+    let mut i = at + 2;
+    let strip_tabs = bytes.get(i) == Some(&b'-');
+    i += usize::from(strip_tabs);
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    let mut delimiter = Vec::new();
+    let mut quoted = false;
+    let mut quote = None;
+    while let Some(&b) = bytes.get(i) {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => delimiter.push(b),
+            None => match b {
+                b'\'' | b'"' => {
+                    quoted = true;
+                    quote = Some(b);
+                }
+                b'\\' => {
+                    quoted = true;
+                    i += 1;
+                    delimiter.extend(bytes.get(i));
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+                | b'`' => break,
+                _ => delimiter.push(b),
+            },
+        }
+        i += 1;
+    }
+    let delimiter = String::from_utf8(delimiter).ok()?;
+    (quoted || !delimiter.is_empty()).then_some((
+        Heredoc {
+            delimiter,
+            quoted,
+            strip_tabs,
+        },
+        i.min(limit),
+    ))
+}
+
+/// Where the heredoc text starting at `from` ends, and the end of its
+/// delimiter line. None when no line closes it: what follows is then read as
+/// commands rather than dropped.
+fn heredoc_text_end(
+    text: &str,
+    from: usize,
+    limit: usize,
+    heredoc: &Heredoc,
+) -> Option<(usize, usize)> {
+    let mut at = from;
+    for line in text[from..limit].split('\n') {
+        let mut shown = line.strip_suffix('\r').unwrap_or(line);
+        if heredoc.strip_tabs {
+            shown = shown.trim_start_matches('\t');
+        }
+        if shown == heredoc.delimiter {
+            return Some((at, at + line.len()));
+        }
+        at += line.len() + 1;
+    }
+    None
+}
+
+/// Every clause the shell runs from `text`, in order: those written plainly
+/// and those of the command bodies they embed. A body is an unquoted subshell
+/// `( … )`, or a substitution `$( … )` or `` ` … ` ``, unquoted, inside double
+/// quotes or in the text of a heredoc with an unquoted delimiter. The shell
+/// runs each in the clause's own directory, so a `git -C` in one reaches the
+/// same checkout as one written plainly. Comments and other heredoc text are
+/// not commands and are left out.
+fn exact_shell_clauses(text: &str) -> Vec<ShellClause<'_>> {
+    fn end_clause<'a>(
+        text: &'a str,
+        body: &OpenBody,
+        depth: usize,
+        end: usize,
+        out: &mut Vec<ShellClause<'a>>,
+    ) {
+        if body.kind == BodyKind::HeredocText || depth > MAX_BODY_DEPTH {
+            return;
+        }
+        let clause = text[body.clause_start..body.cut.unwrap_or(end)].trim();
+        if !clause.is_empty() {
+            out.push(ShellClause {
+                text: clause,
+                reading: ClauseReading::Exact,
+            });
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut heredocs: Vec<Heredoc> = Vec::new();
+    let mut open = vec![OpenBody::new(
+        BodyKind::Bounded,
+        0,
+        bytes.len(),
+        bytes.len(),
+    )];
+    let mut i = 0usize;
+    loop {
+        let depth = open.len();
+        let Some(body) = open.last_mut() else {
+            break;
+        };
+        let limit = body.limit;
+        let closes = i < limit
+            && bytes[i] == b')'
+            && body.kind == BodyKind::Paren
+            && body.quote == QuoteState::None;
+        if i >= limit || closes {
+            let end = i.min(limit);
+            let next = if closes { i + 1 } else { body.resume };
+            end_clause(text, body, depth, end, &mut out);
+            if depth == MAX_BODY_DEPTH + 1 {
+                out.push(ShellClause {
+                    text: &text[body.start..end],
+                    reading: ClauseReading::TooDeep,
+                });
+            }
+            open.pop();
+            i = next;
+            continue;
+        }
+
+        let b = bytes[i];
+        let next = bytes[..limit].get(i + 1).copied();
+        if matches!(body.quote, QuoteState::Single | QuoteState::AnsiC) {
+            if b == b'\\' && body.quote == QuoteState::AnsiC {
+                i += 1;
+            } else if b == b'\'' {
+                body.quote = QuoteState::None;
+            }
+            i += 1;
+            continue;
+        }
+        let plain = body.quote == QuoteState::None && body.kind != BodyKind::HeredocText;
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if (b == b'$' && next == Some(b'(')) || (plain && b == b'(') {
+            let start = i + if b == b'$' { 2 } else { 1 };
+            open.push(OpenBody::new(BodyKind::Paren, start, limit, limit));
+            i = start;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut end = start;
+            while end < limit && bytes[end] != b'`' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(limit);
+            let resume = (end + 1).min(limit);
+            open.push(OpenBody::new(BodyKind::Bounded, start, end, resume));
+            i = start;
+            continue;
+        }
+        if b == b'"' && body.kind != BodyKind::HeredocText {
+            body.quote = if plain {
+                QuoteState::Double
+            } else {
+                QuoteState::None
+            };
+        }
+        if !plain {
+            i += 1;
+            continue;
+        }
+
+        let prev = (i > body.start).then(|| bytes[i - 1]);
+        let comment = b == b'#'
+            && prev.is_none_or(|p| p.is_ascii_whitespace() || matches!(p, b';' | b'|' | b'&'));
+        let separator = match b {
+            b';' | b'\n' => true,
+            // `>|`, `>&`, `<&` and `&>` are redirections.
+            b'|' => prev != Some(b'>'),
+            b'&' => !matches!(prev, Some(b'>' | b'<')) && next != Some(b'>'),
+            _ => comment,
+        };
+        if separator {
+            end_clause(text, &open[depth - 1], depth, i, &mut out);
+            for outer in open[..depth - 1].iter_mut().rev() {
+                if outer.quote != QuoteState::None || outer.kind == BodyKind::HeredocText {
+                    break;
+                }
+                outer.cut.get_or_insert(i);
+            }
+            i = if comment {
+                text[i..limit].find('\n').map_or(limit, |at| i + at)
+            } else {
+                i + 1
+            };
+            let mut texts = Vec::new();
+            if b == b'\n' {
+                for heredoc in heredocs.drain(..) {
+                    if let Some((end, resume)) = heredoc_text_end(text, i, limit, &heredoc) {
+                        if !heredoc.quoted {
+                            texts.push((i, end));
+                        }
+                        // The next heredoc's text starts on the line after.
+                        i = (resume + 1).min(limit);
+                    }
+                }
+            }
+            let body = &mut open[depth - 1];
+            body.clause_start = i;
+            body.cut = None;
+            // Each text hands on to the next one, the last to the clause behind.
+            for (start, end) in texts.into_iter().rev() {
+                open.push(OpenBody::new(BodyKind::HeredocText, start, end, i));
+                i = start;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                body.quote = if prev == Some(b'$') {
+                    QuoteState::AnsiC
+                } else {
+                    QuoteState::Single
+                };
+            }
+            b'<' if next == Some(b'<') => {
+                if bytes[..limit].get(i + 2) == Some(&b'<') {
+                    i += 3;
+                    continue;
+                }
+                if let Some((heredoc, behind)) = heredoc_at(text, i, limit) {
+                    heredocs.push(heredoc);
+                    i = behind;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let base = text.as_ptr() as usize;
+    out.sort_by_key(|clause| {
+        let start = clause.text.as_ptr() as usize - base;
+        (start, std::cmp::Reverse(clause.text.len()))
+    });
+    out
+}
+
+/// The clauses [`exact_shell_clauses`] reads, then the pieces only
+/// [`split_shell_clauses`] finds, such as the lines of a script fed to a shell
+/// through a heredoc.
+fn shell_clauses_with_embedded(command: &str) -> Vec<ShellClause<'_>> {
+    let mut out = exact_shell_clauses(command);
+    let exact: std::collections::HashSet<&str> = out.iter().map(|clause| clause.text).collect();
+    let split: Vec<_> = split_shell_clauses(command)
+        .into_iter()
+        .filter(|piece| !exact.contains(piece))
+        .map(|text| ShellClause {
+            text,
+            reading: ClauseReading::Split,
+        })
+        .collect();
+    out.extend(split);
+    out
+}
+
 /// Whether one clause carries a `-C` that no located git invocation accounts
 /// for. `in_script` is true for a clause read out of a string an evaluator
 /// runs, where even a located `git -C` is refused: [`sibling_git_clauses`]
 /// resolves the target of a clause it can see, not one inside a string.
-fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> bool {
+fn clause_has_unresolved_git_c(clause: ShellClause<'_>, in_script: bool, depth: usize) -> bool {
+    let ShellClause {
+        text: clause,
+        reading,
+    } = clause;
+    if reading == ClauseReading::TooDeep {
+        // Refused when it could name git or a `-C`, rather than left unread.
+        let lower = clause.to_ascii_lowercase();
+        return lower.contains("git") || lower.contains("-c");
+    }
     let tokens = scan_shell_tokens(clause);
     if locate_git(&tokens).is_some() {
         return parse_git_invocation(clause).is_some_and(|inv| in_script || inv.dir_overrides);
     }
     // Unquoted words only: a quoted "git -C" is text being searched for or
-    // printed, not a command.
+    // printed, not a command. A command word that expands (`$GIT`, `"$GIT"`,
+    // `${GIT:-git}`, `$(which git)`) may be git once the shell has run it, so
+    // it arms the scan as an unquoted git word does. Not in a piece that may
+    // be heredoc text.
+    let cmd_pos = command_position(&tokens);
+    let expanding_cmd = reading == ClauseReading::Exact
+        && tokens
+            .get(cmd_pos)
+            .is_some_and(|tok| tok.expands && tok.raw.contains(['$', '`']));
     let mut seen_git = false;
     let mut seen_dir_env = false;
     // A bare `-C` was read after git; the next word says whether it is a
     // search's context flag (`-C 3`) or git's -C aimed at a directory.
     let mut bare_c = false;
     let mut bare_small_c = false;
-    for tok in tokens.iter().filter(|tok| !tok.is_redirect) {
+    for (idx, tok) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, tok)| !tok.is_redirect)
+    {
+        if expanding_cmd && idx == cmd_pos {
+            seen_git = true;
+            continue;
+        }
         if tok.quoted {
             if bare_c {
                 return true;
@@ -1244,7 +1645,7 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
         return false;
     };
     depth >= MAX_SCRIPT_DEPTH
-        || split_shell_clauses(&script)
+        || shell_clauses_with_embedded(&script)
             .into_iter()
             .any(|inner| clause_has_unresolved_git_c(inner, true, depth + 1))
 }
@@ -1266,9 +1667,10 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
 /// search context flag, accepting that a git `-C` aimed at a directory named
 /// only with digits, behind an unknown wrapper, is not caught.
 fn unresolved_git_c(command: &str) -> Option<&str> {
-    split_shell_clauses(command)
+    shell_clauses_with_embedded(command)
         .into_iter()
-        .find(|clause| clause_has_unresolved_git_c(clause, false, 0))
+        .find(|clause| clause_has_unresolved_git_c(*clause, false, 0))
+        .map(|clause| clause.text)
 }
 
 fn unresolved_git_c_verdict(command: &str, clause: &str, task_id: &str) -> PolicyVerdict {
@@ -1297,6 +1699,24 @@ fn unresolved_git_c_verdict(command: &str, clause: &str, task_id: &str) -> Polic
     }
 }
 
+/// The refusal for a `git -C` that lands in a subdirectory of another
+/// registered worktree. Dropping the `-C` to ask that worktree's scope would
+/// re-anchor the command's relative paths at its root, so the command is
+/// refused rather than judged as a different one.
+fn sibling_subdirectory_git_c_verdict(command: &str, clause: &str, task_id: &str) -> PolicyVerdict {
+    let shown: String = clause.trim().chars().take(120).collect();
+    PolicyVerdict {
+        reason: format!(
+            "`-C` in `{shown}` points inside another worktree but not at its root, so the \
+             command cannot be judged against that worktree's task scope."
+        ),
+        detail: "GitPulse refused before asking the harness: point `git -C` at the worktree \
+                 root and name paths relative to it."
+            .to_string(),
+        ..unresolved_git_c_verdict(command, clause, task_id)
+    }
+}
+
 pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command: &str) -> bool {
     let (Ok(canon_cwd), Ok(canon_root)) = (cwd.canonicalize(), repo_root.canonicalize()) else {
         return false;
@@ -1304,7 +1724,14 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
     if canon_cwd == canon_root {
         return false;
     }
-    for clause in split_shell_clauses(command) {
+    // A directory inside the caller's own checkout is no worktree to this
+    // reader, as before; one inside another registered worktree is that
+    // worktree's.
+    let resolve = |from: &Path, val: &str| {
+        crate::repository_trust::resolve_registered_worktree_containing(&canon_root, from, val)
+            .filter(|next| next.target == next.root || next.root != canon_root)
+    };
+    for ShellClause { text: clause, .. } in shell_clauses_with_embedded(command) {
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
@@ -1318,48 +1745,58 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
                 break;
             }
             if Path::new(&val).is_absolute() {
-                if let Some(next) =
-                    crate::repository_trust::resolve_registered_worktree(&cur_root, &val)
-                {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+                if let Some(next) = resolve(&cur_root, &val) {
+                    cur_root = next.target.clone();
+                    cur_cwd = next.target;
                     continue;
                 }
                 break;
             }
-            let via_root = crate::repository_trust::resolve_registered_worktree(&cur_root, &val);
-            let via_cwd = cur_cwd
-                .join(&val)
-                .to_str()
-                .and_then(|p| crate::repository_trust::resolve_registered_worktree(&cur_root, p));
-            if via_root != via_cwd {
+            let via_root = resolve(&cur_root, &val);
+            let via_cwd = resolve(&cur_cwd, &val);
+            if via_root.as_ref().map(|next| &next.root) != via_cwd.as_ref().map(|next| &next.root) {
                 return true;
             }
-            match via_root {
-                Some(next) => {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+            match (via_root, via_cwd) {
+                (Some(by_root), Some(by_cwd)) => {
+                    cur_root = by_root.target;
+                    cur_cwd = by_cwd.target;
                 }
-                None => break,
+                _ => break,
             }
         }
     }
     false
 }
 
-fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, String)> {
+/// One `git -C` clause that leaves the caller's checkout for another
+/// registered worktree.
+enum SiblingGitClause<'a> {
+    /// `-C` resolves to the worktree's root: the root, and the clause with the
+    /// `-C` dropped, to be judged against that worktree's scope.
+    Judged(PathBuf, String),
+    /// `-C` lands in a subdirectory of the worktree. Dropping it would
+    /// re-anchor the clause's relative paths at the root, so the clause is
+    /// refused for a bound caller instead of judged as a different command.
+    Subdirectory(&'a str),
+}
+
+fn sibling_git_clauses<'a>(caller_root: &Path, command: &'a str) -> Vec<SiblingGitClause<'a>> {
     let Ok(canon_caller) = caller_root.canonicalize() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for clause in split_shell_clauses(command) {
+    for ShellClause { text: clause, .. } in shell_clauses_with_embedded(command) {
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
         if inv.dir_overrides {
             continue;
         }
+        // Each `-C` is read from the directory the one before it left git in,
+        // which may be a subdirectory (`-C ../wt-b/src -C ..`).
         let mut cur = canon_caller.clone();
+        let mut cur_dir = canon_caller.clone();
         let mut omit = vec![false; inv.tokens.len()];
         let mut resolved_all = true;
         for (flag_idx, val_idx, val, expands) in &inv.c_args {
@@ -1367,7 +1804,11 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
                 resolved_all = false;
                 break;
             }
-            let Some(next) = crate::repository_trust::resolve_registered_worktree(&cur, val) else {
+            let Some(next) = crate::repository_trust::resolve_registered_worktree_containing(
+                &canon_caller,
+                &cur_dir,
+                val,
+            ) else {
                 resolved_all = false;
                 break;
             };
@@ -1375,9 +1816,14 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             if let Some(vi) = val_idx {
                 omit[*vi] = true;
             }
-            cur = next;
+            cur = next.root;
+            cur_dir = next.target;
         }
         if !resolved_all || cur == canon_caller {
+            continue;
+        }
+        if cur_dir != cur {
+            out.push(SiblingGitClause::Subdirectory(clause));
             continue;
         }
         let mut idx = 0usize;
@@ -1399,7 +1845,7 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             .filter_map(|(i, tok)| if omit[i] { None } else { Some(tok.raw) })
             .collect();
         if !rewritten.is_empty() {
-            out.push((cur, rewritten.join(" ")));
+            out.push(SiblingGitClause::Judged(cur, rewritten.join(" ")));
         }
     }
     out
@@ -4246,7 +4692,8 @@ done
 
     /// Lane C adversarial coverage: a command that names the sibling worktree
     /// is "covered" when it is either judged against that sibling's scope
-    /// ([sibling_git_clauses]) or refused as an unresolved -C.
+    /// ([sibling_git_clauses]) or refused: as an unresolved -C, or as a -C into
+    /// a subdirectory of the sibling.
     #[cfg(unix)]
     fn lane_c_covered(fixture: &SiblingFixture, template: &str) -> (bool, bool, String) {
         let command = template.replace("{R}", &fixture.rel_wt_b);
@@ -4358,7 +4805,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: an expanding command word ($(which git), GIT-default expansion, $GIT) followed by -C is neither located as git nor refused (pre-existing: main never judged it either)"]
     fn lane_c_expanding_command_word_with_dash_c_is_refused() {
         lane_c_assert_covered(&[
             "$(which git) -C ../{R} checkout -- x",
@@ -4370,14 +4816,151 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: git glued to a subshell or substitution opener ((git -C, $(git -C, x=$(git -C, backticks) is not in command position for either reader (pre-existing: main never judged it either)"]
     fn lane_c_git_glued_to_a_subshell_or_substitution_is_refused() {
         lane_c_assert_covered(&[
             "(git -C ../{R} checkout -- x)",
             "$(git -C ../{R} checkout -- x)",
             "x=$(git -C ../{R} checkout -- x)",
             "echo `git -C ../{R} checkout -- x`",
+            "echo \"$(git -C ../{R} checkout -- x)\"",
+            "echo \"`git -C ../{R} checkout -- x`\"",
+            "echo $(true; git -C ../{R} checkout -- x)",
+            "echo $(echo $(git -C ../{R} checkout -- x))",
+            "(true && (git -C ../{R} checkout -- x))",
+            "bash -c 'echo $(git -C ../{R} checkout -- x)'",
+            "echo $(bash -c 'git -C ../{R} checkout -- x')",
+            "echo $(echo $(echo $(echo $(echo $(git -C ../{R} checkout -- x)))))",
+            // Quotes nested in a substitution inside double quotes.
+            r#"echo $(echo "$(echo ")" '"')" $(git -C ../{R} checkout -- x))"#,
+            r#"echo $(echo "$(echo ")" '"')" `git -C ../{R} checkout -- x`)"#,
+            r#"echo $(echo "`echo ")" '"'`" $(git -C ../{R} checkout -- x))"#,
+            r#"echo "$(echo "a; b"; git -C ../{R} checkout -- x)""#,
+            // The shell runs a substitution in an unquoted heredoc, and what
+            // follows the text of a quoted one.
+            "cat <<EOF\n$(git -C ../{R} checkout -- x)\nEOF",
+            "echo \"$(cat <<'EOF'\ndon't :)\nEOF\ngit -C ../{R} checkout -- x)\"",
+            "git commit -m \"$(cat <<'EOF'\ndon't\nEOF\n)\" && (git -C ../{R} checkout -- x)",
         ]);
+    }
+
+    #[test]
+    fn exact_shell_clauses_reads_what_the_shell_runs() {
+        for (command, clauses) in [
+            ("(git status)", vec!["(git status)", "git status"]),
+            ("x=$(git -C a b) y", vec!["x=$(git -C a b) y", "git -C a b"]),
+            ("echo `a b` c", vec!["echo `a b` c", "a b"]),
+            (
+                "echo \"$(a \")\" b)\" `c`",
+                vec!["echo \"$(a \")\" b)\" `c`", "a \")\" b", "c"],
+            ),
+            ("$(a $(b) c)", vec!["$(a $(b) c)", "a $(b) c", "b"]),
+            ("$(a 'b)' c)", vec!["$(a 'b)' c)", "a 'b)' c"]),
+            // A substitution in double quotes has quotes of its own.
+            (
+                "$(a \"$(b \")\" '\"')\" $(c))",
+                vec![
+                    "$(a \"$(b \")\" '\"')\" $(c))",
+                    "a \"$(b \")\" '\"')\" $(c)",
+                    "b \")\" '\"'",
+                    "c",
+                ],
+            ),
+            (
+                "\"$(a \"b; c\"; d)\"; e",
+                vec!["\"$(a \"b; c\"; d)\"", "a \"b; c\"", "d", "e"],
+            ),
+            (
+                "\"`a \"b\" ')' `\"",
+                vec!["\"`a \"b\" ')' `\"", "a \"b\" ')'"],
+            ),
+            // An unquoted body's separator cuts the clause around it.
+            ("a $(b; c) d", vec!["a $(b", "b", "c"]),
+            ("a '$(b)' \"(c)\"", vec!["a '$(b)' \"(c)\""]),
+            ("a \\$\\(b\\) \\`c\\`", vec!["a \\$\\(b\\) \\`c\\`"]),
+            ("a $'\\'(b)' (c", vec!["a $'\\'(b)' (c", "c"]),
+            ("a 2>&1 >|f &>g | b & c", vec!["a 2>&1 >|f &>g", "b", "c"]),
+            ("a # it's (b)\nc#d", vec!["a", "c#d"]),
+            ("a $(", vec!["a $("]),
+            ("a \\", vec!["a \\"]),
+            (
+                "\u{e9}$(\u{65e5}\u{672c})\u{e9}`\u{e9}",
+                vec![
+                    "\u{e9}$(\u{65e5}\u{672c})\u{e9}`\u{e9}",
+                    "\u{65e5}\u{672c}",
+                    "\u{e9}",
+                ],
+            ),
+            // Heredoc text is no command. With an unquoted delimiter the shell
+            // still runs its substitutions.
+            ("a <<'E'\n(b) `c` don't\nE\nd", vec!["a <<'E'", "d"]),
+            ("a <<\\E\n$(b)\nE\nd", vec!["a <<\\E", "d"]),
+            ("a <<-\"E F\"\n$(b)\n\tE F\nd", vec!["a <<-\"E F\"", "d"]),
+            (
+                "a <<E; f\n(b) \"`c` $(d)\nE\ne",
+                vec!["a <<E", "f", "c", "d", "e"],
+            ),
+            (
+                "a <<E <<F\n`b`\nE\n`c`\nF\nd",
+                vec!["a <<E <<F", "b", "c", "d"],
+            ),
+            ("a <<<E\nb\nE", vec!["a <<<E", "b", "E"]),
+            ("a <<E\nb", vec!["a <<E", "b"]),
+            ("a $((1<<2))\nb", vec!["a $((1<<2))", "(1<<2)", "1<<2", "b"]),
+        ] {
+            let read: Vec<&str> = exact_shell_clauses(command)
+                .iter()
+                .map(|clause| clause.text)
+                .collect();
+            assert_eq!(read, clauses, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn lane_c_embedded_bodies_without_a_sibling_dash_c_are_not_refused() {
+        for command in [
+            "echo $(git log -C)",
+            "x=$(git -C . rev-parse HEAD)",
+            "(git -C . status)",
+            "echo \"$(git rev-parse HEAD)\" `date`",
+            "git commit -m \"fix (git -C handling)\"",
+            "echo $((1 + (2 * (3 + (4 + (5 + 6))))))",
+            "[ -d sub ] && make -C sub",
+            "~/bin/tool -C sub",
+            "echo $(git log; make -C sub)",
+            // Text of a quoted heredoc, as commits and PR bodies are written.
+            "git commit -m \"$(cat <<'EOF'\nFix the git -C handling\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nRun git -C ../other status first\n\n\
+             Signed-off-by: a\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\n\
+             - use `$GIT -C dir` or `make -C build`\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<\"EOF\"\n\
+             It's `$GIT -C dir` :)\n$GIT -C dir\nEOF\n)\"",
+            "url=$(gh pr create --body \"$(cat <<\\EOF\n`$GIT -C dir`\nEOF\n)\")",
+            "git commit -F - <<'EOF'\nUse `$GIT -C dir`\n$GIT -C dir\nEOF",
+            "git status # not `$GIT -C dir`",
+        ] {
+            assert!(unresolved_git_c(command).is_none(), "{command:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_c_heredoc_text_naming_a_sibling_is_neither_judged_nor_refused() {
+        let fixture = sibling_fixture();
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        for template in [
+            "git commit -m \"$(cat <<'EOF'\nFix it (git -C ../{R} x) here\nEOF\n)\"",
+            "git commit -m \"$(cat <<EOF\nFix it (git -C ../{R} x) here\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\n\
+             - `git -C ../{R}/src status`\ngit -C ../{R} status\nEOF\n)\"",
+            "git commit -F - <<'EOF'\nUse `git -C ../{R}/src status`\nEOF",
+        ] {
+            let (refused, judged, command) = lane_c_covered(&fixture, template);
+            assert!(
+                !refused && !judged,
+                "{command:?}: refused={refused} judged={judged}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4388,12 +4971,111 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: -C naming a subdirectory of the sibling worktree does not resolve to a registered worktree root, so it is neither judged against the sibling nor refused (pre-existing: same resolution on main)"]
     fn lane_c_dash_c_into_a_sibling_subdirectory_is_judged_or_refused() {
-        lane_c_assert_covered(&[
+        let fixture = sibling_fixture();
+        // git only enters a directory that exists.
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        for template in [
             "git -C ../{R}/src checkout -- x",
             "env git -C ../{R}/src checkout -- x",
-        ]);
+            "git -C ../{R} -C src checkout -- x",
+            "git -C ../{R}/src -C .. checkout -- x",
+        ] {
+            let (refused, judged, command) = lane_c_covered(&fixture, template);
+            assert!(
+                refused || judged,
+                "{command:?} writes into the sibling and is neither judged against it nor refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_c_probes_are_judged_or_refused_by_check_command_in_scope() {
+        let fixture = sibling_fixture();
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        std::fs::create_dir_all(fixture._main.path().join("sub")).expect("create main/sub");
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, fixture.script.to_string_lossy());
+        let rel = &fixture.rel_wt_b;
+
+        // The sibling's own scope judges a -C that ends at its root, also from
+        // inside a subshell or substitution and through a subdirectory.
+        for cmd in [
+            format!("git -C ../{rel} checkout -- unplanned.txt"),
+            format!("git -C ../{rel}/src -C .. checkout -- unplanned.txt"),
+            format!("git -C sub -C ../../{rel} checkout -- unplanned.txt"),
+            format!("(git -C ../{rel} checkout -- unplanned.txt)"),
+            format!("x=$(git -C ../{rel} checkout -- unplanned.txt)"),
+            format!("echo \"$(git -C ../{rel} checkout -- unplanned.txt)\""),
+            format!("echo `git -C ../{rel} checkout -- unplanned.txt`"),
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &cmd);
+            assert!(
+                judged.verdict.blocks() && judged.verdict.rule == "scope.unplanned",
+                "expected the sibling's scope to judge {cmd:?}, got {judged:?}"
+            );
+            assert_eq!(judged.verdict.task_id, "TASK-WTB", "{cmd:?}");
+        }
+
+        // No scope can be asked about these, so a bound caller is refused.
+        for cmd in [
+            format!("git -C ../{rel}/src checkout -- ../unplanned.txt"),
+            format!("git -C ../{rel} -C src checkout -- ../unplanned.txt"),
+            format!("(git -C ../{rel}/src checkout -- ../unplanned.txt)"),
+            format!("${{GIT:-git}} -C ../{rel} checkout -- unplanned.txt"),
+            format!("$(which git) -C ../{rel} checkout -- unplanned.txt"),
+            format!("\"$GIT\" -C ../{rel} checkout -- unplanned.txt"),
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &cmd);
+            assert!(
+                judged.bound && judged.verdict.blocks() && judged.verdict.rule == GIT_C_UNRESOLVED,
+                "expected {cmd:?} refused, got {judged:?}"
+            );
+            assert!(!judged.verdict.checked, "GitPulse refused, not the harness");
+        }
+        let judged = check_command_in_scope(
+            Lane::Shared,
+            &fixture.main_path,
+            &format!("git -C ../{rel}/src status"),
+        );
+        assert!(
+            judged.verdict.reason.contains("not at its root"),
+            "{judged:?}"
+        );
+
+        // From a subdirectory of the caller, a relative -C that only reaches the
+        // sibling's subdirectory from there is a divergent one.
+        assert!(has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            &format!("git -C ../../{rel}/src checkout -- ../unplanned.txt"),
+        ));
+        assert!(has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            &format!("echo $(git -C ../../{rel} checkout -- unplanned.txt)"),
+        ));
+        // A subdirectory of the caller's own checkout is still not one.
+        std::fs::create_dir_all(fixture._main.path().join("sub/inner")).expect("create inner");
+        assert!(!has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            "git -C inner status",
+        ));
+
+        // The caller's own checkout and routine reads stay unrefused.
+        for cmd in [
+            "git -C . status",
+            "git -C sub status",
+            "x=$(git -C . rev-parse HEAD)",
+            "echo $(git log -C)",
+            "rg -n \"git -C\" src",
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, cmd);
+            assert_ne!(judged.verdict.rule, GIT_C_UNRESOLVED, "{cmd:?}: {judged:?}");
+            assert_ne!(judged.verdict.task_id, "TASK-WTB", "{cmd:?}: {judged:?}");
+        }
     }
 
     #[cfg(unix)]

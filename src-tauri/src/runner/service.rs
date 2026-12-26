@@ -4608,7 +4608,10 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
     let lower = message.to_ascii_lowercase();
     if lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
+        || lower.contains("no matching host key")
         || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
         || lower.contains("could not resolve hostname")
         || lower.contains("connection timed out")
         || lower.contains("connection refused")
@@ -4624,4 +4627,41 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_transfer_is_classified_by_what_openssh_said() {
+        let cases = [
+            (
+                "Unable to negotiate with 10.0.0.2 port 22: no matching host key type found.",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Received disconnect from 10.0.0.2: Too many authentication failures",
+                Code::SshAuthFailed,
+            ),
+            ("git@host: Authentication failed.", Code::SshAuthFailed),
+            (
+                "git@host: Permission denied (publickey).",
+                Code::SshAuthFailed,
+            ),
+            ("Host key verification failed.", Code::HostKeyUnknown),
+            (
+                "ssh: connect to host devbox port 22: Connection refused",
+                Code::RunnerUnreachable,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            let refusal = classify_git_transport(stderr);
+            assert_eq!(refusal.code, expected, "{stderr}: {}", refusal.message);
+            assert!(refusal.message.contains(stderr), "{}", refusal.message);
+        }
+        // What is not ssh's failure stays a failed transfer.
+        let other = classify_git_transport("fatal: repository '/tmp/missing' does not exist");
+        assert_eq!(other.code, Code::RemoteFailed);
+    }
 }

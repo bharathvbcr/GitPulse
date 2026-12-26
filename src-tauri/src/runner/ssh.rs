@@ -418,6 +418,12 @@ impl Run {
 pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     let lower = stderr.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
+    // What OpenSSH said, bounded and with credentials masked, for the two
+    // refusals whose own words do not say which key or which method failed.
+    let said = match stderr_tail(stderr.as_bytes()) {
+        detail if detail.is_empty() => String::new(),
+        detail => format!(" OpenSSH said: {detail}"),
+    };
     if has("remote host identification has changed") || (has("offending") && has("key in")) {
         return RunnerRefusal::new(
             Code::HostKeyChanged,
@@ -445,9 +451,11 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     if has("host key verification failed") || has("strict checking") || has("is not known") {
         return RunnerRefusal::new(
             Code::HostKeyUnknown,
-            "The runner's SSH host key is not in known_hosts. Waylode never accepts an unknown \
-             key: pin the host public key when adding the runner or verify the fingerprint in \
-             OpenSSH first.",
+            format!(
+                "The runner's SSH host key is not in known_hosts. Waylode never accepts an \
+                 unknown key: pin the host public key when adding the runner or verify the \
+                 fingerprint in OpenSSH first.{said}"
+            ),
         );
     }
     if has("permission denied")
@@ -456,8 +464,10 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     {
         return RunnerRefusal::new(
             Code::SshAuthFailed,
-            "SSH could not authenticate to the runner without a prompt. Load the key into your \
-             agent (ssh-add) or use a key without a passphrase, then try again.",
+            format!(
+                "SSH could not authenticate to the runner without a prompt. Load the key into \
+                 your agent (ssh-add) or use a key without a passphrase, then try again.{said}"
+            ),
         );
     }
     RunnerRefusal::new(
@@ -1303,6 +1313,38 @@ mod tests {
         // the six the terminal sets.
         let own = git_ssh_command(&env(None, None)).unwrap();
         assert!(own.contains("'GITPULSE_SESSION_TOKEN'"), "{own}");
+    }
+
+    #[test]
+    fn an_unknown_key_and_a_failed_sign_in_keep_what_openssh_said() {
+        let unknown = classify_failure(
+            "\x1b[31mNo ED25519 host key is known for mini and you have requested strict checking.\nHost key verification failed.",
+        );
+        assert_eq!(unknown.code, Code::HostKeyUnknown);
+        assert!(
+            unknown
+                .message
+                .contains("OpenSSH said: [31mNo ED25519 host key is known for mini"),
+            "{}",
+            unknown.message
+        );
+        assert!(
+            !unknown.message.contains('\x1b'),
+            "control characters are stripped: {}",
+            unknown.message
+        );
+
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let auth = classify_failure(&format!(
+            "Permission denied (publickey,keyboard-interactive). token={secret}"
+        ));
+        assert_eq!(auth.code, Code::SshAuthFailed);
+        // No message text in these failures: it is tainted by the credential
+        // (CodeQL rust/cleartext-logging).
+        assert!(auth
+            .message
+            .contains("OpenSSH said: Permission denied (publickey,keyboard-interactive)."));
+        assert!(!auth.message.contains(secret), "credentials are not masked");
     }
 
     #[test]

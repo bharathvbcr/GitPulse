@@ -556,4 +556,89 @@ mod tests {
             .unwrap();
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_ok());
     }
+
+    /// A pull request merge lands an attempt without a local `git merge`, and
+    /// the same decisions permit or refuse it: the head commit pinned for the
+    /// merge is the tip a review must cover.
+    #[test]
+    fn a_pull_request_merge_of_an_attempt_follows_its_review() {
+        let config_lock = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&config_lock)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = use_test_profile(&profile);
+        let state = WorkbenchState(Arc::new(super::super::Inner {
+            path: Some(profile.clone()),
+            ..super::super::Inner::default()
+        }));
+        let (run, tip) = ended_attempt(&root, &state);
+        let repo = root.to_str().unwrap();
+        let target = "gh pr merge 42";
+        let key = gate::common_dir(&root).unwrap();
+        crate::tool_config::set_review_gate(Some(&key), Some(true)).unwrap();
+
+        let unreviewed = gate::gate_pr_head(repo, target, BRANCH, &tip)
+            .expect_err("an unreviewed attempt was merged through its pull request");
+        assert_eq!(unreviewed.rule, gate::RULE_UNREVIEWED);
+
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &tip),
+            "approve",
+            Some("ship it"),
+        )
+        .unwrap();
+        gate::gate_pr_head(repo, target, BRANCH, &tip).expect("an approved head merges");
+
+        // The pull request head moves after approval: stale.
+        git(&root, &["switch", "-q", BRANCH]);
+        let moved = commit(&root, "pr-moved.txt");
+        git(&root, &["switch", "-q", "main"]);
+        let stale = gate::gate_pr_head(repo, target, BRANCH, &moved)
+            .expect_err("a moved head merged on an old approval");
+        assert_eq!(stale.rule, gate::RULE_STALE, "{}", stale.reason);
+
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &moved),
+            "deny",
+            Some("wrong approach"),
+        )
+        .unwrap();
+        let denied =
+            gate::gate_pr_head(repo, target, BRANCH, &moved).expect_err("a denied head merged");
+        assert_eq!(denied.rule, gate::RULE_REFUSED);
+        assert!(
+            denied.reason.contains("wrong approach"),
+            "{}",
+            denied.reason
+        );
+
+        // A recorded merge without review permits exactly the tip it names.
+        git(&root, &["switch", "-q", BRANCH]);
+        let hotfix = commit(&root, "pr-hotfix.txt");
+        git(&root, &["switch", "-q", "main"]);
+        record(
+            &state,
+            &run,
+            &payload(&root, &run, &hotfix),
+            "merge_unreviewed",
+            Some("urgent hotfix"),
+        )
+        .unwrap();
+        gate::gate_pr_head(repo, target, BRANCH, &hotfix).expect("an overridden head merges");
+
+        // Off: the denied head merges, as it does locally.
+        crate::tool_config::set_review_gate(Some(&key), Some(false)).unwrap();
+        gate::gate_pr_head(repo, target, BRANCH, &moved).expect("the gate is off");
+    }
 }

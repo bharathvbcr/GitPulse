@@ -101,6 +101,18 @@ describe("terminal lifecycle races", () => {
     expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("acknowledgement"));
     f.owner.dispose(); await flush();
   });
+  it("warns about an acknowledgement failure without ending keyboard input, and not once disposed", async () => {
+    const f = fixture();
+    await f.owner.start();
+    const states = f.hooks.state.mock.calls.length;
+    f.owner.warn("Output acknowledgement failed: denied");
+    expect(f.hooks.warning).toHaveBeenCalledWith("Output acknowledgement failed: denied");
+    expect(f.hooks.state).toHaveBeenCalledTimes(states);
+    expect(f.owner.write("still-alive")).toBe(true);
+    f.owner.dispose(); await flush();
+    f.owner.warn("late");
+    expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+  });
   it("shows every live loss together while the shell is still accepting input", async () => {
     const f = fixture();
     await f.owner.start();

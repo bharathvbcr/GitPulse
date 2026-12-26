@@ -7,7 +7,17 @@ import { get } from "svelte/store";
 vi.mock("./ptyBus.tauri", () => ({ ptyBus: { subscribe: () => () => {} } }));
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
-const { adoptDetachedSessions, handOverDetachedRun, keepDetached, parseListing, stopQuestion, DETACHED_STATUS, ENDING_STATUS } = await import("./detachedSessions");
+const {
+  adoptDetachedSessions,
+  handOverDetachedRun,
+  keepDetached,
+  parseListing,
+  peekAdoptedSession,
+  reclaimAdoptedSession,
+  stopQuestion,
+  DETACHED_STATUS,
+  ENDING_STATUS,
+} = await import("./detachedSessions");
 const { createSessionRegistry } = await import("./sessionRegistry");
 const { createHostedClaudeStore } = await import("./hostedClaude");
 const { taskTerminalRequests, consumeTaskTerminalRequest } = await import("./taskLaunches");
@@ -405,5 +415,31 @@ describe("the adoption latches tell a failed listing from an empty one", () => {
     expect(await adoptDetachedSessions({ invoke: up, bus, registry: terminalSessions, confirm })).toBe(0);
     expect(get(detachedAdoptionSettled)).toBe(true);
     expect(get(detachedAdoptionFailed)).toBe(false);
+  });
+});
+
+describe("peekAdoptedSession and reclaimAdoptedSession", () => {
+  it("peeking keeps the record and its exit watcher; only reclaiming releases them", async () => {
+    const { registry, handlers, adopt } = setup([row({ id: "term-wt-1", repo: "/repos/app/.gitpulse/worktrees/feat" })]);
+    expect(await adopt()).toBe(1);
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    const peeked = peekAdoptedSession("term-wt-1", registry);
+    expect(peeked).toMatchObject({ sessionId: "term-wt-1", repoPath: "/repos/app/.gitpulse/worktrees/feat", launcher: "claude" });
+    expect(get(registry)).toHaveLength(1);
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    expect(reclaimAdoptedSession("term-wt-1", registry)).toEqual(peeked);
+    expect(get(registry)).toEqual([]);
+    expect(handlers.has("term-wt-1")).toBe(false);
+    expect(peekAdoptedSession("term-wt-1", registry)).toBeNull();
+  });
+
+  it("neither sees a task attempt's session, which its task's own launch takes over", async () => {
+    const { registry, adopt } = setup([row({ id: "term-task", run_id: "run-9" })]);
+    expect(await adopt()).toBe(1);
+    expect(peekAdoptedSession("term-task", registry)).toBeNull();
+    expect(reclaimAdoptedSession("term-task", registry)).toBeNull();
+    expect(get(registry)).toHaveLength(1);
   });
 });

@@ -676,6 +676,52 @@ describe("maviStore", () => {
   });
 });
 
+describe("maviStore Codex and ACP threads", () => {
+  const local = { kind: "local", repoPath: "/repo" } as const;
+  const conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+
+  it("starts Claude Code without naming a backend", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "claude", launcherId: "stray", mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).not.toHaveProperty("backend");
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).not.toHaveProperty("backend");
+  });
+
+  it("starts a Codex thread and resumes its conversation, keeping what the page showed", async () => {
+    const store = await freshStore();
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "run codex", turn: 1 }) }] });
+    const key = await store.create({ target: local, backend: "codex", launcherId: "stray", mode: "edit", model: "gpt-5", firstMessage: "run codex" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", mode: "edit", model: "gpt-5" });
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).toMatchObject({ backend: "codex" });
+    host.status!(summary("s1", { backend: "codex", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", resume: conversation, model: "gpt-5" });
+    // The host replays no Codex transcript, so the page's copy is not thrown away.
+    expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user", "notice"]);
+    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Started a new agent for this thread." });
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "codex", conversationId: conversation });
+  });
+
+  it("starts an ACP thread with its launcher and resumes it as a new agent", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "acp", launcherId: "opencode", mode: "ask", firstMessage: "run acp" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "acp", launcherId: "opencode" });
+    expect(store.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s1", { backend: "acp", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    expect(host.started.at(-1)).not.toHaveProperty("resume");
+  });
+});
+
 describe("maviStore panes and shared context", () => {
   const local = { kind: "local" as const, repoPath: "/repo" };
 

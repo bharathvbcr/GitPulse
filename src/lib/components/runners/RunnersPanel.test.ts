@@ -34,6 +34,14 @@ describe("RunnersPanel", () => {
     expect(body).not.toContain("Cloud VMs (BYOK AWS)");
   });
 
+  it("still demands a pin, and sends an @cert-authority line as the host CA rather than the host key", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain("@cert-authority");
+    expect(source).toContain("if (!isValidHostPublicKeyFormat(newHostKey))");
+    expect(source).toContain("routeAddRunnerHostKey(newHostKey)");
+    expect(source).toContain("addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine)");
+  });
+
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
     expect(source).toContain("RUNNER_PERMISSION_MODES");
     expect(source).not.toContain('"bypass"');

@@ -53,7 +53,7 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -121,10 +121,23 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// Threads that release output credit on Unix. Its own pool, so slow control
+/// commands filling theirs cannot refuse or delay an acknowledgement.
+#[cfg(unix)]
+const ACK_MAX_THREADS: usize = 8;
+/// Output acknowledgements that may wait for one of those threads.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
 const CONTROL_IDLE: Duration = Duration::from_secs(5);
+
+/// The pool output acknowledgements run on (`ipc::ack_async`).
+#[cfg(unix)]
+fn ack_executor() -> Executor {
+    Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, CONTROL_IDLE)
+}
 /// Words that mark an answer as "there is no session any more". The frontend
 /// ends a tab's input on an answer carrying one (`inputQueue.ts::sessionIsGone`,
 /// matched as whole words, ignoring case) and on nothing else a backend says;
@@ -1369,6 +1382,76 @@ fn prepare_os_sandbox_pty_command(
     )
 }
 
+/// Environment keys shell integration may set or clear on a default shell.
+const SHELL_INTEGRATION_ENV_KEYS: [&str; 8] = [
+    shell_integration::BASH_INTEGRATION_PATH_ENV,
+    shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV,
+    "ZDOTDIR",
+    shell_integration::USER_ZDOTDIR_ENV,
+    shell_integration::LEGACY_USER_ZDOTDIR_ENV,
+    shell_integration::ZSH_SHIM_DIR_ENV,
+    shell_integration::LEGACY_ZSH_SHIM_DIR_ENV,
+    "XDG_DATA_DIRS",
+];
+
+/// The command that runs INSIDE the OS sandbox, with shell integration already
+/// applied. Integration rewrites a bash default shell's arguments
+/// (`--rcfile <script> -i`), so it must see the shell's own argv: applied to
+/// the wrapped command it would truncate the sandbox wrapper's arguments
+/// instead and leave `bwrap --rcfile ...`.
+fn os_sandbox_inner_command(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    pty_env: &PtyEnv,
+    integration_dir: Option<&std::path::Path>,
+) -> CommandBuilder {
+    let mut inner =
+        build_pty_command(resolved_program, is_default_shell, args, env, cwd, pty_env).cmd;
+    if let Some(dir) = integration_dir {
+        shell_integration::apply_to_default_shell_in(
+            &mut inner,
+            resolved_program,
+            is_default_shell,
+            args.is_some_and(|a| !a.is_empty()),
+            dir,
+        );
+    }
+    inner
+}
+
+/// The integration directory, unless `spec` keeps the sandbox from reading it.
+/// The default macOS state directory is a protected path, and bash given an
+/// unreadable `--rcfile` silently starts with no startup files at all, so the
+/// shell then runs without integration, as an ordinary login shell. Paths are
+/// resolved as the sandbox profile resolves them.
+fn sandbox_readable_integration_dir(
+    dir: Option<std::path::PathBuf>,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+) -> Option<std::path::PathBuf> {
+    use crate::isolation::os_sandbox::canonicalize_for_sandbox;
+    dir.filter(|dir| {
+        let dir = canonicalize_for_sandbox(dir);
+        !spec
+            .deny_read
+            .iter()
+            .any(|denied| dir.starts_with(canonicalize_for_sandbox(std::path::Path::new(denied))))
+    })
+}
+
+/// Carries the shell-integration environment of the inner command over to the
+/// wrapped one, which is the process the PTY actually spawns.
+fn forward_shell_integration_env(inner: &CommandBuilder, cmd: &mut CommandBuilder) {
+    for key in SHELL_INTEGRATION_ENV_KEYS {
+        match inner.get_env(key) {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_os_sandbox_pty_command_with_fds(
     resolved_program: &str,
@@ -1382,13 +1465,23 @@ fn prepare_os_sandbox_pty_command_with_fds(
     info_fd: Option<i32>,
     block_fd: Option<i32>,
 ) -> Result<CommandBuilder, String> {
-    let mut inner_args = Vec::new();
-    if is_default_shell {
-        if let Some(flag) = login_flag(resolved_program) {
-            inner_args.push(flag.to_owned());
-        }
-    }
-    inner_args.extend(args.unwrap_or_default().iter().cloned());
+    let pty_env = PtyEnv::from_process();
+    let integration_dir = sandbox_readable_integration_dir(crate::path_layout::state_dir(), spec);
+    let inner_cmd = os_sandbox_inner_command(
+        resolved_program,
+        is_default_shell,
+        args,
+        env,
+        cwd,
+        &pty_env,
+        integration_dir.as_deref(),
+    );
+    let inner_args: Vec<String> = inner_cmd
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
 
     let wrapped = crate::isolation::os_sandbox::wrap_command_with_fds(
         resolved_program,
@@ -1403,9 +1496,11 @@ fn prepare_os_sandbox_pty_command_with_fds(
         Some(&wrapped.args),
         env,
         cwd,
-        &PtyEnv::from_process(),
+        &pty_env,
     )
     .cmd;
+    // Before the sandbox strips and scrubs below, so those still have the last word.
+    forward_shell_integration_env(&inner_cmd, &mut cmd);
 
     for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
         .iter()
@@ -1683,6 +1778,9 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Where output acknowledgements run: apart from `control`, so slow
+    /// commands (kill, context, attach, transcript) cannot hold up credit.
+    pub(in crate::terminal) ack: Executor,
     host: host::client::HostClient,
     /// Remote `waylode-ptyd` tab handles keyed by local tab session id.
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
@@ -1793,6 +1891,7 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host,
             remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(true)),
@@ -1821,6 +1920,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
@@ -1842,6 +1942,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 remote_sessions: self.remote_sessions.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
@@ -1865,6 +1966,7 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             remote_sessions: rest.remote_sessions.clone(),
             leave_running: rest.leave_running.clone(),
@@ -2090,6 +2192,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -2120,6 +2223,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
@@ -6825,7 +6929,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
+    // A Waylode OS sandbox applied integration to the inner shell before
+    // wrapping; here `cmd` is the wrapper, whose arguments must stay intact.
+    if container_lane.is_none()
+        && !isolation
+            .as_ref()
+            .is_some_and(|spec| spec.owner.is_waylode_os_sandbox())
+    {
         shell_integration::apply_to_default_shell(
             &mut cmd,
             &resolved,
@@ -12377,6 +12487,81 @@ mod tests {
         assert!(list_sessions(&state).unwrap().is_empty());
     }
 
+    /// The defect: Unix `cmd_terminal_ack` ran on `state.control`, shared with
+    /// slow control commands (kill, context, attach, transcript), so a full
+    /// control queue refused the acknowledgement that frees the reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_saturated_control_pool_does_not_refuse_or_delay_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "read finish".into());
+        // Credit to repay, reserved on the session's own flow.
+        let flow = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .map(|s| s.flow.clone())
+            .expect("live session flow");
+        assert_eq!(flow.reserve(16, Duration::ZERO).unwrap(), Route::Deliver);
+
+        // Every control thread busy, then every queue slot taken.
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAX_PTY_SESSIONS {
+            let release = release.clone();
+            let started = started.clone();
+            state
+                .control
+                .spawn("test_slow_control", move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, wake) = &*release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = wake.wait(done).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                started.load(Ordering::SeqCst) == MAX_PTY_SESSIONS
+            }),
+            "every control thread should be busy"
+        );
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            state
+                .control
+                .spawn("test_queued_control", || Ok(()))
+                .unwrap();
+        }
+        let refused =
+            crate::rt::block_on(control_async(&state, "test_overflow", |_| Ok(()))).unwrap_err();
+        assert!(refused.contains("queue is full"), "{refused}");
+
+        let asked = Instant::now();
+        crate::rt::block_on(ack_async(&state, spawned.id.clone(), 4))
+            .expect("an acknowledgement is not refused by a full control pool");
+        assert!(
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "the acknowledgement waited on the control pool"
+        );
+        // Still the flow's own answer: more than is owed is refused.
+        let invalid = crate::rt::block_on(ack_async(&state, spawned.id.clone(), 64)).unwrap_err();
+        assert!(
+            invalid.contains("Invalid terminal output acknowledgement"),
+            "{invalid}"
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
     /// The defect: shutdown returned on a poisoned map before killing any PTY.
     #[cfg(unix)]
     #[test]
@@ -15799,6 +15984,184 @@ mod tests {
             cmd.get_cwd().map(std::path::PathBuf::from),
             Some(home.path().to_path_buf())
         );
+    }
+
+    /// Regression: with the Contained posture a bash default shell lost the
+    /// sandbox wrapper's arguments, because integration rewrote the wrapped
+    /// command. It must rewrite the shell's own argv, before wrapping.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_applies_bash_integration_to_the_inner_shell_not_the_wrapper() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let mut inner = os_sandbox_inner_command(
+            "/bin/bash",
+            true,
+            None,
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        let inner_args: Vec<String> = inner
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let rc = inner
+            .get_env(shell_integration::BASH_INTEGRATION_PATH_ENV)
+            .and_then(|v| v.to_str())
+            .expect("bash integration path set")
+            .to_owned();
+        assert!(std::path::Path::new(&rc).starts_with(state.path()), "{rc}");
+        assert_eq!(inner_args, ["--rcfile", rc.as_str(), "-i"]);
+
+        // The wrapper keeps every argument of its own and gains the env.
+        let wrapper_args: Vec<String> = ["--unshare-pid", "--", "/bin/bash"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(inner_args)
+            .collect();
+        let mut wrapped = build_pty_command(
+            "/usr/bin/bwrap",
+            false,
+            Some(&wrapper_args),
+            None,
+            home.path(),
+            &pty_env,
+        )
+        .cmd;
+        // A key integration cleared on the inner shell is cleared on the wrapper.
+        inner.env_remove(shell_integration::USER_ZDOTDIR_ENV);
+        wrapped.env(shell_integration::USER_ZDOTDIR_ENV, "/stale");
+        forward_shell_integration_env(&inner, &mut wrapped);
+        let argv: Vec<String> = wrapped
+            .get_argv()
+            .iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--unshare-pid",
+                "--",
+                "/bin/bash",
+                "--rcfile",
+                rc.as_str(),
+                "-i"
+            ]
+        );
+        let get = |key: &str| wrapped.get_env(key).and_then(|v| v.to_str());
+        assert_eq!(
+            get(shell_integration::BASH_INTEGRATION_PATH_ENV),
+            Some(rc.as_str())
+        );
+        assert_eq!(
+            get(shell_integration::LEGACY_BASH_INTEGRATION_PATH_ENV),
+            Some(rc.as_str())
+        );
+        assert_eq!(get(shell_integration::USER_ZDOTDIR_ENV), None);
+    }
+
+    /// Integration stays off for an agent CLI or a shell given explicit
+    /// arguments, and the login flag survives when no integration dir resolves.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_inner_command_leaves_non_default_launches_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let tail = |cmd: &CommandBuilder| -> Vec<String> {
+            cmd.get_argv()
+                .iter()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let custom = vec!["-c".to_owned(), "true".to_owned()];
+        let with_args = os_sandbox_inner_command(
+            "/bin/bash",
+            true,
+            Some(&custom),
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        assert_eq!(tail(&with_args), ["-l", "-c", "true"]);
+        let agent = os_sandbox_inner_command(
+            "/bin/bash",
+            false,
+            None,
+            None,
+            home.path(),
+            &pty_env,
+            Some(state.path()),
+        );
+        assert!(tail(&agent).is_empty());
+        let no_dir =
+            os_sandbox_inner_command("/bin/bash", true, None, None, home.path(), &pty_env, None);
+        assert_eq!(tail(&no_dir), ["-l"]);
+    }
+
+    /// Regression: the default macOS state directory is a protected path, so a
+    /// contained bash pointed at an rcfile there would start with no startup
+    /// files. It keeps its login flag and gets no integration instead.
+    #[cfg(unix)]
+    #[test]
+    fn os_sandbox_keeps_a_login_bash_when_it_may_not_read_the_integration_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let pty_env = gui_launch_env(home.path());
+        let mut spec = allowlist_spawn_spec(
+            crate::isolation::policy::SandboxOwner::WaylodeSeatbelt,
+            home.path(),
+        );
+        spec.deny_read = crate::isolation::policy::expand_protected_home_paths(home.path())
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        // Not created yet, as on a first launch.
+        let state = home.path().join("Library/Application Support/Waylode");
+        assert_eq!(
+            sandbox_readable_integration_dir(Some(state.clone()), &spec),
+            None
+        );
+        std::fs::create_dir_all(&state).unwrap();
+        let link = home.path().join("state-link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        for denied in [state.clone(), state.join("state"), link] {
+            let dir = sandbox_readable_integration_dir(Some(denied.clone()), &spec);
+            assert_eq!(dir, None, "{}", denied.display());
+            let inner = os_sandbox_inner_command(
+                "/bin/bash",
+                true,
+                None,
+                None,
+                home.path(),
+                &pty_env,
+                dir.as_deref(),
+            );
+            assert_eq!(inner.get_argv()[1..], ["-l"]);
+            assert!(inner
+                .get_env(shell_integration::BASH_INTEGRATION_PATH_ENV)
+                .is_none());
+        }
+
+        // A sibling that only shares a name prefix, and the Linux default, stay readable.
+        for readable in [
+            home.path()
+                .join("Library/Application Support/Waylode-other"),
+            home.path().join(".local/state/waylode"),
+        ] {
+            assert_eq!(
+                sandbox_readable_integration_dir(Some(readable.clone()), &spec),
+                Some(readable)
+            );
+        }
     }
 
     #[test]

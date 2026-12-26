@@ -608,6 +608,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
+            // Before any terminal is reconnected or agent hook runs: a hook in
+            // another process treats a person's mailbox message as theirs only
+            // when this broker verifies the app issued it.
+            #[cfg(unix)]
+            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
+                log::warn!(target: "alerts", "the approval broker did not start; messages sent to agents will be delivered as unverified: {error}");
+            }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is
@@ -1508,6 +1515,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     reaper.stop();
                 }
                 let _ = devmap::serve::clear_mcp_client_pool();
+                #[cfg(unix)]
+                alerts::approval_broker::shutdown_desktop_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No campaign starts another agent from here on.
                 campaigns::shared_campaign_runner().shut_down();
