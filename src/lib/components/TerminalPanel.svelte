@@ -8635,6 +8635,7 @@
           <input
             type="text"
             class="gp-field w-full text-xs"
+            aria-label="Recipe name"
             placeholder="Recipe name (optional)…"
             bind:value={recipeNameDraft}
             data-testid="terminal-recipe-name-input"

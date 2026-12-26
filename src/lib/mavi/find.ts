@@ -23,7 +23,7 @@ export interface FindMatchResult {
 export function rowSearchText(row: Row, root: string | null): string {
   if (row.kind === "tools") {
     const parts = [row.summary, ...row.editedFiles];
-    for (const tool of row.tools) {
+    for (const tool of [...row.tools, ...[...row.childrenByParent.values()].flat()]) {
       parts.push(tool.name, describeTool(tool, root));
       const p = toolPath(tool);
       if (p) parts.push(p);

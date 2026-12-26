@@ -230,4 +230,16 @@ describe("paintGraphFrame layering", () => {
     );
     expect(repairFill).toBe(true);
   });
+
+  it("draws the stubs in the frame's own appearance", () => {
+    const stubs = vi.spyOn(GraphRenderer.prototype, "drawDanglingStubs");
+    try {
+      const rows = stubAndSelectionRows();
+      const { theme } = frameRequest(rows);
+      paintWithRealStrips(frameRequest(rows, { theme: { ...theme, appearance: "light" } }));
+      expect(stubs.mock.lastCall?.at(-1)).toBe("light");
+    } finally {
+      stubs.mockRestore();
+    }
+  });
 });

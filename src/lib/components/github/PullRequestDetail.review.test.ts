@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import { unhighlight } from "../../__tests__/unhighlight";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
 import { mapReviewCommentsToGitHub } from "../../github/prActions";
 import type { PullRequestReviewThread } from "../../github/types";
@@ -206,7 +207,7 @@ describe("GitHub review threads on the diff", () => {
     ...over,
   });
   const show = (reviewThreads: PullRequestReviewThread[], extra: Record<string, unknown> = {}) =>
-    render(UnifiedPatchView, {
+    unhighlight(render(UnifiedPatchView, {
       props: {
         patch: SAMPLE_PATCH,
         reviewThreads,
@@ -214,7 +215,7 @@ describe("GitHub review threads on the diff", () => {
         onResolveThread: async () => true,
         ...extra,
       },
-    }).body;
+    }).body);
 
   it("draws an open thread under its line, with reply and resolve", () => {
     const body = show([thread({ id: "PRRT_1" }, "Return a typed error.")]);

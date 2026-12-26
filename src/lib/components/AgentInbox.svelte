@@ -1333,11 +1333,11 @@
 
           <div class="pt-1 font-medium text-textPrimary">Atomic claim transfer</div>
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="From peer" bind:value={transferFromPeer} />
-            <input type="text" class="gp-field" placeholder="To peer" bind:value={transferToPeer} />
+            <input type="text" class="gp-field" aria-label="Transfer claims from peer" placeholder="From peer" bind:value={transferFromPeer} />
+            <input type="text" class="gp-field" aria-label="Transfer claims to peer" placeholder="To peer" bind:value={transferToPeer} />
           </div>
           <div class="flex gap-1.5">
-            <input type="text" class="gp-field flex-1" placeholder="Files (comma-separated, optional = all)" bind:value={transferFilesText} />
+            <input type="text" class="gp-field flex-1" aria-label="Files to transfer, comma-separated" placeholder="Files (comma-separated, optional = all)" bind:value={transferFilesText} />
             <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void handleClaimTransfer()}>
               Transfer claims
             </button>
@@ -1378,13 +1378,13 @@
             </ul>
           {/if}
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="To peer (e.g. codex-1)" bind:value={handoffToPeer} />
-            <input type="text" class="gp-field" placeholder="Handoff title" bind:value={handoffTitle} />
+            <input type="text" class="gp-field" aria-label="Hand off to peer" placeholder="To peer (e.g. codex-1)" bind:value={handoffToPeer} />
+            <input type="text" class="gp-field" aria-label="Handoff title" placeholder="Handoff title" bind:value={handoffTitle} />
           </div>
-          <input type="text" class="gp-field w-full" placeholder="Summary / context" bind:value={handoffSummary} />
+          <input type="text" class="gp-field w-full" aria-label="Handoff summary" placeholder="Summary / context" bind:value={handoffSummary} />
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="Files (comma-separated)" bind:value={handoffFilesText} />
-            <input type="text" class="gp-field" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
+            <input type="text" class="gp-field" aria-label="Handoff files, comma-separated" placeholder="Files (comma-separated)" bind:value={handoffFilesText} />
+            <input type="text" class="gp-field" aria-label="Handoff symbols, comma-separated" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
           </div>
           <div class="flex items-center justify-between gap-2">
             <Checkbox
@@ -1418,12 +1418,14 @@
         </select>
         <input
           type="text"
+          aria-label="Target agent"
           placeholder="Target agent (optional, e.g. claude-worker-1)"
           bind:value={newAskToAgent}
           class="gp-field"
         />
         <input
           type="text"
+          aria-label="Branch or review target"
           placeholder="Branch or review target (optional)"
           bind:value={newAskBranch}
           class="gp-field"
@@ -1431,6 +1433,7 @@
       </div>
       <input
         type="text"
+        aria-label="Question or ask title"
         placeholder="Question or ask title…"
         bind:value={newAskTitle}
         class="gp-field w-full mt-2"
@@ -1438,12 +1441,14 @@
       {#if newAskType === "decide"}
         <textarea
           rows="2"
+          aria-label="Choices, one per line"
           placeholder="Choices, one per line (at least 2)…"
           bind:value={newAskOptionsText}
           class="gp-field gp-field-multi w-full mt-2"
         ></textarea>
         <input
           type="text"
+          aria-label="Recommended choice"
           placeholder="Recommended choice (optional)…"
           bind:value={newAskRecommendation}
           class="gp-field w-full mt-2"
@@ -1451,6 +1456,7 @@
       {:else if newAskType === "do"}
         <textarea
           rows="3"
+          aria-label="Checklist steps, one per line"
           placeholder="Checklist steps, one per line…"
           bind:value={newAskStepsText}
           class="gp-field gp-field-multi w-full mt-2"
@@ -1458,6 +1464,7 @@
       {/if}
       <input
         type="text"
+        aria-label="Summary or context notes"
         placeholder="Summary or context notes (optional)…"
         bind:value={newAskSummary}
         class="gp-field w-full mt-2"
@@ -1487,18 +1494,21 @@
       <div class="drawer-grid">
         <input
           type="text"
+          aria-label="Parent task title"
           placeholder="Parent task title…"
           bind:value={breakdownTitle}
           class="gp-field"
         />
         <input
           type="text"
+          aria-label="Assign agent"
           placeholder="Assign agent (optional, e.g. agy-worker)"
           bind:value={breakdownAssignee}
           class="gp-field"
         />
         <input
           type="text"
+          aria-label="Branch"
           placeholder="Branch (optional)"
           bind:value={breakdownBranch}
           class="gp-field"
@@ -1506,12 +1516,14 @@
       </div>
       <input
         type="text"
+        aria-label="Parent description or acceptance context"
         placeholder="Parent description or acceptance context (optional)…"
         bind:value={breakdownDescription}
         class="gp-field w-full mt-2"
       />
       <textarea
         rows="3"
+        aria-label="Subtasks, one per line"
         placeholder="Subtasks, one per line…"
         bind:value={breakdownSubtasksText}
         class="gp-field gp-field-multi w-full mt-2"
@@ -1852,6 +1864,7 @@
             <div class="withdraw-inputs">
               <input
                 type="text"
+                aria-label="Reason for withdrawal"
                 placeholder="Reason for withdrawal…"
                 bind:value={withdrawReason}
                 class="gp-field flex-1"
@@ -1985,6 +1998,7 @@
               <div class="answer-box">
                 <textarea
                   rows="3"
+                  aria-label="Your answer for the agent"
                   placeholder="Type your answer for the agent…"
                   bind:value={textAnswer}
                   class="gp-field gp-field-multi w-full mb-2"
@@ -2027,6 +2041,7 @@
                 <div class="review-feedback">
                   <input
                     type="text"
+                    aria-label="Review notes or requested changes"
                     placeholder="Optional review notes or requested changes…"
                     bind:value={reviewNotes}
                     class="gp-field w-full mb-2"
@@ -2132,6 +2147,7 @@
           <div class="composer-inner">
             <textarea
               rows="2"
+              aria-label="Message to thread"
               placeholder="Send message to thread…"
               bind:value={replyText}
               class="gp-field gp-field-multi flex-1"

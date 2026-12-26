@@ -142,6 +142,7 @@
       <input
         type="text"
         bind:value={installSource}
+        aria-label="Mod to install: directory, file or repository URL"
         placeholder="Local mod directory, .waylode-mod.json / .wmod path, or https:// repository URL"
         class="gp-field flex-1 text-xs"
         data-size="sm"

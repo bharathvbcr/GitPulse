@@ -19,6 +19,17 @@ import {
 import { wallClockBudget } from "../testing/wallClock";
 
 describe("buildMatcher", () => {
+  it("matches whole words only when asked, the whole alternation included", () => {
+    const whole = (query: string, text: string, regex = false) =>
+      buildMatcher(query, { wholeWord: true, regex })?.test(text);
+    expect(whole("foo", "a foo.bar")).toBe(true);
+    expect(whole("foo", "foobar")).toBe(false);
+    expect(whole("foo", "my_foo")).toBe(false);
+    expect(whole("foo|bar", "bar!", true)).toBe(true);
+    expect(whole("foo|bar", "barista", true)).toBe(false);
+    expect(buildMatcher("foo")?.test("foobar")).toBe(true);
+  });
+
   it("treats a plain query literally, metacharacters and all", () => {
     const matcher = buildMatcher("a.c");
     expect(matcher?.test("abc")).toBe(false);

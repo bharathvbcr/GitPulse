@@ -68,7 +68,7 @@
   let isRefreshing = $state(false);
   let lastRefreshed = $state<number>(Date.now());
   let recentCommits = $state<FileHistoryCommit[]>([]);
-  /** Why the history list is empty when it is not "no commits": a failed or unsupported read. */
+  /** Why the history list is empty when it is not "no commits": a failed read. */
   let historyNote = $state<string | null>(null);
   let isLoadingCommits = $state(false);
   let commitGuard: AsyncGuard | null = null;
@@ -222,18 +222,15 @@
         if (guard.isLive()) detectedLang = null;
       }
 
-      // 2. Commit history touching this file. A read that failed, or a path
-      // the history query cannot express, says so instead of reading as
-      // "no prior commits".
+      // 2. Commit history touching this file. A read that failed says so
+      // instead of reading as "no prior commits".
       const history = await loadFileHistory(invoke, repo, path, 6);
       if (!guard.isLive()) return;
       recentCommits = history.status === "loaded" ? history.commits : [];
       historyNote =
         history.status === "error"
           ? `Couldn't read this file's history: ${history.message}`
-          : history.status === "unsupported"
-            ? history.reason
-            : null;
+          : null;
     } finally {
       if (guard.isLive()) isLoadingCommits = false;
     }

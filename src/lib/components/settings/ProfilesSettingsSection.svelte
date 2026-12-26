@@ -158,6 +158,7 @@
       <input
         type="text"
         bind:value={profileName}
+        aria-label="Profile name"
         placeholder="Profile name"
         class="gp-field text-xs w-44"
         data-size="sm"
@@ -175,6 +176,7 @@
     {#if exportedJson}
       <textarea
         readonly
+        aria-label="Exported JSON"
         value={exportedJson}
         rows={6}
         class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
@@ -184,6 +186,7 @@
     <textarea
       bind:value={importJson}
       rows={4}
+      aria-label="Profile or tools JSON to import"
       placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
       class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
     ></textarea>

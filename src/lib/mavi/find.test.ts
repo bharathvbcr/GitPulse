@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { findMatchingRows, stepMatchIndex } from "./find";
-import { MAX_ITEMS } from "./reduce";
+import { applyLine, emptyThread, MAX_ITEMS } from "./reduce";
 import { toRows } from "./rows";
 import type { TimelineItem } from "./types";
 
@@ -45,6 +45,17 @@ describe("in-thread timeline search", () => {
     expect(result.rowKeys).toHaveLength(3);
     expect(result.totalMatches).toBeGreaterThanOrEqual(3);
     expect(findMatchingRows(rows, "   ", "/repo")).toEqual({ rowKeys: [], totalMatches: 0, countsByKey: new Map() });
+  });
+
+  it("finds a subagent's call at any depth in the row of the Task that started it", () => {
+    const thread = emptyThread();
+    const call = (id: string, name: string, input: object, parent?: string) =>
+      applyLine(thread, JSON.stringify({ type: "assistant", parent_tool_use_id: parent, message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] } }));
+    call("task", "Task", { description: "Check" });
+    call("inner", "Agent", { description: "Look deeper" }, "task");
+    call("bash", "Bash", { command: "npm run needle" }, "inner");
+    const rows = toRows(thread.items, null);
+    expect(findMatchingRows(rows, "needle", null)).toMatchObject({ rowKeys: [rows[0]!.key], totalMatches: 1 });
   });
 
   it("caps search at MAX_ITEMS (4,000) rows and wraps match navigation", () => {

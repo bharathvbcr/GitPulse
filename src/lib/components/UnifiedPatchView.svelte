@@ -15,6 +15,8 @@
     type UnifiedPatchFile,
     type UnifiedPatchFileState,
   } from "../diff/unifiedPatch";
+  import { composeLineSpans, type DiffSpan } from "../diff/highlight";
+  import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../files/syntaxHighlight";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import type { PullRequestReviewThread } from "../github/types";
   import Checkbox from "./Checkbox.svelte";
@@ -25,6 +27,7 @@
     diffCommentDraftKey,
     type DiffCommentDraft,
   } from "../stores/composerDraftStore";
+  import { interfaceStore } from "../stores/interfaceStore";
 
   interface Props {
     patch: string;
@@ -167,6 +170,21 @@
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
+    );
+  }
+
+  // Derived so a change to any other preference does not tokenize every line again.
+  const syntaxOn = $derived($interfaceStore.diffSyntaxHighlight);
+
+  /** One line's syntax spans; a single plain one when the reader turned diff colours off. */
+  function lineSpans(language: SupportedLanguage, line: UnifiedDiffLine): DiffSpan[] {
+    return composeLineSpans(
+      line.text,
+      language,
+      undefined,
+      line.kind === "del" ? "Removed" : "Added",
+      [],
+      { syntax: line.kind !== "meta" && syntaxOn },
     );
   }
 
@@ -507,6 +525,8 @@
                 No line hunks (mode/rename change only).
               </div>
             {:else}
+              <!-- Its own derived: a line that read `file` would tokenize again on every key typed in the file filter. -->
+              {@const language = detectLanguageFromPath(file.path)}
               {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
               {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
               {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
@@ -557,7 +577,7 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1">{#each lineSpans(language, line) as span, spanIdx (spanIdx)}{#if span.token === "text"}{span.text}{:else}<span class={tokenClass(span.token)}>{span.text}</span>{/if}{/each}</span>
                       </div>
                       {#each threadsForLine(file.path, line) as thread (thread.id)}
                         {@render threadCard(thread, false)}

@@ -12,6 +12,8 @@
  *
  * Filter meanings, matched to the plane's:
  * - **Needs action**: waiting for an answer, failed, or ready for review.
+ * - **Notifications**: finished since the person last looked (`done`).
+ * - **Gaps**: never. A thread has no scan that can come back unread.
  * - **Live**: its agent process is running.
  * - **Parallel**: never. One live thread per worktree is the host's rule, and
  *   a thread on an SSH host shares no checkout here.
@@ -40,6 +42,26 @@ export interface MaviAgentRow {
 }
 
 const ACTION: ReadonlySet<ThreadStatus> = new Set(["needs_you", "failed", "review"]);
+
+/** Whether a thread belongs under one of the window's filters (meanings above). */
+export function matchesMaviFilter(
+  row: Pick<MaviAgentRow, "live" | "needsAction" | "status">,
+  filter: AgentFilter,
+): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "attention":
+      return row.needsAction;
+    case "notifications":
+      return row.status === "done";
+    case "live":
+      return row.live;
+    case "gaps":
+    case "parallel":
+      return false;
+  }
+}
 
 function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | null): string {
   if (record.movedToTerminalAt) return "In a terminal tab";
@@ -70,9 +92,7 @@ export function maviAgentRows(
     const status = statusOf(record);
     const live = !!summary && summary.phase !== "ended";
     const needsAction = ACTION.has(status);
-    if (options.filter === "parallel") continue;
-    if (options.filter === "live" && !live) continue;
-    if (options.filter === "attention" && !needsAction) continue;
+    if (!matchesMaviFilter({ live, needsAction, status }, options.filter)) continue;
     rows.push({
       key: record.key,
       title: record.title,

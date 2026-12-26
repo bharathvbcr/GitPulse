@@ -15,6 +15,14 @@ export function groupByFile(matches: readonly ContentMatch[]): { path: string; m
   return [...groups].map(([path, grouped]) => ({ path, matches: grouped }));
 }
 
+/** The path filters typed in one field, separated by commas. */
+export function splitPathFilters(typed: string): string[] {
+  return typed
+    .split(",")
+    .map((filter) => filter.trim())
+    .filter((filter) => filter !== "");
+}
+
 const TRUNCATION_REASON = {
   match_limit: "the match limit was reached",
   output_cap: "the output budget was reached",

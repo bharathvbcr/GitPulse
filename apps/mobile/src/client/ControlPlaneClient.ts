@@ -39,6 +39,25 @@ export type ConnectionState =
   | "connected"
   | "revoked";
 
+/**
+ * Thrown when an approval decision, steering message or PTY input is handed over while the
+ * encrypted tunnel is not open, so the caller never reports a frame as sent when it was not.
+ * `message` is written for the UI and can be shown as is.
+ */
+export class NotConnectedError extends Error {
+  readonly connectionState: ConnectionState;
+
+  constructor(connectionState: ConnectionState, what: string) {
+    super(
+      connectionState === "revoked"
+        ? `Couldn't send ${what}: this device no longer has remote access. Nothing was sent.`
+        : `Couldn't send ${what}: not connected to the relay. Nothing was sent; try again once connected.`,
+    );
+    this.name = "NotConnectedError";
+    this.connectionState = connectionState;
+  }
+}
+
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
   readonly hostEpoch: number;
@@ -224,7 +243,7 @@ export class ControlPlaneClient {
           let coreOnError: ((error: unknown) => void) | null = null;
 
           socket.onopen = () => {
-            this.socketOpen = true;
+            if (this.tunnel === socket) this.socketOpen = true;
             coreOnOpen?.();
             // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
             this.requestInboxSnapshot();
@@ -238,8 +257,8 @@ export class ControlPlaneClient {
           };
 
           socket.onclose = (event) => {
-            this.socketOpen = false;
             if (this.tunnel === socket) {
+              this.socketOpen = false;
               this.tunnel = null;
             }
             coreOnClose?.(event.code, event.reason ?? "");
@@ -368,11 +387,21 @@ export class ControlPlaneClient {
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Throws `NotConnectedError` when the tunnel is not open. It also leaves a banner, because a
+   * decision made from a lock-screen notification has no screen to show the error on.
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
-    if (!this.tunnel) {
-      return;
+    if (!this.isTunnelOpen()) {
+      const error = new NotConnectedError(this.state.connectionState, "the approval decision");
+      this.pushBanner({
+        severity: "warning",
+        kind: "not_applied",
+        title: "Decision Not Sent",
+        message: error.message,
+        ticket_id: signedDecision.ticket_id,
+      });
+      throw error;
     }
     this.coreClient.sendApprovalDecision(signedDecision);
   }
@@ -448,9 +477,10 @@ export class ControlPlaneClient {
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
-    if (this.tunnel) {
-      this.coreClient.sendSteeringConfirm(req);
+    if (!this.isTunnelOpen()) {
+      throw new NotConnectedError(this.state.connectionState, "the steering message");
     }
+    this.coreClient.sendSteeringConfirm(req);
     const isQueued = req.expect_route === "queued_next_turn";
     return {
       request_id: req.request_id,
@@ -468,7 +498,8 @@ export class ControlPlaneClient {
 
   /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * are both valid. Fails closed otherwise, and throws `NotConnectedError` when the tunnel is
+   * not open.
    */
   sendPtyInput(
     sessionKey: string,
@@ -496,8 +527,8 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
-    if (!this.tunnel) {
-      return;
+    if (!this.isTunnelOpen()) {
+      throw new NotConnectedError(this.state.connectionState, "the terminal input");
     }
     this.coreClient.sendEvent({
       type: "pty_input",
@@ -670,6 +701,11 @@ export class ControlPlaneClient {
       openTickets:
         connectionState === "revoked" ? [] : Array.from(coreState.openApprovals.values()),
     });
+  }
+
+  /** A tunnel still in its handshake only queues frames, and drops them if it never opens. */
+  private isTunnelOpen(): boolean {
+    return this.tunnel !== null && this.socketOpen;
   }
 
   private buildMobileRequestUri(coreRequestUri: string): string {

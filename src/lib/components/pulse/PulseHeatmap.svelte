@@ -6,6 +6,7 @@
   import type { HeatmapDay, PulseCommitSummary } from "../../pulse/types";
   import { repoStore } from "../../stores/repoStore";
   import { filterStore } from "../../stores/filterStore";
+  import { focusGridCell, nextGridCell, type GridCell } from "../../dom/dataGrid";
   import SettingSegment from "../SettingSegment.svelte";
   import Activity from "@lucide/svelte/icons/activity";
 
@@ -17,10 +18,19 @@
     now?: number;
   } = $props();
 
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
   let mode = $state<"count" | "churn">("count");
   let hoveredDay = $state<HeatmapDay | null>(null);
 
   const weeks = $derived(computeHeatmap(commits, 53, now, mode));
+
+  let gridEl = $state<HTMLElement | null>(null);
+  let focusedCell = $state<GridCell | null>(null);
+  // The one cell in the Tab order: today until the reader moves elsewhere.
+  const tabCell = $derived(
+    focusedCell ?? { row: new Date(now).getDay(), col: weeks.length - 1 },
+  );
 
   // Determine month labels across the top
   const monthLabels = $derived.by(() => {
@@ -67,11 +77,20 @@
     repoStore.setActiveTab("history");
   }
 
-  function handleDayKey(day: HeatmapDay, event: KeyboardEvent) {
+  function describeDay(day: HeatmapDay): string {
+    return `${day.date}: ${day.count} commit${day.count === 1 ? "" : "s"} (+${day.additions} / -${day.deletions})`;
+  }
+
+  function handleDayKey(day: HeatmapDay, cell: GridCell, event: KeyboardEvent) {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       handleDayClick(day);
+      return;
     }
+    const next = nextGridCell(cell, dayNames.length, weeks.length, event);
+    if (!next) return;
+    event.preventDefault();
+    focusGridCell(gridEl, next);
   }
 </script>
 
@@ -97,8 +116,8 @@
   <!-- Heatmap Calendar Grid -->
   <div class="overflow-x-auto pb-1 select-none">
     <div class="inline-flex flex-col gap-1 min-w-[720px]">
-      <!-- Month headers -->
-      <div class="flex text-micro text-textMuted h-4 relative">
+      <!-- Month headers: visual only, every day cell is named by its full date -->
+      <div class="flex text-micro text-textMuted h-4 relative" aria-hidden="true">
         <div class="w-6 shrink-0"></div>
         <div class="flex-1 flex relative">
           {#each monthLabels as month}
@@ -113,40 +132,52 @@
       </div>
 
       <!-- 7 rows x 53 columns -->
-      <div class="flex gap-1">
-        <!-- Day labels column -->
-        <div class="flex flex-col justify-between text-micro text-textMuted w-6 pt-0.5 pb-0.5 shrink-0">
-          <span class="h-2.5">Sun</span>
-          <span class="h-2.5">Tue</span>
-          <span class="h-2.5">Thu</span>
-          <span class="h-2.5">Sat</span>
-        </div>
-
-        <!-- Weeks -->
-        <div class="flex gap-[3px] flex-1">
-          {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-[3px]">
-              {#each week.days as day, dIdx (dIdx)}
+      <div
+        bind:this={gridEl}
+        role="grid"
+        aria-label="Contribution calendar"
+        class="flex flex-col gap-[3px]"
+      >
+        {#each dayNames as dayName, dIdx (dIdx)}
+          <div role="row" class="flex gap-1">
+            <!-- Every other day is labelled on screen; all seven are named. -->
+            <div
+              role="rowheader"
+              class="w-6 h-[10.5px] flex items-center text-micro text-textMuted shrink-0"
+            >
+              <span class={dIdx % 2 === 0 ? "" : "sr-only"}>{dayName}</span>
+            </div>
+            <div class="flex gap-[3px] flex-1">
+              {#each weeks as week, wIdx (week.weekIndex)}
+                {@const day = week.days[dIdx]}
                 {#if day}
                   <!-- Justified: interactive calendar cell navigates to history on click -->
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <div
                     role="gridcell"
-                    tabindex="0"
+                    tabindex={tabCell.row === dIdx && tabCell.col === wIdx ? 0 : -1}
+                    data-grid-row={dIdx}
+                    data-grid-col={wIdx}
+                    aria-label={describeDay(day)}
                     onclick={() => handleDayClick(day)}
-                    onkeydown={(e) => handleDayKey(day, e)}
+                    onkeydown={(e) => handleDayKey(day, { row: dIdx, col: wIdx }, e)}
+                    onfocus={() => {
+                      focusedCell = { row: dIdx, col: wIdx };
+                      hoveredDay = day;
+                    }}
+                    onblur={() => (hoveredDay = null)}
                     onmouseenter={() => (hoveredDay = day)}
                     onmouseleave={() => (hoveredDay = null)}
                     class="w-[10.5px] h-[10.5px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer {cellColor(day.level)}"
-                    title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
+                    title={describeDay(day)}
                   ></div>
                 {:else}
-                  <div class="w-[10.5px] h-[10.5px]"></div>
+                  <div role="gridcell" class="w-[10.5px] h-[10.5px]"></div>
                 {/if}
               {/each}
             </div>
-          {/each}
-        </div>
+          </div>
+        {/each}
       </div>
     </div>
   </div>

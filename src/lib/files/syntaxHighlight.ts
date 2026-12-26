@@ -77,6 +77,69 @@ export function detectLanguageFromPath(filePath: string): SupportedLanguage {
   return "plaintext";
 }
 
+/**
+ * Languages the Rust highlighter has a grammar for and the tokenizer below
+ * does not, by file extension. The names are ones `cmd_syntax_highlight`
+ * resolves (`src-tauri/src/syntax/mod.rs` tests each of them).
+ */
+const BACKEND_LANGUAGE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
+  ["java", "java"],
+  ["kt", "kotlin"],
+  ["kts", "kotlin"],
+  ["swift", "swift"],
+  ["rb", "ruby"],
+  ["rake", "ruby"],
+  ["gemspec", "ruby"],
+  ["podspec", "ruby"],
+  ["php", "php"],
+  ["phtml", "php"],
+  ["cs", "csharp"],
+  ["csx", "csharp"],
+  ["scala", "scala"],
+  ["sbt", "scala"],
+  ["groovy", "groovy"],
+  ["gradle", "groovy"],
+  ["pl", "perl"],
+  ["pm", "perl"],
+  ["lua", "lua"],
+  ["r", "r"],
+  ["hs", "haskell"],
+  ["clj", "clojure"],
+  ["erl", "erlang"],
+  ["hrl", "erlang"],
+  ["ml", "ocaml"],
+  ["mli", "ocaml"],
+  ["m", "objective-c"],
+  ["mm", "objective-c++"],
+]);
+
+/** Ruby files that go by name rather than extension. */
+const RUBY_FILENAMES: ReadonlySet<string> = new Set([
+  "gemfile",
+  "rakefile",
+  "podfile",
+  "fastfile",
+  "vagrantfile",
+  "brewfile",
+]);
+
+/**
+ * The language name to ask the Rust highlighter for.
+ *
+ * The same answer as {@link detectLanguageFromPath} wherever that has one.
+ * Otherwise a language only the backend can colour, or "plaintext".
+ */
+export function detectLanguageHintFromPath(filePath: string): string {
+  const language = detectLanguageFromPath(filePath);
+  if (language !== "plaintext") return language;
+  const base = filePath.slice(Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")) + 1).toLowerCase();
+  if (RUBY_FILENAMES.has(base)) return "ruby";
+  const dot = base.lastIndexOf(".");
+  // A file called just `php` or `r` has no extension to go by.
+  if (dot === -1) return "plaintext";
+  return BACKEND_LANGUAGE_BY_EXTENSION.get(base.slice(dot + 1)) ?? "plaintext";
+}
+
 const JS_KEYWORDS = new Set([
   "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
   "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",

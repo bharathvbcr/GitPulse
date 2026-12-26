@@ -343,6 +343,7 @@
                 <input
                   type="text"
                   readonly
+                  aria-label="New shortcut for {entry.label}"
                   value="Press keys… (Esc cancels)"
                   class="gp-field w-44 text-center font-mono text-micro text-accent"
                   data-testid="keybindings-record-input"
@@ -424,6 +425,7 @@
 
       <textarea
         class="gp-field-multi w-full min-h-24 font-mono text-micro"
+        aria-label="Waylode config JSON to import"
         placeholder="Paste Waylode config JSON here to import…"
         bind:value={importJsonText}
         data-testid="config-import-textarea"

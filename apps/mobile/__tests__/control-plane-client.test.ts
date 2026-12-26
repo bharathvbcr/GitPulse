@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeReconnectDelayMs,
   ControlPlaneClient,
+  NotConnectedError,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   RELAY_CLOSE_REVOKED_OR_DOWNGRADED,
@@ -17,7 +18,12 @@ import {
   utf8ToBase64,
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
-import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
+import type {
+  ApprovalTicket,
+  SessionSnapshot,
+  SignedApprovalDecision,
+  SteeringConfirmReq,
+} from "../src/protocol/types";
 
 function makeTicket(id: string): ApprovalTicket {
   return {
@@ -407,6 +413,135 @@ describe("ControlPlaneClient state machine", () => {
         expect(delay).toBeLessThanOrEqual(RECONNECT_MAX_MS);
       }
     }
+  });
+});
+
+describe("sending while the tunnel is not open", () => {
+  const decision: SignedApprovalDecision = {
+    host_id: "host-1",
+    ticket_id: "tkt-offline",
+    input_sha256: "a".repeat(64),
+    decision: "deny",
+    issued_at: 1_700_000_000,
+    expires_at: 1_700_000_300,
+    nonce: "nonce-offline-1",
+    device_id: "ios-device-1",
+    sig_p256_der_b64: "MEUCIQDoff==",
+  };
+  const steering: SteeringConfirmReq = {
+    request_id: "req-offline-1",
+    session_key: "agy:repo:1",
+    expect_route: "peer_inbox",
+    text: "Check failing test",
+    signed: {
+      host_id: "host-1",
+      session_key: "agy:repo:1",
+      request_id: "req-offline-1",
+      expect_route: "peer_inbox",
+      text_sha256: "e".repeat(64),
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_000_300,
+      nonce: "nonce-offline-2",
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDoff==",
+    },
+  };
+
+  function grantPty(client: ControlPlaneClient) {
+    client.setPtyGrant({
+      session_key: "agy:repo:1",
+      host_id: "host-1",
+      device_id: "ios-device-1",
+      scope: "pty.input",
+      granted_at_ms: 1_699_999_990_000,
+      expires_at_ms: 1_700_000_060_000,
+      audit_id: "grant-42",
+    });
+  }
+
+  async function expectNothingSends({ client, sent }: ReturnType<typeof createHarness>) {
+    grantPty(client);
+    sent.length = 0;
+    expect(() => client.submitApprovalDecision(decision)).toThrow(NotConnectedError);
+    await expect(client.confirmSteering(steering)).rejects.toBeInstanceOf(NotConnectedError);
+    expect(() =>
+      client.sendPtyInput("agy:repo:1", utf8ToBase64("ls\n"), 1_699_999_995_000),
+    ).toThrow(NotConnectedError);
+    expect(sent).toEqual([]);
+  }
+
+  it("refuses approvals, steering and PTY input before connect()", async () => {
+    await expectNothingSends(createHarness());
+  });
+
+  it("refuses them while the handshake is still running", async () => {
+    const harness = createHarness();
+    harness.client.connect();
+    await expectNothingSends(harness);
+  });
+
+  it("refuses them after the socket drops and sends again after a reconnect", async () => {
+    const harness = createHarness();
+    const { client, sent, getSocket } = harness;
+    client.connect();
+    getSocket().onopen?.();
+    getSocket().onclose?.({ code: 1006, reason: "network lost" });
+    await expectNothingSends(harness);
+
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+    client.submitApprovalDecision(decision);
+    expect((await client.confirmSteering(steering)).status).toBe("delivered");
+    expect(sent.map((m) => m.type)).toEqual(["approval_decide", "steering_confirm_req"]);
+  });
+
+  it("keeps sending when the close of a replaced socket arrives late", () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    const first = getSocket();
+    first.onopen?.();
+    client.disconnect();
+    client.connect();
+    getSocket().onopen?.();
+    first.onclose?.({ code: 1000, reason: "client_disconnect" });
+
+    sent.length = 0;
+    client.submitApprovalDecision(decision);
+    expect(sent.map((m) => m.type)).toEqual(["approval_decide"]);
+  });
+
+  it("stays closed when a replaced socket opens late", async () => {
+    const harness = createHarness();
+    const { client, getSocket } = harness;
+    client.connect();
+    const first = getSocket();
+    client.disconnect();
+    client.connect();
+    first.onopen?.();
+    await expectNothingSends(harness);
+  });
+
+  it("says that a revoked device has no remote access, not to try again", () => {
+    const { client, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    getSocket().onclose?.({ code: RELAY_CLOSE_REVOKED_OR_DOWNGRADED, reason: "revoked" });
+    expect(() => client.submitApprovalDecision(decision)).toThrow(
+      "Couldn't send the approval decision: this device no longer has remote access. Nothing was sent.",
+    );
+  });
+
+  it("says that nothing was sent, and leaves a banner for an unsent decision", () => {
+    const { client } = createHarness();
+    expect(() => client.submitApprovalDecision(decision)).toThrow(
+      "Couldn't send the approval decision: not connected to the relay. Nothing was sent; try again once connected.",
+    );
+    expect(client.getState().banners[0]).toMatchObject({
+      kind: "not_applied",
+      title: "Decision Not Sent",
+      ticket_id: "tkt-offline",
+    });
   });
 });
 

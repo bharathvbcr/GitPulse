@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { maviAgentRows, maviHeadline } from "./agentsRows";
+import type { AgentFilter } from "../agents/plane";
+import { matchesMaviFilter, maviAgentRows, maviHeadline } from "./agentsRows";
 import type { ThreadRecord, ThreadStatus } from "./threads";
 import type { MaviPhase } from "./types";
 
@@ -50,6 +51,24 @@ describe("maviAgentRows", () => {
     expect(keys("attention")).toEqual(["a", "c"]);
     expect(keys("live")).toEqual(["a", "b", "e"]);
     expect(keys("parallel")).toEqual([]);
+  });
+
+  it("lists only finished threads under Notifications and none under Gaps", () => {
+    const more = [...records, record("f"), record("r")];
+    const status = (r: ThreadRecord): ThreadStatus => (r.key === "f" ? "done" : r.key === "r" ? "review" : statusOf(r));
+    const keys = (filter: AgentFilter) =>
+      maviAgentRows(more, summaryOf, status, { filter, scope: null, sameRepo: same }).map((r) => r.key);
+    expect(keys("notifications")).toEqual(["f"]);
+    expect(keys("gaps")).toEqual([]);
+    expect(keys("attention")).toEqual(["a", "c", "r"]);
+    expect(keys("all")).toHaveLength(more.length);
+  });
+
+  it("answers every filter for one row", () => {
+    const filters: readonly AgentFilter[] = ["all", "attention", "notifications", "gaps", "live", "parallel"];
+    const matching = (row: Parameters<typeof matchesMaviFilter>[0]) => filters.filter((f) => matchesMaviFilter(row, f));
+    expect(matching({ live: true, needsAction: false, status: "done" })).toEqual(["all", "notifications", "live"]);
+    expect(matching({ live: false, needsAction: true, status: "failed" })).toEqual(["all", "attention"]);
   });
 
   it("keeps a repository scope, which an SSH thread never matches", () => {

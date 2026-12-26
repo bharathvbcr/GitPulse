@@ -230,6 +230,7 @@
         type="password"
         autocomplete="off"
         spellcheck="false"
+        aria-label="Anthropic API key"
         placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
         class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
         bind:value={draft}

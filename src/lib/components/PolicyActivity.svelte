@@ -393,6 +393,7 @@
           <input
             type="text"
             class="gp-field flex-1 min-w-48 font-mono text-xs"
+            aria-label="Command to simulate"
             placeholder="Simulate command (e.g. git push --force origin feat)…"
             bind:value={simCommand}
             data-testid="policy-dry-run-input"
@@ -400,6 +401,7 @@
           <input
             type="text"
             class="gp-field w-40 font-mono text-xs"
+            aria-label="Working directory"
             placeholder="Working dir (optional)"
             bind:value={simWorkingDir}
             data-testid="policy-dry-run-workdir"

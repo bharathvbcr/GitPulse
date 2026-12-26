@@ -502,7 +502,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 586 with cmd_github_review_requests (pull requests waiting for your review).
     // 587 with cmd_get_range_files (the files a branch comparison changes).
     // 589 with cmd_stash_files and cmd_stash_file_diff (a stash entry file by file).
-      expect(found.size).toBe(589);
+    // 590 with cmd_get_file_history (one file's commits, followed through renames).
+      expect(found.size).toBe(590);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

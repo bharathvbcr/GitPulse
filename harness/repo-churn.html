@@ -89,6 +89,7 @@
         cmd_watch_repo: (a) => a.repoPath, cmd_unwatch_repo: () => null,
         cmd_list_repo_files: () => ["README.md", "src/a.ts"],
         cmd_get_commit_graph: () => ({ nodes: [graphNode("c".repeat(40))], edges: [], total_commits: 1, truncated: false }),
+        cmd_get_file_history: () => ({ entries: [], has_more: false }),
         cmd_set_recent_menu: () => null, cmd_workspace_sync: () => ({ repos: [] }),
         cmd_devcouncil_init: () => ({ repo: REPO, state_dir: `${REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" },
           workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
