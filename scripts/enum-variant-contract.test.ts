@@ -153,6 +153,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "terminal::orchestrate wire type: gitpulse-mcp and `gitpulse-hook term` send it inside `desktop::instance::Request::TerminalOrchestrate` over the profile's unix socket to the running owner; both ends are Rust, and the frontend sees only the `TerminalChildSpawnedPayload` and `TerminalOpenFileRequestPayload` event structs",
   ],
   [
+    "ThreadCall",
+    "delegation wire type: waylode-mcp sends it to the running owner over the profile's unix socket; both ends are Rust, and the frontend uses the `cmd_mavi_delegat*` commands instead",
+  ],
+  [
+    "WaitMode",
+    "part of `ThreadCall::Wait` (waylode-mcp to the running owner); the frontend never waits and never sees it",
+  ],
+  [
     "HostFrame",
     "terminal::host::proto wire type: gitpulse-ptyd to the app over the terminal host socket; both ends are Rust, and the frontend sees only the Tauri events and channel bytes the app makes of it",
   ],

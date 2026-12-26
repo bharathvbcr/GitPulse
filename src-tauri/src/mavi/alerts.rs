@@ -202,6 +202,9 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            thread_key: None,
+            parent_key: None,
+            launcher_id: None,
         }
     }
 

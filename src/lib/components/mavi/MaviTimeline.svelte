@@ -26,6 +26,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import MarkdownBody from "../MarkdownBody.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviDelegationResults from "./MaviDelegationResults.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
@@ -560,6 +561,8 @@
               </div>
             </div>
           {/if}
+        {:else if row.item.kind === "delegation_results"}
+          <div class="mavi-row"><MaviDelegationResults text={row.item.text} /></div>
         {:else if row.item.kind === "assistant"}
           <div class="mavi-row {textClass} text-textPrimary">
             {#if row.item.final && !row.item.streaming}

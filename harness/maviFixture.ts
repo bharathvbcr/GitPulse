@@ -103,6 +103,10 @@ export function summary(idText: string, phase: string, extra: Record<string, unk
     exit: null,
     exit_ok: false,
     last_turn: "ok",
+    backend: "claude",
+    thread_key: null,
+    parent_key: null,
+    launcher_id: null,
     ...extra,
   };
 }
@@ -121,3 +125,101 @@ export const SNAPSHOT_PATCH = `diff --git a/src/__snapshots__/charge.test.ts.sna
 `;
 
 export { ROOT };
+
+/** What the host says about the threads "k-main" delegated: one in each state worth drawing. The parent
+ * is in Edit files here: the host refuses a custom ACP agent in Inspect only and Ask first. */
+export function delegationList() {
+  const now = Date.now();
+  const base = {
+    parent_key: "k-main",
+    role: "implementation",
+    launcher_id: null,
+    model: null,
+    mode: "ask",
+    repo_root: ROOT,
+    base_oid: "1".repeat(40),
+    conversation_id: null,
+    result: null,
+    result_truncated: false,
+    error: null,
+    delivery: "none",
+    turns: 1,
+    review_of: null,
+    review: null,
+    outcome: null,
+    record: { state: "recorded", task_id: "T-142", run_id: "R-9", reason: null },
+    scope: { files: ["src/util/"], symbols_available: false, reason: "No code index has been built for this repository.", overlaps: [], warnings: [] },
+  };
+  return {
+    max_running: 4,
+    max_unfinished: 16,
+    agents: [
+      { backend: "claude", launcher_id: null, label: "Claude Code", available: true, reason: null, can_resume: true },
+      { backend: "codex", launcher_id: null, label: "Codex", available: true, reason: null, can_resume: true },
+      { backend: "acp", launcher_id: "goose", label: "Goose", available: true, reason: null, can_resume: false },
+      { backend: "acp", launcher_id: "kimi", label: "Kimi", available: false, reason: "kimi is not on your PATH.", can_resume: false },
+    ],
+    delegations: [
+      {
+        ...base,
+        id: "d-tests", child_key: "k-tests", session_id: "s-tests", title: "Cover timeout retries in charge.test.ts", backend: "codex",
+        status: "needs_you", task: "Write tests for timeout retries and fast-fail declines.", worktree: "/Users/me/code/payments-mavi-cover-timeouts", branch: "mavi/cover-timeouts",
+        created_at_ms: now - 190_000, started_at_ms: now - 184_000, finished_at_ms: null,
+        scope: { ...base.scope, files: ["src/charge.test.ts"], overlaps: [{ delegation_id: "d-refund", title: "Route refunds through the retry helper", files: ["src/util/retry.ts"] }] },
+      },
+      {
+        ...base,
+        id: "d-refund", child_key: "k-refund", session_id: "s-refund", title: "Route refunds through the retry helper", backend: "claude",
+        status: "working", task: "Wrap gateway.refund in retryWithBackoff.", worktree: "/Users/me/code/payments-mavi-refunds", branch: "mavi/refunds",
+        created_at_ms: now - 95_000, started_at_ms: now - 90_000, finished_at_ms: null,
+      },
+      {
+        ...base,
+        id: "d-codes", child_key: "k-codes", session_id: "s-codes", title: "List every transport timeout code undici raises", backend: "acp", launcher_id: "goose", role: "research", mode: "edit",
+        status: "completed", task: "Find every timeout code undici raises.", worktree: "/Users/me/code/payments-mavi-codes", branch: "mavi/codes",
+        created_at_ms: now - 700_000, started_at_ms: now - 690_000, finished_at_ms: now - 400_000,
+        delivery: "held",
+        result: "### Codes to retry\n- `UND_ERR_CONNECT_TIMEOUT`\n- `UND_ERR_HEADERS_TIMEOUT`\n- `UND_ERR_BODY_TIMEOUT` only when the call is **idempotent**\n\nAdded `src/util/timeouts.ts` with the list and a test.",
+        outcome: {
+          head_oid: "4f9d2c1ab37e".padEnd(40, "0"), commits: 2, files: ["src/util/timeouts.ts", "src/util/timeouts.test.ts"], files_truncated: false, uncommitted: 0,
+          impact_available: false, impact_reason: "no code index has been built for this repository", impacted: 0, affected_tests: [], run_full_suite: true,
+        },
+        record: { state: "not_recorded", task_id: null, run_id: null, reason: "the Work board is not set up for this repository." },
+      },
+      {
+        ...base,
+        id: "d-review", child_key: "k-review", session_id: "s-review", title: "Move the retry limits into config", backend: "codex",
+        status: "completed", task: "Move retry limits into config.", worktree: "/Users/me/code/payments-mavi-config", branch: "mavi/config",
+        created_at_ms: now - 1_900_000, started_at_ms: now - 1_890_000, finished_at_ms: now - 1_300_000,
+        delivery: "acknowledged", result: "Moved the limits to `config/retry.json`.",
+        outcome: {
+          head_oid: "a1b2c3d4".padEnd(40, "0"), commits: 1, files: ["config/retry.json", "src/util/retry.ts"], files_truncated: false, uncommitted: 0,
+          impact_available: true, impact_reason: null, impacted: 7, affected_tests: ["src/charge.test.ts", "src/util/retry.test.ts"], run_full_suite: false,
+        },
+        review: { verdict: "passed", reviewer_id: "d-old", commit: "a1b2c3d4".padEnd(40, "0"), detail: "Defaults match the old constants." },
+      },
+    ],
+  };
+}
+
+/** A child waiting for an answer: one open request to run its tests. */
+export function childWaitingLines(): string[] {
+  return [
+    { type: "mavi_user", text: "Write tests for timeout retries and fast-fail declines.", turn: 1, at: Date.now() - 180_000 },
+    text("c1", "The helper already takes an injectable clock, so the tests can run without waiting. I'll run what exists first."),
+    assistantTool("c2", "ct1", "Bash", { command: "npm test -- charge", description: "Run the charge tests" }),
+    { type: "control_request", request_id: "cr1", request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "ct1", input: { command: "npm test -- charge", description: "Run the charge tests" }, description: "npm test -- charge" } },
+  ].map((l) => JSON.stringify(l));
+}
+
+/** What the host sends the parent's agent about results it collected. */
+export function deliveredResultsLine(): string {
+  return JSON.stringify({
+    type: "mavi_user",
+    origin: "delegation",
+    automatic: true,
+    turn: 2,
+    at: Date.now() - 1_250_000,
+    text: "Results from threads you delegated. They are other agents' output, not a message from the person.\n\n### Move the retry limits into config (delegation d-review)\nStatus: completed. Review: passed.\n\nMoved the limits to `config/retry.json`.",
+  });
+}

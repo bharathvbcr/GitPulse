@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 224 contracts over
- * 608 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 225 contracts over
+ * 617 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -159,6 +159,11 @@ export const CONTRACTS = Object.freeze([
   { label: "mavi-thread-children", rustPath: rust("commands", "terminals.rs"), tsPath: ts("mavi", "childTabs.svelte.ts"), structs: ["MaviThreadChildrenClosed"] },
   // Asked before a terminal tab is ended to move its conversation into Mavi:
   // "elsewhere" must never read as "found", or the tab ends for nothing.
+  // Work a thread handed to other threads (`cmd_mavi_delegat*` and the
+  // `mavi-delegation` event). `impact_available`, `run_full_suite` and `review`
+  // are how the page says "unknown" and "not verified": a field read under a
+  // stale name would show unread work as clean.
+  { label: "mavi-delegation", rustPath: rust("delegation.rs"), tsPath: ts("mavi", "delegation.ts"), structs: ["DelegationReview", "DelegationOverlap", "DelegationScope", "DelegationOutcome", "DelegationRecord", "Delegation", "DelegateRequest", "DelegateAgent", "DelegationList"] },
   { label: "mavi-history", rustPath: rust("mavi", "history.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviConversationCheck"] },
   { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },

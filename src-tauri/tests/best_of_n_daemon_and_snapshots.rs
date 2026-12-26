@@ -380,6 +380,15 @@ fn daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable() {
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     assert!(sock_path.exists(), "daemon socket was not created");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "another account could open the daemon's socket"
+        );
+    }
 
     let list_res = call_daemon_rpc(
         "best_of_n.list",

@@ -16,6 +16,7 @@ import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../..
 const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
+const launchersSource = readFileSync(new URL("../../mavi/launchers.svelte.ts", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
 const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
 const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
@@ -315,9 +316,12 @@ describe("MaviNewThread Codex and ACP agents", () => {
   });
 
   it("offers Codex and the ACP launchers from Settings, and names the backend when starting", () => {
-    expect(newThreadSource).toContain('onclick={() => switchAgent("codex")}');
-    expect(newThreadSource).toContain('(await listCustomLaunchers()).filter((profile) => profile.mode === "acp")');
-    expect(newThreadSource).toContain('switchAgent("acp", profile.id);');
+    expect(newThreadSource).toContain("switchAgent(kind, launcher);");
+    expect(newThreadSource).toContain('{@render agentChoice("codex", null, "Codex")}');
+    expect(newThreadSource).toContain("{#each acpLaunchers.profiles as profile (profile.id)}");
+    expect(newThreadSource).toContain('{@render agentChoice("acp", profile.id, profile.label, profile.binary)}');
+    expect(launchersSource).toContain("(await listCustomLaunchers()) ?? []");
+    expect(launchersSource).toContain('all.filter((p) => p.mode === "acp")');
     expect(newThreadSource).toContain("backend: agent,");
     expect(newThreadSource).toContain("...(selectedAcpLauncher ? { launcherId: selectedAcpLauncher.id } : {}),");
   });

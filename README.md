@@ -85,7 +85,7 @@ Waylode has 5 views. **Fleet**, **Tasks**, **Agents** and the terminal dock are 
 | View | What you do there |
 | --- | --- |
 | **Work** | Track work in flight, resolve conflicts, manage worktrees and tasks |
-| **Mavi** *(from beta.2)* | Talk to a Claude Code agent, approve its tool calls and review each turn's changes |
+| **Mavi** *(from beta.2)* | Talk to a coding agent (Claude Code, Codex or your own ACP agent), approve its tool calls, review each turn's changes and delegate work to other agents |
 | **Code** | Browse, search and blame files; explore the code map |
 | **History** | Follow commits, review diffs, find recovery points |
 | **Insights** | Check activity, coverage, dependencies, secrets and disk use |

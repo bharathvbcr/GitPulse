@@ -4524,6 +4524,12 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_claim_transfer", &[Worktrees]),
     ("waylode_kickoff_agent", &[Terminal, Worktrees]),
     ("waylode_session_teardown", &[Terminal, Worktrees]),
+    // A delegated thread is an agent of its own in a worktree made for it.
+    ("waylode_thread_delegate", &[Terminal, Worktrees]),
+    ("waylode_thread_status", &[Terminal, Worktrees]),
+    ("waylode_thread_wait", &[Terminal, Worktrees]),
+    ("waylode_thread_message", &[Terminal, Worktrees]),
+    ("waylode_thread_stop", &[Terminal, Worktrees]),
     ("waylode_add_task", &[Tasks]),
     ("waylode_import_tasks", &[Tasks]),
     ("waylode_list_tasks", &[Tasks]),

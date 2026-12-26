@@ -295,7 +295,7 @@
       </label>
     {/if}
 
-    <footer class="flex items-center gap-2 mt-3.5">
+    <footer class="flex flex-wrap items-center gap-2 mt-3.5">
       {#if denying}
         <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}

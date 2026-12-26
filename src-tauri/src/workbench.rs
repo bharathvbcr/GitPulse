@@ -57,6 +57,8 @@ mod suggest;
 pub mod terminal_command;
 mod terminal_launch;
 #[cfg(feature = "gui")]
+pub(crate) use terminal_launch::checkout;
+#[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
 pub(crate) mod verification_gate;
@@ -1814,7 +1816,7 @@ fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> Workbenc
     }
 }
 
-pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+pub(crate) fn query(store: &Store, method: &str, input: &str) -> Result<Value, WorkbenchError> {
     let response = store.workbench_request(method, input)?;
     serde_json::from_str(&response)
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))

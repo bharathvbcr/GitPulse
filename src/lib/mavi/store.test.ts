@@ -126,6 +126,9 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    thread_key: null,
+    parent_key: null,
+    launcher_id: null,
     ...extra,
   } as MaviSummary;
 }
@@ -573,6 +576,35 @@ describe("maviStore", () => {
     await store.resume(key, true);
     expect(host.started.at(-1)).toMatchObject({ resume: "c-1", acknowledged: true });
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
+  });
+
+  it("shows a thread's first replay all at once, not a line at a time", async () => {
+    const store = await freshStore();
+    const record = { target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" } as const;
+    let key = "";
+    let seen: number[] = [];
+    // Each line, as it is read, notes how much of the thread the page has so far.
+    const lines = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        seq: i + 1,
+        get line() {
+          key ||= store.records[0]!.key;
+          seen.push(store.timelines[key]?.items.length ?? 0);
+          return line({ type: "mavi_user", text: `m${i}`, turn: i + 1 });
+        },
+      }));
+    host.replays.set("s1", { entries: lines(4) });
+    await store.create(record);
+    expect(seen).toEqual([0, 0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(4);
+
+    // A resumed conversation is built again from the new session's replay.
+    host.status!(summary("s1", { phase: "ended", conversation_id: "c-1" }));
+    seen = [];
+    host.replays.set("s2", { entries: lines(3) });
+    await store.resume(key);
+    expect(seen).toEqual([0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(3);
   });
 
   it("adopts a terminal's conversation under its first prompt's title, and reuses the thread it came from", async () => {
@@ -1057,7 +1089,7 @@ describe("maviStore Codex and ACP threads", () => {
     expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", resume: conversation, model: "gpt-5" });
     // The host replays no Codex transcript, so the page's copy is not thrown away.
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user", "notice"]);
-    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Started a new agent for this thread." });
+    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Resumed this conversation." });
 
     const reloaded = await freshStore();
     expect(reloaded.record(key)).toMatchObject({ backend: "codex", conversationId: conversation });

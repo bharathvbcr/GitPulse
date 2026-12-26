@@ -37,6 +37,9 @@ pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
+// Both builds: `waylode-mcp` sends these calls and is built without the app. The
+// host that acts on them, `mavi::delegate`, is `gui`-only.
+pub mod delegation;
 #[cfg(feature = "gui")]
 pub mod desktop;
 #[cfg(not(feature = "gui"))]
@@ -653,6 +656,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
             workbench::external_changes::install(app.handle());
+            // Threads an agent delegates run in this app, whether or not a page
+            // has asked for them yet.
+            {
+                use tauri::Manager as _;
+                mavi::delegate::attach(app.handle(), &app.state::<mavi::MaviState>());
+            }
             // An agent's `done` is held in review until Manvi verifies it;
             // this starts that verification and settles the card.
             {
@@ -912,6 +921,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                                 );
                                 crate::terminal::orchestrate::execute(&terminals, &ui, call)
                             }));
+                            primary.attach_mavi_orchestrate(mavi::delegate::mailbox_sink(
+                                app.handle(),
+                            ));
                             let deliver_app = app.handle().clone();
                             primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
                                 desktop::serve_agent_deliver(&deliver_app, request)
@@ -959,6 +971,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_set_model,
             mavi::cmd_mavi_stop,
+            mavi::delegate::cmd_mavi_delegate,
+            mavi::delegate::cmd_mavi_delegations,
+            mavi::delegate::cmd_mavi_delegation_message,
+            mavi::delegate::cmd_mavi_delegation_stop,
+            mavi::delegate::cmd_mavi_delegation_deliver,
+            mavi::delegate::cmd_mavi_delegations_forget,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
             mavi::cmd_mavi_history,

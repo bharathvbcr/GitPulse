@@ -342,6 +342,45 @@ fn a_stream_that_is_refused_leaves_the_pairs_to_the_others() {
     assert_eq!(none, vec![refused; 6]);
 }
 
+/// A git before 2.49 gets a process for each merge, so the spawn gate refuses
+/// the merge and not the stream.
+#[cfg(unix)]
+#[test]
+fn a_merge_that_is_refused_does_not_spend_the_other_pairs() {
+    let (main, _parent, linked) = lanes(2);
+    let root = main.path().canonicalize().unwrap();
+    let heads: Vec<String> = linked
+        .iter()
+        .enumerate()
+        .map(|(n, lane)| {
+            commit_file(lane, "seed.txt", &format!("refused merge, lane {n}"));
+            crate::test_support::git_stdout(lane, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string()
+        })
+        .collect();
+    // One pair for each worker, then pairs that say so if anyone gets to them.
+    let mut pairs = vec![(&heads[0][..], &heads[1][..]); MERGE_STREAMS];
+    pairs.resize(40, ("not a commit", "nor this"));
+    let all: Vec<usize> = (0..pairs.len()).collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let merged = crate::engine::process::with_forced_deferral(|| {
+        merge_with_streams(&pairs, &all, deadline, &|| {
+            crate::engine::git_cli::with_git_that_holds_merge_answers(|| {
+                ObjectQuarantine::open_stream(&root, deadline).map_err(|e| e.to_string())
+            })
+        })
+    });
+    assert_eq!(merged.len(), 40);
+    for verdict in &merged {
+        assert!(
+            matches!(verdict, MergeCandidate::Unknown { reason }
+                if crate::engine::process::is_deferred_under_load(reason)),
+            "{verdict:?}"
+        );
+    }
+}
+
 #[test]
 fn a_changed_merge_attribute_is_not_answered_from_memory() {
     let (main, _parent, linked) = lanes(2);

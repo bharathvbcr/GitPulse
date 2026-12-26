@@ -4474,6 +4474,224 @@
     ],
     "type": "object"
   },
+  "waylode_thread_delegate": {
+    "additionalProperties": false,
+    "properties": {
+      "agent": {
+        "description": "Which agent runs the thread",
+        "enum": [
+          "claude",
+          "codex",
+          "acp"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "files": {
+        "description": "Files or folders the work is expected to touch (each item at most 1024 bytes, UTF-8)",
+        "items": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "force": {
+        "description": "Go ahead over a refused scope check",
+        "type": "boolean"
+      },
+      "launcher_id": {
+        "description": "Id of the custom ACP agent (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "mode": {
+        "description": "Permission mode",
+        "enum": [
+          "inspect",
+          "ask",
+          "edit",
+          "auto_review",
+          "preapproved"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "model": {
+        "description": "Model for that agent (at most 200 bytes, UTF-8)",
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "review_of": {
+        "description": "Id of a finished delegation to review (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "role": {
+        "description": "What kind of work it is",
+        "enum": [
+          "implementation",
+          "research",
+          "review",
+          "test",
+          "general"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "task": {
+        "description": "What the thread should do (at most 32768 bytes, UTF-8)",
+        "maxLength": 32768,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Work board card this belongs to (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Short name for the thread (at most 120 characters)",
+        "maxLength": 120,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "task",
+      "agent"
+    ],
+    "type": "object"
+  },
+  "waylode_thread_message": {
+    "additionalProperties": false,
+    "properties": {
+      "delegation_id": {
+        "description": "The delegation (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "interrupt": {
+        "description": "End its running turn first",
+        "type": "boolean"
+      },
+      "message": {
+        "description": "What it should do next (at most 16384 bytes, UTF-8)",
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "delegation_id",
+      "message"
+    ],
+    "type": "object"
+  },
+  "waylode_thread_status": {
+    "additionalProperties": false,
+    "properties": {
+      "delegation_id": {
+        "description": "One delegation (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_thread_stop": {
+    "additionalProperties": false,
+    "properties": {
+      "delegation_id": {
+        "description": "The delegation to stop (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "delegation_id"
+    ],
+    "type": "object"
+  },
+  "waylode_thread_wait": {
+    "additionalProperties": false,
+    "properties": {
+      "delegation_ids": {
+        "description": "The delegations to wait for (each item at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "type": "array"
+      },
+      "mode": {
+        "description": "Wait mode",
+        "enum": [
+          "any",
+          "all"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "timeout_ms": {
+        "description": "Longest wait in milliseconds",
+        "maximum": 45000,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo_path",
+      "delegation_ids"
+    ],
+    "type": "object"
+  },
   "waylode_turn_checkpoints": {
     "additionalProperties": false,
     "properties": {

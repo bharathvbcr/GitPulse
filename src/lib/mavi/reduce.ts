@@ -137,6 +137,18 @@ function scratchOf(state: ThreadState): Scratch {
   return s;
 }
 
+/**
+ * Gives `to`, the same thread in another object (a copy of `from`, or the
+ * `$state` proxy made from it), the scratch `from` was reduced with. Without
+ * it a message half streamed would lose the rest of its text. Scratch names
+ * items by id and never holds one, so it fits either object.
+ */
+export function carryScratch(from: ThreadState, to: ThreadState): void {
+  const s = scratchOf(from);
+  const streams = new Map([...s.streams].map(([key, stream]) => [key, { ...stream, blocks: new Map(stream.blocks) }]));
+  scratch.set(to, { ...s, streams });
+}
+
 /** Items dropped at once past the cap, so a long thread does not reindex per line. */
 const TRIM_CHUNK = 200;
 
@@ -686,6 +698,12 @@ function onMavi(state: ThreadState, line: Json): void {
       state.turn = Math.max(state.turn, turn);
       state.turnStartedAt = state.lineAt;
       stopWaiting(state);
+      if (line.origin === "delegation") {
+        // The host handing over what delegated threads reported: other agents'
+        // output, folded on its own, never a bubble in the person's voice.
+        push(state, { kind: "delegation_results", id: `deleg:${turn}:${uid(state)}`, turn, text: str(line.text) ?? "", at: num(line.at) });
+        break;
+      }
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.

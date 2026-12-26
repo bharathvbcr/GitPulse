@@ -93,7 +93,8 @@ describe("thread records in storage", () => {
     expect(codex).not.toHaveProperty("launcherId");
     expect(acp).toMatchObject({ key: "acp", backend: "acp", launcherId: "opencode" });
     expect(claude).not.toHaveProperty("backend");
-    expect(odd).not.toHaveProperty("backend");
+    // Not kept as Claude Code: resuming it would start a different agent.
+    expect(odd).toBeUndefined();
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
