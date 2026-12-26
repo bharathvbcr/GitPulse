@@ -4,8 +4,8 @@
 //! Read-only, non-destructive importers for migrating repositories, workspace
 //! groups, and MCP server entries from VS Code / Cursor (`.code-workspace`
 //! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, GitHub Desktop
-//! (its IndexedDB repository list), Claude Code (`~/.claude.json`), and Codex
-//! (`~/.codex/config.toml`).
+//! (its IndexedDB repository list), Sublime Merge (its session file), Claude
+//! Code (`~/.claude.json`), and Codex (`~/.codex/config.toml`).
 //!
 //! Never mutates any external configuration file.
 
@@ -53,6 +53,7 @@ pub enum ImportSourceFilter {
     Cursor,
     GitKraken,
     GitHubDesktop,
+    SublimeMerge,
     ClaudeCode,
     Codex,
     CodeWorkspace,
@@ -69,6 +70,7 @@ impl ImportSourceFilter {
             "cursor" => Ok(Self::Cursor),
             "gitkraken" | "git_kraken" => Ok(Self::GitKraken),
             "github_desktop" | "githubdesktop" => Ok(Self::GitHubDesktop),
+            "sublime_merge" | "sublimemerge" => Ok(Self::SublimeMerge),
             "claude" | "claude_code" | "claudecode" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
             "code_workspace" | "workspace" => Ok(Self::CodeWorkspace),
@@ -168,6 +170,17 @@ pub fn preview_workspace_imports_with_roots(
         roots.extend(appdata.map(Path::to_path_buf));
         for root in roots {
             scan_github_desktop(&root.join("GitHub Desktop"), &mut acc);
+        }
+    }
+
+    if filter.includes(ImportSourceFilter::SublimeMerge) {
+        let mut roots = vec![
+            home.join("Library/Application Support/Sublime Merge"),
+            home.join(".config/sublime-merge"),
+        ];
+        roots.extend(appdata.map(|appdata| appdata.join("Sublime Merge")));
+        for root in roots {
+            scan_sublime_merge(&root, &mut acc);
         }
     }
 
@@ -321,6 +334,11 @@ impl Accumulator {
 }
 
 fn read_bounded(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_bounded_bytes(path)?)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if let Ok(meta) = file.metadata() {
         if meta.len() > MAX_IMPORT_FILE_BYTES {
@@ -331,18 +349,18 @@ fn read_bounded(path: &Path) -> Result<String, String> {
             ));
         }
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_IMPORT_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if text.len() as u64 > MAX_IMPORT_FILE_BYTES {
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
         return Err(format!(
             "{} exceeds {} bytes import cap",
             path.display(),
             MAX_IMPORT_FILE_BYTES
         ));
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
@@ -355,6 +373,7 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
     }
     if path.is_dir() {
         scan_github_desktop(path, acc);
+        scan_sublime_merge(path, acc);
         let cursor_mcp = path.join(".cursor/mcp.json");
         if cursor_mcp.is_file() {
             scan_mcp_json_file(&cursor_mcp, "cursor", acc);
@@ -381,6 +400,8 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         scan_code_workspace_file(path, "code_workspace", acc);
     } else if name == "config.toml" {
         scan_codex_toml(path, acc);
+    } else if name == SUBLIME_SESSION {
+        scan_sublime_session(path, acc);
     } else if name == ".claude.json" {
         scan_claude_json(path, acc);
     } else if name.ends_with(".json") {
@@ -780,6 +801,83 @@ fn github_desktop_path(repository: &std::collections::BTreeMap<String, String>) 
         .get("mainWorktreePath")
         .filter(|main| !Path::new(path).is_dir() && Path::new(main).is_dir());
     Some(main.unwrap_or(path))
+}
+
+const SUBLIME_SESSION: &str = "Session.sublime_session";
+
+fn scan_sublime_merge(data: &Path, acc: &mut Accumulator) {
+    let session = data.join("Local").join(SUBLIME_SESSION);
+    if session.is_file() {
+        scan_sublime_session(&session, acc);
+    }
+}
+
+/// Reads the repositories in Sublime Merge's session: the recent ones, newest
+/// first, then any that are only open in a window. It writes the file when it
+/// quits. The file also holds commit messages and searches, so nothing else in
+/// it is read, and a parse error names only a place in it.
+fn scan_sublime_session(path: &Path, acc: &mut Accumulator) {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Session {
+        recent: Vec<Repository>,
+        windows: Vec<Window>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Window {
+        tabs: Vec<Repository>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Repository {
+        path: Option<String>,
+    }
+
+    acc.record_source(path);
+    // A folder's name can be any bytes on Linux, and is stored as it is. One
+    // that is not text must not hide the rest.
+    let text = match read_bounded_bytes(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => {
+            acc.warnings.push(error);
+            return;
+        }
+    };
+    let session: Session = match serde_json::from_str(&text) {
+        Ok(session) => session,
+        Err(error) => {
+            acc.warnings.push(format!(
+                "Could not parse {}: line {}, column {}",
+                path.display(),
+                error.line(),
+                error.column()
+            ));
+            return;
+        }
+    };
+    let tabs = session.windows.into_iter().flat_map(|window| window.tabs);
+    for repository in session.recent.into_iter().chain(tabs) {
+        let Some(path) = repository.path else {
+            continue;
+        };
+        let path = if cfg!(windows) {
+            sublime_windows_path(path)
+        } else {
+            path
+        };
+        acc.push_repo(&path, None, "sublime_merge", None);
+    }
+}
+
+/// Sublime's own files can write `C:\code` as `/C/code`.
+fn sublime_windows_path(path: String) -> String {
+    match path.as_bytes() {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}:{}", char::from(*drive), &path[2..]).replace('/', "\\")
+        }
+        _ => path,
+    }
 }
 
 fn scan_codex_toml(path: &Path, acc: &mut Accumulator) {
@@ -1297,6 +1395,111 @@ mod tests {
         assert!(damaged.repositories.is_empty());
         assert_eq!(damaged.warnings.len(), 1);
         assert!(damaged.warnings[0].contains("Quit GitHub Desktop"));
+    }
+
+    /// The shape is what Sublime Merge build 2136 wrote on Linux.
+    #[test]
+    fn sublime_merge_repositories_are_found_and_nothing_private_is_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let there = home.path().join("code/café 日本");
+        std::fs::create_dir_all(&there).unwrap();
+        let entry = |name: &str| home.path().join("code").join(name).display().to_string();
+        let recent = |path: &str| {
+            serde_json::json!({
+                "path": path,
+                "previous_commit_messages": ["a private message"],
+                "search": { "history": ["a private search"] },
+                "side_bar_visible": true,
+            })
+        };
+        let session = serde_json::json!({
+            "last_version": 2136,
+            "project_dir": entry("not-a-repository"),
+            "recent": [recent(&entry("café 日本")), recent(&entry("gone")), {}],
+            "select_repository": { "last_filter": "", "selected_items": [] },
+            "window_positions": { entry("closed-long-ago"): "0,0,0" },
+            "windows": [
+                { "tabs": [
+                    { "path": entry("gone"), "selected": false },
+                    { "path": entry("only-open"), "selected": true },
+                    { "selected": false },
+                ] },
+                {},
+            ],
+        });
+        let data = home.path().join(".config/sublime-merge");
+        let file = data.join("Local").join(SUBLIME_SESSION);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = serde_json::to_string_pretty(&session).unwrap();
+        std::fs::write(&file, &text).unwrap();
+        let preview = |custom: Option<&Path>| {
+            preview_workspace_imports_with_roots(
+                Some(home.path()),
+                None,
+                ImportSourceFilter::parse(Some("sublime_merge")).unwrap(),
+                custom,
+            )
+            .unwrap()
+        };
+
+        let found = preview(None);
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        assert_eq!(found.scanned_sources, [file.display().to_string()]);
+        let mut rows: Vec<_> = found
+            .repositories
+            .iter()
+            .map(|row| (row.path.clone(), row.exists, row.source.as_str()))
+            .collect();
+        rows.sort();
+        let mut expected = vec![
+            (entry("café 日本"), true, "sublime_merge"),
+            (entry("gone"), false, "sublime_merge"),
+            (entry("only-open"), false, "sublime_merge"),
+        ];
+        expected.sort();
+        assert_eq!(rows, expected);
+        assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+        assert_eq!(preview(Some(&data)), found, "its folder can be named");
+        assert_eq!(preview(Some(&file)), found, "and its file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // `caf\xe9` in place of `gone`, as a folder from an old disk can be.
+        let mut bytes = text.clone().into_bytes();
+        while let Some(at) = bytes.windows(4).position(|name| name == b"gone") {
+            bytes[at..at + 4].copy_from_slice(b"caf\xe9");
+        }
+        std::fs::write(&file, bytes).unwrap();
+        let paths: Vec<_> = preview(None)
+            .repositories
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.contains(&entry("café 日本")) && paths.contains(&entry("only-open")));
+
+        // An error that quoted the value would show it.
+        std::fs::write(&file, r#"{ "recent": "a private message" }"#).unwrap();
+        let damaged = preview(None);
+        assert!(damaged.repositories.is_empty());
+        assert_eq!(damaged.warnings.len(), 1);
+        assert!(!damaged.warnings[0].contains("private"));
+    }
+
+    #[test]
+    fn a_sublime_path_on_windows_gets_its_drive_back() {
+        let path = |raw: &str| sublime_windows_path(raw.to_owned());
+        assert_eq!(path("/C/code/my app"), r"C:\code\my app");
+        assert_eq!(path("/d/"), r"d:\");
+        for same in [
+            r"C:\code",
+            "C:/code",
+            r"\\server\share",
+            "//server/share",
+            "/",
+            "",
+        ] {
+            assert_eq!(path(same), same);
+        }
     }
 
     #[test]
