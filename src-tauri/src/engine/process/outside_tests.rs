@@ -876,12 +876,14 @@ fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
 }
 
 /// A `.cmd` that starts a program by name, in a repository that has one of that name in its
-/// top folder. A person's own command and a local CI step mean the one that is there.
+/// top folder. A person's own command and a local CI step mean the one that is there. The
+/// repository is a whole one that a person approved, since the script runs in it.
 #[cfg(windows)]
 #[test]
 fn a_script_does_not_look_in_the_current_folder_first() {
     let disk = Disk::new();
-    main_checkout(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("repo")).unwrap();
+    crate::test_support::git_in(&disk.at("repo"), &["init", "-b", "main"]);
     write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
     write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
     write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");
