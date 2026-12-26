@@ -40,6 +40,8 @@ export interface ConflictChunk {
   base_crlf?: boolean[] | null;
   /** The file's local EOL convention around this conflict. */
   local_crlf: boolean;
+  /** The common ancestor's lines when the file's own markers leave them out. To be read only: it is not part of the file. */
+  stage_base?: string | null;
 }
 
 /** One serde-externally-tagged `FileSegment` variant. */

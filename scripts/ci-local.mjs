@@ -5,7 +5,7 @@
 /**
  * Run the local gates (`--list` prints them) on this machine, without letting
  * one failure hide the rest. It is not all of CI: `bun audit`, `cargo deny`, the
- * Go jobs and the scheduled workflows run only there.
+ * go/ module's vet and tests and the scheduled workflows run only there.
  *
  * `ci:local` used to be a single `&&` chain. That is the one shape
  * `.github/workflows/ci.yml` deliberately refuses: every step there carries
@@ -81,12 +81,16 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// Likewise its own workspace, Cargo.lock and target dir.
+const CRED_BROKER_MANIFEST = "crates/waylode-cred-broker/Cargo.toml";
 // The workspace of the four terminal engine crates.
 const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
-// The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
+// The workspace of waylode-core-lib, waylode-explorer and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
 const PROTOCOL_WORKSPACE_MANIFEST = "src-tauri/crates/Cargo.toml";
+// The merge-train skill's Go tool, a module of its own.
+const FAILSET_DIR = "plugins/waylode/skills/merge-train/failset";
 
 /**
  * The gates, in the order CI runs them.
@@ -247,13 +251,12 @@ export const GATES = [
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are
-    // still printed. CI does not run it yet, so it is exempt from the coverage contract.
+    // still printed.
     id: "design-lint",
     name: "Design lint (UI_RULES section 1)",
     program: "bun",
     args: ["run", "design:gate"],
-    local: true,
-    why: "the ratchet-and-allow-list gate for the design rules; ci.yml does not run it",
+    covers: ["bun run design:gate"],
   },
   {
     id: "svelte-check",
@@ -404,6 +407,27 @@ export const GATES = [
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
+    id: "cred-broker-fmt",
+    name: "Credential broker format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", CRED_BROKER_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${CRED_BROKER_MANIFEST} -- --check`],
+  },
+  {
+    id: "cred-broker-clippy",
+    name: "Credential broker lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", CRED_BROKER_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${CRED_BROKER_MANIFEST} --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "cred-broker-tests",
+    name: "Credential broker tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", CRED_BROKER_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${CRED_BROKER_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
     id: "term-engine-fmt",
     name: "Terminal engine crates format check",
     program: "cargo",
@@ -473,6 +497,20 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "failset-vet",
+    name: "Failset tool vet (Go)",
+    program: "go",
+    args: ["-C", FAILSET_DIR, "vet", "./..."],
+    covers: [`go -C ${FAILSET_DIR} vet ./...`],
+  },
+  {
+    id: "failset-tests",
+    name: "Failset tool tests (Go)",
+    program: "go",
+    args: ["-C", FAILSET_DIR, "test", "-count=1", "./..."],
+    covers: [`go -C ${FAILSET_DIR} test -count=1 ./...`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Editor groups and tabs</title>
+<style>body{margin:0}#host{display:flex;height:640px;width:1500px}#result{position:fixed;bottom:8px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100;white-space:pre}</style></head>
+<body><div id="host"></div><pre id="result"></pre>
+<script type="module">
+/**
+ * Editor groups and tabs, rendered: split, drag, close, reopen, diff tabs, one draft in two groups.
+ *
+ * The fixture's file changes on disk when a check says so. Nothing executes git.
+ */
+import "../src/app.css";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { createChecks } from "./checks.ts";
+
+const errors = [];
+addEventListener("error", event => errors.push(event.message));
+addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
+const root = "/fixture/GitPulse";
+const file = "src/app.ts";
+// A second file, open on the Code page and in a terminal split at once: the
+// "one file model" checks at the end of the run.
+const splitFile = "src/split.ts";
+let splitDisk = { text: "alpha\n", base: "6:s000" };
+const splitSaves = [];
+// A note with a link to that file, for a pane that shows notes.
+const noteFile = "docs/note.md";
+const unexpected = [], saves = [], blobReads = [], searches = [], blameReads = [];
+// While set, a file read answers only once this promise settles.
+let blobGate = null;
+let blobFails = false;
+let disk = { text: "one\ntwo\n", base: "8:aaaa" };
+let nextBase = "0:saved";
+const status = (path, code) => ({ path, is_staged: false, status_code: code, is_conflicted: false, additions: 1, deletions: 0 });
+let statuses = [status(file, "M")];
+// The repository listing. One file for most checks; the sidebar pin checks
+// widen it so a later click has another file to replace a preview with.
+let listing = [file, splitFile, "src/third.ts"];
+const diffReads = [];
+let unstagedText = null;
+const longDiff = () => `diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@\n one\n-two\n+twice\n+more\n three\n` + Array.from({ length: 200 }, (_, n) => `@@ -${100 + n * 10},2 +${101 + n * 10},2 @@\n const a = ${n};\n-let b = ${n};\n+let b = ${n + 1};\n`).join("");
+// The open file's history, newest first, and what was asked of it.
+const fileCommits = [
+  { id: "e".repeat(40), author_name: "Ada", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app" },
+  { id: "d".repeat(40), author_name: "Bob", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app" },
+];
+const graphReads = [], fileDiffReads = [];
+let historyFails = false;
+const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
+const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
+mockIPC((cmd, args) => {
+  switch (cmd) {
+    // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
+    case "cmd_mavi_list": return [];
+    case "cmd_mavi_delegations": return { delegations: [], agents: [], max_running: 4, max_unfinished: 8 };
+    // Live pulse asks for the open file's recent commits.
+    case "cmd_get_file_history": return { entries: [], has_more: false, revision: null };
+    case "cmd_resolve_repo": return { path: args.repoPath, name: "GitPulse", is_bare: false };
+    case "cmd_list_repo_files": return listing;
+    case "cmd_get_status": return statuses;
+    case "cmd_detect_language": return { name: "TypeScript", color_hex: "#3178c6", category: "Programming" };
+    case "cmd_syntax_highlight": return [];
+    // The quick lens asks for the symbols around the cursor; this fixture has no code index.
+    case "cmd_get_head_id": return "a".repeat(40);
+    case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
+    case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
+    case "cmd_docs_backlinks": return [];
+    case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
+    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); if (args.filePath === "src/third.ts") return { ...splitBlob(), path: args.filePath, text: "gamma()\n", disk_base: "8:third" }; blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
+    case "cmd_write_file_content":
+      if (args.filePath === splitFile) {
+        splitSaves.push(args);
+        if (args.expectedBase !== splitDisk.base) throw { code: "changed_on_disk", message: `'${args.filePath}' changed on disk since it was opened. Nothing was written.`, path: args.filePath, expected: args.expectedBase ?? "", actual: splitDisk.base };
+        splitDisk = { text: args.content, base: `s${splitSaves.length}` };
+        return { policy: null, output: { disk_base: splitDisk.base } };
+      }
+      saves.push(args);
+      if (args.expectedBase !== disk.base) throw { code: "changed_on_disk", message: `'${args.filePath}' changed on disk since it was opened. Nothing was written.`, path: args.filePath, expected: args.expectedBase ?? "", actual: disk.base };
+      disk = { text: args.content, base: nextBase };
+      return { policy: null, output: { disk_base: nextBase } };
+    case "cmd_list_branches": return [{ name: "main", is_current: true, tip_commit_id: "a".repeat(40), is_remote: false, upstream: null, ahead: 0, behind: 0 }];
+    case "cmd_list_remotes": case "cmd_list_submodules": return [];
+    case "cmd_stash_list": return { entries: [], truncated: false };
+    case "cmd_list_tags": return { tags: [], truncated: false };
+    case "cmd_branch_stats": return {};
+    case "cmd_repo_operation": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
+    case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+    case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
+    // A file's history is the graph limited by `path:`; the rows are the shape
+    // `CommitGraphPayload` really has, and `has_more` says older ones exist.
+    case "cmd_get_commit_graph":
+      graphReads.push(args);
+      if (historyFails) throw new Error("git log failed (fixture)");
+      return { rows: String(args.query ?? "").startsWith("path:") ? fileCommits : [], head_id: null, refs: [], has_more: String(args.query ?? "").startsWith("path:") };
+    case "cmd_get_commit_file_diff":
+      fileDiffReads.push(args);
+      return { text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1 +1 @@\n-one\n+two\n`, truncated: false, truncation_reason: null };
+    // Explorer's other two readings: content search in its rail, blame as the editor's lens.
+    case "cmd_search_content": searches.push(args); return { matches: [{ path: file, line: 2, column: 1, text: "two", text_clipped: false }], files: 1, truncated: false, truncated_reason: null, revision: null };
+    case "cmd_codeintel_search": searches.push(args.query); return { source_freshness: { fresh: true }, available: true, reason: null, items: [], shown: 0, truncated: false, total: 0 };
+    case "cmd_check_language_guards": return { findings: [], truncated: false, skipped: null };
+    case "cmd_codeintel_cancel": return true;
+    case "cmd_get_file_blame": blameReads.push(args); return [1, 2].map(line_no => ({ line_no, commit_id: "c".repeat(40), author_name: "Ada", author_email: "ada@example.invalid", timestamp: Math.floor(Date.now() / 1000) - 86400, content: line_no === 1 ? "one" : "two" }));
+    case "cmd_get_file_coverage": return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false };
+    case "cmd_get_file_diff": diffReads.push(args); return args.isStaged ? { text: "", truncated: false, truncation_reason: null } : { text: unstagedText ?? longDiff(), truncated: true, truncation_reason: "the diff is over 4 MB" };
+    default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
+  }
+}, { shouldMockEvents: true });
+// Live pulse visibility is remembered; start each run from the default (shown).
+localStorage.removeItem("gitpulse.explorer.livePulse");
+// The sidebar explorer's open target is remembered too; its default is Auto,
+// which opens Code until the terminal has been the last surface used.
+localStorage.removeItem("gitpulse_sidebar_nav");
+const { mount, tick, unmount } = await import("svelte");
+const { get } = await import("svelte/store");
+const { repoStore } = await import("../src/lib/stores/repoStore");
+const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+const { requestReveal, revealRequest } = await import("../src/lib/files/revealRequests");
+const Viewer = (await import("../src/lib/components/FileViewer.svelte")).default;
+const lens = await import("../src/lib/files/explorerLens");
+const { results, check, stopped } = createChecks();
+const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(); if (!test()) throw new Error("Timed out: " + label); };
+const host = document.getElementById("host");
+/** Sets the pane's width and waits until the viewer has laid itself out for it. */
+const setPaneWidth = async width => {
+  host.style.width = width; await tick();
+  await until(() => (host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact") === (width !== ""), `the layout for a pane width of ${width || "the whole window"}`);
+  await wait(120);
+};
+// A label matches a button whose text starts with it as a whole word: "Edit" (and "Edit ⌘E")
+// but not the header's "Editor", which hands the file to an external editor.
+const button = label => [...host.querySelectorAll("button")].find(el => { const text = el.textContent.trim(); return text.startsWith(label) && !/^[\p{L}\p{N}]/u.test(text.slice(label.length)); });
+const textarea = () => host.querySelector("textarea");
+const banner = () => host.querySelector('[data-testid="editor-conflict"]');
+const type = async value => { const area = textarea(); area.value = value; area.dispatchEvent(new Event("input", { bubbles: true })); await tick(); await wait(80); };
+
+
+const groupsNow = () => [...host.querySelectorAll("[data-editor-group]")];
+const inGroup = n => groupsNow()[n];
+const tabsIn = n => [...inGroup(n).querySelectorAll('[role="tab"]')];
+const names = () => groupsNow().map((_, n) => tabsIn(n).map(t => t.dataset.editorTab.split("/").pop() + (t.dataset.editorTabKind === "diff" ? "*" : "")).join(" "));
+const say = expected => { const got = JSON.stringify(names()); if (got === JSON.stringify(expected)) return true; throw new Error(got); };
+const menuEl = () => document.querySelector('[data-editor-tab-menu][role="menu"]');
+const pick = async id => { await until(menuEl, "menu"); await until(() => !menuEl().querySelector(`[data-editor-tab-action="${id}"]`).disabled, id); menuEl().querySelector(`[data-editor-tab-action="${id}"]`).click(); await tick(); await wait(80); };
+const context = async tab => { const r = tab.getBoundingClientRect(); tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10 })); await tick(); };
+const key = (el, k, more = {}) => el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...more }));
+const drag = async (from, to, x) => {
+  const dt = new DataTransfer(); const fire = (el, type, cx) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, clientX: cx, clientY: to.getBoundingClientRect().top + 5 }));
+  fire(from, "dragstart", 0); fire(to, "dragover", x); await tick(); const marks = host.querySelectorAll("[data-editor-drop-mark]").length; fire(to, "drop", x); fire(from, "dragend", x); await tick(); await wait(80); return { marks, dt };
+};
+(async () => { try {
+  localStorage.removeItem("gitpulse_editor_tabs_v1");
+  statuses = [status(file, "M")];
+  await repoStore.openRepo(root);
+  let app = mount(Viewer, { target: host });
+  repoStore.selectFilePath(file);
+  await until(() => button("Edit"), "open");
+  host.querySelector('[aria-label="Hide Live pulse dashboard"]').click(); await wait(100);
+  tabsIn(0)[0].dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await tick();
+  repoStore.selectFilePath(splitFile);
+  await until(() => tabsIn(0).length === 2, "two tabs");
+  await wait(200);
+  check("a pinned tab stays when another file opens", () => say(["app.ts split.ts"]));
+
+  // Open for editing with nothing typed yet, while another program writes the file.
+  button("Edit").click(); await until(textarea, "the editor");
+  splitDisk = { text: "alpha\nagent work\n", base: "17:agent" };
+  statuses = [status(file, "M"), status(splitFile, "M")]; await repoStore.refresh(root); await wait(300);
+  check("an editor nobody has typed in follows the file on disk", () => textarea().value === splitDisk.text && !banner(), () => JSON.stringify(textarea().value));
+  await type(`typed ${textarea().value}`);
+  key(textarea(), "s", { ctrlKey: true }); await until(() => splitSaves.length === 1, "the save");
+  check("so saving from it keeps the other program's work", () => splitDisk.text === "typed alpha\nagent work\n", () => JSON.stringify(splitDisk.text));
+  splitSaves.length = 0; splitDisk = { text: "alpha\n", base: "6:s000" };
+  statuses = [status(file, "M")]; await repoStore.refresh(root);
+  await until(() => host.textContent.includes("alpha") && !host.textContent.includes("agent work"), "the file as it was");
+
+  host.querySelector("[data-editor-split]").click();
+  await until(() => groupsNow().length === 2, "split");
+  await until(() => inGroup(1).textContent.includes("alpha"), "right group shows text");
+  check("Split right shows the same file in a second group", () => say(["app.ts split.ts", "split.ts"]) && inGroup(1).dataset.activeGroup === "true" && inGroup(0).textContent.includes("alpha"));
+
+  // One document: a draft typed right is the left group's draft too.
+  [...inGroup(1).querySelectorAll("button")].find(b => /^Edit(\W|$)/.test(b.textContent.trim())).click();
+  await until(() => inGroup(1).querySelector("textarea"), "editor");
+  const area = inGroup(1).querySelector("textarea"); area.value = "alpha\nshared\n"; area.dispatchEvent(new Event("input", { bubbles: true })); await wait(150);
+  check("one draft: both groups mark the file unsaved", () => host.querySelectorAll('[role="tab"][title$="Unsaved changes"]').length === 2 && inGroup(0).textContent.includes("shared"));
+  let asked = false; const stop = promptState.subscribe(p => { if (p) asked = true; });
+  tabsIn(1)[0].dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+  await until(() => groupsNow().length === 1, "middle click closes the tab and its group"); await wait(150);
+  check("closing it in one group neither asks nor loses the draft the other shows", () => !asked && tabsIn(0)[1].title.endsWith("Unsaved changes") && host.textContent.includes("shared"));
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "T", code: "KeyT", altKey: true, shiftKey: true, bubbles: true, cancelable: true })); await wait(100);
+  check("Alt+Shift+T brings back a closed tab whose group is gone, in the group left", () => say(["app.ts split.ts"]));
+  tabsIn(0).find(t => t.title.includes("split")).nextElementSibling.click();
+  await until(() => asked, "closing the last one asks"); completePrompt(null); await wait(100);
+  check("closing the last tab of a drafted file asks, and Keep keeps it", () => say(["app.ts split.ts"]));
+  stop();
+
+  // Menu, move, drag.
+  await context(tabsIn(0)[0]); await pick("move-next-group");
+  check("Move to next group makes one when there is none", () => say(["split.ts", "app.ts"]));
+  let d = await drag(tabsIn(1)[0], inGroup(0).querySelector('[role="tablist"]'), tabsIn(0)[0].getBoundingClientRect().left + 2);
+  check("dragging a tab before another drops it there and removes the emptied group", () => say(["app.ts split.ts"]) && d.marks === 1 && d.dt.getData("application/x-waylode-filepath") === root + "/" + file);
+  tabsIn(0)[0].focus(); key(tabsIn(0)[0], "ArrowRight", { altKey: true, shiftKey: true }); await wait(80);
+  check("Alt+Shift+Right reorders from the keyboard", () => say(["split.ts app.ts"]));
+
+  // Diff tab.
+  await context(tabsIn(0)[1]); await pick("open-changes");
+  await until(() => host.querySelector("[data-editor-diff] [data-diff-row]"), "diff rows");
+  check("Open changes opens a diff tab beside the file", () => say(["split.ts app.ts app.ts*"]));
+  check("side by side by default, virtualized, and a cut diff says so", () => host.querySelector("[data-diff-layout]").dataset.diffLayout === "split" && host.querySelectorAll("[data-diff-row]").length < 150 && host.querySelector("[data-diff-truncated]").textContent.includes("over 4 MB"));
+  check("word changes are marked inside a changed pair", () => Boolean(host.querySelector("[data-editor-diff] span.font-semibold.rounded-sm")));
+  const scroller = () => host.querySelector("[data-editor-diff] .overflow-auto");
+  for (let n = 0; n < 30; n++) { window.dispatchEvent(new KeyboardEvent("keydown", { key: "F7", bubbles: true, cancelable: true })); await tick(); await wait(20); }
+  check("F7 walks down the changes", () => scroller().scrollTop > 800);
+  const down = scroller().scrollTop;
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "F7", shiftKey: true, bubbles: true, cancelable: true })); await wait(80);
+  check("Shift+F7 walks back up", () => scroller().scrollTop < down);
+  button("Inline").click(); await wait(150);
+  check("inline keeps the place", () => host.querySelector("[data-diff-layout]").dataset.diffLayout === "inline" && scroller().scrollTop > 800);
+  if (location.hash === "#shot") { button("Side by side").click(); scroller().scrollTop = 0; await wait(200); host.querySelector("[data-editor-split]").click(); await wait(200); tabsIn(0)[1].click(); await wait(400); return; }
+  let reads = diffReads.length; unstagedText = "@@ -1,2 +1,2 @@\n one\n-two\n+fresh\n"; statuses = [status(file, "MM")]; await repoStore.refresh(root);
+  await until(() => host.querySelector("[data-editor-diff]").textContent.includes("fresh"), "refresh");
+  check("a status change reads the diff again", () => diffReads.length > reads);
+  reads = diffReads.length; await wait(500);
+  check("and it does not keep reading while nothing changes", () => diffReads.length === reads);
+  host.querySelector("[data-diff-row='add'] button").click();
+  await until(() => host.textContent.includes("Ln 2, Col 1"), "jump");
+  check("a line number opens the file there", () => tabsIn(0).find(t => t.getAttribute("aria-selected") === "true").dataset.editorTabKind === "file");
+  // The sidebar can open the file a diff tab is about.
+  tabsIn(0)[2].click(); await wait(100);
+  check("a diff tab selects no file", () => get(repoStore).selectedFilePath === null);
+  repoStore.selectFilePath(file); await wait(100);
+  check("so choosing the same file in the sidebar opens it", () => tabsIn(0)[1].getAttribute("aria-selected") === "true");
+
+  // Three groups, divider, narrow.
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "\\", metaKey: true, bubbles: true, cancelable: true })); await wait(100);
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "\\", metaKey: true, bubbles: true, cancelable: true })); await wait(100);
+  check("Cmd+backslash splits, up to three", () => groupsNow().length === 3 && inGroup(2).querySelector("[data-editor-split]").disabled);
+  const bar = host.querySelector('[data-editor-divider="0"]'); const w = () => Math.round(inGroup(0).getBoundingClientRect().width);
+  const before = w(); bar.focus(); key(bar, "ArrowLeft"); await wait(80);
+  check("a divider moves by arrow key and states its width", () => { const now = w(); if (before - now >= 20 && Math.abs(Number(bar.getAttribute("aria-valuenow")) - now) <= 2) return true; throw new Error(`${before} ${now} ${bar.getAttribute("aria-valuenow")}`); });
+  key(bar, "Home"); await wait(80);
+  check("Home takes the left group to its minimum", () => Math.abs(w() - 300) <= 2);
+  const r = bar.getBoundingClientRect(); bar.setPointerCapture = () => {};
+  bar.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: r.left, pointerId: 1 })); bar.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: r.left + 40, pointerId: 1 })); bar.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 })); await wait(80);
+  check("and it drags", () => Math.abs(w() - 340) <= 3);
+  const all = names();
+  host.style.width = "900px"; await wait(250);
+  check("a narrow pane shows one group and says there are three", () => groupsNow().length === 1 && /of 3/.test(host.querySelector("[data-editor-group-switch]").textContent));
+  host.querySelector("[data-editor-group-switch]").click(); await wait(100);
+  check("whose switcher reaches the others", () => /1 of 3/.test(host.querySelector("[data-editor-group-switch]").textContent));
+  host.style.width = "1500px"; await wait(250);
+  check("widening brings them all back", () => say(all));
+
+  // Persistence across a cold start: a fresh module cache reads the blob.
+  const { loadPersistedEditorGroups } = await import("../src/lib/files/editorTabPersist");
+  check("groups are stored", () => loadPersistedEditorGroups(root).groups.length === 3);
+  await unmount(app); await tick(); app = mount(Viewer, { target: host }); await wait(300);
+  check("a remount keeps them", () => say(all));
+  groupsNow()[1].dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await wait(50);
+  await context(tabsIn(1)[0]); await pick("close-all"); 
+  check("Close all closes one group only", () => groupsNow().length === 2);
+  const { contextTray } = await import("../src/lib/terminal/contextTray");
+  await context(tabsIn(0)[0]); await pick("add-to-tray"); await wait(150);
+  check("Add to context tray", () => JSON.stringify(localStorage).length > 0 && !document.querySelector("[data-toast-error]"));
+  key(tabsIn(0)[0], "F10", { shiftKey: true }); await until(menuEl, "keyboard menu"); key(document.activeElement, "Escape"); await wait(200);
+  const count = groupsNow().length;
+  key(tabsIn(0)[0], "F10", { shiftKey: true }); await pick("split-right"); await wait(150);
+  check("Split right from the menu leaves the new group active, with its tab focused", () => groupsNow().length === count + 1 && document.activeElement?.closest("[data-editor-group]")?.dataset.activeGroup === "true" && document.activeElement.closest("[data-editor-group]") === inGroup(1));
+  const n = tabsIn(1).length; key(document.activeElement, "Delete"); await wait(200);
+  check("Delete closes the focused tab and the keyboard carries on from the one shown", () => (tabsIn(1).length === n - 1 || groupsNow().length === count) && document.activeElement?.getAttribute("role") === "tab");
+  check("Shift+F10 opens the menu and Escape closes it", () => !menuEl());
+
+  // The files list's own menu, and a page-wide action with several groups open.
+  const treeRow = path => host.querySelector(`[role="treeitem"][title="${path}"]`);
+  const treeMenu = async (path, label) => {
+    const row = treeRow(path), r = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 5 }));
+    const find = () => [...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent.trim().startsWith(label));
+    await wait(120);
+    return find();
+  };
+  const activeGroup = () => groupsNow().findIndex(el => el.dataset.activeGroup === "true");
+  const wasActive = activeGroup();
+  (await treeMenu("src/third.ts", "Open to the side")).click(); await wait(250);
+  check("Open to the side, from the files list, shows the file in the next group and goes there", () => activeGroup() !== wasActive && inGroup(activeGroup()).querySelector('[role="tab"][aria-selected="true"]').dataset.editorTab === "src/third.ts", () => JSON.stringify([wasActive, names(), activeGroup()]));
+  const none = await treeMenu("src/third.ts", "Open changes");
+  key(document.activeElement, "Escape"); document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await wait(120);
+  check("a file without changes offers none to open", () => !none);
+  (await treeMenu(file, "Open changes")).click(); await wait(250);
+  check("Open changes, from the files list, opens the diff tab", () => inGroup(activeGroup()).querySelector('[role="tab"][aria-selected="true"]').dataset.editorTabKind === "diff", () => JSON.stringify(names()));
+
+  await context(inGroup(activeGroup()).querySelector('[role="tab"][aria-selected="true"]')); await pick("close"); await wait(120);
+  (await treeMenu("src/third.ts", "Open to the side")).click(); await wait(250);
+  const { KEYMAP_ACTION_EVENT } = await import("../src/lib/stores/keymapStore");
+  const goTo = async () => { searches.length = 0; dispatchEvent(new CustomEvent(KEYMAP_ACTION_EVENT, { detail: { action: "code.goto_definition" }, cancelable: true })); await wait(150); return searches.join(); };
+  const readers = () => groupsNow().filter(el => el.querySelector('[aria-label="Code viewer"]')).length;
+  const third = groupsNow().findIndex(el => el.querySelector('[role="tab"][aria-selected="true"]')?.dataset.editorTab === "src/third.ts");
+  const elsewhere = groupsNow().findIndex((_, n) => n !== third);
+  inGroup(third).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await wait(60);
+  const fromThird = await goTo();
+  check("Go to definition asks about the active group's line", () => fromThird === "gamma", () => `${fromThird} with ${readers()} readers`);
+  inGroup(elsewhere).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); await wait(60);
+  const fromOther = await goTo();
+  check("and never about a line in a group that isn't active", () => fromOther !== "gamma", () => fromOther);
+} catch (error) { stopped(error); }
+  try {
+    check("No unexpected commands", () => unexpected.length === 0, () => unexpected.join(", "));
+    check("No unhandled runtime errors", () => errors.length === 0, () => errors.join(" | "));
+  } catch { /* the row is written */ }
+  document.getElementById("result").textContent = results.map(r => (r.pass ? "ok   " : "FAIL ") + r.name).join("\n");
+  document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, unexpected }));
+  const reportPath = new URLSearchParams(location.search).get("report");
+  if (reportPath?.startsWith("/__gp_result/")) await fetch(reportPath, { method: "POST", body: document.documentElement.outerHTML });
+})();
+</script></body></html>

@@ -2,14 +2,19 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import PromptModal from "./PromptModal.svelte";
   import ToastContainer from "./ToastContainer.svelte";
   import Tooltip from "./Tooltip.svelte";
+  import { whenMainReady } from "../boot/bootReady";
+  import { diagnostics } from "../diagnostics/diagnostics";
+  import { isTauri } from "../platform";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
+  import { openPopoutSelection } from "../windowing/popoutSelection";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
@@ -19,7 +24,34 @@
   );
 
   onMount(() => {
-    const repoPath = target?.repoPath;
+    const repoPath = target?.repoPath ?? null;
+    const selection = target?.selection;
+    if (selection) {
+      let cancelled = false;
+      let unlisten: (() => void) | undefined;
+      const show = () =>
+        openPopoutSelection(repoStore, selection, {
+          repoPath,
+          currentPath: () => $repoStore.currentPath,
+          ready: whenMainReady,
+          cancelled: () => cancelled,
+        }).catch((error) => diagnostics.warn("popout:selection", error));
+      void show();
+      if (isTauri()) {
+        // The same diff popped out again brings this window forward
+        // (src-tauri/src/desktop/popout.rs), whatever it has moved on to.
+        getCurrentWebviewWindow()
+          .listen("popout-show-selection", () => void show())
+          .then(
+            (stop) => (cancelled ? stop() : (unlisten = stop)),
+            (error) => diagnostics.warn("popout:show-selection", error),
+          );
+      }
+      return () => {
+        cancelled = true;
+        unlisten?.();
+      };
+    }
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }
@@ -47,7 +79,7 @@
   </div>
   <main class="flex-1 min-h-0 flex flex-col">
     {#if target.kind === "diff"}
-      <LazyView load={loadDiffViewer} name="Detached Diff" />
+      <LazyView load={loadDiffViewer} name="Detached Diff" props={{ detached: true }} />
     {:else}
       <LazyView
         load={loadTerminalPanel}
@@ -56,6 +88,7 @@
           repoPath: target.repoPath ?? $repoStore.currentPath,
           visible: true,
           checkouts: $repoStore.openTabs,
+          detached: true,
         }}
       />
     {/if}

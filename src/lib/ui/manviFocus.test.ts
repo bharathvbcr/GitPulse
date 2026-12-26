@@ -73,7 +73,7 @@ describe("Manvi focus catalog", () => {
     }
     expect(manviFocusHint("model")).toBe("Opens Settings → Agents → Local model servers.");
     expect(manviFocusHint("steward")).toBe("Opens Settings → Agents → Manvi system steward.");
-    expect(manviFocusHint("cleanup")).toBe("Opens Work → Overview → Branch and tag cleanup.");
+    expect(manviFocusHint("cleanup")).toBe("Opens Work → Dashboard → Branch and tag cleanup.");
   });
 
   it("anchors every catalogued target in the one component that owns its card", () => {

@@ -23,7 +23,7 @@ direct registration, not both. The first beta (`v0.2.0-beta.1`) installed as `Gi
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
 `waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools (*Whale Sonic*) and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 105 tools (92 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_host_load` and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources (10 facets, a manifest and a health document). The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 110 tools (97 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_host_load` and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources (10 facets, a manifest and a health document). The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
 missing `waylode-hook` leaves them off while sessions look normal. Only Claude Code sessions run the `PreToolUse` guards at all. For Claude Code, the plugin also registers `WorktreeCreate` and `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only), which give `claude --worktree` worktrees copy-on-write caches, `.worktreeinclude` and a seeded DevMap store, and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
@@ -115,8 +115,8 @@ another checkout of the same repository are refused too. Hooks never answer `all
 cannot override your own permission rules, and a hook failure never blocks a tool call, except that
 a long command is refused while Manvi's answer is missing.
 
-**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
-catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
+**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes and branches it lands without a checkout; it does not
+catch an agent's own raw `git commit`, unless you put the same scan in the repository's Git hooks (`waylode-hook install-pre-push --secret-scan`, [Security](SECURITY.md#secret-scan-as-git-hooks)). Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Agents can list them over MCP but not undo one. Opt-in turn checkpoints
 under `refs/gitpulse/turns/` capture the working tree (macOS only; off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel): Claude Code at a turn's start and end,
 Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
@@ -172,12 +172,32 @@ On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is dam
 
 ![The Agents inbox with an overlap notice from one agent session to another](assets/agent-inbox.webp)
 
+## Delegating to other Mavi threads
+
+An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
+
+| Tool | Use |
+| --- | --- |
+| `waylode_thread_delegate` | Start a thread on a separate piece of work with Claude Code, Codex or a custom ACP agent, or have a finished one reviewed (`review_of`). It returns at once |
+| `waylode_thread_status` | Read one delegation or all of them: state, result, changes, review verdict and affected tests |
+| `waylode_thread_wait` | Hold the turn for up to 45 seconds until one (`any`) or all have finished, or one needs you |
+| `waylode_thread_message` | Send a delegated thread more to do, with `interrupt: true` to end its running turn first (refused while it waits for you) |
+| `waylode_thread_stop` | End one. Its worktree, branch and changes stay |
+
+Each delegated thread works in its own new worktree from the parent's last commit, so commit what it needs first; it
+is refused while the files it is for have uncommitted changes, in any worktree. It never gets more permission
+than its parent has, and cannot delegate further. A custom ACP agent is refused where the mode would be `inspect`
+or `ask`, and for `review_of`, because Waylode cannot hold it to them. Its questions and permission requests wait for you: no tool
+lets the parent answer them. Its result goes to the parent as a new message, marked as output to check. The
+tools need the running app and work from a Mavi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
+They are off when the `terminal` or the `worktrees` family is off in `tools.json`. See [Mavi](MAVI.md#delegating-to-other-agents).
+
 ## The collision workflow
 
 Two agents editing one file in different worktrees is the case Waylode warns about before the merge does.
 
 1. **Look.** `waylode_insights` shows worktrees, live sessions and overlapping files. In the UI, Work →
-   Overview and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
+   Dashboard and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
 2. **Radar** (*Whale Song*; it runs on demand and does not warn automatically). `waylode_worktree_radar` combines three layers: file and symbol claims, one-hop call-graph
    neighbours from DevMap (*Whale Sonic*) across dirty worktrees, and a quarantined `git merge-tree` over committed work.
    `waylode_collision_risk` lists files dirty in more than one worktree; pass `path` to ask about one file
@@ -197,7 +217,7 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
-   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope.
+   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
    proceeding.
 6. **Predict the merge.** `waylode_merge_conflicts` reports whether the committed work of each pair of worktrees on different commits would merge (up to every pair of 128; needs git 2.38+),
@@ -230,7 +250,7 @@ window is next shown otherwise).
 
 - Waylode is hand-tested on macOS. beta.1 is macOS only; beta.2, not yet published, adds Windows and Linux installers, which CI builds and tests but nobody has hand-tested.
 - An agent types into another agent's terminal only for these: Antigravity, and Claude Code or Codex once their hooks have reported that a session started (Claude Code as soon as its prompt appears, Codex with its first turn). It does not type into Grok or Manvi: give Grok its task when it is spawned. Manvi takes no opening prompt: an agent gives it a task by running `manvi run -p '…'` in a shell child with `waylode_terminal_exec`, which asks no questions and refuses what would need approval.
-- An agent types into a shell only while the shell itself waits at its line. Give the answers to a command's questions on its standard input through `waylode_terminal_exec`. A `send` or `exec` into a shell that was just started waits a few seconds for its first prompt; a `zsh` or `bash` shell that reports its prompts is not typed into before it has shown one. If a start-up file replaces the shell with another one, agents cannot type here.
+- An agent types into a shell only while the shell itself waits at its line. Give the answers to a command's questions on its standard input through `waylode_terminal_exec`. A `send` or `exec` into an existing shell that was just started waits a few seconds for its first prompt. An `exec` that starts its own shell waits up to 15 seconds, on top of its timeout; if the prompt does not come, the command is not run and that shell is closed, unless a person has typed in it. A `waylode_terminal_spawn` with a `command` waits as long; if the prompt does not come, spawn does not close the shell, and the answer has `command_sent: false` with the reason. Into a new isolated shell both type at once, because Waylode cannot see its prompt; so does spawn into a shell that is not a POSIX one, such as `fish`, `cmd.exe` or PowerShell. A `zsh` or `bash` shell that reports its prompts is not typed into before it has shown one. If a start-up file replaces the shell with another one, agents cannot type here.
 - The command policy judges the text of a command an agent runs in a terminal; it is not a sandbox. What a command starts is only as trustworthy as the shell it runs in, and isolation is what limits an agent for certain. `send` and `exec` refuse commands that change what a later command runs, such as function and alias definitions; write files with your file tool.
 - Agents type into `sh`, `bash`, `zsh`, `dash` and `ksh` only, not fish or other shells.
 - A `zsh` or `bash` shell that an agent starts has none of your history and expands none, and what is run in it is not saved to your history file. This needs Waylode's shell integration.
@@ -245,7 +265,7 @@ window is next shown otherwise).
   so their shell commands and file writes are not gated by the command gate or the collision guard. Antigravity
   keeps the session brief, the peer inbox and notifications.
 - After a crash or reboot (on `main`, not in beta.1), an app-wide notice lists the agent sessions that were cut
-  off, and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children.
+  off, and "Reopen all" relaunches the Claude Code, Codex (macOS only) and Antigravity ones with resume, parents before children.
 - Under sustained memory pressure, pressure relief (on `main`, not in beta.1; default on) lowers the priority of
   running agent process trees and can pause the heaviest build subtree of a session Waylode launched; Health →
   Host load → Memory protection shows it. A launch is refused, not queued, on memory pressure, swap, compressor or low disk by

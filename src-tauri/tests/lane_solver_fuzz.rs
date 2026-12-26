@@ -684,12 +684,38 @@ fn hinted_mainline_invariants_hold_across_seeds() {
     }
 }
 
+/// Whether `row`, or a dropped commit reachable from it through dropped
+/// commits only, names an unknown (empty) parent.
+fn names_unknown_parent(
+    commits: &[RawCommitNode],
+    index: &HashMap<&str, usize>,
+    keep: &[bool],
+    row: usize,
+) -> bool {
+    let mut seen = HashSet::from([row]);
+    let mut stack = vec![row];
+    while let Some(at) = stack.pop() {
+        for parent in &commits[at].parent_ids {
+            if parent.is_empty() {
+                return true;
+            }
+            match index.get(parent.as_str()) {
+                Some(&below) if below > at && !keep[below] && seen.insert(below) => {
+                    stack.push(below)
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Server-side commit filters thin the window AFTER the mainline hint is
 /// chosen, rewrite parents (`simplify_history`) and re-anchor the hint on
 /// the chain's first survivor — the `assemble_commit_graph` recipe. Under
 /// random keep masks the filtered window must (1) hold exactly the kept
-/// commits in order, (2) name only kept ancestors or the survivor's own
-/// unresolvable ids, deduplicated and capped, (3) keep first-parent lineage
+/// commits in order, (2) name only kept ancestors, ancestry past a cut or the
+/// survivor's own malformed ids, deduplicated and capped, (3) keep first-parent lineage
 /// (the nearest kept commit on the original first-parent chain comes
 /// first), and (4) solve with every in-window parent drawn live and the
 /// mainline straight from the re-anchored tip.
@@ -731,9 +757,9 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
         for (pos, commit) in simplified.iter().enumerate() {
             let orig = kept_rows[pos];
             let id = &commit.id;
-            // (2) parents: kept ancestors, ancestry past the window, or
-            // the survivor's own empty/malformed stubs — never a dropped
-            // row, never an inherited empty or malformed id.
+            // (2) parents: kept ancestors, ancestry past the window or past
+            // a shallow boundary, or the survivor's own malformed stubs —
+            // never a dropped row, never an inherited malformed id.
             assert!(
                 commit.parent_ids.len() <= MAX_REWRITTEN_PARENTS,
                 "seed={seed}: {id} has {} rewritten parents",
@@ -752,9 +778,15 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
                         "seed={seed}: {id} names dropped ancestor {parent}"
                     ),
                     None if !parent.is_empty() => {} // past the window: travels
+                    // An unknown parent travels too, but only from the
+                    // survivor itself or a commit dropped below it.
+                    None => assert!(
+                        names_unknown_parent(commits, &index, &keep, orig),
+                        "seed={seed}: {id} gained an unknown parent from nowhere"
+                    ),
                     _ => assert!(
                         commits[orig].parent_ids.iter().any(|own| own == parent),
-                        "seed={seed}: {id} inherited empty/malformed id {parent:?}"
+                        "seed={seed}: {id} inherited malformed id {parent:?}"
                     ),
                 }
             }

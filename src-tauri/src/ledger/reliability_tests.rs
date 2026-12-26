@@ -532,6 +532,57 @@ fn future_stamped_events_are_never_pruned() {
     assert_eq!(event_count(&repo), 30);
 }
 
+/// The last connection to close removes `-shm`. A writer that saw it a moment
+/// before and then resolves its path finds nothing, which is an absent file and
+/// not an unreadable one.
+#[test]
+fn a_state_file_that_vanishes_while_it_is_checked_is_absent() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        std::fs::remove_file(path).unwrap();
+        std::fs::canonicalize(path)
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 1, "the second look already finds no file");
+}
+
+/// Looking again is not trusting what is there now: a link that leads nowhere
+/// also resolves to "not found", and SQLite would create its target.
+#[cfg(unix)]
+#[test]
+fn a_link_that_replaces_a_vanished_state_file_is_refused() {
+    let (dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let nowhere = dir.path().join("nowhere");
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(&nowhere, path).unwrap();
+        std::fs::canonicalize(path)
+    });
+    assert_eq!(found.unwrap_err().code, "state_path_symlink");
+}
+
+/// A file that is back at every look and gone at every resolution ends the
+/// check with an error instead of holding the writer.
+#[test]
+fn a_state_file_that_never_settles_is_an_error() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+        Err(std::io::ErrorKind::NotFound.into())
+    });
+    assert_eq!(found.unwrap_err().code, "state_path_changed");
+}
+
 /// Several writers meeting a ledger that does not exist yet all open it. The
 /// journal-mode switch to WAL can answer `database is locked` at once, without
 /// consulting the busy handler, when another connection is switching the same

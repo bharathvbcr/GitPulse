@@ -8,6 +8,7 @@ mod ancestors;
 pub mod bench_seam;
 pub(crate) mod budget_controller;
 pub(crate) mod common_dir_hub;
+pub mod coverage_watch;
 pub mod debouncer;
 pub(crate) mod filter;
 pub(crate) mod linux_budget;
@@ -117,6 +118,9 @@ pub struct WatchSession {
     /// can re-register this live watch. `None` only for a slot reserved
     /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
+    /// Tells the UI when a coverage report is rewritten. `None` until a
+    /// coverage scan says where this repository's reports are.
+    coverage: Option<coverage_watch::CoverageWatch>,
 }
 
 impl Drop for WatchSession {
@@ -139,6 +143,9 @@ pub struct WatcherState {
     /// tab, Tier 2 background tab, and Tier 3 scan-watch budgets and Linux
     /// descriptor reclamation.
     controller: Arc<budget_controller::WatcherBudgetController>,
+    /// Report locations of coverage scans that ended before their repository's
+    /// tab watch was registered. Locked after `sessions`, never before it.
+    coverage_waiting: coverage_watch::WaitingLocations,
 }
 
 impl Default for WatcherState {
@@ -149,6 +156,7 @@ impl Default for WatcherState {
             sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
             mux,
             controller,
+            coverage_waiting: Default::default(),
         }
     }
 }
@@ -375,6 +383,17 @@ impl WatcherState {
         self.mux.tab_group_count()
     }
 
+    /// Native streams held by the coverage artifact watches of open tabs, one
+    /// each. They count against the same combined budget as tab watches.
+    pub(crate) fn coverage_stream_count(&self) -> usize {
+        self.lock_sessions().map_or(0, |guard| {
+            guard
+                .values()
+                .filter(|session| session.coverage.is_some())
+                .count()
+        })
+    }
+
     /// Canonical paths of repositories currently watched in this app instance.
     pub(crate) fn watched_roots(&self) -> Vec<String> {
         let Ok(guard) = self.lock_sessions() else {
@@ -426,6 +445,7 @@ fn insert_watch_session(
             aliases,
             filter: None,
             registration: None,
+            coverage: None,
         },
     );
     crate::engine::gix_pool::set_active_worktrees(sessions.len());
@@ -1699,6 +1719,7 @@ pub fn start_watch(
         },
     )?;
     crate::insights::collision_push::register_watch(&app, &canonical);
+    coverage_watch::resume(&app, state, &canonical);
     Ok(canonical)
 }
 
@@ -2088,9 +2109,17 @@ fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     for session in &sessions {
         session.stop.stop();
+        if let Some(coverage) = &session.coverage {
+            coverage.stop();
+        }
     }
     let mut errors = Vec::new();
     for session in &mut sessions {
+        if let Some(coverage) = session.coverage.take() {
+            if let Err(error) = coverage.retired_by(deadline) {
+                errors.push(error);
+            }
+        }
         if let Some(retired) = session.retired.take() {
             match retired.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(())) => {}

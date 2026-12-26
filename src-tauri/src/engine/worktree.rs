@@ -27,7 +27,7 @@ use crate::engine::process::{
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
 use crate::harness::removal::{remove_unchanged, Absent};
 use crate::harness::{GateArgv, HostCommand, HostRoute};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -675,7 +675,7 @@ const DIRTY_SCAN_FAN_OUT: usize = 4;
 
 use crate::engine::cow_clone::clone_ignored_caches;
 use crate::engine::portless::{detect_worktree_routes, PortlessSnapshot, WorktreeRouteInfo};
-use crate::engine::worktree_hooks::run_repo_hooks;
+use crate::engine::worktree_hooks::{lists_hook, run_repo_hooks};
 
 /// Diff stats for uncommitted changes in a worktree (`HEAD±`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -707,7 +707,14 @@ pub struct WorktreeInfo {
     /// True for the repository's primary worktree (listed first by git).
     pub is_main: bool,
     pub is_locked: bool,
+    /// Why it is locked, when whoever locked it said: their words, on one line,
+    /// bounded and without hidden characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
     pub is_prunable: bool,
+    /// Why git would prune it, in git's words, bounded the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prunable_reason: Option<String>,
     /// Working-tree change count from `git status`; `None` when not
     /// scanned — `scan_note` says why.
     pub dirty_files: Option<usize>,
@@ -810,7 +817,39 @@ pub(crate) struct ParsedWorktree {
     pub(crate) is_bare: bool,
     pub(crate) is_detached: bool,
     pub(crate) is_locked: bool,
+    pub(crate) lock_reason: Option<String>,
     pub(crate) is_prunable: bool,
+    pub(crate) prunable_reason: Option<String>,
+}
+
+/// Git's reason for the one prunable state the in-process reader reports; it
+/// leaves the others to git.
+const PRUNABLE_GITDIR_GONE: &str = "gitdir file points to non-existent location";
+
+/// The most of a worktree's `locked` file that is read for its reason.
+const MAX_LOCK_REASON_BYTES: u64 = 4096;
+
+/// A lock or prune reason as it may be shown. A lock's is free text from
+/// whoever locked the worktree.
+fn shown_reason(raw: &str) -> Option<String> {
+    Some(crate::alerts::text::sanitize(raw)).filter(|reason| !reason.is_empty())
+}
+
+/// The reason in a worktree's `locked` file, `None` when it is empty or cannot
+/// be read.
+fn read_lock_reason(locked: &Path) -> Option<String> {
+    use std::io::Read;
+    // Opening a pipe would wait for a writer.
+    if !locked.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    std::fs::File::open(locked)
+        .ok()?
+        .take(MAX_LOCK_REASON_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    shown_reason(&String::from_utf8_lossy(&raw))
 }
 
 /// Every worktree of `repo`, read in-process from `gix_pool` and
@@ -853,6 +892,10 @@ pub(crate) mod read_log {
         /// Only the in-process route is recorded: a fallback is a
         /// `for-each-ref` child in the spawn log.
         RefDecorations,
+        /// The branch list with its ahead/behind counts
+        /// (`gix_refs::list_branches_payload`). Only the in-process route is
+        /// recorded: a fallback is a `for-each-ref` child in the spawn log.
+        BranchListing,
         /// One tip counted against a base (`gix_pool::ahead_behind_revs`).
         /// Only the in-process route is recorded: a fallback is a `rev-list`
         /// child in the spawn log.
@@ -981,8 +1024,7 @@ fn read_worktree_entries_in_process(
             branch,
             is_bare: false,
             is_detached,
-            is_locked: false,
-            is_prunable: false,
+            ..ParsedWorktree::default()
         });
     }
 
@@ -1038,7 +1080,8 @@ fn read_worktree_entries_in_process(
             return Ok(None);
         }
 
-        let is_locked = admin_dir.join("locked").symlink_metadata().is_ok();
+        let locked = admin_dir.join("locked");
+        let is_locked = locked.symlink_metadata().is_ok();
         let gitdir_exists = resolved_gitdir.exists();
         let is_prunable = !is_locked && !gitdir_exists;
 
@@ -1062,7 +1105,9 @@ fn read_worktree_entries_in_process(
             is_bare: false,
             is_detached,
             is_locked,
+            lock_reason: is_locked.then(|| read_lock_reason(&locked)).flatten(),
             is_prunable,
+            prunable_reason: is_prunable.then(|| PRUNABLE_GITDIR_GONE.to_string()),
         });
     }
 
@@ -1168,13 +1213,41 @@ fn parse_worktree_porcelain_z(raw: &str) -> Vec<ParsedWorktree> {
             "branch" => entry.branch = Some(value.trim_prefix("refs/heads/").to_string()),
             "detached" => entry.is_detached = true,
             "bare" => entry.is_bare = true,
-            "locked" => entry.is_locked = true,
-            "prunable" => entry.is_prunable = true,
+            "locked" => {
+                entry.is_locked = true;
+                entry.lock_reason = shown_reason(value);
+            }
+            "prunable" => {
+                entry.is_prunable = true;
+                entry.prunable_reason = shown_reason(value);
+            }
             _ => {}
         }
     }
     flush(&mut current, &mut out);
     out
+}
+
+/// Says where `branch` is checked out, when a new worktree cannot have it for
+/// that. Only the words are at stake: git refuses the same add itself, so a
+/// list that cannot be read is no reason to stop here.
+fn refuse_branch_in_use(repo: &Path, branch: &str) -> Result<(), CommandError> {
+    let entries = read_worktree_entries(repo).unwrap_or_default();
+    let Some((idx, holder)) = entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.branch.as_deref() == Some(branch))
+    else {
+        return Ok(());
+    };
+    let path = &holder.path;
+    Err(CommandError::plain(if idx == 0 {
+        format!("Branch {branch} is already checked out in the main checkout, {path}. A branch can be checked out in one worktree at a time.")
+    } else if holder.is_prunable {
+        format!("Branch {branch} still belongs to the worktree at {path}, whose folder is gone. Prune stale worktrees, then try again.")
+    } else {
+        format!("Branch {branch} is already checked out in the worktree at {path}. A branch can be checked out in one worktree at a time.")
+    }))
 }
 
 /// Counts entries in `git status --porcelain -z` output.
@@ -3563,7 +3636,9 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         is_bare: entry.is_bare,
         is_detached: entry.is_detached,
         is_locked: entry.is_locked,
+        lock_reason: entry.lock_reason,
         is_prunable: entry.is_prunable,
+        prunable_reason: entry.prunable_reason,
     }
 }
 
@@ -3865,7 +3940,36 @@ mod diff_stamp {
         evictions: u64,
     }
 
+    #[cfg(all(test, unix))]
+    thread_local! {
+        static OWN_TABLE: std::cell::Cell<Option<&'static Mutex<TableState>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Puts the calling thread back on the shared table when dropped.
+    #[cfg(all(test, unix))]
+    pub(super) struct OwnTableGuard(());
+
+    #[cfg(all(test, unix))]
+    impl Drop for OwnTableGuard {
+        fn drop(&mut self) {
+            OWN_TABLE.set(None);
+        }
+    }
+
+    /// Gives the calling thread an empty table of its own until the guard is
+    /// dropped, as `gix_pool::own_pool_for_test` does for the pool.
+    #[cfg(all(test, unix))]
+    pub(super) fn own_table_for_test() -> OwnTableGuard {
+        OWN_TABLE.set(Some(Box::leak(Box::default())));
+        OwnTableGuard(())
+    }
+
     fn table() -> &'static Mutex<TableState> {
+        #[cfg(all(test, unix))]
+        if let Some(own) = OWN_TABLE.get() {
+            return own;
+        }
         static TABLE: OnceLock<Mutex<TableState>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(TableState::default()))
     }
@@ -4548,9 +4652,7 @@ fn add_worktree_noting(
 ) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     validate_target_path(target_path)?;
     refuse_misplaced_worktree(target_path)?;
@@ -4559,6 +4661,9 @@ fn add_worktree_noting(
     }
     if let Some(start) = start_point {
         validate_oid_or_revision(start)?;
+        if new_branch.is_none() && !detach {
+            refuse_branch_in_use(&repo, start)?;
+        }
     }
 
     // The spelling the gate judged ([`add_worktree_argv`]): a verbatim
@@ -6667,8 +6772,9 @@ pub(crate) fn merge_and_teardown_configured(
     // own parent. Held before the repository lock and the merge, the first
     // irreversible step, so a refusal leaves the lane unmerged and intact and a
     // refresh that needs the lock cannot deadlock with the wait.
-    let _no_refresh =
-        crate::devmap::live::quiesce_for_removal(&plain_path_text(&worktree.to_string_lossy()))?;
+    let mut no_refresh = Some(crate::devmap::live::quiesce_for_removal(&plain_path_text(
+        &worktree.to_string_lossy(),
+    ))?);
 
     // Steps 3-6 hold one lock: the checks that the worktree is clean and that
     // the branch is what will be merged, the merge, and the removal and branch
@@ -6679,9 +6785,7 @@ pub(crate) fn merge_and_teardown_configured(
     // and refuses, keeping the worktree and branch, when it moved. A candidate
     // check drops the lock for its wait and takes it again before the ref moves.
     let repo_lock = repo_mutation_lock(&repo);
-    let guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = repo_lock.lock()?;
 
     let (integrated, guard) = integrate_branch_locked(
         IntegrateBranchRequest {
@@ -6762,8 +6866,32 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 5. Remove worktree, unless its branch may not be deleted: the lane stays
     // whole then.
-    let after_error =
+    let mut after_error =
         after_error.or_else(|| crate::harness::branch_protection::lane_hold(&repo, &branch));
+    // A `pre_remove` hook runs in the lane and may take minutes, so neither the
+    // repository's lock nor the lane's index lock is held meanwhile, as for the
+    // pre-merge hooks. The removal below checks again that the lane is what was
+    // merged. The gate is asked first, so that a removal it refuses runs no hook.
+    let mut guard = Some(guard);
+    if after_error.is_none() && !matches!(lists_hook(&repo, "pre_remove"), Ok(false)) {
+        drop(guard.take());
+        drop(no_refresh.take());
+        let mut prepare = || -> Result<PreRemoveNotes, CommandError> {
+            gate(&remove_worktree_argv(&worktree_text, true).args())?;
+            let notes = run_pre_remove_hook(&repo, &worktree_text, false, &mut |_| {
+                unchanged_since_merge(&repo, true)
+            })?;
+            no_refresh = Some(crate::devmap::live::quiesce_for_removal(&plain_path_text(
+                &worktree_text,
+            ))?);
+            guard = Some(repo_lock.lock()?);
+            Ok(notes)
+        };
+        match prepare() {
+            Ok(notes) => hook_notices.extend(notes.error.into_iter().chain(notes.notice)),
+            Err(kept) => after_error = Some(kept.into_message()),
+        }
+    }
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
     // from git's list) and no new git verb runs.
@@ -7248,10 +7376,11 @@ fn integrate_branch_locked<'a>(
                             let verdict = crate::engine::merge_tree::verify_in_scratch(
                                 repo, &candidate, verify, gate,
                             );
-                            guard = repo_lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            // The check's own answer comes before a lock that
+                            // could not be taken again.
+                            let relocked = repo_lock.lock();
                             verdict.map_err(map_integrate_failure)?;
+                            guard = relocked?;
                             recheck_after_verify(
                                 repo,
                                 req.source_wt,
@@ -8418,7 +8547,10 @@ fn settle_removals(repo_path: &str) -> Vec<String> {
         return Vec::new();
     };
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = match _repo_lock.lock() {
+        Ok(guard) => guard,
+        Err(e) => return vec![e.into_message()],
+    };
     match settle_all(&repo) {
         Ok(settled) => settled
             .iter()
@@ -9346,6 +9478,103 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// The `pre_remove` hook of a forced removal failed, or the hooks file
+    /// could not be read to tell whether there is one. What the hook takes
+    /// down may still be there.
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// The repository lists a `pre_remove` hook that was not approved, so it
+    /// did not run.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
+}
+
+/// What a `pre_remove` hook left to say about a removal that goes on.
+#[derive(Debug, Default)]
+pub(crate) struct PreRemoveNotes {
+    pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+}
+
+/// Runs the repository's approved `pre_remove` hook in the worktree at
+/// `target_path`, which is about to be removed. Nothing runs for a removal that
+/// is refused anyway (a locked worktree, one `check` keeps, and without `force`
+/// one with changes), so a worktree that stays keeps what the hook would take
+/// down. The checks of the removal itself come after it all the same.
+///
+/// A hook that fails keeps the worktree ([`IpcErrorKind::PreRemoveHookFailed`]),
+/// since it cannot be tried again once the files are gone. With `force` the
+/// removal goes on and the failure is reported. The caller holds no lock.
+pub(crate) fn run_pre_remove_hook(
+    repo: &Path,
+    target_path: &str,
+    force: bool,
+    check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
+) -> Result<PreRemoveNotes, CommandError> {
+    let mut notes = PreRemoveNotes::default();
+    match lists_hook(repo, "pre_remove") {
+        Ok(true) => {}
+        Ok(false) => return Ok(notes),
+        // A typo there does not make a worktree impossible to remove.
+        Err(e) => {
+            log::warn!("no pre_remove hook ran for {target_path}: {}", e.message());
+            notes.error = Some(e.into_message());
+            return Ok(notes);
+        }
+    }
+    let identity = lane_identity(Path::new(&plain_path_text(target_path)));
+    let Some(entry) = read_worktree_entries(repo)?
+        .into_iter()
+        .skip(1)
+        .find(|entry| lane_identity(Path::new(&entry.path)) == identity)
+    else {
+        return Ok(notes);
+    };
+    let worktree = Path::new(&entry.path);
+    if entry.is_locked || !worktree.is_dir() {
+        return Ok(notes);
+    }
+    if !force {
+        let (changed, _) = changed_paths_before_removal(&entry.path).map_err(|e| {
+            e.wrap(|e| {
+                format!("The worktree was kept, because it could not be checked for changes: {e}")
+            })
+        })?;
+        if !changed.is_empty() || refuse_submodule_work(repo, &entry.path).is_err() {
+            return Ok(notes);
+        }
+    }
+    check(&entry.path)?;
+    let branch = entry.branch.as_deref().unwrap_or("");
+    let ran = run_repo_hooks(
+        repo,
+        worktree,
+        "pre_remove",
+        &[
+            ("WAYLODE_BRANCH", branch),
+            ("WAYLODE_WORKTREE_PATH", &entry.path),
+            ("GITPULSE_BRANCH", branch),
+            ("GITPULSE_WORKTREE_PATH", &entry.path),
+        ],
+    );
+    match ran {
+        Ok(outcome) => notes.notice = outcome.skipped,
+        Err(e) if force => notes.error = Some(e.into_message()),
+        Err(e) => {
+            return Err(CommandError::typed(
+                IpcErrorKind::PreRemoveHookFailed,
+                format!(
+                    "The worktree was kept, because its pre_remove hook failed: {}",
+                    e.message()
+                ),
+            ))
+        }
+    }
+    // Not every caller has somewhere to show it.
+    for said in notes.error.iter().chain(&notes.notice) {
+        log::warn!("{} is being removed, but: {said}", entry.path);
+    }
+    Ok(notes)
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -9374,24 +9603,29 @@ pub fn remove_worktree_with(
         repo_path,
         target_path,
         force,
+        true,
         &mut |_| Ok(()),
         &mut |_| Ok(()),
         delete_aside,
     )
 }
 
-/// An unforced [`remove_worktree`]. `check` is asked with the worktree's path,
-/// still in its place, under the repository lock and as the last thing before
-/// the removal begins. Its error keeps the worktree.
+/// [`remove_worktree`] for a caller with something of its own to be sure of.
+/// `check` is asked with the worktree's path, still in its place, under the
+/// repository lock and as the last thing before the removal begins. Its error
+/// keeps the worktree, forced or not. It is also asked before a `pre_remove`
+/// hook runs, which can take minutes: what the caller found before is old then.
 pub(crate) fn remove_worktree_after_check(
     repo_path: &str,
     target_path: &str,
+    force: bool,
     check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
 ) -> Result<WorktreeRemoval, CommandError> {
     remove_worktree_inner(
         repo_path,
         target_path,
-        false,
+        force,
+        true,
         check,
         &mut |_| Ok(()),
         &mut delete_dir_tree,
@@ -9401,7 +9635,8 @@ pub(crate) fn remove_worktree_after_check(
 /// [`remove_worktree`] for a caller that has saved what is in the worktree and
 /// has to know that nothing was added since: see [`LastLook`]. An error from
 /// `last_look` is returned with the worktree still there, or, if it could not be
-/// put back, saying where its files are.
+/// put back, saying where its files are. It runs no `pre_remove` hook: the caller
+/// has, with [`run_pre_remove_hook`], since what the hook changes is saved too.
 pub(crate) fn remove_worktree_after_look(
     repo_path: &str,
     target_path: &str,
@@ -9412,6 +9647,7 @@ pub(crate) fn remove_worktree_after_look(
         repo_path,
         target_path,
         force,
+        false,
         &mut |_| Ok(()),
         last_look,
         &mut delete_dir_tree,
@@ -9422,6 +9658,7 @@ fn remove_worktree_inner(
     repo_path: &str,
     target_path: &str,
     force: bool,
+    pre_remove: bool,
     check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
     last_look: &mut LastLook<'_>,
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
@@ -9441,15 +9678,19 @@ fn remove_worktree_inner(
             .to_string()
             .into());
     }
+    // Before the locks: a hook may take minutes, and may itself want them.
+    let hook = if pre_remove {
+        run_pre_remove_hook(&repo, target_path, force, check)?
+    } else {
+        PreRemoveNotes::default()
+    };
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
         validate_target_path(target_path)?;
         // The directory is gone but its record is not: a teardown that was
         // cut short after the rename. Finishing it is removing that record;
@@ -9466,6 +9707,8 @@ fn remove_worktree_inner(
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error: hook.error,
+                hook_notice: hook.notice,
             });
         }
         let target = validate_repo(target_path)?;
@@ -9483,6 +9726,8 @@ fn remove_worktree_inner(
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error: hook.error,
+        hook_notice: hook.notice,
     })
 }
 
@@ -9630,9 +9875,7 @@ pub fn lock_worktree(
 ) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     validate_target_path(target_path)?;
     let mut args: Vec<&str> = vec!["worktree", "lock"];
@@ -9651,9 +9894,7 @@ pub fn lock_worktree(
 pub fn unlock_worktree(repo_path: &str, target_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     validate_target_path(target_path)?;
     git_text(&repo, &["worktree", "unlock", target_path])?;
@@ -9669,9 +9910,7 @@ pub fn unlock_worktree(repo_path: &str, target_path: &str) -> Result<(), Command
 pub fn prune_worktree(repo_path: &str) -> Result<(), CommandError> {
     let repo = validate_repo(repo_path)?;
     let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = _repo_lock.lock()?;
 
     for (move_, settled) in settle_all(&repo)? {
         // Without a record there is nothing a prune could take from it.
@@ -10348,7 +10587,7 @@ fn claim_hold(
         .map(|c| {
             format!(
                 "agent {} holds a lane claim on it (branch {}); the agent releases it with \
-                 gitpulse_worktree_release, or the person removes the worktree in the app",
+                 waylode_worktree_release, or the person removes the worktree in the app",
                 c.agent_id, c.branch
             )
         })
@@ -10781,13 +11020,14 @@ fn remove_merged_worktree(
         return Err(why);
     }
     let mut late = None;
-    let removed = remove_worktree_after_check(anchor, wt_path, &mut |at| match to_keep(at) {
-        None => Ok(()),
-        Some(why) => {
-            late = Some(why.clone());
-            Err(CommandError::plain(why))
-        }
-    });
+    let removed =
+        remove_worktree_after_check(anchor, wt_path, false, &mut |at| match to_keep(at) {
+            None => Ok(()),
+            Some(why) => {
+                late = Some(why.clone());
+                Err(CommandError::plain(why))
+            }
+        });
     let removal = removed
         .map_err(|e| late.unwrap_or_else(|| format!("git did not remove it: {}", e.message())))?;
     if let Some(left) = removal.cleanup_error {
@@ -10856,9 +11096,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
 
     let (source_sha, source_wt_path, squashed_sha, final_sha) = {
         let repo_lock = repo_mutation_lock(&anchor);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock()?;
 
         let entries = read_worktree_entries(&anchor)?;
         let anchor_id = lane_identity(&anchor);
@@ -11398,6 +11636,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
     }
     if let Some(start) = base {
         validate_oid_or_revision(start)?;
+        if new_branch.is_none() && !detach {
+            refuse_branch_in_use(&repo, start)?;
+        }
     }
     if allow_lane_target {
         ensure_gitpulse_lane_excluded(&repo)?;
@@ -11420,9 +11661,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
 
     let head_sha = {
         let _repo_lock = repo_mutation_lock(&anchor);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = _repo_lock.lock()?;
 
         let add = add_worktree_argv_configured(&target_plain, new_branch, base, detach, true);
         gate(&add.args())?;
@@ -11665,7 +11904,7 @@ mod tests {
         let by_path = [lane("a1", "feat/x", wt.to_str())];
         let hold = claim_hold(&by_path, &wt, Some("other")).expect("the directory is claimed");
         assert!(
-            hold.contains("a1") && hold.contains("gitpulse_worktree_release"),
+            hold.contains("a1") && hold.contains("waylode_worktree_release"),
             "{hold}"
         );
         // The same directory through a symlink is the same worktree.
@@ -12959,7 +13198,9 @@ mod tests {
                 locked_ok.to_str().unwrap(),
             ],
         );
-        crate::test_support::git_in(&main, &["worktree", "lock", locked_ok.to_str().unwrap()]);
+        let reason = "  held by\nan agent\u{202e} ";
+        let lock_ok = locked_ok.to_str().unwrap();
+        crate::test_support::git_in(&main, &["worktree", "lock", "--reason", reason, lock_ok]);
         crate::test_support::git_in(
             &main,
             &[
@@ -13025,6 +13266,19 @@ mod tests {
             .expect("inproc entries")
             .expect("should use in-process path");
         assert_eq!(inproc_entries, cli_entries, "full matrix parity from main");
+        let reasons = |branch: &str| {
+            let entry = inproc_entries
+                .iter()
+                .find(|entry| entry.branch.as_deref() == Some(branch))
+                .expect(branch);
+            (
+                entry.lock_reason.as_deref(),
+                entry.prunable_reason.as_deref(),
+            )
+        };
+        assert_eq!(reasons("lock-ok"), (Some("held by an agent"), None));
+        assert_eq!(reasons("lock-gone"), (None, None));
+        assert_eq!(reasons("gone"), (None, Some(PRUNABLE_GITDIR_GONE)));
 
         // Also query from a linked worktree.
         let cli_from_linked = read_worktree_entries_cli(&detached).expect("cli linked");
@@ -13167,7 +13421,9 @@ some-future-field whatever
         assert!(parsed[0].is_bare);
         assert!(!parsed[0].is_detached);
         assert!(parsed[1].is_locked);
+        assert_eq!(parsed[1].lock_reason.as_deref(), Some("reason why"));
         assert!(parsed[1].is_prunable);
+        assert_eq!(parsed[1].prunable_reason, None, "git gave none");
         assert_eq!(parsed[1].branch.as_deref(), Some("wip"));
     }
 
@@ -13298,6 +13554,78 @@ some-future-field whatever
         assert_eq!(listed.len(), 1);
     }
 
+    /// Whoever can lock a worktree writes the reason, so what is shown of it is
+    /// short, and a file that is not one is not read.
+    #[test]
+    fn a_lock_reason_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::write(&locked, "x".repeat(100_000)).unwrap();
+        let shown = read_lock_reason(&locked).expect("a reason");
+        assert!(shown.chars().count() < 300, "{}", shown.len());
+        std::fs::write(&locked, "\n").unwrap();
+        assert_eq!(read_lock_reason(&locked), None, "locked without a reason");
+        assert_eq!(read_lock_reason(dir.path()), None, "not a file");
+    }
+
+    /// Git says "already used by worktree at", which named neither the main
+    /// checkout nor what to do about a folder that is gone.
+    #[test]
+    fn an_existing_branch_is_checked_out_unless_another_worktree_has_it() {
+        let main = crate::test_support::git_repo();
+        let repo = main.path().to_str().unwrap();
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        git_in(main.path(), &["branch", "feature"]);
+        let current = read_worktree_entries(main.path()).unwrap()[0]
+            .branch
+            .clone()
+            .expect("a branch is checked out");
+        let holder = tempfile::TempDir::new().unwrap();
+        let (first, second) = (holder.path().join("one"), holder.path().join("two"));
+        let refusal = |branch: &str| {
+            let target = second.to_str().unwrap();
+            let plain_add = add_worktree(repo, target, None, Some(branch), false)
+                .expect_err("in use")
+                .into_message();
+            let sparse_add = add_worktree_configured(
+                repo,
+                target,
+                None,
+                Some(branch),
+                false,
+                false,
+                false,
+                DevmapMode::None,
+                Some(&["src".to_string()]),
+                &mut |_| Ok(()),
+            )
+            .expect_err("in use")
+            .into_message();
+            assert_eq!(plain_add, sparse_add);
+            assert!(!second.exists());
+            plain_add
+        };
+
+        add_worktree(repo, first.to_str().unwrap(), None, Some("feature"), false).expect("add");
+        let listed = read_worktree_entries(main.path()).unwrap();
+        assert_eq!(listed[1].branch.as_deref(), Some("feature"));
+
+        let said = refusal(&current);
+        assert!(
+            said.contains("already checked out in the main checkout"),
+            "{said}"
+        );
+        let said = refusal("feature");
+        assert!(
+            said.contains("already checked out in the worktree at")
+                && said.contains(&listed[1].path),
+            "{said}"
+        );
+        std::fs::remove_dir_all(&first).unwrap();
+        let said = refusal("feature");
+        assert!(said.contains("Prune stale worktrees"), "{said}");
+    }
+
     #[test]
     fn test_lock_unlock_and_prune_roundtrip() {
         let main = tempfile::TempDir::new().unwrap();
@@ -13332,7 +13660,9 @@ some-future-field whatever
                 let listed_canon = Path::new(&w.path)
                     .canonicalize()
                     .unwrap_or_else(|_| PathBuf::from(&w.path));
-                listed_canon == created_canon && w.is_locked
+                listed_canon == created_canon
+                    && w.is_locked
+                    && w.lock_reason.as_deref() == Some("agent hold")
             }),
             "locked worktree missing: created={created}, listed={listed:?}"
         );
@@ -13611,7 +13941,9 @@ some-future-field whatever
                 is_detached: false,
                 is_main: i == 0,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: None,
                 diff_stat: None,
                 main_divergence: None,
@@ -20631,6 +20963,213 @@ some-future-field whatever
         assert!(ran.exists(), "the post-merge hook never ran");
     }
 
+    /// A `pre_remove` hook list with one command, and the marker it leaves when
+    /// it runs for the fixture's lane with the worktree still in its place.
+    #[cfg(unix)]
+    fn pre_remove_marker() -> (tempfile::TempDir, PathBuf, String) {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let ran = marker_dir.path().join("torn-down");
+        let command = format!(
+            "test \"$WAYLODE_BRANCH\" = feature-x && test -e .git && touch {}",
+            ran.display()
+        );
+        let hooks = serde_json::json!({"worktree": {"pre_remove": [command]}}).to_string();
+        (marker_dir, ran, hooks)
+    }
+
+    #[cfg(unix)]
+    fn remove_lane(
+        dir: &tempfile::TempDir,
+        wt: &tempfile::TempDir,
+        force: bool,
+    ) -> Result<WorktreeRemoval, CommandError> {
+        remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            force,
+        )
+    }
+
+    /// A container or database the worktree's setup made outlived it: nothing
+    /// ran before the files were gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_pre_remove_hook_runs_in_the_worktree_before_it_goes() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let removal = remove_lane(&dir, &wt, false).expect("removed");
+        assert_eq!(removal, WorktreeRemoval::default());
+        assert!(ran.exists(), "the hook never ran");
+        assert!(!wt.path().exists() && !is_listed(dir.path(), wt.path()));
+    }
+
+    /// Once the files are gone the hook cannot be tried again, so a failure
+    /// keeps the worktree; only force goes past it, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_pre_remove_hook_keeps_the_worktree_unless_forced() {
+        let (dir, wt) = teardown_fixture(Some(
+            r#"{"worktree":{"pre_remove":["echo compose broke >&2; exit 4"]}}"#,
+        ));
+        let kept = remove_lane(&dir, &wt, false).expect_err("kept");
+        // What the Worktrees panel offers to go past the hook on.
+        assert_eq!(kept.kind(), IpcErrorKind::PreRemoveHookFailed, "{kept:?}");
+        assert!(kept.contains("compose broke"), "{kept:?}");
+        assert!(wt.path().is_dir() && is_listed(dir.path(), wt.path()));
+
+        let removal = remove_lane(&dir, &wt, true).expect("forced");
+        let said = removal.hook_error.expect("the failure is reported");
+        assert!(said.contains("compose broke"), "{said}");
+        assert!(!wt.path().exists());
+    }
+
+    /// A removal that is refused anyway leaves the worktree with what the hook
+    /// would have taken down.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_that_stays_keeps_what_its_pre_remove_hook_takes_down() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+        for force in [false, true] {
+            let kept = remove_worktree_after_check(repo, lane, force, &mut |_| {
+                Err("somebody works in it".into())
+            })
+            .expect_err("the check keeps it");
+            assert!(kept.contains("somebody works in it"), "{kept:?}");
+        }
+        lock_worktree(repo, lane, None).expect("lock");
+        remove_worktree(repo, lane, false).expect_err("a locked worktree stays");
+        unlock_worktree(repo, lane).expect("unlock");
+        std::fs::write(wt.path().join("unsaved.txt"), "work\n").unwrap();
+        remove_worktree(repo, lane, false).expect_err("unsaved work stays");
+        assert!(!ran.exists(), "the hook ran for a worktree that stayed");
+        remove_worktree(repo, lane, true).expect("forced");
+        assert!(ran.exists());
+    }
+
+    /// A hook takes minutes, and what the caller knew of the worktree before it
+    /// is old by then: somebody can have started to work there meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_caller_checks_is_asked_again_after_the_pre_remove_hook() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+        let kept = remove_worktree_after_check(repo, lane, true, &mut |_| {
+            if ran.exists() {
+                return Err("somebody works in it now".into());
+            }
+            Ok(())
+        })
+        .expect_err("kept");
+        assert!(kept.contains("somebody works in it now"), "{kept:?}");
+        assert!(ran.exists(), "the hook never ran");
+        assert!(wt.path().is_dir() && is_listed(dir.path(), wt.path()));
+    }
+
+    /// Neither consent that was not given nor a file that does not parse makes
+    /// a worktree impossible to remove, and neither passes in silence.
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_remove_hook_that_may_not_run_is_said_and_the_worktree_goes() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let file = dir.path().join(".gitpulse/hooks.json");
+        std::fs::write(&file, format!("{hooks} ")).unwrap();
+        let removal = remove_lane(&dir, &wt, false).expect("removed");
+        let said = removal.hook_notice.expect("the skip is reported");
+        assert!(said.contains("not been approved"), "{said}");
+        assert_eq!(removal.hook_error, None);
+        assert!(!ran.exists() && !wt.path().exists());
+
+        let other = second_lane(dir.path());
+        std::fs::write(&file, "{ not json").unwrap();
+        let removal = remove_lane(&dir, &other, false).expect("removed");
+        let said = removal.hook_error.expect("the unread file is reported");
+        assert!(said.contains("Invalid .gitpulse/hooks.json"), "{said}");
+        assert!(!other.path().exists());
+    }
+
+    /// The landing's own teardown runs the hook too, with the repository free
+    /// meanwhile, and not at all when the gate refuses the removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_teardown_runs_the_pre_remove_hook_after_the_merge() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let refused = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut |argv: &GateArgv<'_>| {
+                if argv.join(" ").contains("worktree remove") {
+                    return Err("not this one".into());
+                }
+                Ok(())
+            },
+        )
+        .expect("merged");
+        assert!(
+            refused.merged && !refused.worktree_removed && !refused.branch_deleted,
+            "{refused:?}"
+        );
+        assert!(!ran.exists(), "the hook ran for a refused removal");
+
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let merged = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(
+            merged.worktree_removed && merged.branch_deleted && merged.hook_notice.is_none(),
+            "{merged:?}"
+        );
+        assert!(ran.exists(), "the hook never ran");
+    }
+
+    /// The merge stands; the lane whose hook failed is kept with the reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_pre_remove_hook_keeps_a_merged_lane() {
+        let (dir, wt) = teardown_fixture(Some(
+            r#"{"worktree":{"pre_remove":["echo compose broke >&2; exit 4"]}}"#,
+        ));
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(
+            result.merged && !result.worktree_removed && !result.branch_deleted,
+            "{result:?}"
+        );
+        let kept = result.removal_error.expect("why it was kept");
+        assert!(
+            kept.contains("pre_remove hook failed") && kept.contains("compose broke"),
+            "{kept}"
+        );
+        assert!(wt.path().is_dir());
+        // The repository's lock was given back.
+        lock_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            None,
+        )
+        .expect("the repository is free");
+    }
+
     /// Windows hooks run through `cmd /C`, and the command gate refuses an
     /// absolute drive path (`:`, `\`) and the `type` built-in. The refusal is
     /// reported after the merge and teardown it follows, and names the
@@ -22761,9 +23300,7 @@ some-future-field whatever
         );
 
         let repo_lock = repo_mutation_lock(repo);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock().unwrap();
         let (outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -22821,9 +23358,7 @@ some-future-field whatever
         let moved_main = rev(repo, "refs/heads/main");
 
         // Retry `integrate_branch_locked` -> detects AlreadyLanded without re-applying or conflicting.
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock().unwrap();
         let (retry_outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -22869,9 +23404,7 @@ some-future-field whatever
         let source_oid = rev(repo, "refs/heads/feature-x");
 
         let repo_lock = repo_mutation_lock(repo);
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock().unwrap();
         let (outcome, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -22898,9 +23431,7 @@ some-future-field whatever
         crate::test_support::git_in(repo, &["revert", "--no-edit", &landed_oid]);
         let revert_oid = rev(repo, "refs/heads/main");
 
-        let guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = repo_lock.lock().unwrap();
         let err = match integrate_branch_locked(
             IntegrateBranchRequest {
                 repo,
@@ -24244,7 +24775,42 @@ mod scan_once_adversarial_tests {
     #[cfg(unix)]
     #[test]
     fn seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp() {
+        // Both caches and their counters are process-wide: repositories opened by
+        // tests beside this one would fill the pool and be counted here.
+        const CHILD: &str = "GITPULSE_TEST_WORKTREE_SWEEP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("engine::worktree::scan_once_adversarial_tests::seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let clock = ManualClock::install();
+        // The counters below are about this sweep only: the other tests of the
+        // process fill the shared pool and table while this one sets up.
+        let _own_pool = crate::engine::gix_pool::own_pool_for_test();
+        let _own_table = diff_stamp::own_table_for_test();
         crate::engine::gix_pool::reset_for_tests();
         diff_stamp::reset_for_tests();
 
@@ -24291,6 +24857,10 @@ mod scan_once_adversarial_tests {
 
         let status: Arc<str> = Arc::from(" M f.txt\0");
         let pass = ScanPass::now();
+
+        // Both caches stamp the user's git config files, which are found through
+        // the environment, so no other test may move `HOME` between the sweeps.
+        let _env = env_serial();
 
         // Sweep 1: warm both caches.
         for wt in &worktrees {

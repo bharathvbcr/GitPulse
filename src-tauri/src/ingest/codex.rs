@@ -12,8 +12,9 @@
 //! * `session_meta` is the first line. Its payload carries the thread `id`, the
 //!   `cwd` and the `cli_version`. Nothing else on a line says which thread or
 //!   directory it belongs to, so the reader keeps them, and a read that starts
-//!   mid-file (the cursor resumed) takes them by replaying the file's context
-//!   lines from its start, under a byte budget (`CodexParser::recover`).
+//!   mid-file (the cursor resumed) takes them from what was saved with the
+//!   cursor (`SavedContext`), or, when nothing usable was, by replaying the file's
+//!   context lines from its start, under a byte budget (`CodexParser::recover`).
 //! * `turn_context` carries the `cwd` of the turn that follows.
 //! * A command or a file edit is a `response_item` tool call, in one of the
 //!   structured shapes `scan_payload` lists, read from Codex's own protocol types
@@ -49,7 +50,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
 use super::transcript::{CallResult, LineOrigin, ToolCall, PENDING_MAX_AGE_MS};
@@ -62,14 +63,52 @@ pub(crate) const ROOT_ENV: &str = "GITPULSE_CODEX_TRANSCRIPT_ROOT";
 
 /// The most of one rollout replayed from its start, on a resume, to recover what
 /// its `session_meta` and `turn_context` lines said. A rollout resumed past it
-/// has its calls counted unread rather than placed by a directory that may be
-/// stale; below it, the replay is paid for from the pass's budget
+/// with no usable [`SavedContext`] has its calls counted unread rather than placed
+/// by a directory that may be stale; below it, the replay is paid for from the pass's budget
 /// ([`super::source::RESUME_PASS_BYTES`]) and deferred, never dropped, when that runs out.
 const RESUME_FILE_BYTES: u64 = 128 << 20;
 
 /// The longest single line read on a resume (the `session_meta` line carries the
 /// whole system prompt).
 const RESUME_LINE_BYTES: u64 = 8 << 20;
+
+/// The most a cursor's saved context may take in the ledger. It holds a thread
+/// id, a directory, a version and a model; text longer than this is not those,
+/// and is recovered from the file instead.
+const SAVED_CONTEXT_BYTES: usize = 16 << 10;
+
+// Replays of a rollout's start on this thread: what the "a resume reads only
+// what was appended" tests count.
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECOVERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The directory Codex keeps its rollouts in.
+pub(super) fn sessions_root() -> Option<SourceRoot> {
+    // A test that gave its thread a transcript root reads that one only: the
+    // variables below may be another test's.
+    #[cfg(test)]
+    if super::test_transcript_root::get().is_some() {
+        return None;
+    }
+    if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
+        return Some(SourceRoot {
+            path: PathBuf::from(path),
+            explicit: true,
+        });
+    }
+    // Codex's own home: `CODEX_HOME`, else `~/.codex`; an empty value is
+    // unset (`codex-rs/utils/home-dir/src/lib.rs`). Its sessions are below it.
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
+    home.map(|home| SourceRoot {
+        path: home.join("sessions"),
+        explicit: false,
+    })
+}
 
 pub(super) struct CodexSource;
 
@@ -83,22 +122,7 @@ impl TranscriptSource for CodexSource {
     }
 
     fn roots(&self) -> SourceRoots {
-        if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
-            return SourceRoots::one(Some(SourceRoot {
-                path: PathBuf::from(path),
-                explicit: true,
-            }));
-        }
-        // Codex's own home: `CODEX_HOME`, else `~/.codex`; an empty value is
-        // unset (`codex-rs/utils/home-dir/src/lib.rs`). Its sessions are below it.
-        let home = std::env::var_os("CODEX_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
-        SourceRoots::one(home.map(|home| SourceRoot {
-            path: home.join("sessions"),
-            explicit: false,
-        }))
+        SourceRoots::one(sessions_root())
     }
 
     fn legacy_floor(&self) -> bool {
@@ -113,7 +137,16 @@ impl TranscriptSource for CodexSource {
         true
     }
 
-    fn open(&self, path: &Path, start: u64, budget: &mut u64) -> Option<Box<dyn RecordParser>> {
+    fn open(
+        &self,
+        path: &Path,
+        start: u64,
+        saved: Option<&str>,
+        budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>> {
+        if let Some(parser) = saved.and_then(|raw| CodexParser::restore(raw, start)) {
+            return Some(Box::new(parser));
+        }
         let mut parser = CodexParser::default();
         if start > RESUME_FILE_BYTES {
             // Never replayable: what follows is counted, not placed.
@@ -169,6 +202,26 @@ struct Held {
     /// `exec` script sharing one `call_id`: one outer output cannot prove each
     /// individual inner command succeeded, so the outcome fails closed.
     shared_output: bool,
+    /// The turn's directory and model where the call was read: what a cursor
+    /// left at its line resumes with.
+    cwd: String,
+    model: Option<String>,
+}
+
+/// What the lines before a cursor said about the ones after it, saved with the
+/// cursor so a resume does not replay them. Only what every row already carries:
+/// no command, path of an edit or text of a session.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedContext {
+    /// The offset this was taken at. A build that does not know this column
+    /// moves the cursor and leaves the text behind, so a text for another
+    /// offset is stale and is not used.
+    at: u64,
+    thread: String,
+    cwd: String,
+    version: String,
+    model: Option<String>,
 }
 
 /// What a rollout's earlier lines said about the ones after them.
@@ -177,9 +230,14 @@ struct CodexParser {
     thread: String,
     cwd: String,
     version: String,
+    /// The model of the turn being read, as the last context line named it.
+    model: Option<String>,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
+    /// A line was skipped unseen, and it may have been a context line. Only a
+    /// replay, which looks at the head of such a line, can say.
+    unsure: bool,
     /// Byte offset and content digest of the line currently being parsed.
     line: Option<(u64, u64)>,
     /// Calls with a `call_id` waiting for their output record, in arrival order.
@@ -238,6 +296,44 @@ impl RecordParser for CodexParser {
             calls: self.pending.drain(..).map(|held| held.call).collect(),
             skipped: 0,
         }
+    }
+
+    fn missed_line(&mut self) {
+        self.unsure = true;
+    }
+
+    fn state(&self, at: u64) -> Option<String> {
+        // Lost context is not saved: the next resume tries the replay again.
+        // Nor is context a replay could correct, while one is still possible.
+        if self.lost || self.thread.is_empty() || (self.unsure && at <= RESUME_FILE_BYTES) {
+            return None;
+        }
+        let saved = if self.pending.is_empty() {
+            SavedContext {
+                at,
+                thread: self.thread.clone(),
+                cwd: self.cwd.clone(),
+                version: self.version.clone(),
+                model: self.model.clone(),
+            }
+        } else {
+            // The cursor goes back to the held call's line, which may lie
+            // before a turn that moved the directory since.
+            let held = self
+                .pending
+                .iter()
+                .find(|held| held.call.origin.is_some_and(|origin| origin.offset == at))?;
+            SavedContext {
+                at,
+                thread: held.call.session_id.clone(),
+                cwd: held.cwd.clone(),
+                version: held.call.version.clone(),
+                model: held.model.clone(),
+            }
+        };
+        serde_json::to_string(&saved)
+            .ok()
+            .filter(|text| text.len() <= SAVED_CONTEXT_BYTES)
     }
 
     fn parse(&mut self, line: &str) -> Parsed {
@@ -701,6 +797,20 @@ impl<'de> Deserialize<'de> for OutputOutcome {
 }
 
 impl CodexParser {
+    /// A parser that goes on at `start` from the [`SavedContext`] in `raw`.
+    /// `None` when the text is not one, or was taken at another offset: the
+    /// caller then replays the file.
+    fn restore(raw: &str, start: u64) -> Option<Self> {
+        let saved: SavedContext = serde_json::from_str(raw).ok()?;
+        (start > 0 && saved.at == start && !saved.thread.is_empty()).then(|| Self {
+            thread: saved.thread,
+            cwd: saved.cwd,
+            version: saved.version,
+            model: saved.model,
+            ..Self::default()
+        })
+    }
+
     /// Replays the context lines of the first `start` bytes, which a resumed read
     /// does not see: `session_meta` names the thread, and each `turn_context`
     /// moves the directory, so the one in force at `start` is the last before it.
@@ -711,6 +821,8 @@ impl CodexParser {
     /// cannot be read up to `start`.
     fn recover(&mut self, path: &Path, start: u64) {
         use std::io::{BufRead, Read};
+        #[cfg(test)]
+        RECOVERIES.with(|count| count.set(count.get() + 1));
         let Ok(file) = std::fs::File::open(path) else {
             self.lost = true;
             return;
@@ -777,6 +889,9 @@ impl CodexParser {
         if let Some(cwd) = payload["cwd"].as_str() {
             self.cwd = cwd.to_string();
         }
+        if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty()) {
+            self.model = Some(model.to_string());
+        }
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -813,11 +928,13 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model: self.model.clone(),
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
                     cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    ..super::transcript::TokenUsage::default()
                 }),
                 ..ToolCall::default()
             }],
@@ -904,6 +1021,7 @@ impl CodexParser {
         for Held {
             mut call,
             shared_output,
+            ..
         } in matched
         {
             call.duration_ms = at_ms
@@ -1060,6 +1178,8 @@ impl CodexParser {
                 self.pending.push_back(Held {
                     call,
                     shared_output,
+                    cwd: self.cwd.clone(),
+                    model: self.model.clone(),
                 });
             } else {
                 parsed.calls.push(call);
@@ -1305,8 +1425,60 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                ..super::super::transcript::TokenUsage::default()
             })
         );
+    }
+
+    #[test]
+    fn a_context_that_may_be_wrong_is_saved_only_where_no_replay_can_correct_it() {
+        assert!(started().state(500).is_some());
+        assert_eq!(CodexParser::default().state(500), None, "no session_meta");
+
+        let mut lost = started();
+        lost.lost = true;
+        assert_eq!(lost.state(500), None);
+
+        let mut missed = started();
+        missed.missed_line();
+        assert_eq!(missed.state(RESUME_FILE_BYTES), None);
+        assert!(missed.state(RESUME_FILE_BYTES + 1).is_some());
+
+        let mut bloated = started();
+        bloated.cwd = "/r".repeat(SAVED_CONTEXT_BYTES);
+        assert_eq!(bloated.state(500), None);
+    }
+
+    #[test]
+    fn a_restored_parser_reads_on_with_the_model_and_only_at_its_own_offset() {
+        let mut parser = started();
+        parser.model = Some("gpt-test".to_string());
+        let saved = parser.state(500).unwrap();
+        assert!(CodexParser::restore(&saved, 499).is_none());
+        let restored = CodexParser::restore(&saved, 500)
+            .unwrap()
+            .parse(&token_record("resp_1", USAGE));
+        assert_eq!(restored.calls[0].model.as_deref(), Some("gpt-test"));
+        assert_eq!(restored.calls[0].session_id, "T1");
+        assert_eq!(restored.calls[0].cwd, "/repo");
+    }
+
+    #[test]
+    fn a_usage_row_names_the_model_of_its_turn() {
+        let mut parser = started();
+        let turn = |model: &str| {
+            format!(
+                r#"{{"timestamp":"2026-09-01T12:00:01.000Z","type":"turn_context","payload":{{"cwd":"/repo","model":"{model}"}}}}"#
+            )
+        };
+        // Nothing has named a model yet: absent, not guessed.
+        let unnamed = parser.parse(&token_record("resp_1", USAGE));
+        assert_eq!(unnamed.calls[0].model, None);
+        for (response, model) in [("resp_2", "gpt-5.6-sol"), ("resp_3", "gpt-5.6-luna")] {
+            assert!(parser.parse(&turn(model)).calls.is_empty());
+            let parsed = parser.parse(&token_record(response, USAGE));
+            assert_eq!(parsed.calls[0].model.as_deref(), Some(model));
+        }
     }
 
     #[test]

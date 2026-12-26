@@ -45,7 +45,10 @@ const fileCommits = [
   { id: "e".repeat(40), author_name: "Ada", timestamp: Math.floor(Date.now() / 1000) - 3600, summary: "second change to app" },
   { id: "d".repeat(40), author_name: "Bob", timestamp: Math.floor(Date.now() / 1000) - 86400, summary: "first change to app" },
 ];
-const graphReads = [], fileDiffReads = [];
+const historyReads = [], fileDiffReads = [];
+// What go-to-definition looked up, and the spans the highlighter answers with.
+const definitionLookups = [];
+let highlightSpans = [];
 let historyFails = false;
 const splitBlob = () => ({ path: splitFile, is_binary: false, is_image: false, mime: "application/octet-stream", text: splitDisk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: splitDisk.base });
 const blob = () => ({ path: file, is_binary: false, is_image: false, mime: "application/octet-stream", text: disk.text, base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: disk.base });
@@ -53,18 +56,20 @@ mockIPC((cmd, args) => {
   switch (cmd) {
     // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
     case "cmd_mavi_list": return [];
+    case "cmd_mavi_delegations": return { delegations: [], agents: [], max_running: 4, max_unfinished: 8 };
     case "cmd_resolve_repo": return { path: args.repoPath, name: "GitPulse", is_bare: false };
     case "cmd_list_repo_files": return listing;
     case "cmd_get_status": return statuses;
     case "cmd_detect_language": return { name: "TypeScript", color_hex: "#3178c6", category: "Programming" };
-    case "cmd_syntax_highlight": return [];
+    case "cmd_syntax_highlight": return highlightSpans;
+    case "cmd_codeintel_search": definitionLookups.push(args.query); return { source_freshness: { fresh: null, reason: "fixture: no index" }, available: false, reason: "no code index in this fixture", items: [], shown: 0, total: 0, truncated: false };
     // The quick lens asks for the symbols around the cursor; this fixture has no code index.
     case "cmd_get_head_id": return "a".repeat(40);
     case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
     case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
     case "cmd_docs_backlinks": return [];
     case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
-    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
+    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (args.commitId) return { ...blob(), text: "one\nas it was\n", disk_base: null }; if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
       if (args.filePath === splitFile) {
         splitSaves.push(args);
@@ -81,15 +86,15 @@ mockIPC((cmd, args) => {
     case "cmd_stash_list": return { entries: [], truncated: false };
     case "cmd_list_tags": return { tags: [], truncated: false };
     case "cmd_branch_stats": return {};
-    case "cmd_repo_operation": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
+    case "cmd_repo_operation": case "cmd_commit_template": case "cmd_workspace_sync": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_last_fetch_at": case "cmd_set_recent_menu": return null;
     case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
     case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
-    // A file's history is the graph limited by `path:`; the rows are the shape
-    // `CommitGraphPayload` really has, and `has_more` says older ones exist.
-    case "cmd_get_commit_graph":
-      graphReads.push(args);
-      if (historyFails) throw new Error("git log failed (fixture)");
-      return { rows: String(args.query ?? "").startsWith("path:") ? fileCommits : [], head_id: null, refs: [], has_more: String(args.query ?? "").startsWith("path:") };
+    case "cmd_get_commit_graph": return { rows: [], head_id: null, refs: [], has_more: false };
+    // Live pulse's short list and the History panel both read this. The first page has both commits and says older ones exist; reading those fails.
+    case "cmd_get_file_history":
+      historyReads.push(args);
+      if (historyFails || args.skip > 0) throw new Error("git log failed (fixture)");
+      return { entries: fileCommits.map(c => ({ commit_id: c.id, author: c.author_name, timestamp: c.timestamp, summary: c.summary, path: args.filePath, previous_path: null, change: "modified", additions: 1, deletions: 1 })), has_more: true };
     case "cmd_get_commit_file_diff":
       fileDiffReads.push(args);
       return { text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1 +1 @@\n-one\n+two\n`, truncated: false, truncation_reason: null };
@@ -98,6 +103,8 @@ mockIPC((cmd, args) => {
     case "cmd_codeintel_cancel": return true;
     case "cmd_get_file_blame": blameReads.push(args); return [1, 2].map(line_no => ({ line_no, commit_id: "c".repeat(40), author_name: "Ada", author_email: "ada@example.invalid", timestamp: Math.floor(Date.now() / 1000) - 86400, content: line_no === 1 ? "one" : "two" }));
     case "cmd_get_file_coverage": return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false };
+    // Asked for the draft of a file with language rules while it is edited.
+    case "cmd_check_language_guards": return { findings: [], truncated: false, skipped: null };
     default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
   }
 }, { shouldMockEvents: true });
@@ -702,25 +709,51 @@ const type = async value => { const area = textarea(); area.value = value; area.
     listing = [file];
   }
 
-  // --- The open file's History: previous changes, one click to the Diff page ---
+  // --- The open file's History: a panel beside the editor, old versions in place, one click to the Diff page ---
   {
     repoStore.selectFilePath(file); await tick(); await wait(80);
     const toggle = () => host.querySelector("[data-file-history-toggle]");
-    const menu = () => document.querySelector('[data-testid="file-history-menu"]');
-    const items = () => [...(menu()?.querySelectorAll("[data-file-history-commit]") ?? [])];
+    const panel = () => host.querySelector('[data-testid="file-history-panel"]');
+    const items = () => [...(panel()?.querySelectorAll("[data-file-history-commit]") ?? [])];
+    const button = (within, text) => [...(within?.querySelectorAll("button") ?? [])].find(b => b.textContent.trim() === text);
     await until(() => Boolean(toggle()), "the open file's path bar offers History");
-    graphReads.length = 0;
+    historyReads.length = 0;
     toggle().click(); await tick();
-    await until(() => items().length > 0, "the history menu lists commits");
+    await until(() => items().length > 0, "the history panel lists commits");
     check("History asks for the open file's own commits from HEAD, bounded", () =>
-      graphReads.at(-1)?.query === `path:${file}` && graphReads.at(-1)?.revision === "HEAD" && graphReads.at(-1)?.maxCommits === 20);
+      historyReads[0]?.filePath === file && [null, "HEAD", "a".repeat(40)].includes(historyReads[0]?.revision ?? null) && historyReads[0]?.skip === 0 && historyReads[0]?.limit === 100);
     check("and lists them newest first, with subject and author", () =>
       items().length === 2 && items()[0].textContent.includes("second change to app") && items()[0].textContent.includes("Ada"));
-    check("and says the list is only the newest when older ones exist", () => menu().textContent.includes("most recent changes"));
+    await until(() => panel().textContent.includes("Couldn't read older commits"), "a failed older page is stated");
+    check("and says older ones exist when they could not be read", () =>
+      items().length === 2 && panel().textContent.includes("2+") && Boolean(button(panel(), "Try again")));
+    check("with the file's uncommitted changes first", () => Boolean(panel().querySelector("[data-history-uncommitted]")));
+
+    // An old version, in place.
+    const version = () => host.querySelector("[data-file-version]");
+    const under = () => host.querySelector("[data-editor-current]");
     items()[1].click(); await tick();
+    await until(() => version()?.dataset.fileVersion === fileCommits[1].id, "the chosen version is shown");
+    check("choosing a commit shows the file as of it, in place, and says so", () =>
+      blobReads.some(read => read.commitId === fileCommits[1].id && read.filePath === file) && version().textContent.includes("Old version, read-only") && version().textContent.includes("as it was"));
+    check("its text can't be typed into or saved", () =>
+      [...version().querySelectorAll("textarea")].every(t => t.readOnly) && !button(version(), "Save"));
+    check("the editor waits underneath, out of reach", () => under().inert && under().childElementCount > 0);
+    check("the label says which version it is", () => panel().querySelector("[data-version-label]").textContent.trim() === "Version 2 of 2+");
+    const press = (code) => toggle().dispatchEvent(new KeyboardEvent("keydown", { code, key: code, altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    press("BracketRight");
+    await until(() => version()?.dataset.fileVersion === fileCommits[0].id, "the newer version is shown");
+    check("Alt+Shift+] steps to the newer version", () => panel().querySelector("[data-version-label]").textContent.trim() === "Version 1 of 2+");
+    press("BracketRight"); await tick();
+    check("and from the newest one back to the file itself", () => !version() && !under().inert);
+
+    // One commit's change, on the History page.
+    fileDiffReads.length = 0;
+    panel().querySelector(`[data-file-history-actions="${fileCommits[1].id}"]`).click(); await tick();
+    [...document.querySelectorAll('[role="menuitem"]')].find(b => b.textContent.includes("Open commit on the History page")).click(); await tick();
     await until(() => get(repoStore).selectedCommitId === fileCommits[1].id, "the chosen change is selected");
     await until(() => fileDiffReads.length > 0, "the change's diff is read");
-    check("choosing one reads that commit's diff of this file only", () =>
+    check("opening one reads that commit's diff of this file only", () =>
       fileDiffReads.at(-1)?.commitId === fileCommits[1].id && fileDiffReads.at(-1)?.filePath === file);
     await until(() => get(repoStore).activeTab === "history", "History → Diff comes forward");
     check("and brings History → Diff forward on it", () => {
@@ -728,25 +761,24 @@ const type = async value => { const area = textarea(); area.value = value; area.
       return s.activeTab === "history" && s.viewSections?.history === "diff";
     });
     check("on this file's change", () => get(repoStore).selectedFilePath === file && get(repoStore).selectionKind === "commit");
-    // The menu leaves through its exit transition, which ends on a later frame.
-    await until(() => !menu(), "the history menu closes");
-    check("and the menu closes", () => !menu());
+
+    repoStore.setActiveTab("code"); await tick(); await wait(80);
+    items()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await tick();
+    await until(() => !panel(), "Escape closes the history panel");
+    check("Escape closes the panel", () => !panel());
 
     // A failed read says so and offers a retry, never "no commits".
-    repoStore.setActiveTab("code"); await tick(); await wait(80);
     historyFails = true;
     toggle().click(); await tick();
-    await until(() => menu()?.querySelector('[role="alert"]'), "the failed read is reported");
+    await until(() => panel()?.querySelector('[role="alert"]'), "the failed read is reported");
     check("a history that could not be read says so, not that there are no commits", () =>
-      menu().textContent.includes("Couldn't read this file's history") && !menu().textContent.includes("No commits have changed"));
+      panel().textContent.includes("Couldn't read this file's history") && !panel().textContent.includes("No commits have changed"));
     historyFails = false;
-    [...menu().querySelectorAll("button")].find(b => b.textContent.trim() === "Try again").click(); await tick();
+    button(panel(), "Try again").click(); await tick();
     await until(() => items().length > 0, "Try again reads it");
     check("and Try again reads it again", () => items().length === 2);
-    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick();
-    // Through its exit transition again, see above.
-    await until(() => !menu(), "Escape closes the history menu");
-    check("Escape closes the menu", () => !menu());
+    toggle().click(); await tick();
+    check("the History control closes it too", () => !panel());
   }
 
   // --- Send to an agent from the Code page: ⌘L, the recipient on the button, the picker, content and tray ---
@@ -892,7 +924,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
     // Closing the Code page's tab while the split shows the file: the draft is
     // the split's now, so nothing is asked and nothing is lost.
-    splitTab().querySelector('button[aria-label^="Close"]').click();
+    host.querySelector('button[aria-label="Close split.ts"]').click();
     await settle();
     check("closing the Code tab asks nothing while a split shows the file", () => get(promptState) === null && !splitTab());
     if (get(promptState)) completePrompt(false);
@@ -1055,6 +1087,181 @@ const type = async value => { const area = textarea(); area.value = value; area.
       imgRect.top >= stageRect.top);
     await unmount(rasterApp);
     rasterHost.remove();
+    await tick();
+  }
+
+  // --- Live pulse after a bulk edit: only the cards in view are built --------
+  {
+    const saved = statuses;
+    const paths = Array.from({ length: 2000 }, (_, i) => `src/generated/a-rather-long-directory-name/file-${i}.ts`);
+    const card = () => host.querySelector("[data-live-pulse-card]");
+    await until(() => Boolean(card()), "Live pulse is on screen");
+    const stages = () => card().querySelectorAll('button[aria-label="Stage"]').length;
+
+    statuses = paths.slice(0, 12).map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    await until(() => stages() === 12, "a short list is shown whole");
+    check("a short list of changes scrolls with the column", () => !card().querySelector("[data-active-changes-windowed]"));
+
+    statuses = paths.map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    const box = () => card().querySelector("[data-active-changes-windowed]");
+    await until(() => Boolean(box()) && stages() > 0, "the long list is windowed");
+    check("2,000 changed files build a screenful of cards", () => stages() < 40);
+    check("the header still counts them all", () => card().textContent.includes("Active changes (2000)"));
+    const cards = () => [...box().querySelectorAll('button[aria-label="Stage"]')].map(el => el.closest(".h-full"));
+    check("and a card fits its row with the gap under it", () => {
+      const [first, second] = cards().map(el => el.getBoundingClientRect());
+      return cards().every(el => el.scrollHeight <= el.clientHeight) && Math.round(second.top - first.bottom) === 6;
+    });
+    const scroller = box().querySelector(".gp-scroll");
+    scroller.scrollTop = scroller.scrollHeight;
+    await until(() => box().textContent.includes("file-1999.ts"), "the last file is reachable");
+    check("scrolling reaches the last file, still a screenful of cards", () => stages() < 40);
+
+    statuses = saved;
+    await repoStore.refresh(root);
+    await tick();
+  }
+
+  // --- Closing one file tab: Delete, the middle button, the X beside it --------
+  {
+    const other = "src/other.ts";
+    listing = [file, other];
+    (await import("../src/lib/files/repoListing.ts")).invalidateRepoListing(root);
+    repoStore.selectFilePath(file); await tick();
+    await until(() => Boolean(host.querySelector('[role="tab"]')), "a file tab is open");
+    const tabs = () => [...host.querySelectorAll('[role="tablist"] [role="tab"]')];
+    const tabOf = path => host.querySelector(`[data-editor-tab="${path}"]`);
+    const openTab = () => host.querySelector('[role="tab"][aria-selected="true"]');
+    const pressDelete = tab => { tab.focus(); tab.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true })); };
+    check("a file tab is a button with no control inside it", () =>
+      tabs().every(tab => tab.tagName === "BUTTON" && !tab.querySelector("button, a[href], input")));
+    check("and the strip is still one tab stop", () => tabs().filter(tab => tab.tabIndex === 0).length === 1);
+    openTab().dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); await tick();
+    const reopen = async () => { repoStore.selectFilePath(other); await until(() => Boolean(tabOf(other)), "the second tab is open"); };
+
+    await reopen();
+    pressDelete(tabOf(other));
+    await until(() => !tabOf(other), "Delete closes the focused tab");
+    await tick();
+    check("Delete closes the focused tab and focuses the one now open", () =>
+      tabs().length > 0 && document.activeElement === openTab());
+
+    await reopen();
+    const search = host.querySelector("input");
+    search.focus();
+    tabOf(other).dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+    await until(() => !tabOf(other), "the middle button closes the tab");
+    await tick();
+    check("the middle button closes a tab and leaves focus where it was", () => document.activeElement === search);
+
+    await reopen();
+    host.querySelector('button[aria-label="Close other.ts"]').click();
+    await until(() => !tabOf(other), "the X closes the tab");
+    check("the X beside a tab closes that tab", () => !tabOf(other) && tabs().length > 0);
+
+    for (let left = tabs().length; left > 0; left -= 1) {
+      pressDelete(openTab());
+      await wait(40);
+      if (get(promptState)) { completePrompt(true); await tick(); }
+      await until(() => tabs().length < left, "the tab closed");
+    }
+    await tick();
+    check("closing the last tab focuses the Explorer toggle", () =>
+      document.activeElement === host.querySelector('[data-editor-group-bar] button[aria-label$=" Explorer"]'));
+
+    listing = [file];
+    repoStore.selectFilePath(file);
+    await until(() => tabs().length === 1, "the file is open again");
+  }
+
+  // --- a line past the highlight limit ------------------------------------------
+  // It is one plain span, so everything that used to read the clicked token has
+  // to work from the pointer instead.
+  {
+    const CodeViewer = (await import("../src/lib/components/files/CodeViewer.svelte")).default;
+    const longHost = document.createElement("div");
+    longHost.style.cssText = "position:fixed;inset:0 auto auto 0;width:1000px;height:400px;z-index:200;display:flex;flex-direction:column";
+    document.body.append(longHost);
+    const longLine = `firstName=1;\t${"pad(0);".repeat(400)}\tneedleOne.needleTwo(3);${"pad(0);".repeat(50)}/* open`;
+    const text = `const before = 1;\n${longLine}\nstill open */ const after = 2;`;
+    // Spans over every line, as the backend sends them, including one per name on the long line.
+    const spansOn = [...text.matchAll(/[A-Za-z]+/g)].map(m => ({ start: m.index, end: m.index + m[0].length, kind: m[0] === "const" ? "keyword" : "variable" }));
+    let longApp;
+    const open = async spans => {
+      if (longApp) await unmount(longApp);
+      highlightSpans = spans;
+      longApp = mount(CodeViewer, { target: longHost, props: { filePath: "dist/bundle.js", content: text, readOnly: true } });
+      await until(() => row(3), "the rows of the long-line file");
+      await wait(120);
+    };
+    const row = n => [...longHost.querySelectorAll("button")].find(b => b.className.includes("w-12") && b.textContent.trim() === String(n))?.parentElement.querySelector(".whitespace-pre");
+    const plainSpan = () => row(2).querySelector("span");
+    const coloured = (n, word) => [...row(n).querySelectorAll("span")].some(el => el.textContent.trim() === word && el.className.includes("text-syntax-keyword"));
+
+    for (const [how, spans] of [["the regex tokenizer", []], ["backend spans", spansOn]]) {
+      await open(spans);
+      check(`with ${how}, a long line is one plain span holding the whole line, with no definition hint`, () =>
+        row(2).querySelectorAll("span").length === 1 && plainSpan().textContent === longLine && !plainSpan().title && !plainSpan().className.includes("hover:underline"));
+      check(`with ${how}, the lines around it keep their colours`, () => coloured(1, "const") && coloured(3, "const"));
+    }
+    await open([]);
+    check("a comment the long line opened is still a comment on the next line", () => row(3).querySelector("span").className.includes("italic") && row(3).querySelector("span").textContent === "still open */");
+
+    // Clicks the `part`-th fraction of the drawn character at `index`, scrolled into view.
+    const clickAt = async (index, part, keys = { ctrlKey: true }) => {
+      const node = [...plainSpan().childNodes].find(child => child instanceof Text && child.length > 100);
+      const range = document.createRange(); range.setStart(node, index); range.setEnd(node, index + 1);
+      const scroller = longHost.querySelector(".overflow-auto.gp-scroll.relative");
+      scroller.scrollLeft += range.getBoundingClientRect().left - 500;
+      await wait(40);
+      const box = range.getBoundingClientRect();
+      const asked = definitionLookups.length;
+      const x = box.left + box.width * part, y = box.top + box.height / 2;
+      document.elementFromPoint(x, y).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: x, clientY: y, ...keys }));
+      await wait(40);
+      return definitionLookups.slice(asked).join(",");
+    };
+    const one = longLine.indexOf("needleOne"), two = longLine.indexOf("needleTwo");
+    const picked = {
+      firstLeft: await clickAt(one, 0.2), lastRight: await clickAt(one + 8, 0.8),
+      nextLeft: await clickAt(two, 0.2), nextRight: await clickAt(two, 0.8),
+      dotLeft: await clickAt(two - 1, 0.2), dotRight: await clickAt(two - 1, 0.8),
+      number: await clickAt(longLine.indexOf("3);"), 0.5), plain: await clickAt(one, 0.5, {}),
+    };
+    check("Ctrl-click on a long line looks up the name under the pointer, not the line's first", () =>
+      (picked.firstLeft === "needleOne" && picked.lastRight === "needleOne" && picked.nextLeft === "needleTwo" && picked.nextRight === "needleTwo") || (() => { throw new Error(JSON.stringify(picked)); })());
+    check("Ctrl-click on a dot or a number there, or a plain click, looks up nothing", () =>
+      (picked.dotLeft === "" && picked.dotRight === "" && picked.number === "" && picked.plain === "") || (() => { throw new Error(JSON.stringify(picked)); })());
+    longHost.querySelector('[aria-label="Show whitespace"]').click(); await tick();
+    // The two tabs before it are now drawn as four characters each.
+    const withTabs = [await clickAt(one + 6, 0.2), await clickAt(two + 6 + 8, 0.8)];
+    check("and with whitespace shown, drawn tabs do not shift the name", () => withTabs.join() === "needleOne,needleTwo" || (() => { throw new Error(withTabs.join()); })());
+    longHost.querySelector('[aria-label="Show whitespace"]').click(); await tick();
+
+    // Selection, as Copy reads it.
+    {
+      const node = [...plainSpan().childNodes].find(child => child instanceof Text && child.length > 100);
+      const range = document.createRange(); range.setStart(node, one); range.setEnd(node, one + 19);
+      const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      check("text selected inside a long line is exactly that text", () => selection.toString() === "needleOne.needleTwo");
+      selection.removeAllRanges();
+    }
+
+    longHost.querySelector("[data-find-trigger]").click();
+    await until(() => longHost.querySelector("[data-find-field] input"), "find opens over the long-line file");
+    const box = longHost.querySelector("[data-find-field] input");
+    box.value = "needle"; box.dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => row(2).querySelector("span.bg-warn"), "the matches on the long line");
+    check("find marks both matches on the long line and draws the rest of it unchanged", () =>
+      row(2).querySelector("span.bg-warn").textContent === "needle" &&
+      row(2).querySelectorAll("span.bg-warn\\/30").length === 1 &&
+      row(2).querySelectorAll("span").length === 5 &&
+      [...row(2).querySelectorAll("span")].map(el => el.textContent).join("") === longLine);
+    await unmount(longApp);
+    longHost.remove();
+    highlightSpans = [];
     await tick();
   }
 

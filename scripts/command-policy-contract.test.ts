@@ -68,10 +68,12 @@ describe("native mutation policy contract", () => {
       // those two, which the next test pins so it cannot become a bypass.
       // `guard_background` is the same gate for a command nobody clicked (the
       // auto-fetch timer); the next-but-one test pins that it is a real call.
+      // `save_file` is the editor save the app shares with the native window; a
+      // test below pins that it asks `guard_file` before it writes.
       // `guard_argv` is `guard` for the words a gate closure was handed, pinned
       // the same way below. It is called, or passed as the gate itself.
       const judged = body.includes("guard(") || /\bguard_argv\(|&guard_argv\b/.test(body) || body.includes("guard_file(") || body.includes("guard_move(")
-        || body.includes("guard_background(");
+        || body.includes("guard_background(") || body.includes("save_file(");
       expect(judged, `${name} returns Guarded<..> but never calls the write gate`).toBe(true);
     }
   });
@@ -83,6 +85,18 @@ describe("native mutation policy contract", () => {
     expect(body).toContain("guard(repo_path, &refs)");
     expect(body).toContain('guard_file(repo_path, from, "delete")');
     expect(body).toContain('guard_file(repo_path, to, "modify")');
+  });
+
+  it("keeps the shared editor save judged before it writes", () => {
+    const engine = readFileSync("src-tauri/src/engine/file_save.rs", "utf8");
+    const start = engine.indexOf("pub fn save_file(");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const body = engine.slice(start, engine.indexOf("\n}\n", start));
+    const judged = body.indexOf('guard_file(repo_path, file_path, "modify")?');
+    expect(judged).toBeGreaterThanOrEqual(0);
+    for (const writer of ["sandbox_overwrite_edited_text", "sandbox_save_edited_text"]) {
+      expect(body.indexOf(writer), `${writer} runs after the gate`).toBeGreaterThan(judged);
+    }
   });
 
   it("keeps the gate-closure delegate a real gate call on the whole line", () => {
@@ -117,6 +131,8 @@ describe("native mutation policy contract", () => {
       "cmd_unstage_file",
       "cmd_fetch",
       "cmd_stash_save",
+      "cmd_forge_post_note",
+      "cmd_github_set_default_remote",
     ]) {
       expect(commands).toContain(name);
       expect(functionSource(name)).toMatch(/\bguard(?:_argv)?\(/);

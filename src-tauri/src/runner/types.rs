@@ -117,6 +117,9 @@ pub struct RunnerSession {
     pub brought_back: bool,
     pub ungated: bool,
     pub run_id: Option<String>,
+    /// How many terminals tmux says are attached to it; null when the runner was
+    /// not asked or its session holder does not say (`waylode-ptyd`).
+    pub attached: Option<u32>,
 }
 
 /// `cmd_runner_start`: the session and the terminal tab that is attached to it.
@@ -145,6 +148,7 @@ pub struct CloudVmView {
     pub size: Option<String>,
     pub hourly_cost_cents: u64,
     pub hourly_cost_usd: String,
+    pub reserved_cents: u64,
     pub idle_destroy_after_s: u64,
     pub live_sessions: usize,
     pub not_brought_back: usize,
@@ -158,6 +162,7 @@ pub struct ProvisionBudgetView {
     pub monthly_cap_cents: u64,
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
+    pub period_ym: String,
     pub vms: Vec<CloudVmView>,
 }
 

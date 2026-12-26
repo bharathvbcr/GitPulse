@@ -7,7 +7,10 @@ use crate::isolation::effective::{
     read_and_verify_floor_in_dir, unix_secs_now, verify_managed_paths_ownership,
     ENTERPRISE_FLOOR_FILE, ENTERPRISE_KEY_ID_FILE, ENTERPRISE_PUBKEY_FILE,
 };
+use crate::isolation::egress_proxy::EgressAuditLog;
 use crate::isolation::egress_proxy::EgressDecision;
+use crate::isolation::git_signing_broker::SigningAuditLog;
+use crate::isolation::git_signing_broker::SigningDecision;
 use crate::isolation::policy::{
     EnterprisePostureFloor, IsolationPosture, SignedEnterpriseFloorBundle,
 };
@@ -414,6 +417,8 @@ fn the_confirmation_text_is_bounded_and_printable() {
 
 #[test]
 fn enforce_floor_verifies_ed25519_key_id_and_trust_levels() {
+    // The floor names `~/.ssh`, and other tests replace HOME.
+    let _env = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let sk = SigningKey::from_bytes(&[9u8; 32]);
     let vk = sk.verifying_key();
@@ -595,17 +600,101 @@ fn egress_audit_snapshot_returns_recorded_entries_with_clamped_limit() {
         detail: "blocked".into(),
     });
 
-    let one = egress_audit_snapshot(&log, Some(0));
+    let one = log.snapshot(audit_limit(Some(0)));
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].target_host, "evil.example");
-    let all = egress_audit_snapshot(&log, Some(10));
+    let all = log.snapshot(audit_limit(Some(10)));
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].target_host, "evil.example");
     assert_eq!(all[0].decision, EgressDecision::BlockedAllowlist);
     assert_eq!(all[1].target_host, "api.anthropic.com");
+}
 
-    // Also ensure global_egress_audit_log() responds cleanly to clamped snapshot bounds.
-    assert!(egress_audit_snapshot(global_egress_audit_log(), Some(0)).len() <= 1024);
+#[test]
+fn signing_audit_snapshot_returns_recorded_entries_with_clamped_limit() {
+    let log = SigningAuditLog::new(2048);
+    for n in 0..1100 {
+        log.record(SigningAuditEntry {
+            timestamp_secs: n,
+            lane_id: format!("lane-{n}"),
+            repo_root: "/repo".into(),
+            object_kind: "commit".into(),
+            format: "ssh".into(),
+            decision: SigningDecision::RejectedRepoMismatch,
+            detail: "another repository".into(),
+        });
+    }
+
+    let one = log.snapshot(audit_limit(Some(0)));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].lane_id, "lane-1099");
+    assert_eq!(one[0].decision, SigningDecision::RejectedRepoMismatch);
+    assert_eq!(log.snapshot(audit_limit(None)).len(), 100);
+    assert_eq!(log.snapshot(audit_limit(Some(usize::MAX))).len(), 1024);
+}
+
+#[cfg(unix)]
+#[test]
+fn signing_log_command_reads_the_log_the_broker_writes() {
+    let lane = "lane-signing-log-command-test";
+    global_signing_audit_log().record(SigningAuditEntry {
+        timestamp_secs: 1,
+        lane_id: lane.into(),
+        repo_root: "/repo".into(),
+        object_kind: "commit".into(),
+        format: "ssh".into(),
+        decision: SigningDecision::Signed,
+        detail: "ok".into(),
+    });
+    // Asked over the socket, where the sessions' brokers write on Unix.
+    let sessions = TerminalSessions::default();
+    let hosted = sessions.hosted_isolation_audit(1024).expect("host log");
+    assert!(hosted.signing.iter().any(|entry| entry.lane_id == lane));
+    let entries = isolation_audit(&sessions, Some(1024))
+        .expect("signing log")
+        .signing;
+    assert!(entries.iter().any(|entry| entry.lane_id == lane));
+}
+
+/// `strict` from the caller may tighten the policy's choice, never loosen it.
+#[test]
+fn audit_devcontainer_caller_cannot_relax_the_policy() {
+    use crate::isolation::devcontainer::FindingSeverity;
+    use crate::procguard::LockedSpawn as _;
+
+    let repo = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(repo.path())
+        .output_locked()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    // Blocked under strict, a warning without it.
+    std::fs::write(
+        repo.path().join(".devcontainer.json"),
+        r#"{ "image": "ubuntu:24.04", "onCreateCommand": "true" }"#,
+    )
+    .unwrap();
+    crate::test_support::trust_repo(repo.path());
+
+    let blocks = |strict: Option<bool>, break_glass: bool| {
+        let policy = IsolationPolicy {
+            break_glass_devcontainer: break_glass,
+            ..IsolationPolicy::default()
+        };
+        let audit =
+            audit_devcontainer_for_repo(repo.path().to_str().unwrap(), strict, &policy).unwrap();
+        audit
+            .findings
+            .iter()
+            .any(|finding| finding.severity == FindingSeverity::Block)
+    };
+    assert!(blocks(None, false));
+    assert!(blocks(Some(true), false));
+    assert!(blocks(Some(false), false), "the caller relaxed the policy");
+    assert!(!blocks(None, true));
+    assert!(!blocks(Some(false), true));
+    assert!(blocks(Some(true), true));
 }
 
 #[test]

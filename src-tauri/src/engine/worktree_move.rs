@@ -30,7 +30,6 @@ use crate::isolation::policy::expand_tilde_path;
 use crate::ledger::bindings::{before_move, BeforeMove};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 
 /// Longest `.git` file read, as for the pointers in a worktree's record.
 const MAX_GIT_FILE: u64 = 4096;
@@ -276,9 +275,9 @@ pub fn move_worktree_with<V>(
     let verdict = {
         // Canonical lock order: per-worktree lock before common-directory lock.
         let worktree_lock = worktree_mutation_lock(&source);
-        let _worktree_guard = worktree_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _worktree_guard = worktree_lock.lock()?;
         let repo_lock = repo_mutation_lock(&repo);
-        let _repo_guard = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _repo_guard = repo_lock.lock()?;
 
         refuse_misplaced_worktree(&destination)?;
         refuse_taken(&source_text, &destination)?;
@@ -355,7 +354,7 @@ pub fn repair_worktrees_with<V>(
     let mut done = Relocation::default();
     let (verdict, repaired, changed) = {
         let repo_lock = repo_mutation_lock(&repo);
-        let _repo_guard = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _repo_guard = repo_lock.lock()?;
 
         let before = recorded_places(&repo)?;
         if let Some(moved) = moved {

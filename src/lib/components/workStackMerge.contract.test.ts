@@ -119,7 +119,7 @@ describe("Stack merged into Overview", () => {
 
   it("renders Overview without a repository (SSR smoke)", () => {
     const { body } = render(WorkView);
-    expect(body).toContain("Overview");
+    expect(body).toContain("Dashboard");
   });
 
   it("does not regress the retired native id: dispatch of section:work:stack must fail closed", () => {

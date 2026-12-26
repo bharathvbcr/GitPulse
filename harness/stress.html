@@ -140,13 +140,19 @@
                      command_mode: "all" }],
         languages: [{ language: "Rust", color_hex: "#dea584", files: 3, lines_found: 50, lines_hit: 40, percentage: 80 }],
         artifacts: [{ path: "lcov.info", format: "lcov", family: "rust", skipped: false,
-                      skip_reason: null, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
+                      skip_reason: null, modified_at_ms: 1700000000000, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
         files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", lines_found: 50, lines_hit: 40, percentage: 80 }],
         overall: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
         limit_notices: [],
         go_modules: [],
         go_modules_partial: false,
+        diff_coverage: {
+          files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", verdict: "partial", changed_lines_total: 2, changed_lines_found: 2,
+                    changed_lines_hit: 1, changed_percentage: 50, changed_lines: [1, 2] }],
+          changed_lines_found: 2, changed_lines_hit: 1, percentage: 50, verified_files: 0, partial_files: 1, stale_files: 0, unmeasured_files: 0,
+          truncated: false,
+        },
       });
       // Complete FileCoverage, per src/lib/coverage/types.ts. CoverageViewer
       // loads this when a file is selected; a null here would throw on
@@ -242,6 +248,8 @@
           {
             symbol_name: "unused_helper", file_path: "src/legacy.rs",
             confidence: 0.9, is_exempt: false, exemption_reason: null,
+            evidence: { sites: 1, first_path: "src/main.rs", first_byte: 120, first_line: 9 },
+            test_reachability: "tested_only", test_caller_count: 2,
           },
           {
             symbol_name: "kept_for_api", file_path: "src/api.rs",
@@ -254,6 +262,17 @@
         walk_incomplete: undefined,
         overlay_note: undefined,
         rungs: { deterministic: 2, high: 1, speculative: 2, filtered_out: 0 },
+        dead_clusters: [
+          { cluster_id: 0, members: ["src/legacy.rs::a", "src/legacy.rs::b"], size: 2, confidence: 0.5, reason: "reached by nothing outside the component" },
+        ],
+        dead_clusters_truncated: 0,
+        dead_clusters_incomplete: undefined,
+        excluded: {
+          not_examined: 40, exempt: 6,
+          languages: [{ language: "rust", not_examined: 40, exempt: 6, by_reason: { exported: 40, entrypoint: 6 } }],
+        },
+        // Set on an impact answer only.
+        unresolved_namesakes: undefined,
       });
       const codeintelStatus = () => ({
         available: true,
@@ -270,10 +289,15 @@
         reason: null,
         index_state: null,
         recovery_command: null,
+        coverage_gaps: {
+          discovery_refused: 0, parse_failed: 2, pattern_recovered: 0, call_blind: 0, import_blind: 0,
+          not_parsed: 1, partial_parse: 0, resolution_budget: 0, over_limit: 1, excluded_by_policy: 0,
+        },
+        quarantined_count: 0,
       });
       const terminalRun = (args) => ({
         command: Array.isArray(args?.args) ? args.args.join(" ") : "true",
-        gated: false, policy: null, timed_out: false, exit_code: 0,
+        gated: false, policy: null, timed_out: false, cancelled: false, exit_code: 0,
         stdout_tail: "ok", stderr_tail: "", truncated: false,
         truncation_reason: null, duration_ms: 12,
       });

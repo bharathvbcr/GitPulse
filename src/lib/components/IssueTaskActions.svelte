@@ -26,6 +26,7 @@
     batchCreateTasksFromIssues,
     createTaskFromIssue,
     findTaskForIssue,
+    issueTextUnread,
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
@@ -185,7 +186,8 @@
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
         toastStore.success(`Created task for issue #${issue.number}`);
-        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
+        const unread = issueTextUnread(saved) ? " Couldn't read the issue's description, so the task only links to it." : "";
+        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.${unread}`, { tasks: true });
       }
     } catch (err) {
       if ($repoStore.currentPath === repoPath) say(failure("create", "the task", err), { tone: "danger" });
@@ -221,10 +223,12 @@
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [...result.created, ...(repoTasks ?? [])];
         if (result.created.length > 0) {
+          const missing = result.created.filter(issueTextUnread).length;
+          const unread = missing > 0 ? ` Couldn't read the description of ${missing} issue${missing === 1 ? "" : "s"}; those tasks only link to it.` : "";
           toastStore.success(
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
-          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`, { tasks: true });
+          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.${unread}`, { tasks: true });
         }
         if (result.errors.length > 0) {
           say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, { tone: "danger", tasks: result.created.length > 0 });

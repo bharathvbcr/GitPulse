@@ -706,9 +706,7 @@ pub(crate) fn apply(
     }
 
     let lock = repo_mutation_lock(repo);
-    let _locked = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _locked = lock.lock()?;
     plan.require_current(repo)?;
     let policy = |branches: &str, error: CommandError| {
         let why = error.message();
@@ -728,8 +726,9 @@ pub(crate) fn apply(
                 .args()
                 .judged_in(repo, &mut |argv| checks.ask(argv))
                 .map_err(|error| policy(&step.branch, error))?;
-            let copied = GitWriter::replay_branch(repo, allowed, &step.branch, &step.old_tip)
-                .map_err(|error| failed(&step.branch, error))?;
+            let copied =
+                GitWriter::replay_branch(repo, allowed, &below, &step.branch, &step.old_tip)
+                    .map_err(|error| failed(&step.branch, error))?;
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {

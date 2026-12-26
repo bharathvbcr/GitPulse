@@ -1528,6 +1528,7 @@
     {:else if viewMode === "code"}
       <div class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 min-h-0 min-w-0 overflow-hidden">
         <CodeViewer
+          repoPath={extracted.fromBase64 ? null : repoPath}
           {filePath}
           content={sourceContent}
           eol={blob.eol ?? null}
@@ -1563,6 +1564,7 @@
           data-svg-split-code
         >
           <CodeViewer
+            repoPath={extracted.fromBase64 ? null : repoPath}
             {filePath}
             content={sourceContent}
             eol={blob.eol ?? null}

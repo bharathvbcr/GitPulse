@@ -55,6 +55,29 @@ fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
     run_git(dir, &["rev-parse", "HEAD"])
 }
 
+/// The command line keeps a log file. What a test starts keeps it in the test's own home,
+/// not in the log folder of whoever runs the tests.
+#[test]
+fn the_log_of_a_started_command_line_stays_in_the_tests_home() {
+    fn logs_under(dir: &Path) -> usize {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() => logs_under(&entry.path()),
+                Ok(_) => usize::from(entry.file_name() == "waylode-worktree.log"),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_waylode-worktree"))
+        .args(["--json", "radar", "--repo"])
+        .arg(dir.path())
+        .output()
+        .expect("run waylode-worktree radar");
+    assert_eq!(logs_under(&hermetic_env::hermetic::root()), 1);
+}
+
 /// A CI checkout nobody approved, in detached HEAD.
 #[test]
 fn cli_binary_radar_runs_on_inert_unapproved_repo() {

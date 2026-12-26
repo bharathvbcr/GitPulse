@@ -77,13 +77,13 @@ html.light .gp-markdown {
 .gp-markdown .anchor:focus-visible {
   opacity: 1;
 }
-.gp-markdown a {
+.gp-markdown a:not(.gp-pr-ref) {
   color: rgb(var(--c-accent));
   text-decoration: underline;
   text-decoration-color: rgb(var(--c-accent) / 0.4);
   text-underline-offset: 2px;
 }
-.gp-markdown a:hover {
+.gp-markdown a:not(.gp-pr-ref):hover {
   text-decoration-color: currentcolor;
 }
 .gp-markdown :is(strong, b) {
@@ -134,6 +134,9 @@ html.light .gp-markdown {
   margin: 0 0.45em 0 0;
   vertical-align: -0.1em;
   accent-color: rgb(var(--c-accent));
+}
+.gp-markdown input[type="checkbox"].gp-md-task-checkbox {
+  cursor: pointer;
 }
 .gp-markdown dt {
   font-weight: 650;

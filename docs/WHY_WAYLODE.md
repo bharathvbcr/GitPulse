@@ -8,7 +8,7 @@ The three [comparison tables](#comparison-agent-workbenches) are drawn from the 
 
 Waylode (also called "Whale") is built for the agentic era. It gives the same information and the same tools to the people and to the agents doing the work.
 
-Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (105 tools: 92 `waylode_*` and 13 `devmap_*`, or 92 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app.
+Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (110 tools: 97 `waylode_*` and 13 `devmap_*`, or 97 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app.
 
 | Chat-centred agent apps | Waylode |
 |---|---|
@@ -90,7 +90,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Git workflows** | Built-in conflict editor | ✅ | ? | ✅ | ◐ | ◐ | ? | ? | ◐ | ? |
 |  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
-|  | Submodules and Git LFS | ✅† | ◐ | ? | ? | ? | ? | ? | ? | ? |
+|  | Submodules and Git LFS | ◐† | ◐ | ? | ? | ? | ? | ? | ? | ? |
 |  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -102,11 +102,11 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Isolated checkout per agent | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Agents from several vendors | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
 |  | Agents message each other | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ✅ |
-|  | Warn before edits collide | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
+|  | Warn before edits collide | ◐ | ? | ? | ? | ? | ? | ? | ? | ? |
 |  | Task board | ✅ | ? | ✅ | ◐ | ✅ | ◐ | ? | ✅ | ? |
 |  | Agents file follow-up tasks | ✅ | ◐ | ✅ | ? | ✅ | ◐ | ? | ✅ | ? |
 |  | Run with the computer off | ◐† | ◐ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
-|  | Launch gate on machine load | ✅ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
+|  | Launch gate on machine load | ◐ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
 |  | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? | ? | ? |
 |  | Finds agents it did not start | ✅ | ◐ | ◐ | ◐ | ? | ✅ | ◐ | ? | ? |
 |  | Command and policy guard | ◐ | ◐ | ◐ | ◐ | ✅ | ✅ | ✅ | ◐ | ◐ |
@@ -119,19 +119,19 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Choose model per session | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Review the agent's changes | ✅† | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ |
 |  | Follow from a phone or browser | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Terminal** | Survives an app restart | ✅ | ◐ | ✅ | ◐ | ◐ | ? | ? | ? | ◐ |
+| **Terminal** | Survives an app restart | ◐ | ◐ | ✅ | ◐ | ◐ | ? | ? | ? | ◐ |
 |  | Browser pane | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? |
-| **Code intelligence** | Call graph or impact queries | ✅ | ? | ◐ | ? | ? | ? | ? | ? | ◐ |
+| **Code intelligence** | Call graph or impact queries | ◐ | ? | ◐ | ? | ? | ? | ? | ? | ◐ |
 |  | Search the repository | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Serves its data over MCP | ✅ | ✅ | ? | ✅ | ? | ? | ? | ✅ | ◐ |
 | **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
 |  | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
-| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 |  | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-|  | Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
@@ -150,7 +150,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Worktree management | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ |
 |  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ? | ? | ✅ |
 |  | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
-|  | Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
+|  | Submodules and Git LFS | ◐† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 |  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Search or filter commits | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
@@ -165,7 +165,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Isolated checkout per agent | ✅ | ✅ | ◐ | ? | ? | ? | ? |
 | **Agent chat and session experience** | Approve actions in the app | ✅† | ✅ | ❌ | ? | ? | ? | ? |
 |  | Review the agent's changes | ✅† | ◐ | ◐ | ? | ? | ? | ? |
-| **Code intelligence** | Call graph or impact queries | ✅ | ? | ? | ? | ? | ? | ? |
+| **Code intelligence** | Call graph or impact queries | ◐ | ? | ? | ? | ? | ? | ? |
 | **Performance (reproduced runs only)** | Cold start | ◐ | ? | ? | ? | ◐ | ? | ◐ |
 |  | Graph first paint | ◐ | ? | ? | ? | ◐ | ? | ◐ |
 |  | Scroll frame rate | ◐ | ? | ? | ? | ✅ | ? | ✅ |
@@ -173,7 +173,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Memory | ◐ | ? | ? | ? | ◐ | ? | ✅ |
 | **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
 |  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
-| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
 |  | Settings sync | ◐† | ◐ | ◐ | ? | ? | ? | ? |
@@ -194,7 +194,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Worktree management | ✅ | ✅ | ✅ |
 |  | Stacked branches | ✅ | ◐ | ? |
 |  | Blame and file history | ✅ | ✅ | ✅ |
-|  | Submodules and Git LFS | ✅† | ◐ | ? |
+|  | Submodules and Git LFS | ◐† | ◐ | ? |
 |  | Several repositories in one window | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ◐ |
@@ -206,11 +206,11 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Isolated checkout per agent | ✅ | ✅ | ✅ |
 |  | Agents from several vendors | ✅ | ✅ | ✅ |
 |  | Agents message each other | ✅ | ✅ | ? |
-|  | Warn before edits collide | ✅ | ? | ? |
+|  | Warn before edits collide | ◐ | ? | ? |
 |  | Task board | ✅ | ◐ | ? |
 |  | Agents file follow-up tasks | ✅ | ? | ? |
 |  | Run with the computer off | ◐† | ✅ | ? |
-|  | Launch gate on machine load | ✅ | ◐ | ? |
+|  | Launch gate on machine load | ◐ | ◐ | ? |
 |  | Land several branches together | ✅† | ? | ? |
 |  | Finds agents it did not start | ✅ | ◐ | ◐ |
 |  | Command and policy guard | ◐ | ◐ | ◐ |
@@ -223,19 +223,19 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Choose model per session | ✅† | ✅ | ✅ |
 |  | Review the agent's changes | ✅† | ✅ | ◐ |
 |  | Follow from a phone or browser | ❌ | ✅ | ? |
-| **Terminal** | Survives an app restart | ✅ | ◐ | ◐ |
+| **Terminal** | Survives an app restart | ◐ | ◐ | ◐ |
 |  | Browser pane | ✅ | ✅ | ? |
-| **Code intelligence** | Call graph or impact queries | ✅ | ✅ | ✅ |
+| **Code intelligence** | Call graph or impact queries | ◐ | ✅ | ✅ |
 |  | Search the repository | ✅ | ✅ | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ |
 |  | Serves its data over MCP | ✅ | ? | ? |
 | **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ✅ |
 |  | Rebind shortcuts | ◐† | ✅ | ✅ |
-| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ |
+| **Platforms and moving in** | macOS | ◐ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ |
 |  | Settings sync | ◐† | ✅ | ? |
-|  | Import from other tools | ◐† | ✅ | ✅ |
+|  | Import from other tools | ✅† | ✅ | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ |
 |  | Works without an account | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ◐ | ✅ |

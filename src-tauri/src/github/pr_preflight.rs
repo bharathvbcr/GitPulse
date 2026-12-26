@@ -23,13 +23,16 @@
 //! unconditionally deleted on drop.
 
 use super::{
-    gh_unavailable_reason, pick_named_github_remote, probe_gh_cli, view_pull_request,
+    find_named_github_remote, gh_unavailable_reason, probe_gh_cli, view_pull_request,
     PullRequestCheckRun,
 };
+use crate::codeintel::{append_affected_reason, map_gaps, CodeintelAffectedTests, MapGaps};
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
 use crate::engine::git_reader::{default_base, GitReader};
 use crate::engine::git_writer::{is_full_oid, validate_ref_name};
-use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
+use crate::engine::object_quarantine::{
+    refuse_partial_clone, render_path, MergeCandidate, ObjectQuarantine,
+};
 use crate::engine::provenance::read_verification_note;
 use crate::engine::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
@@ -91,6 +94,8 @@ pub struct PrPreflightDevmapBlast {
     pub total_impacted: u32,
     pub affected_tests_count: usize,
     pub truncated: bool,
+    /// With `available: false`, why there are no counts. With `available: true`,
+    /// what the counts leave out, so they are not the whole effect of the change.
     pub reason: Option<String>,
 }
 
@@ -314,8 +319,7 @@ pub(crate) fn quarantined_merge_check(
 }
 
 fn discover_remote_name(repo: &Path) -> Option<String> {
-    let remote_v = git_text(repo, &["remote", "-v"]).ok()?;
-    pick_named_github_remote(&remote_v).map(|r| r.name)
+    find_named_github_remote(repo).ok()?.map(|r| r.name)
 }
 
 fn normalize_branch_ref(raw: &str) -> &str {
@@ -455,6 +459,103 @@ fn inspect_collision_radar(repo_path: &str, head_ref: &str) -> PrPreflightCollis
     }
 }
 
+/// Most changed files one clause of the blast reason names.
+const BLAST_REASON_FILES: usize = 5;
+
+/// `2 changed file(s) <what>: a.rs, b.rs`, with the ones past the limit counted.
+fn name_changed_files(paths: &[String], what: &str) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(BLAST_REASON_FILES)
+        .map(|path| render_path(path.as_bytes()))
+        .collect();
+    let more = match paths.len().saturating_sub(BLAST_REASON_FILES) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "{} changed file(s) {what}: {}{more}",
+        paths.len(),
+        shown.join(", ")
+    )
+}
+
+/// Whether the map was walked from at least one changed file, so that there are
+/// counts to give. The query runs in batches, and one batch in which nothing
+/// matched marks the whole answer unavailable although the others were walked.
+fn blast_was_walked(affected: &CodeintelAffectedTests) -> bool {
+    (affected.available && affected.blast_radius.layers.available)
+        || !affected.blast_radius.seeds.is_empty()
+}
+
+/// What the blast counts leave out, or `None` when nothing is known to be.
+fn blast_gaps(
+    repo_path: &str,
+    head_oid: &str,
+    seeds: &[String],
+    affected: &CodeintelAffectedTests,
+) -> Option<String> {
+    let walked = blast_was_walked(affected);
+    let unmatched = &affected.blast_radius.unmatched_targets;
+    let mut gaps = Vec::new();
+    match map_gaps(repo_path, seeds, head_oid, "the head being checked") {
+        Ok(MapGaps { missing, differs }) => {
+            let missing_files: Vec<String> = seeds
+                .iter()
+                .filter(|path| missing.contains(*path))
+                .cloned()
+                .collect();
+            if !missing_files.is_empty() {
+                gaps.push(name_changed_files(
+                    &missing_files,
+                    "are not in the code map",
+                ));
+            }
+            // An answer refused before the walk lists every file as unmatched.
+            if walked {
+                let unused: Vec<String> = unmatched
+                    .iter()
+                    .filter(|path| !missing.contains(*path))
+                    .cloned()
+                    .collect();
+                if !unused.is_empty() {
+                    gaps.push(name_changed_files(
+                        &unused,
+                        "have no recorded use in the code map",
+                    ));
+                }
+                gaps.extend(differs);
+            }
+        }
+        Err(error) if walked => {
+            if !unmatched.is_empty() {
+                gaps.push(name_changed_files(
+                    unmatched,
+                    "matched nothing in the code map",
+                ));
+            }
+            gaps.push(format!(
+                "could not check which changed files the code map holds: {error}"
+            ));
+        }
+        // The refusal already says why there is no map to ask.
+        Err(_) => {}
+    }
+    let mut walk = affected.tests.walk_incomplete.clone();
+    append_affected_reason(
+        &mut walk,
+        affected.blast_radius.layers.walk_incomplete.clone(),
+    );
+    // The walk counts the files that are named above.
+    gaps.extend(
+        walk.iter()
+            .flat_map(|walk| walk.split("; "))
+            .filter(|clause| !clause.contains("matched no indexed traversal start"))
+            .map(str::to_string),
+    );
+    (!gaps.is_empty()).then(|| gaps.join("; "))
+}
+
 fn inspect_devmap_blast(
     repo: &Path,
     repo_path: &str,
@@ -473,7 +574,7 @@ fn inspect_devmap_blast(
     }
 
     let range = format!("{base_oid}...{head_oid}");
-    let diff = match git_captured(repo, &["diff", "--name-only", &range])
+    let diff = match git_captured(repo, &["diff", "--name-only", "-z", &range])
         .and_then(|out| out.require_complete("git diff"))
     {
         Ok(out) if out.success => out,
@@ -499,11 +600,13 @@ fn inspect_devmap_blast(
         }
     };
 
-    let seeds: Vec<String> = String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/"))
+    // `-z`: without it git quotes and escapes any name that is not plain ASCII,
+    // and the map knows no file by that spelling.
+    let seeds: Vec<String> = diff
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect();
     if seeds.is_empty() {
         return PrPreflightDevmapBlast {
@@ -522,19 +625,24 @@ fn inspect_devmap_blast(
         None,
         crate::codeintel::WalkBounds::default(),
     );
-    if !affected.available || !affected.blast_radius.layers.available {
+    let gaps = blast_gaps(repo_path, head_oid, &seeds, &affected);
+    if !blast_was_walked(&affected) {
+        let refusal = affected
+            .blast_radius
+            .layers
+            .reason
+            .or(affected.fail_closed_reason)
+            .or(affected.reason);
         return PrPreflightDevmapBlast {
             available: false,
             changed_files_count: seeds.len(),
             total_impacted: 0,
             affected_tests_count: 0,
             truncated: false,
-            reason: affected
-                .blast_radius
-                .layers
-                .reason
-                .or(affected.fail_closed_reason)
-                .or(affected.reason),
+            reason: match (refusal, gaps) {
+                (Some(refusal), Some(gaps)) => Some(format!("{refusal}; {gaps}")),
+                (refusal, gaps) => refusal.or(gaps),
+            },
         };
     }
 
@@ -542,9 +650,10 @@ fn inspect_devmap_blast(
         available: true,
         changed_files_count: seeds.len(),
         total_impacted: affected.blast_radius.total_impacted,
-        affected_tests_count: affected.tests.items.len(),
+        // Not the listed items: those stop at the query's size limit.
+        affected_tests_count: affected.tests.total as usize,
         truncated: affected.blast_radius.layers.truncated || affected.tests.truncated,
-        reason: None,
+        reason: gaps,
     }
 }
 
@@ -1036,8 +1145,10 @@ mod tests {
         assert_eq!(report.devmap_blast.changed_files_count, 1);
     }
 
-    #[test]
-    fn local_preflight_surfaces_devmap_blast_radius_when_store_present() {
+    /// A branch that changes `src/callee.rs` and adds `tests/callee_test.rs`, which
+    /// calls it, with a fresh map of its head. `extra` files are committed between
+    /// the two. The map holds the `.rs` ones, as a real one would. Returns the repository, its canonical path, the base branch and the map's database.
+    fn mapped_branch(extra: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, String, PathBuf) {
         let dir = git_repo();
         let root = dir.path();
         fs::create_dir_all(root.join("src")).unwrap();
@@ -1056,6 +1167,10 @@ mod tests {
             "pub fn probe_callee() { /* changed */ }\n",
             "modify callee",
         );
+        for (path, text) in extra {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            make_commit(root, path, text, "extra file");
+        }
         let head_sha = make_commit(
             root,
             "tests/callee_test.rs",
@@ -1079,8 +1194,14 @@ mod tests {
         drop(store);
 
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let files = ["tests/callee_test.rs", "src/callee.rs"];
-        for (id, path) in (1i64..).zip(files) {
+        let mut files = vec!["tests/callee_test.rs", "src/callee.rs"];
+        files.extend(
+            extra
+                .iter()
+                .map(|(path, _)| *path)
+                .filter(|path| path.ends_with(".rs")),
+        );
+        for (id, path) in (1i64..).zip(files.iter().copied()) {
             conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
                 .unwrap();
         }
@@ -1091,7 +1212,7 @@ mod tests {
         )
         .unwrap();
         crate::test_support::stamp_current_resolver_epoch(&conn);
-        for (id, path) in (1i64..).zip(files) {
+        for (id, path) in (1i64..).zip(files.iter().copied()) {
             let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
             conn.execute(
                 "INSERT INTO file_payloads
@@ -1140,7 +1261,12 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        (dir, canon_root, base_branch, db_path)
+    }
 
+    #[test]
+    fn local_preflight_surfaces_devmap_blast_radius_when_store_present() {
+        let (_dir, canon_root, base_branch, _db) = mapped_branch(&[]);
         let report =
             preflight_pull_request(canon_root.to_str().unwrap(), None, Some(&base_branch)).unwrap();
 
@@ -1159,6 +1285,165 @@ mod tests {
             report.devmap_blast.affected_tests_count >= 1,
             "expected affected tests >= 1: {:?}",
             report.devmap_blast
+        );
+    }
+
+    fn blast_of(root: &Path, base: &str, head: &str) -> PrPreflightDevmapBlast {
+        let oid = |rev: &str| {
+            git_text(root, &["rev-parse", rev])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        inspect_devmap_blast(root, root.to_str().unwrap(), &oid(base), &oid(head))
+    }
+
+    #[test]
+    fn a_blast_names_the_changed_files_the_code_map_does_not_know() {
+        let (_dir, root, base, _db) = mapped_branch(&[
+            ("docs/notes.txt", "a\n"),
+            ("src/naïve.rs", "pub fn n() {}\n"),
+        ]);
+
+        let report = preflight_pull_request(root.to_str().unwrap(), None, Some(&base)).unwrap();
+        let blast = report.devmap_blast;
+        assert!(blast.available, "{blast:?}");
+        assert_eq!(blast.changed_files_count, 4);
+        let reason = blast.reason.expect("the counts leave a file out");
+        assert!(
+            reason.contains("1 changed file(s) are not in the code map: docs/notes.txt"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(
+                "2 changed file(s) have no recorded use in the code map: \
+                 src/naïve.rs, tests/callee_test.rs"
+            ),
+            "{reason}"
+        );
+
+        // With nothing left to count, the file is named beside the refusal.
+        let blast = blast_of(&root, "HEAD~3", "HEAD~2");
+        assert!(!blast.available, "{blast:?}");
+        let reason = blast.reason.expect("a refusal states a reason");
+        assert!(
+            reason.ends_with("1 changed file(s) are not in the code map: docs/notes.txt"),
+            "{reason}"
+        );
+    }
+
+    /// Adds calls to the map. `test_callee` is in `tests/callee_test.rs`, and every
+    /// other symbol is in `src/callee.rs`.
+    fn link(db: &Path, calls: impl IntoIterator<Item = (String, String)>) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        for (id, (source, target)) in (1i64..).zip(calls) {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+                    edge_kind, confidence, valid_from, valid_to)
+                 VALUES (?1, 2, ?4, ?2, ?3, 'Calls', 0.9, 1, NULL)",
+                (
+                    id,
+                    &source,
+                    &target,
+                    if target == "test_callee" { 1 } else { 2 },
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_blast_gives_no_reason_when_its_counts_are_whole() {
+        let (_dir, root, base, db) = mapped_branch(&[]);
+        link(&db, [("run_all".to_string(), "test_callee".to_string())]);
+        let blast = blast_of(&root, &base, "HEAD");
+        assert!(blast.available, "{blast:?}");
+        assert_eq!(blast.reason, None);
+
+        // The map is of the checkout. Asked about another head, it says so.
+        let blast = blast_of(&root, &base, "HEAD~1");
+        assert!(blast.available, "{blast:?}");
+        let reason = blast.reason.expect("the map is not of this head");
+        assert!(
+            reason.contains("the head being checked, in tests/callee_test.rs"),
+            "{reason}"
+        );
+    }
+
+    /// Freshness compares the map with the files on disk, so a map that took in an
+    /// uncommitted edit is fresh and still is not a map of the head.
+    #[test]
+    fn a_blast_says_when_the_checkout_differs_from_the_head() {
+        let (_dir, root, base, db) = mapped_branch(&[("docs/notes.txt", "a\n")]);
+        link(&db, [("run_all".to_string(), "test_callee".to_string())]);
+        fs::write(root.join("docs/notes.txt"), "edited\n").unwrap();
+        let blast = blast_of(&root, &base, "HEAD");
+        assert!(blast.available, "{blast:?}");
+        let reason = blast.reason.expect("the map is not of the head");
+        assert!(
+            reason.contains("the head being checked, in docs/notes.txt"),
+            "{reason}"
+        );
+    }
+
+    /// The engine matches `lib.rs` to any `…/lib.rs`, so an unknown file can be
+    /// counted by another file's callers without being unmatched.
+    #[test]
+    fn a_blast_names_an_unknown_file_that_another_files_name_matched() {
+        let (_dir, root, base, db) = mapped_branch(&[("callee.rs", "pub fn gone() {}\n")]);
+        git_in(&root, &["rm", "-q", "callee.rs"]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM file_rows WHERE file_id = 3", [])
+            .unwrap();
+        drop(conn);
+        let blast = blast_of(&root, &base, "HEAD");
+        assert!(blast.available, "{blast:?}");
+        let reason = blast.reason.expect("the map does not hold the file");
+        assert!(
+            reason.contains("1 changed file(s) are not in the code map: callee.rs"),
+            "{reason}"
+        );
+    }
+
+    /// Sixteen files are asked about at a time.
+    #[test]
+    fn a_batch_of_unknown_files_does_not_discard_the_other_counts() {
+        let notes: Vec<String> = (10..40).map(|n| format!("docs/{n}.txt")).collect();
+        let extra: Vec<(&str, &str)> = notes.iter().map(|path| (path.as_str(), "a\n")).collect();
+        let (_dir, root, base, _db) = mapped_branch(&extra);
+        let blast = blast_of(&root, &base, "HEAD");
+        assert!(blast.available, "{blast:?}");
+        assert_eq!(blast.changed_files_count, 32);
+        assert_eq!((blast.total_impacted, blast.affected_tests_count), (1, 1));
+        let reason = blast.reason.expect("the counts leave files out");
+        assert!(
+            reason.starts_with("30 changed file(s) are not in the code map: docs/10.txt, "),
+            "{reason}"
+        );
+        assert!(!reason.contains("traversal start"), "{reason}");
+    }
+
+    #[test]
+    fn a_blast_says_when_the_walk_stopped_early() {
+        let (_dir, root, _base, db) = mapped_branch(&[]);
+        let caller = |n: usize| match n {
+            0 => "test_callee".to_string(),
+            n => format!("caller_{n}"),
+        };
+        link(&db, (0..20).map(|n| (caller(n + 1), caller(n))));
+        let blast = blast_of(&root, "HEAD~1", "HEAD");
+        assert!(blast.available, "{blast:?}");
+        let reason = blast.reason.expect("callers past the limit are left out");
+        assert!(reason.contains("depth"), "{reason}");
+    }
+
+    #[test]
+    fn a_long_list_of_changed_files_is_counted_not_spelled_out() {
+        let paths: Vec<String> = (0..8).map(|n| format!("f{n}.txt")).collect();
+        assert_eq!(
+            name_changed_files(&paths, "are missing"),
+            "8 changed file(s) are missing: f0.txt, f1.txt, f2.txt, f3.txt, f4.txt and 3 more"
         );
     }
 

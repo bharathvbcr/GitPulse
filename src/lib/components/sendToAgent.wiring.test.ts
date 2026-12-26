@@ -30,6 +30,16 @@ describe("sending code to an agent: wiring that has no other test", () => {
     expect(panel).toContain("claimed.complete(reference ? sendReferenceToAgent(");
   });
 
+  it("the panel gives strangers' text to an agent's tab only, before the send that may pick a shell", () => {
+    const untrusted = panel.indexOf("if (reference?.untrusted)");
+    const usual = panel.indexOf("claimed.complete(reference ? sendReferenceToAgent(");
+    expect(untrusted).toBeGreaterThan(0);
+    expect(untrusted).toBeLessThan(usual);
+    expect(panel.slice(untrusted, usual)).toMatch(
+      /claimed\.complete\(sendPageTextToAgent\(reference\.text, reference\.checkout \|\| null\)\?\.why\);\s*return;/,
+    );
+  });
+
   it("the panel picks the recipient by the shared rule and publishes its sessions for the viewers' label", () => {
     expect(panel).toContain("pickRecipient(recipientCandidates()");
     expect(panel).toContain("publishRecipients(here, rows)");
@@ -52,6 +62,6 @@ describe("sending code to an agent: wiring that has no other test", () => {
   });
 
   it("the Code page hands its sends to the dock channel, which reports failure", () => {
-    expect(read("FileViewer.svelte")).toContain("onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}");
+    expect(read("files/EditorGroup.svelte")).toContain("onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}");
   });
 });

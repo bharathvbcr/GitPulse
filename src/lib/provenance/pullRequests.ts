@@ -51,6 +51,17 @@ export function isForkPr(pr: { is_cross_repository?: boolean }): boolean {
   return pr.is_cross_repository === true;
 }
 
+/** What a "fork" chip explains. */
+export const FORK_CHIP_TITLE = "The head branch is in the contributor's fork, not in this repository";
+
+/** The head branch as the reader should see it: `owner:branch` for a fork, so
+ *  its `main` does not read as ours. Just the branch when gh named no owner,
+ *  which happens once the fork is deleted. */
+export function prHeadLabel(pr: { head_ref: string; is_cross_repository?: boolean; head_owner?: string }): string {
+  const owner = pr.head_owner?.trim();
+  return isForkPr(pr) && owner ? `${owner}:${pr.head_ref}` : pr.head_ref;
+}
+
 /** Every revision a batch should carry for these pull requests, deduplicated.
  *  Fork heads are skipped: asking about `origin/<their branch>` would answer
  *  for an unrelated branch of ours. */

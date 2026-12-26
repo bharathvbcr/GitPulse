@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Native window drag-drop is for OS file drops (open a repository).
+ * Native window drag-drop is for files another app drags in.
  *
  * Tauri/WKWebView also emits enter/over for in-app HTML5 drags (Kanban cards,
  * tab reorder). Those events have empty `paths`. Treating `over` as "show the
@@ -26,13 +26,18 @@ export interface FileDropDecision {
   dropped: string | null;
 }
 
+/** The paths of a payload that name something on disk: a dragged link or image can carry a web address. */
+export function droppedPaths(paths: string[] | undefined): string[] {
+  if (!Array.isArray(paths)) return [];
+  return paths.filter((path) => path.length > 0 && !/^[a-z][a-z0-9+.-]*:\/\//i.test(path));
+}
+
 export function hasFilePaths(paths: string[] | undefined): boolean {
-  return Array.isArray(paths) && paths.some((path) => path.length > 0);
+  return droppedPaths(paths).length > 0;
 }
 
 export function firstDroppedPath(paths: string[] | undefined): string | null {
-  if (!Array.isArray(paths)) return null;
-  return paths.find((path) => path.length > 0) ?? null;
+  return droppedPaths(paths)[0] ?? null;
 }
 
 export function reduceFileDrop(

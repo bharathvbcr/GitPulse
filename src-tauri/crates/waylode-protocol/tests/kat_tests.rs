@@ -1089,6 +1089,9 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                 issued_at: NOW,
                 expires_at: NOW + 1800,
             }],
+            probe_gaps: vec![],
+            pty_grants: vec![],
+            paired_devices: vec![],
             generated_at_ms: 1_800_000_005_000,
         },
         ControlPlaneEvent::ApprovalResolved {
@@ -1434,4 +1437,94 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+/// The vector name(s) that must exist for a variant. The match has no wildcard
+/// on purpose: a new event does not compile until someone names its vector, and
+/// the vector is what the phone's own tests decode.
+fn vector_tag(event: &ControlPlaneEvent) -> &'static str {
+    match event {
+        ControlPlaneEvent::InboxSnapshot { .. } => "inbox_snapshot",
+        ControlPlaneEvent::SessionDelta { .. } => "session_delta",
+        ControlPlaneEvent::ApprovalCreated { .. } => "approval_created",
+        ControlPlaneEvent::ApprovalDecide { .. } => "approval_decide",
+        ControlPlaneEvent::ApprovalResolved { .. } => "approval_resolved",
+        ControlPlaneEvent::SteeringPreviewReq { .. } => "steering_preview_req",
+        ControlPlaneEvent::SteeringPreviewResp { .. } => "steering_preview_resp",
+        ControlPlaneEvent::SteeringConfirmReq { .. } => "steering_confirm_req",
+        ControlPlaneEvent::SteeringConfirmResp { .. } => "steering_confirm_resp",
+        ControlPlaneEvent::SteeringExpired { .. } => "steering_expired",
+        ControlPlaneEvent::CursorGap { .. } => "cursor_gap",
+        ControlPlaneEvent::SnapshotResyncReq { .. } => "snapshot_resync_req",
+        ControlPlaneEvent::PtyOutput { .. } => "pty_output",
+        ControlPlaneEvent::PtyInput { .. } => "pty_input",
+        ControlPlaneEvent::PtyConsentGranted { .. } => "pty_consent_granted",
+        ControlPlaneEvent::PtyConsentRevoked { .. } => "pty_consent_revoked",
+        ControlPlaneEvent::RevocationListUpdate { .. } => "revocation_list_update",
+        ControlPlaneEvent::Ping { .. } => "ping",
+        ControlPlaneEvent::Pong { .. } => "pong",
+    }
+}
+
+const EVENT_TAGS: [&str; 19] = [
+    "inbox_snapshot",
+    "session_delta",
+    "approval_created",
+    "approval_decide",
+    "approval_resolved",
+    "steering_preview_req",
+    "steering_preview_resp",
+    "steering_confirm_req",
+    "steering_confirm_resp",
+    "steering_expired",
+    "cursor_gap",
+    "snapshot_resync_req",
+    "pty_output",
+    "pty_input",
+    "pty_consent_granted",
+    "pty_consent_revoked",
+    "revocation_list_update",
+    "ping",
+    "pong",
+];
+
+#[test]
+fn control_plane_event_vectors_are_exactly_what_the_wire_encodes() {
+    let raw = include_str!("vectors/control_plane_events_v1.json");
+    let doc: Value = serde_json::from_str(raw).expect("event vector json");
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in doc["events"].as_array().expect("events") {
+        let name = entry["name"].as_str().expect("name");
+        let decoded: ControlPlaneEvent = serde_json::from_value(entry["event"].clone())
+            .unwrap_or_else(|e| panic!("{name} does not decode: {e}"));
+        // Re-encoding must give the same document: a field the wire does not
+        // know is dropped here, so a vector cannot carry one unnoticed.
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            entry["event"],
+            "{name}"
+        );
+        assert_eq!(entry["event"]["type"], vector_tag(&decoded), "{name}");
+        seen.insert(vector_tag(&decoded));
+    }
+    assert_eq!(seen, EVENT_TAGS.into_iter().collect(), "missing vectors");
+}
+
+#[test]
+fn a_snapshot_from_a_host_without_the_optional_lists_still_decodes() {
+    let event: ControlPlaneEvent = serde_json::from_value(json!({
+        "type": "inbox_snapshot", "host_id": "h", "host_epoch": 1, "seq": 1,
+        "sessions": [], "open_approvals": [], "generated_at_ms": 1
+    }))
+    .expect("the lists are optional");
+    let ControlPlaneEvent::InboxSnapshot {
+        probe_gaps,
+        pty_grants,
+        paired_devices,
+        ..
+    } = event
+    else {
+        panic!("snapshot expected");
+    };
+    assert!(probe_gaps.is_empty() && pty_grants.is_empty() && paired_devices.is_empty());
 }

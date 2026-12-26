@@ -12,8 +12,13 @@
 //! subcommands therefore get [`HOOK_TIMEOUT`]: still finite, so a hook that
 //! never returns does not pin the repository's mutation lock forever, and
 //! cancellable by the user through [`cancel`] long before it elapses.
+//!
+//! `fetch` runs no hook, but it holds the same lock for as long as the network
+//! takes, so it registers here too. [`cancel_remote`] stops the commands that
+//! talk to a remote (`fetch`, `pull`, `push`) and nothing else.
 
 use crate::engine::process::{with_spawn_source, ProcessObserver, DEFAULT_TIMEOUT};
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +66,7 @@ pub(crate) fn hooks_run_by(sub: &str) -> Option<&'static [&'static str]> {
         "rebase" => &[
             "pre-rebase",
             "prepare-commit-msg",
+            "commit-msg",
             "post-commit",
             "post-rewrite",
             "post-checkout",
@@ -75,6 +81,23 @@ pub(crate) fn hooks_run_by(sub: &str) -> Option<&'static [&'static str]> {
         "push" => &["pre-push"],
         _ => return None,
     })
+}
+
+/// Subcommands that hold the repository while they wait on a remote.
+fn waits_on_a_remote(sub: &str) -> bool {
+    matches!(sub, "fetch" | "pull" | "push")
+}
+
+/// Whether `git <sub>` registers a [`HookedRun`] while it lives.
+pub(crate) fn is_cancellable(sub: &str) -> bool {
+    hooks_run_by(sub).is_some() || waits_on_a_remote(sub)
+}
+
+/// Whether git can run one of the repository's hooks for `sub`, for the `PATH` it hands
+/// them. Wider than [`hooks_run_by`], which also decides how long a command may take and
+/// that a person can cancel it: these three run `post-checkout`, and that is all.
+pub(crate) fn may_run_hooks(sub: &str) -> bool {
+    hooks_run_by(sub).is_some() || matches!(sub, "checkout" | "switch" | "worktree")
 }
 
 /// The deadline a caller that did not choose one gets for `sub`: the hook
@@ -197,13 +220,45 @@ pub(crate) fn cancelled_message(repo: &Path, sub: &str) -> String {
     )
 }
 
-/// Each in-flight run's id and its cancel switch.
-type RunSwitches = Vec<(u64, Arc<AtomicBool>)>;
+/// [`cancelled_message`] as the error a command returns. A command that was
+/// waiting on a remote carries [`IpcErrorKind::RemoteCancelled`]: the person
+/// stopped it, so the frontend does not show it as a fault.
+pub(crate) fn cancelled_error(repo: &Path, sub: &str) -> CommandError {
+    if !waits_on_a_remote(sub) {
+        return cancelled_message(repo, sub).into();
+    }
+    let message = if hooks_run_by(sub).is_some() {
+        cancelled_message(repo, sub)
+    } else {
+        format!("git {sub} was cancelled. Refs it had already updated stay updated.")
+    };
+    CommandError::typed(IpcErrorKind::RemoteCancelled, message)
+}
+
+/// The error for a remote command stopped while it queued for a process slot,
+/// so nothing ran. `None` for any other command: those keep the runner's own
+/// "cancelled before spawn".
+pub(crate) fn cancelled_before_start(sub: &str) -> Option<CommandError> {
+    waits_on_a_remote(sub).then(|| {
+        CommandError::typed(
+            IpcErrorKind::RemoteCancelled,
+            format!("git {sub} was cancelled before it started."),
+        )
+    })
+}
+
+/// One in-flight run: its id, its cancel switch, and which cancels reach it.
+struct RunSwitch {
+    id: u64,
+    flag: Arc<AtomicBool>,
+    runs_hooks: bool,
+    remote: bool,
+}
 
 #[derive(Default)]
 struct Registry {
     next: AtomicU64,
-    runs: Mutex<HashMap<PathBuf, RunSwitches>>,
+    runs: Mutex<HashMap<PathBuf, Vec<RunSwitch>>>,
 }
 
 fn registry() -> &'static Registry {
@@ -211,9 +266,10 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Registry::default)
 }
 
-/// One hook-running child in `repo`, registered for [`cancel`] while it
-/// lives. Each run owns its own switch, so a cancel reaches only the runs in
-/// flight when it was asked for, never one that starts afterwards.
+/// One cancellable child in `repo` (see [`is_cancellable`]), registered for
+/// [`cancel`] or [`cancel_remote`] while it lives. Each run owns its own
+/// switch, so a cancel reaches only the runs in flight when it was asked for,
+/// never one that starts afterwards.
 pub(crate) struct HookedRun {
     repo: PathBuf,
     id: u64,
@@ -221,7 +277,7 @@ pub(crate) struct HookedRun {
 }
 
 impl HookedRun {
-    pub(crate) fn enter(repo: &Path) -> Self {
+    pub(crate) fn enter(repo: &Path, sub: &str) -> Self {
         let registry = registry();
         let id = registry.next.fetch_add(1, Ordering::Relaxed);
         let flag = Arc::new(AtomicBool::new(false));
@@ -231,7 +287,12 @@ impl HookedRun {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(repo.to_path_buf())
             .or_default()
-            .push((id, flag.clone()));
+            .push(RunSwitch {
+                id,
+                flag: flag.clone(),
+                runs_hooks: hooks_run_by(sub).is_some(),
+                remote: waits_on_a_remote(sub),
+            });
         Self {
             repo: repo.to_path_buf(),
             id,
@@ -247,7 +308,7 @@ impl Drop for HookedRun {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(list) = runs.get_mut(&self.repo) {
-            list.retain(|(id, _)| *id != self.id);
+            list.retain(|run| run.id != self.id);
             if list.is_empty() {
                 runs.remove(&self.repo);
             }
@@ -266,15 +327,27 @@ impl ProcessObserver for HookedRun {
 /// the hook goes with it. Returns how many were signalled; zero means there
 /// was nothing to cancel, which the caller reports rather than pretending.
 pub fn cancel(repo: &Path) -> usize {
+    cancel_where(repo, |run| run.runs_hooks)
+}
+
+/// Stops the fetches, pulls and pushes in flight in `repo`, and leaves every
+/// other command alone: a commit whose hook is running keeps running when the
+/// person only asked to stop the fetch queued behind it. Same path and count
+/// rules as [`cancel`].
+pub fn cancel_remote(repo: &Path) -> usize {
+    cancel_where(repo, |run| run.remote)
+}
+
+fn cancel_where(repo: &Path, reaches: impl Fn(&RunSwitch) -> bool) -> usize {
     let runs = registry()
         .runs
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     runs.get(repo).map_or(0, |list| {
-        for (_, flag) in list {
-            flag.store(true, Ordering::Relaxed);
-        }
-        list.len()
+        list.iter()
+            .filter(|run| reaches(run))
+            .map(|run| run.flag.store(true, Ordering::Relaxed))
+            .count()
     })
 }
 
@@ -315,17 +388,50 @@ mod tests {
         let here = Path::new("/hooks-test/here");
         let there = Path::new("/hooks-test/there");
         assert_eq!(cancel(here), 0, "nothing registered yet");
-        let a = HookedRun::enter(here);
-        let b = HookedRun::enter(there);
+        let a = HookedRun::enter(here, "commit");
+        let b = HookedRun::enter(there, "commit");
         assert_eq!(cancel(here), 1);
         assert!(a.cancelled());
         assert!(!b.cancelled());
-        let later = HookedRun::enter(here);
+        let later = HookedRun::enter(here, "commit");
         assert!(
             !later.cancelled(),
             "a run started after the cancel is not cancelled"
         );
         drop((a, b, later));
         assert_eq!(cancel(here), 0, "finished runs unregister");
+    }
+
+    #[test]
+    fn a_remote_cancel_spares_a_commit_and_a_hook_cancel_spares_a_fetch() {
+        let repo = Path::new("/hooks-test/remote");
+        let commit = HookedRun::enter(repo, "commit");
+        let fetch = HookedRun::enter(repo, "fetch");
+        assert_eq!(cancel_remote(repo), 1);
+        assert!(fetch.cancelled());
+        assert!(!commit.cancelled());
+        drop(fetch);
+        let fetch = HookedRun::enter(repo, "fetch");
+        assert_eq!(cancel(repo), 1);
+        assert!(commit.cancelled());
+        assert!(!fetch.cancelled());
+        drop((commit, fetch));
+        // Push and pull are both: they run hooks and wait on a remote.
+        for sub in ["push", "pull"] {
+            let run = HookedRun::enter(repo, sub);
+            assert_eq!(cancel_remote(repo), 1, "{sub}");
+            assert!(run.cancelled(), "{sub}");
+            assert_eq!(cancel(repo), 1, "{sub}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_is_cancellable_without_the_hook_budget_or_hook_wording() {
+        assert!(is_cancellable("fetch"));
+        assert!(!is_cancellable("status"));
+        assert_eq!(default_timeout_for("fetch"), DEFAULT_TIMEOUT);
+        let error = cancelled_error(Path::new("/hooks-test/none"), "fetch");
+        assert_eq!(error.kind(), IpcErrorKind::RemoteCancelled);
+        assert!(!error.message().contains("hook"), "{error:?}");
     }
 }

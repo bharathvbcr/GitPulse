@@ -471,7 +471,7 @@ fn run_claude_summary(
     })?;
 
     if !status.success() {
-        let stderr_text = dc_redact::redact_secrets(&String::from_utf8_lossy(&stderr_bytes));
+        let stderr_text = crate::ledger::redact::full_text(&String::from_utf8_lossy(&stderr_bytes));
         let detail = single_line_preview(stderr_text.trim(), 300);
         return Err(CommandError::plain(if detail.is_empty() {
             format!("Claude failed to summarize this session ({status}).")

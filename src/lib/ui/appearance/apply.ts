@@ -187,10 +187,22 @@ export const SHIPPED_FIELD: Readonly<
   },
 };
 
+/**
+ * Light glass never goes under this, whatever the palette: it is the thickness
+ * the shipped light theme has always drawn at by default. The measurement
+ * covers muted text on untinted glass, and at 0 faint text on a selected row's
+ * accent tint is still under 4.5:1.
+ */
+const LIGHT_MATERIAL_MINIMUM = 0.3;
+
+function heldFloor(appearance: Appearance, measured: number): number {
+  return appearance === "light" ? Math.max(LIGHT_MATERIAL_MINIMUM, measured) : measured;
+}
+
 /** Lowest material intensity each appearance may draw at, measured by `materialModel.ts`. */
 export const MATERIAL_FLOOR: Readonly<Record<Appearance, number>> = {
-  dark: measureFloor("dark").floor,
-  light: measureFloor("light").floor,
+  dark: heldFloor("dark", measureFloor("dark").floor),
+  light: heldFloor("light", measureFloor("light").floor),
 };
 
 export const CORNER_STYLES = [
@@ -582,13 +594,16 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const materialFloor =
     appliedTokens === null
       ? MATERIAL_FLOOR[theme]
-      : measureFloor(
+      : heldFloor(
           theme,
-          derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
-          }),
-        ).floor;
+          measureFloor(
+            theme,
+            derivedPalette(theme, appliedTokens, {
+              blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
+              gain: shipped.gain * share,
+            }),
+          ).floor,
+        );
 
   // Material, float blur, background field: the `html.macos` tokens.
   attributes["data-float-blur"] = null;

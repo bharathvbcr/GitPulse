@@ -25,6 +25,14 @@ describe("commitGraphHint", () => {
     expect(commitGraphHint(report(state))?.command).toBe(COMMIT_GRAPH_COMMAND);
   });
 
+  it("says the graph covers HEAD only when HEAD was found in it", () => {
+    // An orphan branch has no HEAD commit to find, whatever the graph holds.
+    expect(commitGraphHint({ ...report("no_bloom"), head_covered: true })?.detail).toContain("covers HEAD");
+    const unchecked = commitGraphHint(report("no_bloom"));
+    expect(unchecked?.detail).not.toContain("HEAD");
+    expect(unchecked?.detail).toContain("File history");
+  });
+
   it.each(["present", "no_history"] as const)("says nothing for %s", (state) => {
     expect(commitGraphHint(report(state))).toBeNull();
   });

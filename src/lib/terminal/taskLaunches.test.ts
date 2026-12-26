@@ -87,7 +87,7 @@ describe("resumed conversations in the task terminal queue", () => {
   });
 
   it("refuses a resume Claude Code could not act on", () => {
-    for (const [provider, sessionId] of [["codex", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
+    for (const [provider, sessionId] of [["grok", SESSION], ["codex", "run-1"], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
       expect(() => enqueueTaskTerminal({ runId: "a", repoPath: "/one", provider, title: "First", resume: { sessionId, mode: "edit" } })).toThrow(/resumed/);
     }
     expect(get(taskTerminalRequests)).toEqual([]);

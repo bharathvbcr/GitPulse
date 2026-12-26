@@ -12,17 +12,25 @@
  *
  * Filter meanings, matched to the plane's:
  * - **Needs action**: waiting for an answer, failed, or ready for review.
+ * - **Notifications**: finished since the person last looked (`done`).
+ * - **Gaps**: never. A thread has no scan that can come back unread.
  * - **Live**: its agent process is running.
  * - **Parallel**: never. One live thread per worktree is the host's rule, and
  *   a thread on an SSH host shares no checkout here.
  */
 import type { AgentFilter } from "../agents/plane";
-import type { MaviSummary } from "./types";
-import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
+import type { MaviBackend, MaviSummary } from "./types";
+import { canResumeConversation } from "./providers";
+import { backendOf, STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
 
 export interface MaviAgentRow {
   readonly key: string;
   readonly title: string;
+  /** The agent it runs; Claude Code when absent. */
+  readonly backend?: MaviBackend;
+  readonly launcherId?: string | null;
+  /** The title of the thread that delegated it; null for a thread the person started. */
+  readonly parent?: string | null;
   /** The repository (local) or `host:dir` (SSH) it runs in. */
   readonly where: string;
   readonly root: string | null;
@@ -41,6 +49,26 @@ export interface MaviAgentRow {
 
 const ACTION: ReadonlySet<ThreadStatus> = new Set(["needs_you", "failed", "review"]);
 
+/** Whether a thread belongs under one of the window's filters (meanings above). */
+export function matchesMaviFilter(
+  row: Pick<MaviAgentRow, "live" | "needsAction" | "status">,
+  filter: AgentFilter,
+): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "attention":
+      return row.needsAction;
+    case "notifications":
+      return row.status === "done";
+    case "live":
+      return row.live;
+    case "gaps":
+    case "parallel":
+      return false;
+  }
+}
+
 function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | null): string {
   if (record.movedToTerminalAt) return "In a terminal tab";
   switch (summary?.phase) {
@@ -52,7 +80,7 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
     case "ready":
       return "Running, idle";
     default:
-      return record.conversationId ? "Not running (can resume)" : "Not running";
+      return record.conversationId && canResumeConversation(backendOf(record)) ? "Not running (can resume)" : "Not running";
   }
 }
 
@@ -63,6 +91,7 @@ export function maviAgentRows(
   options: { filter: AgentFilter; scope: string | null; sameRepo: (a: string, b: string) => boolean },
 ): MaviAgentRow[] {
   const rows: MaviAgentRow[] = [];
+  const titles = new Map(records.map((r) => [r.key, r.title]));
   for (const record of records) {
     const summary = summaryOf(record);
     const root = record.target.kind === "local" ? record.target.root : null;
@@ -70,12 +99,13 @@ export function maviAgentRows(
     const status = statusOf(record);
     const live = !!summary && summary.phase !== "ended";
     const needsAction = ACTION.has(status);
-    if (options.filter === "parallel") continue;
-    if (options.filter === "live" && !live) continue;
-    if (options.filter === "attention" && !needsAction) continue;
+    if (!matchesMaviFilter({ live, needsAction, status }, options.filter)) continue;
     rows.push({
       key: record.key,
       title: record.title,
+      backend: backendOf(record),
+      launcherId: record.launcherId ?? null,
+      parent: record.parentKey ? (titles.get(record.parentKey) ?? "a removed thread") : null,
       where: targetLabel(record.target),
       root,
       ssh: record.target.kind === "ssh",

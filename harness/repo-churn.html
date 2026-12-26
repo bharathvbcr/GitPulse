@@ -74,6 +74,7 @@
         ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        cmd_mavi_delegations: () => ({ delegations: [], agents: [], max_running: 4, max_unfinished: 8 }),
         cmd_resolve_repo: (a) => ({ path: a.repoPath ?? a.path, name: "churn", is_bare: false }),
         // The missing-tool notice: no code index, devmap not installed.
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture",index_state:null,recovery_command:null}),
@@ -89,6 +90,7 @@
         cmd_watch_repo: (a) => a.repoPath, cmd_unwatch_repo: () => null,
         cmd_list_repo_files: () => ["README.md", "src/a.ts"],
         cmd_get_commit_graph: () => ({ nodes: [graphNode("c".repeat(40))], edges: [], total_commits: 1, truncated: false }),
+        cmd_get_file_history: () => ({ entries: [], has_more: false }),
         cmd_set_recent_menu: () => null, cmd_workspace_sync: () => ({ repos: [] }),
         cmd_devcouncil_init: () => ({ repo: REPO, state_dir: `${REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" },
           workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
@@ -102,6 +104,7 @@
           unmeasured_reason: null, notes_readable: true, verification: null, session: null }),
         cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
         cmd_repo_operation: () => null,
+        cmd_commit_template: () => null,
         cmd_list_worktrees: () => worktrees,
         cmd_repository_trust: () => ({ path: REPO, git_dir: `${REPO}/.git`, common_dir: `${REPO}/.git`, identity: "fixture", scope: "repository", worktrees: 2 }),
         cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
@@ -114,6 +117,7 @@
         // Remote's issue actions register the repository with the workbench and
         // read its task list once per repository, to mark issues already on the board.
         cmd_workbench_register_repository: (a) => JSON.stringify({ ok: true, repository: { id: "repo-1", revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null } }),
+        cmd_git_identity: () => ({ name: null, email: null }),
         cmd_workbench_request: () => JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null }),
         cmd_github_workflows: () => ({ available: false, cli_present: true, workflows: [], truncated: false, error: null }),
         cmd_get_reflog: () => [],
@@ -458,6 +462,8 @@
 
         // ---- WorkView: "Show more" is the reader's, not the store's.
         await show(WorkView);
+        // The rows sit behind the Dashboard's cards and open on request.
+        app.querySelector('[data-testid="work-rows-toggle"]').click();
         const rows = () => app.querySelectorAll("[data-work-row]").length;
         const findMore = () => buttons().find((b) => /show more/i.test(b.textContent ?? ""));
         await until(() => rows() >= 100 && findMore());

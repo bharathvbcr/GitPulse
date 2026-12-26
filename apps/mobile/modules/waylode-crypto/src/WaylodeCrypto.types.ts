@@ -198,6 +198,9 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  /** Android only: denials tapped on a notification while the app was not running. */
+  listPendingDenials?(): Promise<Record<string, string>>;
+  forgetPendingDenial?(ticketId: string): Promise<void>;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [

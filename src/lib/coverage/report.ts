@@ -620,7 +620,7 @@ export function classifyCoverageFailure(
   }
   if (TEST_SUITE_RAN_FAILURE.some((pattern) => pattern.test(output))) {
     const cmd = typeof command === "string" ? command : "";
-    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|npm run/.test(cmd) };
+    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|\b(?:npm|pnpm|yarn|bun) run\b/.test(cmd) };
   }
   return null;
 }

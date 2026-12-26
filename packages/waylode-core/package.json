@@ -10,6 +10,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./protocol": "./src/protocol/types.ts",
+    "./protocol/decode": "./src/protocol/decode.ts",
     "./agents": "./src/agents/plane.ts",
     "./capabilities": "./src/agents/capabilities.ts",
     "./diff": "./src/diff/wordDiff.ts",
@@ -20,7 +21,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "typescript": "~6.0.3",
+    "typescript": "~7.1.2",
     "vitest": "^5.1.1"
   }
 }

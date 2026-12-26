@@ -674,7 +674,7 @@ pub(crate) fn system_permissions_status<R: tauri::Runtime>(
 pub async fn cmd_system_permissions_status<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<SystemPermissionsSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || system_permissions_status(&app))
+    crate::logging::on_blocking_pool(move || system_permissions_status(&app))
         .await
         .map_err(|error| format!("The permissions read stopped unexpectedly: {error}"))
 }
@@ -682,7 +682,7 @@ pub async fn cmd_system_permissions_status<R: tauri::Runtime>(
 /// Launches `open` and waits up to five seconds for it, on the blocking pool.
 #[tauri::command(async)]
 pub async fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || open_system_settings_pane(&pane))
+    crate::logging::on_blocking_pool(move || open_system_settings_pane(&pane))
         .await
         .map_err(|error| format!("Opening System Settings stopped unexpectedly: {error}"))?
 }

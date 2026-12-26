@@ -5,8 +5,8 @@
 //! and captured output bounds.
 
 use super::env::{
-    build_capture_command, build_capture_command_in, default_child_path,
-    restrict_env_to_allowlist_plus, PathSource,
+    build_capture_command, build_capture_command_in, default_child_path, not_startable,
+    refused_program_message, restrict_env_to_allowlist_plus, PathSource,
 };
 use super::gate::{
     current_admission, is_deferred_under_load, is_slot_wait_timeout, refusal_message_at,
@@ -152,6 +152,29 @@ pub fn capture_command(
         path_var.as_deref(),
         home.as_deref(),
         PathSource::Inherited,
+    )
+}
+
+/// [`capture_command`] for a step of the repository's own checks: it finds what the
+/// repository brings along ([`PathSource::WithProject`]).
+pub(crate) fn capture_project_step(
+    program: &str,
+    args: &[&str],
+    repo: &Path,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    capture_command_with_env(
+        program,
+        args,
+        Some(repo),
+        timeout,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::WithProject,
     )
 }
 
@@ -301,6 +324,28 @@ pub fn run_captured(
         extra_env,
         tail_cap,
         Ownership::Owned,
+        PathSource::Inherited,
+    )
+}
+
+/// [`run_captured`] for a command a person has run in the repository at `cwd`: it finds
+/// what the repository brings along, as in their own shell ([`PathSource::WithProject`]).
+pub(crate) fn run_captured_with_project(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    tail_cap: usize,
+) -> Result<RunOutcome, CommandError> {
+    run_captured_as(
+        program,
+        args,
+        Some(cwd),
+        timeout,
+        &[],
+        tail_cap,
+        Ownership::Owned,
+        PathSource::WithProject,
     )
 }
 
@@ -329,9 +374,11 @@ pub fn run_person_launch(
         extra_env,
         tail_cap,
         Ownership::PersonLaunched(reason),
+        PathSource::Inherited,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_captured_as(
     program: &str,
     args: &[&str],
@@ -340,25 +387,74 @@ fn run_captured_as(
     extra_env: &[(&str, &str)],
     tail_cap: usize,
     ownership: Ownership,
+    source: PathSource,
 ) -> Result<RunOutcome, CommandError> {
+    let mut options = RunOptions::new(timeout);
+    options.ownership = ownership;
+    let cmd = capture_command_for(program, args, cwd, extra_env, source);
+    run_captured_with(cmd, program, options, tail_cap, &mut ())
+}
+
+/// [`run_captured_with_project`] for a command a person can stop. Once `cancel` is set the
+/// runner asks the child's whole process group to stop and then kills it, the
+/// way it does at a timeout, and the run returns the typed cancellation
+/// ([`super::read_cancel::is_cancelled_error`]). A cancel that is already set
+/// starts nothing; one that arrives after the child has exited changes nothing.
+pub(crate) fn run_captured_cancellable(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    tail_cap: usize,
+    cancel: &super::read_cancel::ReadCancel,
+) -> Result<RunOutcome, CommandError> {
+    if cancel.is_cancelled() {
+        return Err(super::read_cancel::cancelled());
+    }
+    run_captured_with(
+        capture_command_for(program, args, Some(cwd), &[], PathSource::WithProject),
+        program,
+        RunOptions::new(timeout),
+        tail_cap,
+        &mut super::read_cancel::OwnCancel(cancel),
+    )
+}
+
+fn capture_command_for(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    source: PathSource,
+) -> Command {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = build_capture_command(
+    build_capture_command_in(
         program,
         args,
         cwd,
         extra_env,
         path_var.as_deref(),
         home.as_deref(),
-    );
-    let mut options = RunOptions::new(timeout);
-    options.ownership = ownership;
+        source,
+    )
+}
+
+fn run_captured_with(
+    mut cmd: Command,
+    program: &str,
+    options: RunOptions,
+    tail_cap: usize,
+    observer: &mut dyn ProcessObserver,
+) -> Result<RunOutcome, CommandError> {
+    let timeout = options.timeout;
     // Spawn/wait failures stay errors. The timeout is detected from the error
     // the bounded runner formats for exactly that case (see TIMEOUT_MARKER);
     // the regression test below pins this contract so a rewording cannot
     // silently turn timeouts into spawn errors again. This is `run_bounded`
-    // with the ownership carried.
-    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, &mut ()) {
+    // with the ownership and the observer carried.
+    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, observer) {
+        Ok(out) if out.cancelled => Err(super::read_cancel::cancelled()),
         Ok(out) => {
             // The drain's own reason wins: it describes the whole stream. The
             // display cap only says this VIEW is a tail, which is a weaker and
@@ -1473,6 +1569,14 @@ fn admit_and_spawn(
 > {
     let (timeout, ownership) = (options.timeout, options.ownership);
     let queue_deadline = gate.clock.now() + timeout;
+    // Before it waits for a slot, and before the repository's trust is asked: approving the
+    // repository would not bring the program back.
+    if let Some(refusal) = refused_program_message(cmd.get_program()) {
+        return Err(format!("Failed to spawn {label}: {refusal}").into());
+    }
+    if let Some(missing) = not_startable(cmd.get_program()) {
+        return Err(format!("Failed to spawn {label}{SPAWN_NOT_FOUND_MARKER}{missing}").into());
+    }
     default_child_path(cmd);
 
     let credited = current_admission() == Admission::Reactive

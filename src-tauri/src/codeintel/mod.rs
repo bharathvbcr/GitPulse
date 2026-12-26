@@ -9,12 +9,16 @@
 
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
+use devmap_query::contract::RepositoryAttribution;
+use devmap_query::devmap_analyze::{
+    DeadClusterReport, DeadEvidence, DeadSymbolReport, ExcludedPopulation, TestReachability,
+};
 use devmap_query::{
-    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine,
+    model::RecoveryKind, Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung,
+    RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine, UnresolvedNamesakes,
 };
 use devmap_resolve::model::ResolvedEdge;
-use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{CoverageGaps, Store, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -152,6 +156,21 @@ pub struct CodeintelDeadSymbol {
     pub confidence: f32,
     pub is_exempt: bool,
     pub exemption_reason: Option<String>,
+    /// The unresolved call sites that name the symbol: why the row may be live
+    /// code. Absent when the generation recorded none for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<DeadEvidence>,
+    /// `tested_only` when tests still reach the symbol: deleting it breaks
+    /// them. Absent on a generation that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_reachability: Option<TestReachability>,
+    /// How many test entry points reach the symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_caller_count: Option<u32>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,14 +207,38 @@ pub struct CodeintelResponse<T> {
     /// Set when the producer stopped early — distinct from budget truncation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// What a reader of a complete answer should still know, such as a target
+    /// whose name matches both a file and a symbol. Not a partial-answer flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the uncommitted-worktree overlay contributed or could not: symbols recovered
     /// by the fallback scan, an unreadable overlay, or a failed or capped live change
     /// list. Present means the answer is not a plain index read; it is not an early stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_note: Option<String>,
-    /// Population across the resolution ladder before any `min_rung` filter.
+    /// Population across the resolution ladder before any `min_rung` filter. For
+    /// a trace, which is a whole path or none, the links of the path returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
+    /// Groups of symbols that reference only each other. Set by `dead_symbols`:
+    /// empty means the scan found none, absent that it did not run (see
+    /// `dead_clusters_incomplete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters: Option<Vec<DeadClusterReport>>,
+    /// Clusters found and not listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dead_clusters_truncated: usize,
+    /// Why `dead_clusters` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_clusters_incomplete: Option<String>,
+    /// The uncalled symbols `dead_symbols` did not list, counted by language
+    /// and reason, so a short list does not read as a clean one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<ExcludedPopulation>,
+    /// Call sites that name an `impact` target and could not be bound to it:
+    /// candidates to check, not callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_namesakes: Option<UnresolvedNamesakes>,
     /// The path, language and kind filters the answer was restricted to, with
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,8 +262,14 @@ impl<T> CodeintelResponse<T> {
             shown: 0,
             truncated: false,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -235,8 +284,14 @@ impl<T> CodeintelResponse<T> {
             shown,
             truncated,
             walk_incomplete: None,
+            note: None,
             overlay_note: None,
             rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
             scope: None,
         }
     }
@@ -250,6 +305,63 @@ fn merge_source_freshness(left: SourceFreshness, right: SourceFreshness) -> Sour
         _ => SourceFreshness::unverified(
             "combined answer did not verify whole-tree freshness for every facet",
         ),
+    }
+}
+
+/// How many files the indexed generation could not read, or read only in part,
+/// by kind. A fresh index is still missing whatever these count.
+///
+/// Counts alone, so the size is fixed: `devmap status --json` lists the paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelCoverageGaps {
+    /// Discovery refused the path (unreadable, not text, a link out of the tree).
+    pub discovery_refused: usize,
+    pub parse_failed: usize,
+    /// Declarations recovered by pattern after the grammar failed.
+    pub pattern_recovered: usize,
+    /// Parsed, but this build reads no calls for the language.
+    pub call_blind: usize,
+    /// Parsed, but this build reads no imports for the language.
+    pub import_blind: usize,
+    /// The extractor declined the file, such as a minified bundle.
+    pub not_parsed: usize,
+    /// Parsed with error nodes: part of the file is missing.
+    pub partial_parse: usize,
+    /// A resolution budget cut the candidate callers.
+    pub resolution_budget: usize,
+    /// Skipped for exceeding the source size limit.
+    pub over_limit: usize,
+    /// Skipped by index policy.
+    pub excluded_by_policy: usize,
+}
+
+impl From<&CoverageGaps> for CodeintelCoverageGaps {
+    fn from(gaps: &CoverageGaps) -> Self {
+        // No `..`: a kind devmap adds must not compile until it is counted here.
+        let CoverageGaps {
+            discovery_refused,
+            parse_failed,
+            pattern_recovered,
+            call_blind,
+            import_blind,
+            not_parsed,
+            over_limit,
+            excluded_by_policy,
+            partial_parse,
+            resolution_budget,
+        } = gaps;
+        Self {
+            discovery_refused: discovery_refused.total,
+            parse_failed: parse_failed.total,
+            pattern_recovered: pattern_recovered.total,
+            call_blind: call_blind.total,
+            import_blind: import_blind.total,
+            not_parsed: not_parsed.total,
+            partial_parse: partial_parse.total,
+            resolution_budget: resolution_budget.total,
+            over_limit: over_limit.total,
+            excluded_by_policy: excluded_by_policy.total,
+        }
     }
 }
 
@@ -279,6 +391,15 @@ pub struct CodeintelStatus {
     /// What rebuilds it. `None` when a rebuild is not the remedy.
     #[serde(default)]
     pub recovery_command: Option<String>,
+    /// Files the generation could not read whole. `None` when no generation
+    /// was read, never when it had no gaps. For a stacked lane these are the
+    /// base generation's, as the file and symbol totals are.
+    #[serde(default)]
+    pub coverage_gaps: Option<CodeintelCoverageGaps>,
+    /// Changed files the indexer has given up retrying: the map still holds
+    /// what they were before.
+    #[serde(default)]
+    pub quarantined_count: Option<usize>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -574,6 +695,43 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
     ))
 }
 
+/// The store file `repo` is answered from, or `None` when there is none to read.
+///
+/// Makes the choice [`open_store_any`] makes, in the same order: keep the two
+/// in step, or an answer names a store it was not read from.
+fn answering_store_path(repo: &Path) -> Option<String> {
+    worktree_overlay::refuse_legacy_base_store_ref(repo).ok()?;
+    let local = map_path(repo);
+    let has_local = local.exists();
+    if worktree_overlay::has_stack_lease_or_legacy_ref(repo)
+        && (!has_local || worktree_overlay::is_sparse_worktree(repo))
+    {
+        match worktree_overlay::open_verified_stacked_store(repo) {
+            Ok(Some((_, meta, _))) => return Some(meta.base_db_path),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    has_local.then(|| local.to_string_lossy().into_owned())
+}
+
+/// Which checkout and store an answer for `repo_path` was read from, for the
+/// MCP surface: one server process answers for many repositories, so a caller
+/// checks `root` before it trusts the rest.
+///
+/// A path that was refused was not read at all, so it has an empty `root` and
+/// no store, never the caller's own words back as if they had been checked.
+pub fn repository_attribution(repo_path: &str) -> RepositoryAttribution {
+    match resolve_repo(repo_path) {
+        Ok(repo) => RepositoryAttribution::new(
+            repo.to_string_lossy(),
+            answering_store_path(&repo),
+            "repo_path",
+        ),
+        Err(_) => RepositoryAttribution::new("", None, "unresolved"),
+    }
+}
+
 #[cfg(test)]
 fn open_store(repo: &Path) -> Result<Store, String> {
     open_store_any(repo).map(OpenedRepoStore::into_store)
@@ -679,6 +837,8 @@ fn require_argument(label: &str, value: &str) -> Result<(), String> {
 /// the trouble of computing is the only thing separating the two cases, so it is
 /// what crosses the boundary.
 fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelResponse<T> {
+    // No `..`: a field devmap adds must not compile until it is carried or
+    // listed here as left out.
     let Response {
         items,
         total,
@@ -686,10 +846,32 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
         truncated,
         resolution,
         walk_incomplete,
+        note,
         rungs,
         source_freshness,
+        dead_clusters,
+        dead_clusters_truncated,
+        dead_clusters_incomplete,
+        excluded,
+        unresolved_namesakes,
         scope,
-        ..
+        // `total - shown`, and a cut to the result budget would leave it stale.
+        hidden: _,
+        tokens_used: _,
+        // Typed forms of what `walk_incomplete` and `reason` say, and hints.
+        honesty: _,
+        index_state: _,
+        recovery_action: _,
+        recovery: _,
+        // File-level verdicts, and what only an unused filter sets.
+        unreachable_files: _,
+        unreachable_files_detailed: _,
+        unwired_candidates: _,
+        unwired_candidates_detailed: _,
+        unwired_excluded: _,
+        unwired_incomplete: _,
+        access_accounting: _,
+        delta_basis: _,
     } = response;
     let mut out = match resolution {
         ResolutionAvailability::Unavailable { reason } => CodeintelResponse::unavailable(reason),
@@ -703,8 +885,14 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
     out.walk_incomplete = walk_incomplete.and_then(|reason| {
         fold_qualification_reason(std::iter::once(reason), QUALIFICATION_MAX_CHARS)
     });
+    out.note = note;
     out.rungs = rungs.map(CodeintelRungHistogram::from);
     out.source_freshness = source_freshness;
+    out.dead_clusters = dead_clusters;
+    out.dead_clusters_truncated = dead_clusters_truncated;
+    out.dead_clusters_incomplete = dead_clusters_incomplete;
+    out.excluded = excluded;
+    out.unresolved_namesakes = unresolved_namesakes;
     out.scope = scope;
     out
 }
@@ -1299,6 +1487,8 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         reason: Some(reason),
         index_state: None,
         recovery_command: None,
+        coverage_gaps: None,
+        quarantined_count: None,
     }
 }
 
@@ -1404,6 +1594,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: Some((&summary.coverage_gaps).into()),
+                quarantined_count: Some(summary.quarantined_count),
             }
         }
         OpenedRepoStore::Stacked {
@@ -1446,6 +1638,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: Some((&summary.coverage_gaps).into()),
+                quarantined_count: Some(summary.quarantined_count),
             }
         }
     }
@@ -2167,12 +2361,30 @@ pub fn dead_symbols(
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
 
     match engine.dead_symbols(budget) {
-        Ok(res) => from_engine(res, |dead| CodeintelDeadSymbol {
-            symbol_name: dead.symbol_name,
-            file_path: dead.file_path,
-            confidence: dead.confidence,
-            is_exempt: dead.is_exempt,
-            exemption_reason: dead.exemption_reason,
+        Ok(res) => from_engine(res, |dead| {
+            // No `..`, for the reason `from_engine` has none.
+            let DeadSymbolReport {
+                symbol_name,
+                file_path,
+                confidence,
+                is_exempt,
+                exemption_reason,
+                evidence,
+                test_reachability,
+                test_caller_count,
+                // Set only by a comparison with a base, which is not asked for.
+                delta_status: _,
+            } = dead;
+            CodeintelDeadSymbol {
+                symbol_name,
+                file_path,
+                confidence,
+                is_exempt,
+                exemption_reason,
+                evidence,
+                test_reachability,
+                test_caller_count,
+            }
         }),
         Err(e) => CodeintelResponse::unavailable(format!("Dead symbols analysis failed: {e}")),
     }
@@ -2197,6 +2409,9 @@ pub fn trace_between(
 }
 
 /// Trace narrowed to a named resolution rung.
+///
+/// The answer is a whole path made only of links at or above `min_rung`, or no
+/// path. It is never a wider path with its weak links taken out.
 pub fn trace_between_at_rung(
     repo_path: &str,
     from: &str,
@@ -2232,18 +2447,97 @@ pub fn trace_between_at_rung(
         max_depth,
     };
 
-    match engine.trace_between(req) {
-        Ok(mut res) => {
-            if rung.is_some() {
-                let (kept, histogram) =
-                    devmap_query::rung::narrow(std::mem::take(&mut res.items), rung);
-                res.items = kept;
-                res.rungs = Some(histogram);
-            }
-            from_engine(res, map_edge)
-        }
+    let answer = match rung {
+        Some(rung) => trace_whole_path_at_rung(&engine, req, rung),
+        None => engine.trace_between(req).map_err(|e| e.to_string()),
+    };
+    match answer {
+        Ok(res) => from_engine(res, map_edge),
         Err(e) => CodeintelResponse::unavailable(format!("Trace between failed: {e}")),
     }
+}
+
+/// Finds a path whose every link is at or above `rung`.
+///
+/// The search over all links runs first, because it tells "nothing connects
+/// these" from "only weaker links connect them". The links are searched again at
+/// the rung's floor only when that first answer does not settle the question.
+fn trace_whole_path_at_rung(
+    engine: &StoreQueryEngine<'_>,
+    req: Request<(String, String)>,
+    rung: Rung,
+) -> Result<Response<ResolvedEdge>, String> {
+    let narrowed = Request {
+        query: req.query.clone(),
+        token_budget: req.token_budget,
+        // The engine compares confidences in thousandths, as the rungs do, so a
+        // floor of 700 survives the trip through `f32`.
+        min_confidence: req.min_confidence.max(rung.floor_millis() as f32 / 1000.0),
+        max_depth: req.max_depth,
+    };
+    let same_links = narrowed.min_confidence <= req.min_confidence;
+    let mut any = engine.trace_between(req).map_err(|e| e.to_string())?;
+    let weaker_path = match any.resolution {
+        // The rung leaves out nothing `min_confidence` had not already.
+        _ if same_links => {
+            if !any.items.is_empty() {
+                any.rungs = Some(devmap_query::rung::histogram(&any.items, Some(rung)));
+            }
+            return Ok(any);
+        }
+        ResolutionAvailability::Available => {
+            let counts = devmap_query::rung::histogram(&any.items, Some(rung));
+            // A path over budget comes back without its links, so whether they
+            // pass is not known yet.
+            if !any.truncated && counts.filtered_out == 0 {
+                any.rungs = Some(counts);
+                return Ok(any);
+            }
+            Some(any.total)
+        }
+        // A walk that hit a limit may finish over fewer links. Any other refusal
+        // holds at every rung.
+        ResolutionAvailability::Unavailable { .. } => {
+            let hit_a_limit = any
+                .recovery
+                .as_ref()
+                .is_some_and(|hint| hint.kind == RecoveryKind::PathExhausted);
+            if !hit_a_limit {
+                return Ok(any);
+            }
+            None
+        }
+    };
+
+    let mut res = engine.trace_between(narrowed).map_err(|e| e.to_string())?;
+    match &mut res.resolution {
+        ResolutionAvailability::Available => {
+            if !res.truncated {
+                res.rungs = Some(devmap_query::rung::histogram(&res.items, Some(rung)));
+            }
+        }
+        ResolutionAvailability::Unavailable { reason } => {
+            reason.push_str(&format!(
+                "; only links at min_rung {} or stronger were followed",
+                rung.label()
+            ));
+            reason.push_str(&match weaker_path {
+                Some(links) => format!(
+                    "; a path of {links} link(s) exists through weaker ones: ask without \
+                     min_rung to see it"
+                ),
+                None => "; whether weaker ones connect the two is unknown, because the search \
+                         that included them stopped at its limit"
+                    .to_string(),
+            });
+            // A walk with no strong link to follow visits nothing, so it has no
+            // unread calls to report. The wider walk saw them.
+            if res.walk_incomplete.is_none() {
+                res.walk_incomplete = any.walk_incomplete;
+            }
+        }
+    }
+    Ok(res)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2595,7 +2889,7 @@ pub(crate) fn affected_tests_on_base(
 ///
 /// Content decides, not the commit id the map carries: a map built from edited
 /// files carries the id of a commit it does not match.
-fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<String> {
+fn map_differs_from_commit(repo: &Path, store: &Store, base: &str, role: &str) -> Option<String> {
     let listed = |args: &[&str]| -> Result<Vec<String>, String> {
         let out = crate::engine::git_cli::git_captured(repo, args)
             .and_then(|out| out.require_complete("git"))
@@ -2658,10 +2952,12 @@ fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<Str
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
-            format!("the code map is of a checkout that differs from {short}, the commit being landed on, in {first}{more}")
+            format!(
+                "the code map is of a checkout that differs from {short}, {role}, in {first}{more}"
+            )
         }),
         Err(error) => Some(format!(
-            "could not compare the code map with {short}, the commit being landed on: {error}"
+            "could not compare the code map with {short}, {role}: {error}"
         )),
     }
 }
@@ -2754,7 +3050,7 @@ fn affected_tests_checked(
                                         .to_string(),
                                 );
                             }
-                            map_differs_from_commit(&repo, store, base)
+                            map_differs_from_commit(&repo, store, base, LANDING_BASE)
                         })
                         .map(|reason| (true, reason))
                 }
@@ -2857,7 +3153,7 @@ fn affected_tests_checked(
     if let Some(base) = base {
         let moved = match opened.store().latest_generation_id() {
             Ok(now) if now == base_generation => {
-                map_differs_from_commit(&repo, opened.store(), base)
+                map_differs_from_commit(&repo, opened.store(), base, LANDING_BASE)
             }
             Ok(_) => Some("the code map was rebuilt while it was being read".to_string()),
             Err(error) => Some(format!("code map freshness check failed: {error}")),
@@ -2886,6 +3182,59 @@ fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAf
         fail_closed: true,
         fail_closed_reason: Some(reason),
     }
+}
+
+/// How `base` is named in a refusal of [`affected_tests_on_base`].
+const LANDING_BASE: &str = "the commit being landed on";
+
+/// What a map cannot say about a change that ends at one commit.
+pub(crate) struct MapGaps {
+    /// The changed files the map does not hold.
+    ///
+    /// `unmatched_targets` cannot answer this. A file nothing uses is unmatched
+    /// although the map knows it, and an unknown `lib.rs` is matched when the map
+    /// holds `src/lib.rs`.
+    pub(crate) missing: std::collections::HashSet<String>,
+    /// How the files the map was built from differ from the commit's.
+    pub(crate) differs: Option<String>,
+}
+
+/// Compares the latest map with `commit`, which `role` names in the answer, and
+/// with the files a change to it touches.
+pub(crate) fn map_gaps(
+    repo_path: &str,
+    paths: &[String],
+    commit: &str,
+    role: &str,
+) -> Result<MapGaps, String> {
+    let repo = resolve_repo(repo_path).map_err(CommandError::into_message)?;
+    let (store, stacked) = open_indexed_store_any(&repo)?.into_store_and_stacked();
+    let mut missing = std::collections::HashSet::new();
+    match &stacked {
+        Some(stacked) => {
+            for path in paths {
+                if stacked
+                    .latest_file(path)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    missing.insert(path.clone());
+                }
+            }
+        }
+        None => {
+            let held: std::collections::HashSet<String> = store
+                .latest_indexed_file_paths()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            missing.extend(paths.iter().filter(|path| !held.contains(*path)).cloned());
+        }
+    }
+    Ok(MapGaps {
+        missing,
+        differs: map_differs_from_commit(&repo, &store, commit, role),
+    })
 }
 
 fn affected_tests_from_store(
@@ -3035,7 +3384,7 @@ fn omitted_layered_impact(target: &str) -> CodeintelLayeredImpact {
     }
 }
 
-fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
+pub(crate) fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
     *target = fold_qualification_reason(
         [target.take(), incoming].into_iter().flatten(),
         QUALIFICATION_MAX_CHARS,
@@ -3625,24 +3974,45 @@ pub struct CodeintelClones {
 }
 
 /// Duplicate-code groups with coverage honesty.
-pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+///
+/// `kind` is `exact`, `structural` or `near`; a group is kept when its smallest
+/// member has `min_nodes` syntax nodes and, given `path`, when it holds a
+/// symbol from that file or directory. A `path` the index does not hold is
+/// refused, never answered with an empty list.
+pub fn clones(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let refused = |reason: String| CodeintelClones {
+        available: false,
+        reason: Some(reason.clone()),
+        groups: CodeintelResponse::unavailable(reason),
+        signed_symbols: 0,
+        unsigned_symbols: 0,
+    };
+    let kind = match kind {
+        None => None,
+        Some(name) => match devmap_query::parse_clone_kind(name) {
+            Some(kind) => Some(kind),
+            None => {
+                return refused(format!(
+                    "clone kind must be exact, structural or near, got {name:?}"
+                ))
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
-        Err(e) => {
-            return CodeintelClones {
-                available: false,
-                reason: Some(e.message().to_string()),
-                groups: CodeintelResponse::unavailable(e.into_message()),
-                signed_symbols: 0,
-                unsigned_symbols: 0,
-            }
-        }
+        Err(e) => return refused(e.into_message()),
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, kind, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
-            let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
+            let mut groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),
                 members: g
                     .members
@@ -3650,6 +4020,16 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
                     .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
                     .collect(),
             });
+            if report.lsh_incomplete {
+                append_affected_reason(
+                    &mut groups.walk_incomplete,
+                    Some(format!(
+                        "{} symbol(s) were too alike to compare pair by pair, so `near` groups \
+                         may be missing",
+                        report.lsh_candidates_affected
+                    )),
+                );
+            }
             CodeintelClones {
                 available: groups.available,
                 reason: groups.reason.clone(),
@@ -3658,13 +4038,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
                 unsigned_symbols: report.unsigned_symbols,
             }
         }
-        Err(e) => CodeintelClones {
-            available: false,
-            reason: Some(format!("clones failed: {e}")),
-            groups: CodeintelResponse::unavailable(format!("clones failed: {e}")),
-            signed_symbols: 0,
-            unsigned_symbols: 0,
-        },
+        Err(e) => refused(format!("clones failed: {e}")),
     }
 }
 
@@ -5200,6 +5574,76 @@ pub(crate) mod tests {
         assert_eq!(mapped.rungs.unwrap().filtered_out, 4);
     }
 
+    /// `..` in `from_engine` dropped everything here, so a short dead list or a
+    /// caller list read as whole.
+    #[test]
+    fn an_engine_answer_keeps_what_it_excluded_and_could_not_resolve() {
+        let sent = serde_json::json!({
+            "source_freshness": { "fresh": true, "generation_id": 1 },
+            "items": ["a"],
+            "shown": 1,
+            "hidden": 0,
+            "total": 1,
+            "truncated": false,
+            "tokens_used": 8,
+            "resolution": "Available",
+            "note": "a file and a symbol share this name",
+            "dead_clusters": [{
+                "cluster_id": 7,
+                "members": ["src/a.rs::a", "src/a.rs::b"],
+                "size": 2,
+                "confidence": 0.5,
+                "reason": "reached by nothing outside the component"
+            }],
+            "dead_clusters_truncated": 3,
+            "dead_clusters_incomplete": "partial",
+            "excluded": {
+                "not_examined": 10,
+                "exempt": 2,
+                "languages": [{
+                    "language": "rust",
+                    "not_examined": 10,
+                    "exempt": 2,
+                    "by_reason": { "exported": 10, "entrypoint": 2 }
+                }]
+            },
+            "unresolved_namesakes": {
+                "generation_id": 1,
+                "names": ["a"],
+                "sites": [{
+                    "source_file": "src/c.rs",
+                    "source_symbol": "c",
+                    "callee_name": "a",
+                    "classification": "uninferred_receiver"
+                }],
+                "truncated": false
+            }
+        });
+        let response: Response<String> =
+            serde_json::from_value(sent.clone()).expect("an engine answer");
+        let kept = serde_json::to_value(from_engine(response, |item| item)).expect("serializes");
+        for field in [
+            "note",
+            "dead_clusters",
+            "dead_clusters_truncated",
+            "dead_clusters_incomplete",
+            "excluded",
+            "unresolved_namesakes",
+        ] {
+            assert_eq!(kept[field], sent[field], "{field} was dropped or changed");
+        }
+
+        let plain = serde_json::to_value(CodeintelResponse::ok(vec!["a"], 1, 1, false)).unwrap();
+        for field in [
+            "note",
+            "dead_clusters",
+            "dead_clusters_truncated",
+            "excluded",
+        ] {
+            assert!(plain.get(field).is_none(), "{field} is sent when unset");
+        }
+    }
+
     /// The defect this whole module's honesty rests on.
     ///
     /// `dependencies` answers `Unavailable { reason }` for a path the map does
@@ -5826,6 +6270,65 @@ pub(crate) mod tests {
             "total_symbols was hardcoded None, so the hook renderer's \
              'N symbols across M files' always said zero"
         );
+    }
+
+    /// A generation can match the tree and still not hold every file. `status`
+    /// read these counts from the store and dropped them.
+    #[test]
+    fn status_counts_the_files_the_index_could_not_read() {
+        let repo = repo_with_one_generation();
+        let root = repo.path().to_string_lossy().to_string();
+
+        let clean = status(&root);
+        let none = clean.coverage_gaps.expect("a read generation has counts");
+        assert_eq!(none, CodeintelCoverageGaps::from(&CoverageGaps::default()));
+        assert_eq!(clean.quarantined_count, Some(0));
+
+        let conn = rusqlite::Connection::open(map_path(repo.path())).expect("open fixture db");
+        // More rows than the store lists by path, so a count of the listing
+        // would come out short.
+        let failed = devmap_store::COVERAGE_GAP_SAMPLE + 1;
+        for n in 0..failed {
+            conn.execute(
+                "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+                 VALUES (1, 'parse_failed', ?1, 'syntax')",
+                [format!("src/broken_{n}.rs")],
+            )
+            .expect("insert parse failure");
+        }
+        for gap in [
+            devmap_store::GAP_OVER_LIMIT,
+            devmap_store::GAP_DISCOVERY_REFUSED,
+        ] {
+            conn.execute(
+                "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+                 VALUES (1, ?1, 'src/other.rs', 'why')",
+                [gap],
+            )
+            .expect("insert gap");
+        }
+        conn.execute(
+            "INSERT INTO pending_paths (path, queued_at, attempts) VALUES ('src/stuck.rs', 0.0, ?1)",
+            [i64::from(devmap_store::MAX_PENDING_ATTEMPTS)],
+        )
+        .expect("insert quarantined path");
+        conn.close().expect("close fixture db");
+
+        let stat = status(&root);
+        assert_eq!(
+            stat.coverage_gaps,
+            Some(CodeintelCoverageGaps {
+                parse_failed: failed,
+                over_limit: 1,
+                discovery_refused: 1,
+                ..none
+            })
+        );
+        assert_eq!(stat.quarantined_count, Some(1));
+
+        let unread = status("/no/such/repo");
+        assert_eq!(unread.coverage_gaps, None, "nothing read is not no gaps");
+        assert_eq!(unread.quarantined_count, None);
     }
 
     /// The file count falls back rather than attributing another build's number.

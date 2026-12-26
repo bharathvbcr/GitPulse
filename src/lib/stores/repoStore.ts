@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/postLandRestack";
-import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
+import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
-import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invoke, ipcErrorKind, shownFindings, type ShownFindings } from "../ipc/invoke";
+import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -47,7 +48,7 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import { parseStashList, type StashAction, type StashActionOptions, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -81,6 +82,7 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
+import { AUTOSTASH_KEPT, type PullOptions } from "../repos/pullOptions";
 import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type RemoteChange, type RemoteInfo } from "../repos/remotes";
 export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
@@ -118,6 +120,22 @@ export interface CommitSessionContext {
   actorKind?: string;
   transcriptPath?: string | null;
   summary?: string | null;
+}
+
+/** What one commit adds to Git's own configuration (Rust `CommitOptions`). */
+export interface CommitOptions {
+  /** Adds a `Signed-off-by` trailer with the committer's identity. */
+  signoff?: boolean;
+  /** Signs or does not sign, whatever `commit.gpgSign` says; absent leaves it to Git. */
+  sign?: boolean | null;
+}
+
+/** Only what was asked for: an absent argument leaves the commit to Git's configuration. */
+function commitOptionArgs(options: CommitOptions | null | undefined): CommitOptions {
+  return {
+    ...(options?.signoff ? { signoff: true } : {}),
+    ...(typeof options?.sign === "boolean" ? { sign: options.sign } : {}),
+  };
 }
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
@@ -169,6 +187,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { parsePopoutQuery } from "../windowing/popout";
 
 export type {
   MutationOutcome,
@@ -248,6 +267,7 @@ export function deriveRepoStatusViewState(
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
+  const persistWorkspace = deps.persistWorkspace ?? true;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
   };
@@ -399,7 +419,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function persist() {
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     if (persistTimer !== null || typeof setTimeout === "undefined") return;
     persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
   }
@@ -409,7 +429,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
@@ -567,21 +587,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     publish();
   }
 
+  const publishContentRevision = (path: string, revision: string) => {
+    contentRevisions.update((revisions) => ({
+      ...Object.fromEntries(
+        Object.values(internal.sessions)
+          .filter((session) => revisions[session.path] !== undefined)
+          .map((session) => [session.path, revisions[session.path]]),
+      ),
+      [path]: revision,
+    }));
+  };
+  let watchedContentChanges = 0;
+
   const hydration = createHydrationController({
     invoke: invokeFn,
     sessionById: (id) => internal.sessions[id],
     applyToSession,
     sessionBook,
-    onContentRevision: (path, revision) => {
-      contentRevisions.update((revisions) => ({
-        ...Object.fromEntries(
-          Object.values(internal.sessions)
-            .filter((session) => revisions[session.path] !== undefined)
-            .map((session) => [session.path, revisions[session.path]]),
-        ),
-        [path]: revision,
-      }));
-    },
+    onContentRevision: publishContentRevision,
   });
 
   async function refresh(repoPath?: string, facet: HydrationFacet = "all") {
@@ -616,6 +639,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       Object.values(internal.sessions).find((item) => sameRepo(item.path, repoPath, options)),
     applyToSession,
     refresh,
+    onContentChanged: (path) => publishContentRevision(path, `watched:${++watchedContentChanges}`),
     holdsPath: (path) => mutationRunner.holdsPath(path),
     watchScope: () => get(interfaceStore).watchScope,
   });
@@ -759,21 +783,40 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
    * its "Push anyway" button is the only caller of `again`, which pushes the
-   * repository that was refused, not whichever tab is active by then. No
-   * member takes the override from a caller, so no other path can send it.
+   * repository that was refused, not whichever tab is active by then, past the
+   * findings that toast showed. No member takes the override from a caller, so
+   * no other path can send it.
    */
   function offerPushPastSecretScan(
     outcome: MutationOutcome,
-    again: () => Promise<MutationOutcome>,
+    again: (shown: ShownFindings) => Promise<MutationOutcome>,
   ): MutationOutcome {
-    if (outcome.ok || !secretScanRefused(outcome.cause)) return outcome;
+    const shown = outcome.ok ? null : shownFindings(outcome.cause);
+    if (!shown) return outcome;
     // Sticky (duration 0): an action toast otherwise expires, and this one is
     // the only place the refusal's findings are shown.
     toastStore.error(
       outcome.error ?? "Push blocked by the secret scan.",
-      { label: "Push anyway", onClick: async () => (await again()).ok },
+      {
+        label: "Push anyway",
+        onClick: async () => {
+          const next = await again(shown);
+          // Refused again for findings this toast did not show: `again` raised
+          // one that does, so this one goes.
+          return next.ok || secretScanRefused(next.cause);
+        },
+      },
       0,
     );
+    return { ...outcome, surfaced: true };
+  }
+
+  /** A person stopped the fetch, pull or push: a notice, never a fault. */
+  const remoteCancelled = (err: unknown) => ipcErrorKind(err) === "remote_cancelled";
+
+  function noteRemoteCancelled<T>(what: string, outcome: MutationOutcome<T>): MutationOutcome<T> {
+    if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
+    toastStore.info(`${what} cancelled.`);
     return { ...outcome, surfaced: true };
   }
 
@@ -806,11 +849,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return answer;
   }
 
+  /**
+   * After a fetch, pull or push the held GitHub answer describes the branches
+   * as they were, so the next read asks again. Runs before the refresh that
+   * follows the action, and only when the action worked.
+   */
+  const dropGitHubContext =
+    (path: string) =>
+    <T>(value: T): T => {
+      invalidateGitHubContext(path);
+      return value;
+    };
+
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
     if (outcome.status === "fetched") {
+      invalidateGitHubContext(path);
       watchCoordinator.markEchoSuccess(path);
       const session = activeSession();
       if (session?.path === path) await refresh(path);
@@ -822,24 +878,37 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return repoFacts().map(toWipInput);
   }
 
-  async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
+  /** The entry's place in the list as it is now, not as it was last hydrated. */
+  async function findStashEntry(path: string, oid: string): Promise<StashEntry | undefined> {
+    const list = parseStashList(await invokeFn<unknown>("cmd_stash_list", { repoPath: path }));
+    return list.entries.find((entry) => entry.oid === oid);
+  }
+
+  /** Every file `kind` applies to, or only those of them that `only` names. */
+  async function runStageBatch(kind: IndexAction, only?: readonly string[]): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
-      kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
+    const named = only && new Set(only);
+    const files = session.statuses.filter(
+      (file) =>
+        (kind === "unstage" ? file.is_staged : hasUnstagedChanges(file)) &&
+        (!named || named.has(file.path)),
     );
     if (files.length === 0) return { ok: true };
     if (kind === "stage" && files.some((file) => file.is_conflicted)) {
       return {
         ok: false,
-        error: "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
+        error: named
+          ? "Some of these files have conflicts. Resolve them, then stage each resolved file explicitly."
+          : "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
       };
     }
     const filePaths = indexSelectionPaths(files, kind);
-    const finishActivity = beginMutation(session.path, `${kind}-all`);
+    const activity = named ? kind : `${kind}-all`;
+    const finishActivity = beginMutation(session.path, activity);
     try {
       const outcome = await runMutating(
-        `${kind}-all`,
+        activity,
         `${filePaths.length} paths`,
         (path) => invokeFn("cmd_change_index", { repoPath: path, filePaths, action: kind }),
         { session, trackActivity: false, ...WORKTREE_ONLY },
@@ -940,8 +1009,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    /** Takes selected lines out of the file, if its content is still `worktreeId`. Answers the undo token. */
+    discardSelectivePatch: async (filePatch: FilePatch, worktreeId: string, target?: MutationTarget | null) =>
+      runMutating<string>(
+        "discard-patch",
+        filePatch.new_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch, worktreeId }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    undoSelectiveDiscard: async (undoToken: string, target?: MutationTarget | null) =>
+      runMutating(
+        "undo-discard-patch",
+        "discarded lines",
+        (path) => invokeFn("cmd_undo_selective_discard", { repoPath: path, undoToken }),
+        { target, ...WORKTREE_ONLY },
+      ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
+    /** Stages those of `filePaths` that have something to stage, in one index write. */
+    stageFiles: (filePaths: readonly string[]) => runStageBatch("stage", filePaths),
+    unstageFiles: (filePaths: readonly string[]) => runStageBatch("unstage", filePaths),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
       runMutating(
         "discard",
@@ -949,11 +1036,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
-    /** What discarding the target checkout's unstaged changes would take. */
-    previewDiscard: async (newOnly: boolean, target: MutationTarget): Promise<DiscardPlan> => {
+    /** What discarding the target checkout's unstaged changes, or only `filePath`, would take. */
+    previewDiscard: async (
+      newOnly: boolean,
+      target: MutationTarget,
+      filePath?: string,
+    ): Promise<DiscardPlan> => {
       const session = resolveTarget(target);
       if (!session) throw new Error(REPOSITORY_CHANGED);
-      return invokeFn<DiscardPlan>("cmd_preview_discard", { repoPath: session.path, newOnly });
+      return invokeFn<DiscardPlan>("cmd_preview_discard", {
+        repoPath: session.path,
+        newOnly,
+        ...(filePath === undefined ? {} : { filePath }),
+      });
     },
     /**
      * Discards exactly the files of a preview, into one stash entry. The whole
@@ -969,6 +1064,40 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             files: shown.map(({ path, token }) => ({ path, token })),
           }),
         { target },
+      ),
+    /** Pops the stash entry a discard made, wherever it stands in the list by now. */
+    undoDiscard: async (stashOid: string, target: MutationTarget): Promise<MutationOutcome> => {
+      const session = resolveTarget(target);
+      if (!session) return { ok: false, error: REPOSITORY_CHANGED, refused: true, surfaced: false };
+      let entry: StashEntry | undefined;
+      try {
+        entry = await findStashEntry(session.path, stashOid);
+      } catch (err) {
+        return { ok: false, error: formatErrorRaw(err), surfaced: false };
+      }
+      if (!entry) {
+        return {
+          ok: false,
+          error: "The stash entry of this discard is no longer in the Stash list.",
+          surfaced: false,
+        };
+      }
+      const { index, oid, selector } = entry;
+      return runMutating(
+        "undo-discard",
+        selector,
+        (path) =>
+          invokeFn("cmd_stash_action", { repoPath: path, action: "pop", index, expectedOid: oid }),
+        { target },
+      );
+    },
+    /** Adds one rule to the checkout's `.gitignore`; the output is false when it was there. */
+    addToGitignore: async (pattern: string, target?: MutationTarget | null) =>
+      runMutating<boolean>(
+        "gitignore",
+        pattern,
+        (path) => invokeFn("cmd_add_to_gitignore", { repoPath: path, pattern }),
+        { target, ...WORKTREE_ONLY },
       ),
     restoreFileFromCommit: async (
       commitId: string,
@@ -998,15 +1127,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expected: (err) => err instanceof RestoreNeedsConfirmation,
         },
       ),
-    // `allowSecrets` is the person's "Commit anyway" after the secret scan
-    // refused this commit (`secret_scan_blocked`); nothing else passes it.
+    /** The text of the file `commit.template` names; null when there is none. */
+    commitTemplate: (repoPath: string) =>
+      invokeFn<string | null>("cmd_commit_template", { repoPath }),
+    // `shown` is what the secret scan's refusal of this commit
+    // (`secret_scan_blocked`) showed the person who then chose "Commit anyway";
+    // nothing else passes it.
     commit: async (
       message: string,
       amend: boolean = false,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
       target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
+      options?: CommitOptions | null,
     ) => {
       const fixupTarget = target?.fixupTarget ?? undefined;
       const squashTarget = target?.squashTarget ?? undefined;
@@ -1024,27 +1158,30 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           repoPath: path,
           message,
           amend,
-          allowSecrets,
+          ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
           ...(squashTarget ? { squashTarget } : {}),
+          ...commitOptionArgs(options),
         }),
       );
     },
     quickCommit: async (
       message: string,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
+      options?: CommitOptions | null,
     ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
         invokeFn("cmd_quick_commit", {
           repoPath: path,
           message,
-          allowSecrets,
+          ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
+          ...commitOptionArgs(options),
         }),
       ),
     checkoutBranch: async (branchName: string) =>
@@ -1087,6 +1224,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
         { target, facet: "branches" },
       ),
+    /** `upstream` is a full `refs/remotes/…` ref; null stops tracking. */
+    setUpstream: async (branchName: string, upstream: string | null, target?: MutationTarget | null) =>
+      runMutating(
+        "branch-set-upstream",
+        upstream ? `${branchName} → ${upstream}` : branchName,
+        (path) => invokeFn("cmd_set_upstream", { repoPath: path, branchName, upstream }),
+        { target, facet: "branches" },
+      ),
     forceMoveBranch: async (
       branchName: string,
       targetRef: string,
@@ -1111,13 +1256,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
       ),
-    stashAction: async (action: StashAction, entry: StashEntry) =>
+    stashAction: async (action: StashAction, entry: StashEntry, options: StashActionOptions = {}) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
           repoPath: path,
           action,
           index: entry.index,
           expectedOid: entry.oid,
+          ...options,
         }),
       ),
     /** Clears the list exactly as `entries` showed it, after a backup. */
@@ -1143,13 +1289,51 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
-      runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
+    // `mainline` is the 1-based parent a merge commit is replayed against.
+    cherryPick: async (
+      commits: string[],
+      noCommit = false,
+      recordOrigin = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "cherry-pick",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_cherry_pick", {
+            repoPath: path,
+            commits,
+            noCommit,
+            recordOrigin,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
       ),
-    revertCommits: async (commits: string[], noCommit = false) =>
-      runMutating("revert", commits.join(", "), (path) =>
-        invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
+    revertCommits: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "revert",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_revert", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
+      ),
+    bisectStart: async (bad: string, good: string, repository?: MutationTarget | null) =>
+      runMutating<string>(
+        "bisect-start",
+        `${good}..${bad}`,
+        (path) => invokeFn("cmd_bisect_start", { repoPath: path, bad, good }),
+        { target: repository },
       ),
     resetTo: async (
       mode: ResetMode,
@@ -1570,11 +1754,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               kind,
               target.label,
               (path) =>
-                kind === "fetch"
+                (kind === "fetch"
                   ? invokeFn("cmd_fetch", { repoPath: path })
-                  : invokeFn("cmd_pull", { repoPath: path }),
-              { target: mutationTarget, skipRefresh: true },
+                  : invokeFn("cmd_pull", { repoPath: path })
+                ).then(dropGitHubContext(path)),
+              { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
+            if (!outcome.ok && remoteCancelled(outcome.cause)) {
+              return { skip: `${kind === "fetch" ? "Fetch" : "Pull"} cancelled.` };
+            }
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
           },
           runOptions,
@@ -1606,7 +1794,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       steps: RebaseStep[],
       updateRefs: boolean = false,
     ) =>
-      runMutating("rebase", ontoCommit, (path) =>
+      runMutating<RebaseOutcome>("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", {
           repoPath: path,
           ontoCommit,
@@ -1619,7 +1807,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
     fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
-      runMutating(
+      noteRemoteCancelled("Fetch", await runMutating(
         "fetch",
         remote ?? "origin",
         (path) =>
@@ -1627,21 +1815,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             repoPath: path,
             remote,
             ...(options ? { options } : {}),
-          }),
-        { target },
-      ),
+          }).then(dropGitHubContext(path)),
+        { target, expected: remoteCancelled },
+      )),
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+      options: PullOptions = {},
+    ): Promise<MutationOutcome<string>> => {
+      const outcome = await runMutating<string>(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
-      ),
+        (path) =>
+          invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase, ...options }).then(dropGitHubContext(path)),
+        { target, expected: remoteCancelled },
+      );
+      if (outcome.ok && options.autostash && outcome.output?.endsWith(AUTOSTASH_KEPT)) {
+        toastStore.warning(AUTOSTASH_KEPT, undefined, 0);
+      }
+      return noteRemoteCancelled("Pull", outcome);
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1691,6 +1886,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) return 0;
       const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
         repoPath: session.path,
+      });
+      return typeof stopped === "number" ? stopped : 0;
+    },
+    /** Stops the fetch, pull or push in flight here; a commit's hooks keep running. */
+    cancelRemote: async (): Promise<number> => {
+      const session = activeSession();
+      if (!session) return 0;
+      const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
+        repoPath: session.path,
+        remote: true,
       });
       return typeof stopped === "number" ? stopped : 0;
     },
@@ -1745,8 +1950,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
-        runMutating(
+      const run = async (
+        shown: ShownFindings | null,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = await runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
           (path) =>
@@ -1755,11 +1963,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
-              ...(allowSecrets ? { allowSecrets } : {}),
-            }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+              ...(shown ? { shownFindings: shown } : {}),
+            }).then(dropGitHubContext(path)),
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || secretScanRefused(err),
+          },
         );
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+        return offerPushPastSecretScan(noteRemoteCancelled("Push", outcome), (seen) => run(seen, refused));
+      };
+      return run(null, target);
     },
     reportIssue: async (
       title: string,
@@ -1790,12 +2003,58 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
-    // `allowSecrets` only from the release pane's "Publish anyway" button,
-    // under a `secret_scan_blocked` refusal of this tag's push.
+    pushTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> => {
+      const session = target === undefined ? activeSession() : undefined;
+      const refused: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const run = async (
+        shown: ShownFindings | null,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = await runMutating(
+          "tag-push",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_push_tag", {
+              repoPath: path,
+              remote,
+              tagName,
+              ...(shown ? { shownFindings: shown } : {}),
+            }).then(dropGitHubContext(path)),
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || secretScanRefused(err),
+          },
+        );
+        return offerPushPastSecretScan(noteRemoteCancelled("Push", outcome), (seen) => run(seen, refused));
+      };
+      return run(null, target);
+    },
+    deleteRemoteTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> =>
+      noteRemoteCancelled(
+        "Delete",
+        await runMutating(
+          "tag-delete-remote",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_delete_remote_tag", { repoPath: path, remote, tagName }).then(dropGitHubContext(path)),
+          { target, expected: remoteCancelled },
+        ),
+      ),
+    // `shown` only from the release pane's "Publish anyway" button, under the
+    // `secret_scan_blocked` refusal of this tag's push it is taken from.
     publishRelease: async (
       tag: string,
       message: string,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       signOptions?: TagSignOptions,
     ) => {
       const sign = signOptions?.sign === true;
@@ -1805,7 +2064,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           repoPath: path,
           tag,
           message,
-          ...(allowSecrets ? { allowSecrets } : {}),
+          ...(shown ? { shownFindings: shown } : {}),
           ...(sign ? { sign: true } : {}),
           ...(signingKey ? { signingKey } : {}),
         }),
@@ -1863,7 +2122,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   return store;
 }
 
-export const repoStore = createRepoStore();
+// A detached popout opens one repository; it reads the saved workspace but
+// never writes it back over the main window's.
+const isPopoutWindow =
+  typeof window !== "undefined" && parsePopoutQuery(window.location?.search ?? "") !== null;
+
+export const repoStore = createRepoStore({ persistWorkspace: !isPopoutWindow });
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;
 /** `repoStore.repoStatusViewState`, importable as a store of its own. */

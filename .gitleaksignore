@@ -19,3 +19,14 @@ dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/ledger/transcript_fts.rs:
 
 # A made-up pool token in the MCP tests for pooled child sessions, not a key.
 fd0533ec125ead8824070391b8ff12c1905009ad:src-tauri/src/mcp/mod.rs:generic-api-key:12725
+
+# A made-up alphabet token in the test that commands run in child shells are
+# recorded without their secrets. The source has split it since.
+2b8bd4257c4a6367a32b646541153601fafed3ae:src-tauri/src/terminal/orchestrate.rs:generic-api-key:9515
+2b8bd4257c4a6367a32b646541153601fafed3ae:src-tauri/src/terminal/orchestrate.rs:github-pat:9515
+
+# Made-up thread ids (UUIDs) in the tests for delegated Mavi threads, not keys.
+6dd9d362ca461a6e1a3d52f40ec0c52711634ee2:src-tauri/src/mavi/mod.rs:generic-api-key:1491
+6dd9d362ca461a6e1a3d52f40ec0c52711634ee2:src-tauri/src/mavi/mod.rs:generic-api-key:1492
+6dd9d362ca461a6e1a3d52f40ec0c52711634ee2:src-tauri/src/mavi/delegate/council_tests.rs:generic-api-key:254
+6dd9d362ca461a6e1a3d52f40ec0c52711634ee2:src/lib/workbench/runs.test.ts:generic-api-key:71

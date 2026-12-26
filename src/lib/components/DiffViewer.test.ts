@@ -35,7 +35,7 @@ describe("DiffViewer source contracts", () => {
     expect(reads.length).toBe(1);
     // Each read's argument object ends at the first `});` after it opens.
     for (const read of reads) expect(read.slice(0, read.indexOf("});"))).toContain("withDigest: false");
-    expect(source.split("readImageSide(").length - 1).toBe(3); // the definition and the two sides
+    expect(source.split("readImageSide(").length - 1).toBe(4); // the definition, the two sides and a stash's untracked file
   });
 
   it("reads the two image sides separately, so one failing does not discard the other", () => {
@@ -78,9 +78,10 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // four hunk buttons, three selection buttons
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
+    expect(source).toContain("if (stagingBlocked || !discardableId || !patch) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
   });
 
@@ -126,6 +127,14 @@ describe("DiffViewer source contracts", () => {
       expect(start).toBeGreaterThan(-1);
       expect(source.slice(start, end), `the effect around ${marker} reads $repoStore`).not.toContain("$repoStore");
     }
+  });
+
+  it("holds a Viewed mark to the content it was made on", () => {
+    expect(source).toContain("setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path))");
+    expect(source).toContain("viewedFilesStore.reconcile(scope, ids)");
+    // Half-read, or left from a commit when Code selected a file, the rows are
+    // another selection's and would unview working-tree files.
+    expect(source).toMatch(/currentCommitId === null && !pending && outline\.files\.every\(\(f\) => f\.path === currentFilePath\)\s*\? shownContentIds\(lines, outline\)/);
   });
 
   it("supports Viewed file toggle checkboxes and non-overlapping hunk context expansion", () => {

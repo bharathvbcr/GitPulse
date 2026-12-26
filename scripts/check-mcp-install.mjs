@@ -905,6 +905,26 @@ export function readRepoHooks(root = REPO_ROOT) {
 
 
 /**
+ * Where the servers, the hooks and the command line write their log files:
+ * `platform_log_dir` in src-tauri/src/logging.rs. Null where that has none.
+ */
+export function appLogDir({
+  home = homedir(),
+  platform = process.platform,
+  state = process.env.XDG_STATE_HOME,
+  localAppData = process.env.LOCALAPPDATA,
+  explicit = process.env.WAYLODE_LOG_DIR || process.env.GITPULSE_LOG_DIR,
+} = {}) {
+  if (explicit) return explicit;
+  if (platform === "darwin") return path.posix.join(home, "Library/Logs/Waylode");
+  if (platform === "win32") {
+    return localAppData && path.win32.isAbsolute(localAppData) ? path.win32.join(localAppData, "Waylode", "logs") : null;
+  }
+  const base = state && path.posix.isAbsolute(state) ? state : path.posix.join(home, ".local/state");
+  return path.posix.join(base, "waylode");
+}
+
+/**
  * Where the app keeps its per-user state (`tool_config::default_config_dir`).
  *
  * @param {{ home?: string, platform?: string, xdg?: string | undefined, appData?: string | undefined }} [env]
@@ -1243,7 +1263,7 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
 }
 
 /**
- * @param {{ binPath: string | null, version: string | null, storeSchema: number | null, expected: string, expectedSchema: number, commands?: string[] | null, status: string, violations: string[], hook?: { binPath: string | null, version: string | null, subcommands: string[] | null, declared: string[], status: string, violations: string[] }, provenance?: { status: string, violations: string[], treeDigest: string, treeFileCount: number, installedAt: string | null }, pluginCache?: { status: string, violations: string[], installPaths: string[] }, lease?: { status: string, detail: string, resolved: string | null, ok: boolean }, hosts?: { status: string, findings: Array<{ host: string, path: string, issue: string, remediation: string }>, scanned: string[] } }} result
+ * @param {{ binPath: string | null, version: string | null, storeSchema: number | null, expected: string, expectedSchema: number, commands?: string[] | null, status: string, violations: string[], hook?: { binPath: string | null, version: string | null, subcommands: string[] | null, declared: string[], status: string, violations: string[] }, provenance?: { status: string, violations: string[], treeDigest: string, treeFileCount: number, installedAt: string | null }, pluginCache?: { status: string, violations: string[], installPaths: string[] }, lease?: { status: string, detail: string, resolved: string | null, ok: boolean }, logDir?: string | null, hosts?: { status: string, findings: Array<{ host: string, path: string, issue: string, remediation: string }>, scanned: string[] } }} result
  */
 export function formatReport(result) {
   const lines = ["MCP install doctor", ""];
@@ -1289,6 +1309,9 @@ export function formatReport(result) {
       lines.push("", pluginCache.status === "absent" ? "  note:" : "  violations:");
       for (const violation of pluginCache.violations) lines.push(`    ${pluginCache.status === "absent" ? "" : "- "}${violation}`);
     }
+  }
+  if (result.logDir) {
+    lines.push("", `  ${"why a program was not used".padEnd(26)} : see the log files in ${result.logDir}`);
   }
   const lease = result.lease;
   if (lease) {
@@ -1508,6 +1531,7 @@ export async function main(argv = process.argv.slice(2)) {
       pluginCache,
       lease,
       hosts,
+      logDir: appLogDir(),
       ok: status === "ok" && hook.ok && provenance.ok && pluginCache.ok && lease.ok && hosts.status === "ok",
     };
     if (opts.json) console.log(JSON.stringify(result, null, 2));

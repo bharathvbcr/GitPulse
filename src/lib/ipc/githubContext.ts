@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { notePullRequests } from "../github/pullRequestReads";
+import type { GitHubContext } from "../github/types";
 import { invoke } from "./invoke";
 
 /**
@@ -91,7 +93,18 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
-/** The GitHub context for a repository, through the shared read. Read-only. */
+/** The GitHub context for a repository, through the shared read. Read-only; every chip and card shows what it listed. */
 export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+  return sharedGitHubContext(
+    repoPath,
+    async () => {
+      // Recorded here, once per read, so it carries the time `gh` was asked and
+      // not the time somebody was handed a kept answer.
+      const startedAt = Date.now();
+      const payload = await invoke<T>("cmd_github_context", { repoPath });
+      if (payload) notePullRequests(repoPath, payload as unknown as GitHubContext, Date.now(), startedAt);
+      return payload;
+    },
+    options,
+  );
 }

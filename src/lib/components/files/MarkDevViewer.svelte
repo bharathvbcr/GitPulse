@@ -710,6 +710,7 @@
       <!-- Full Raw Editor View -->
       <div class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 min-h-0 min-w-0 overflow-hidden">
         <CodeViewer
+          repoPath={readOnly ? null : repoPath}
           {filePath}
           content={sourceContent}
           eol={blob.eol ?? null}
@@ -746,6 +747,7 @@
           data-markdev-split-raw
         >
           <CodeViewer
+            repoPath={readOnly ? null : repoPath}
             {filePath}
             content={sourceContent}
             eol={blob.eol ?? null}

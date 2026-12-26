@@ -29,7 +29,13 @@ import { isPermissionMode, type PermissionMode } from "../terminal/agentDefaults
 import { repoStore } from "../stores/repoStore";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
-import type { ThreadRecord } from "./threads";
+import { backendOf, type ThreadRecord } from "./threads";
+import { canResumeConversation, providerLabel, providerOf, sameProvider, takesAttachments, type ProviderChoice } from "./providers";
+import { acpLaunchers } from "./launchers.svelte";
+import { buildHandoffRecap, hasConversation } from "./transcript";
+import { isUnfinished } from "./delegation";
+import type { BranchInfo } from "../branches/types";
+import { invoke } from "../ipc/invoke";
 
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
 export const MAX_LIVE_THREADS = 12;
@@ -54,6 +60,9 @@ export function terminalHolding(
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
+  if (backendOf(record) !== "claude") {
+    return { ok: false, reason: "Only a Claude Code conversation can move to a terminal tab." };
+  }
   if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
   if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };
   if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is already in a terminal tab." };
@@ -300,4 +309,145 @@ export async function continueInMavi(
       reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,
     };
   }
+}
+
+/** Whether another agent can take this thread over now, and why not when it cannot. */
+export function canContinueWithAgent(record: ThreadRecord): HandoffResult {
+  if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host runs Claude Code only." };
+  if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is in a terminal tab. Bring it back first." };
+  const summary = maviStore.summaryOf(record);
+  if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+    return { ok: false, reason: "Wait for the turn to end (or stop it) before another agent takes over." };
+  }
+  if ((maviStore.queues[record.key] ?? []).length > 0) {
+    return { ok: false, reason: "Messages are queued for this thread; send or remove them first." };
+  }
+  if (maviStore.unfinishedDelegations(record.key).length > 0) {
+    return { ok: false, reason: "Threads this one delegated are still running, and they end with its agent. Wait for them or stop them first." };
+  }
+  const own = maviStore.delegationOf(record);
+  if (own && isUnfinished(own)) {
+    return { ok: false, reason: "This thread is still working for the one that delegated it." };
+  }
+  return { ok: true };
+}
+
+/** The branch checked out in `root`; null when git could not say. */
+async function branchOf(root: string): Promise<string | null> {
+  try {
+    const branches = await invoke<BranchInfo[]>("cmd_list_branches", { repoPath: root });
+    return branches?.find((b) => b.is_current && !b.is_remote)?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Every file the thread is known to have changed: its agent's edits and what moved in its turns. */
+function changedFiles(record: ThreadRecord): string[] {
+  const files = new Set<string>(maviStore.summaryOf(record)?.touched ?? []);
+  for (const turn of Object.values(maviStore.timelines[record.key]?.turnFiles ?? {})) {
+    for (const moved of turn.moved) files.add(moved.path);
+  }
+  return [...files];
+}
+
+export interface ContinueWithOptions extends ProviderChoice {
+  readonly model?: string;
+  readonly mode: MaviModeId;
+  readonly acknowledged?: boolean;
+  readonly paneId?: string;
+}
+
+/**
+ * Ends a thread's agent and starts another agent in the same worktree, with a
+ * recap of the conversation waiting beside its composer. Only one live thread
+ * may work in a worktree, so the source ends first; everything that can be
+ * read or refused is read and refused before that. The new thread is sent
+ * nothing: the recap goes with the person's next message, after they have had
+ * a chance to read it.
+ */
+export async function continueWithAgent(key: string, options: ContinueWithOptions): Promise<HandoffResult & { key?: string }> {
+  const record = maviStore.record(key);
+  if (!record) return { ok: false, reason: "That thread is gone." };
+  const allowed = canContinueWithAgent(record);
+  if (!allowed.ok) return allowed;
+  const root = record.target.kind === "local" ? record.target.root : "";
+  const label = (choice: ProviderChoice) => providerLabel(choice.backend, choice.launcherId, acpLaunchers.profiles);
+  const fromAgent = label(providerOf(record));
+  const toAgent = label(options);
+
+  const timeline = await maviStore.loadTimeline(key);
+  const summary = record.workSummary?.text ?? null;
+  if (!hasConversation(timeline) && !summary?.trim()) {
+    return {
+      ok: false,
+      reason: canResumeConversation(backendOf(record)) && record.conversationId
+        ? "This thread's messages are not loaded, so there is nothing to hand over. Resume it first; nothing was ended."
+        : "This thread has no messages to hand over. Start a new thread instead; nothing was ended.",
+    };
+  }
+  const branch = await branchOf(root);
+  // Read again: a turn may have started while git answered.
+  const still = canContinueWithAgent(record);
+  if (!still.ok) return still;
+  const recap = buildHandoffRecap(maviStore.timelines[key], { fromAgent, worktree: root, branch, files: changedFiles(record), summary });
+
+  const live = maviStore.summaryOf(record);
+  if (live && live.phase !== "ended") {
+    try {
+      await maviStore.stop(key);
+    } catch (error) {
+      return { ok: false, reason: `Couldn't end ${fromAgent}: ${error instanceof Error ? error.message : String(error)} Nothing was handed over.` };
+    }
+    if (!(await maviStore.waitForEnd(key))) {
+      return { ok: false, reason: `${fromAgent} did not stop in time, so ${toAgent} was not started. Try again once it has ended.` };
+    }
+  }
+
+  const attachments = maviStore.draftAttachments[key] ?? [];
+  const carriesAttachments = takesAttachments(options.backend);
+  let next: string;
+  try {
+    next = await maviStore.startThread({
+      target: { kind: "local", repoPath: root },
+      mode: options.mode,
+      acknowledged: options.acknowledged,
+      model: options.model,
+      backend: options.backend,
+      launcherId: options.launcherId,
+      title: record.title,
+      handedOffFrom: key,
+      beforeShown: (started) => {
+        maviStore.holdContext(started, { fromKey: key, fromTitle: record.title, kind: "transcript", text: recap });
+        // What was being written goes along: it was meant for whoever does the work.
+        const draft = maviStore.drafts[key];
+        if (draft) {
+          maviStore.setDraft(started, draft);
+          maviStore.setDraft(key, "");
+        }
+        if (attachments.length > 0 && carriesAttachments) {
+          maviStore.setDraftAttachments(started, attachments);
+          maviStore.setDraftAttachments(key, []);
+        }
+      },
+      paneId: options.paneId,
+    });
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    const back = canResumeConversation(backendOf(record))
+      ? "This conversation is intact: resume it here, or try another agent."
+      : `Its messages are still here, but ${fromAgent} cannot resume them. Try another agent.`;
+    return { ok: false, reason: `Couldn't start ${toAgent}: ${why} ${back}` };
+  }
+  const left = attachments.length > 0 && !carriesAttachments;
+  return {
+    ok: true,
+    key: next,
+    ...(left ? { note: `${toAgent} can't take attached files, so they stayed with the earlier thread.` } : {}),
+  };
+}
+
+/** Whether `choice` is the agent the thread already runs. */
+export function isSameAgent(record: ThreadRecord, choice: ProviderChoice): boolean {
+  return sameProvider(providerOf(record), choice);
 }

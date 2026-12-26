@@ -13,6 +13,7 @@
     syncBrowseFolderWithRepo,
   } from "../files/explorerFolder";
   import { opensExplorerPage } from "../files/explorerPageGesture";
+  import { showExplorerPage } from "../files/openInCode";
   import { requestPin } from "../files/pinRequests";
   import { requestReveal, treeRevealRequest } from "../files/revealRequests";
   import {
@@ -25,6 +26,7 @@
   } from "../sidebar/layoutStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
+  import { terminalDockExpanded } from "../terminal/dockExpansion";
   import { terminalExplorerSidebar } from "../terminal/explorerSidebar";
   import { TERMINAL_SESSION_CANCELED, terminalLaunchRequests } from "../terminal/launchRequests";
   import { describeError } from "../ui/copy/describeFailure";
@@ -64,7 +66,7 @@
     if (!opened) return;
     if (relativePath) {
       repoStore.selectFilePath(relativePath);
-      repoStore.setActiveTab("code", "explorer");
+      showExplorerPage();
     }
   }
 
@@ -72,11 +74,6 @@
     inflightOpen?.controller.abort();
     inflightOpen = null;
   });
-
-  /** The full Explorer page, through the page owner every Explorer entry uses. */
-  function openExplorerPage() {
-    repoStore.setActiveTab("code", "explorer");
-  }
 
   /**
    * Moves the tree to the dock rather than copying it there: one file tree per
@@ -129,7 +126,8 @@
           defaultTarget: openTarget,
           // A click here is on the sidebar, which `lastSurface` ignores, so this
           // is where the user was before it; the dock must also be showing.
-          terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen,
+          // An expanded dock is all there is to see, whatever was used last.
+          terminalActive: $repoStore.terminalOpen && ($lastSurface === "terminal" || $terminalDockExpanded),
           altKey: mods.altKey,
           metaOrCtrlKey: mods.metaOrCtrlKey,
         });
@@ -141,7 +139,7 @@
       if (pin) requestPin(targetRepo, path);
       if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
+      showExplorerPage();
       return;
     }
 
@@ -184,7 +182,7 @@
   class="flex-1 min-h-0 flex flex-col overflow-hidden"
   data-testid="sidebar-explorer-pane"
   ondblclick={(event) => {
-    if (opensExplorerPage(event)) openExplorerPage();
+    if (opensExplorerPage(event)) showExplorerPage();
   }}
   onpointerdowncapture={(event) => {
     lastClickMods = {
@@ -207,7 +205,7 @@
         testidPrefix: "sidebar-explorer",
         targets: OPEN_TARGETS,
         titles: {
-          auto: "Open clicked files beside the terminal when it was the last thing you used, otherwise in Code view",
+          auto: "Open clicked files beside the terminal when it fills the page or was the last thing you used, otherwise in Code view",
           code: "Open clicked files in Code view · Alt+Click opens in terminal split",
           tab: `Open clicked files in a standalone terminal Files tab · ${codeViewClick} opens in Code view`,
           split: `Open clicked files side-by-side in terminal split · ${codeViewClick} opens in Code view`,
@@ -222,7 +220,7 @@
           data-testid="sidebar-explorer-open-page"
           aria-label="Open the Explorer page"
           title="Open the Explorer page · or double-click empty space in this pane"
-          onclick={openExplorerPage}
+          onclick={showExplorerPage}
         >
           <Maximize2 size={13} />
         </button>

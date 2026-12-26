@@ -95,12 +95,14 @@
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
             pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
+            pr(2, { ci_status: "failure", review_decision: "CHANGES_REQUESTED", author: "grace", additions: 40, deletions: 7, changed_files: 3 }),
             pr(3, { is_draft: true }),
             pr(4),
             pr(5, { ci_status: "failure" }),
           ],
           prs_truncated: true,
+          prs_end_cursor: "cursor-open-1",
+          prs_total_count: 8,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
           workflow_runs: runsA, runs_error: null, runs_truncated: true,
           releases: [release("v3.0.0", true), release("v2.0.0", false), release("v1.0.0", false)], releases_truncated: false, releases_error: null,
@@ -145,6 +147,10 @@
       const pollAnswers = [];
       /** A held cmd_github_context: resolves when released. */
       let contextGate = null;
+      /** A held cmd_github_pr_action: resolves when released. */
+      let actionGate = null;
+      /** A held cmd_github_pr_order: resolves when released. */
+      let orderGate = null;
       let contextMode = "ok";
       const holdContext = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
       /** Pending cmd_ci_local calls, resolved by the checks. */
@@ -195,17 +201,67 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
+        cmd_markdown_render: (a) => ({ html: `<p>${String(a.text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
         cmd_github_pr_view: (a) => ({
-          number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
+          number: a.number, title: `PR ${a.number}`, state: a.number >= 90 ? "MERGED" : "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
+        cmd_github_pr_search: (a) => ({
+          pull_requests: a.search === "nothing" ? [] : [pr(31, { state: a.prState.toUpperCase(), title: "Found by its description" })],
+          truncated: false,
+        }),
+        cmd_github_pr_page: (a) => {
+          if (a.prState === "open" && a.cursor === "cursor-open-1") {
+            return {
+              pull_requests: [pr(6), pr(7), pr(8)],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 8,
+              state: a.prState,
+            };
+          }
+          if (a.prState === "merged") {
+            return {
+              pull_requests: [
+                pr(74, { state: "MERGED", title: "Merged lookup fix" }),
+                pr(73, { state: "MERGED", title: "Earlier merged change" }),
+              ],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 2,
+              state: a.prState,
+            };
+          }
+          if (a.prState === "closed") {
+            return {
+              pull_requests: [pr(50, { state: "CLOSED", title: "Abandoned spike" })],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 1,
+              state: a.prState,
+            };
+          }
+          return {
+            pull_requests: structuredClone(contexts[a.repoPath]?.pull_requests ?? []),
+            has_next_page: Boolean(contexts[a.repoPath]?.prs_truncated),
+            end_cursor: contexts[a.repoPath]?.prs_end_cursor ?? null,
+            total_count: contexts[a.repoPath]?.prs_total_count ?? null,
+            state: a.prState,
+          };
+        },
+        cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
+        cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false }),
+        cmd_github_pr_viewed_files: (a) => ({ number: a.number, pull_request_id: "PR_1", truncated: false, files: [] }),
         // A merge takes the pull request out of the next listing, as on GitHub.
-        cmd_github_pr_action: (a) => {
+        cmd_github_pr_action: async (a) => {
+          if (actionGate) await actionGate.promise;
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
           return { policy: null, output: `Merged #${a.action.number} into main.` };
         },
-        cmd_github_pr_order: () => ({
+        cmd_github_pr_order: async () => {
+          if (orderGate) await orderGate.promise;
+          return {
           ok: true,
           available: true,
           error: null,
@@ -215,14 +271,15 @@
           pairs_checked: 0,
           truncated: false,
           devmap_available: false,
-          order: [],
+          order: [{ number: 2, rank: 2, depends_on: [1], conflicts_with: [3], in_cycle: false }],
           conflicts: [],
           dependencies: [],
           cycles: [],
           unindexed_files: [],
           warnings: [],
           from_cache: true,
-        }),
+          };
+        },
         cmd_github_pr_preflight: (a) => ({
           verdict: "ready",
           number: a.number ?? null,
@@ -277,6 +334,7 @@
         }),
         cmd_github_create_issue: () => ({ policy: VERDICT, output: "https://github.com/acme/app/issues/99" }),
         cmd_publish_release: (a) => ({ policy: VERDICT, output: { tag: a.tag, remote: "origin", created_tag: true, tag_policy: null, output: "" } }),
+        cmd_github_issue_texts: (a) => a.numbers.map((number) => ({ number, body: `Steps for ${number}`, body_truncated: false })),
         cmd_workbench_register_repository: (a) => JSON.stringify({
           ok: true, repository: { id: repoId(a.repoPath), revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null },
         }),
@@ -296,6 +354,17 @@
         },
         cmd_github_runs: (a) => pollAnswers.shift() ?? { available: true, checked: false, cli_present: true, owner: "acme", repo: "app", runs: [], truncated: false, error: "no answer queued", went_red: [] },
         cmd_github_trigger_workflow: () => ({ policy: VERDICT, output: actionOutput }),
+        cmd_github_run_failed_jobs: (a) => ({
+          available: true, run_id: a.runId, failed_total: 2, error: null,
+          jobs: [
+            { id: 71, name: "build", conclusion: "failure", failed_steps: ["Run tests"] },
+            { id: 72, name: "lint", conclusion: "failure", failed_steps: [] },
+          ],
+        }),
+        cmd_github_pr_check_logs: (a) => ({
+          available: true, check_run_id: a.checkRunId, head_oid: a.headOid, cached: false, failed_steps: [],
+          log_tail: `log of job ${a.checkRunId}`, truncated: false, total_bytes: 12, error: null,
+        }),
         cmd_github_rerun_run: () => ({ policy: null, output: "rerun queued by gh" }),
         cmd_github_cancel_run: () => ({ policy: null, output: "" }),
         cmd_github_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
@@ -351,6 +420,7 @@
       const { filterStore } = await import("../src/lib/stores/filterStore.ts");
       const { harnessStore } = await import("../src/lib/stores/harnessStore.ts");
       const { isMacOS } = await import("../src/lib/platform.ts");
+      const { requestPullRequestFocus } = await import("../src/lib/github/pullRequestFocus.ts");
       const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
 
       const verdicts = [];
@@ -389,16 +459,35 @@
           // the WebKit runner's window may never hold focus on its own.
           holdForeground();
           for (const path of [B, C, A]) await repoStore.openRepo(path, { activate: path === A });
+          orderGate = holdContext();
           let panel = mount(GitHubPanel, { target: stage });
           await until(() => text().includes("PR 1") && text().includes("Workflow 1"));
           await settle();
+
+          // ---- the merge order survives a refresh that lands while it is read --------------
+          // Replacing the context used to cancel the read for good.
+          const rowOf = (n) => $(`[data-pr-row="${n}"]`, stage);
+          const rowChip = (n, id) => $(`[data-testid="${id}"]`, rowOf(n));
+          await until(() => count("cmd_github_pr_order") === 1 && !button("Refresh").disabled);
+          button("Refresh").click();
+          await until(() => count("cmd_github_context") >= 2 && !button("Refresh").disabled);
+          orderGate.release();
+          orderGate = null;
+          await until(() => !!rowChip(2, "pr-order-rank"));
+          check("a merge order still being read when the list is refreshed lands on its rows", () =>
+            count("cmd_github_pr_order") === 1 && words(rowChip(2, "pr-order-deps")) === "after #1" && words(rowChip(2, "pr-order-conflicts")) === "conflicts with #3");
+          check("a row carries its author, size and toned checks and review, and changes requested is never green", () =>
+            words(rowOf(2)).includes("by grace") && words(rowChip(2, "pr-row-size")) === "+40 −7 in 3 files" &&
+            rowChip(2, "pr-row-checks").dataset.tone === "danger" && rowChip(2, "pr-row-review").dataset.tone === "danger" &&
+            words(rowChip(2, "pr-row-review")) === "Changes requested" && rowChip(4, "pr-row-review").dataset.tone === "ok" && !rowChip(1, "pr-row-review"));
 
           // ---- what was fetched, and what was cut short --------------------
           check("the pane is titled the way its section is", () => words($("h2", stage)).startsWith("Remote"));
           check("the fetch is stamped", () => /fetched /.test(text()));
           check("the issues the context fetched are on screen", () =>
             !!section("Open issues") && words(section("Open issues")).includes("#11 Issue 11"));
-          check("a cut-short pull request listing says so", () => text().includes("Showing 5 pull requests; more open PRs exist."));
+          check("a cut-short pull request listing says so and offers Load more", () =>
+            text().includes("Showing 5 of 8 open pull requests") && !!button("Load 50 more"));
           check("a cut-short issue listing says so", () => text().includes("Showing 5 issues; more open issues exist."));
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
           check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
@@ -456,6 +545,18 @@
           check("every verdict wears a status role, which the theme resolves, not a fixed shade", () =>
             success.classList.contains("text-ok") && failure.classList.contains("text-danger") && waiting.classList.contains("text-warn"));
           document.documentElement.classList.add("dark");
+          const failureToggles = () => $$('[data-testid="run-failure-toggle"]', runsSection());
+          check("only a failed run offers what failed, and reads nothing until asked", () =>
+            failureToggles().length === 1 && count("cmd_github_run_failed_jobs") === 0);
+          failureToggles()[0].click();
+          await until(() => runsSection().textContent.includes("log of job 71"));
+          check("it names the failed jobs and steps and shows the first job's log", () =>
+            lastArgs("cmd_github_run_failed_jobs").runId === 7 && $$('[data-testid="run-failed-job"]', runsSection()).length === 2 &&
+            runsSection().textContent.includes("Step failed: Run tests") && count("cmd_github_pr_check_logs") === 1 &&
+            !$('[data-testid="run-send-to-agent"]', runsSection()).disabled);
+          failureToggles()[0].click();
+          await settle();
+          check("and folds away again", () => !$('[data-testid="run-failure-detail"]', runsSection()));
           runExpander().click();
           await settle();
 
@@ -482,6 +583,72 @@
           button("Clear filter").click();
           await settle();
           check("Clear filter brings every pull request back", () => prCards() === 5);
+
+          // ---- pagination, direct PR lookup, and state filter ----------------
+          const prInput = $('input[aria-label="Filter pull requests"]', stage);
+          await input(prInput, "#74");
+          check("typing an unloaded PR number offers direct lookup", () => !!button("Open PR #74"));
+          button("Open PR #74").click();
+          await until(() => !!$('[data-pr-pinned="74"]', stage) && text().includes("Adds repository search."));
+          await settle();
+          check("direct PR lookup pins the PR and fetches it via cmd_github_pr_view", () =>
+            lastArgs("cmd_github_pr_view")?.number === 74 && words($('[data-pr-pinned="74"]', stage)).includes("Not in the open pull requests listed below"));
+          buttonLabelled("Close pull request #74").click();
+          await settle();
+          check("closing the pinned card dismisses it", () => !$("[data-pr-pinned]", stage));
+          await input(prInput, "");
+
+          button("Load 50 more").click();
+          await until(() => text().includes("PR 8"));
+          await settle();
+          check("Load 50 more fetches the next page with cursor and appends rows", () =>
+            lastArgs("cmd_github_pr_page")?.prState === "open" &&
+            lastArgs("cmd_github_pr_page")?.cursor === "cursor-open-1" &&
+            prCards() === 8 &&
+            text().includes("Showing 8 of 8 open pull requests") &&
+            !button("Load 50 more"));
+
+          const stateSelect = $('select[aria-label="Pull request state"]', stage);
+          stateSelect.value = "merged";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => text().includes("Merged lookup fix"));
+          await settle();
+          check("switching PR state fetches merged pull requests and updates the heading", () =>
+            lastArgs("cmd_github_pr_page")?.prState === "merged" &&
+            lastArgs("cmd_github_pr_page")?.cursor === null &&
+            !!section("Merged pull requests") &&
+            text().includes("Merged lookup fix"));
+          check("a merged listing drops the open queue's numbers and ages", () =>
+            !text().includes("median open") && !text().includes("awaiting review") &&
+            !$('[role="tablist"][aria-label="Pull request filter"]', stage));
+
+          stateSelect.value = "open";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => !!section("Open pull requests") && text().includes("PR 1"));
+          await settle();
+          check("switching back to Open restores open pull requests", () =>
+            !!section("Open pull requests") && prCards() === 5);
+
+          // ---- search on GitHub ---------------------------------------------
+          await input(prInput, "is:merged author:ada");
+          button("Search GitHub").click();
+          await until(() => text().includes("Found by its description"));
+          await settle();
+          check("a search asks GitHub in the state it names and shows what GitHub found", () =>
+            lastArgs("cmd_github_pr_search")?.prState === "merged" &&
+            lastArgs("cmd_github_pr_search")?.search === "author:ada" &&
+            text().includes("GitHub found 1 merged pull request.") && prCards() === 1 && !button("Search GitHub"));
+          await input(prInput, "nothing");
+          check("editing the search goes back to the loaded pull requests", () => !text().includes("Found by its description"));
+          button("Search GitHub").click();
+          await until(() => text().includes("No merged pull request on GitHub matches this search"));
+          button("Clear search").click();
+          await settle();
+          check("Clear search brings the merged listing back", () => text().includes("Merged lookup fix"));
+          stateSelect.value = "open";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => !!section("Open pull requests") && text().includes("PR 1"));
+          await settle();
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
           check("an issue filter matching nothing says so instead of 'No open issues'", () =>
             text().includes("No issue matches this filter") && !text().includes("No open issues"));
@@ -546,9 +713,9 @@
           filterStore.clear();
 
           // ---- external links --------------------------------------------------
-          button("New pull request", $("[data-page-header]", stage)).click();
+          button("Compare on GitHub", $("[data-page-header]", stage)).click();
           await settle();
-          check("New pull request opens GitHub's compare form through the canonical opener", () =>
+          check("Compare on GitHub opens GitHub's compare form through the canonical opener", () =>
             opened.at(-1)?.startsWith("https://github.com/acme/app/compare/main...") && windowOpens.length === 0);
           buttonLabelled("Open PR #2 on GitHub").click();
           await settle();
@@ -734,10 +901,21 @@
           await until(() => detailOf(4)?.textContent.includes("by ada"));
           button("Merge…", detailOf(4)).click();
           await until(() => !!get(promptState));
+          actionGate = holdContext();
           completePrompt(true);
+          await until(() => count("cmd_github_pr_action") === 1);
+          buttonLabelled("Hide details for pull request #4").click();
+          buttonLabelled("Show details for pull request #5").click();
+          await settle();
+          check("a merge still out keeps every checkout locked after its row is collapsed and another opened", () =>
+            !detailOf(4) && !!detailOf(5) && buttonLabelled("Checkout pull request #5 in place").disabled);
+          buttonLabelled("Hide details for pull request #5").click();
+          actionGate.release();
+          actionGate = null;
           await until(() => !detailOf(4) && !text().includes("PR 4 "));
           await settle();
           check("a merged pull request leaves the list and takes its open detail with it", () => !detailOf(4) && !text().includes("topic-4"));
+          check("and settling unlocks the others", () => !buttonLabelled("Checkout pull request #5 in place").disabled);
           check("and the panel itself says what happened, since the row that would have is gone", () => text().includes("Merged #4 into main."));
           // Narrowing the list hides a row without forgetting which detail was open.
           buttonLabelled("Show details for pull request #5").click();
@@ -746,10 +924,45 @@
           check("(PR 5 is filtered off the list)", () => !detailOf(5));
           await input($('input[aria-label="Filter pull requests"]', stage), "");
           check("clearing the filter brings the same detail back, still open", () => !!detailOf(5));
-          contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== 5);
+          // Only the pull request listing fails: the rows and the open detail stay, and say so.
+          const goodList = contexts[A].pull_requests;
+          contexts[A].pull_requests = [];
+          contexts[A].prs_error = "gh pr list: HTTP 502";
+          const openDetail = detailOf(5);
+          button("Refresh").click();
+          await until(() => !!$('[data-testid="pr-list-stale"]', stage));
+          check("a refresh in which only the pull request listing failed keeps the rows and the open detail, and says so", () =>
+            prCards() === 4 && detailOf(5) === openDetail && words($('[data-testid="pr-list-stale"]', stage)).includes("HTTP 502") &&
+            !text().includes("Pull request listing unavailable"));
+          await until(() => !button("Refresh").disabled);
+          contexts[A].prs_error = null;
+          contexts[A].pull_requests = goodList.filter((p) => p.number !== 5);
           button("Refresh").click();
           await until(() => !text().includes("PR 5") && !detailOf(5));
           check("a detail whose pull request left the fetched list is closed", () => !detailOf(5));
+
+          // ---- a link elsewhere in the app names a pull request -----------------------------
+          const pinOf = (n) => $(`[data-pr-pinned="${n}"]`, stage);
+          check("(the stale notice went with the listing that worked)", () => !$('[data-testid="pr-list-stale"]', stage));
+          await input($('input[aria-label="Filter pull requests"]', stage), "PR 1");
+          requestPullRequestFocus(A, 2);
+          await until(() => detailOf(2)?.textContent.includes("by ada"));
+          check("a listed one opens under its row, focused, with the filter that hid it cleared", () =>
+            prCards() === 3 && rowOf(2).contains(detailOf(2)) && document.activeElement === rowOf(2) && !pinOf(2));
+          requestPullRequestFocus(A, 91, "files");
+          await until(() => detailOf(91)?.textContent.includes("by ada"));
+          check("on the tab that was asked for", () =>
+            words($('[role="tab"][aria-selected="true"]', detailOf(91))).startsWith("Files"));
+          check("one the open list does not hold is pinned above the list, and the open row stays", () =>
+            words(pinOf(91)).includes("PR 91") && pinOf(91).contains(detailOf(91)) && document.activeElement === pinOf(91) && !!detailOf(2) &&
+            words(pinOf(91)).includes("Not in the open pull requests listed below") &&
+            !!(pinOf(91).compareDocumentPosition(section("Open pull requests")) & Node.DOCUMENT_POSITION_FOLLOWING));
+          buttonLabelled("Close pull request #91").click();
+          $("button", rowChip(2, "pr-order-deps")).click();
+          await until(() => detailOf(1)?.textContent.includes("by ada"));
+          check("Close puts the card away, and a number in a merge order chip opens its row", () =>
+            !pinOf(91) && rowOf(1).contains(detailOf(1)) && !detailOf(2));
+          buttonLabelled("Hide details for pull request #1").click();
 
           // ---- a refresh says it is running, and a failed one keeps what was on screen ------
           contextGate = holdContext();
@@ -786,10 +999,18 @@
           await settle();
           check("with nothing fetched before, a failed read is the error card, not a stale listing", () =>
             text().includes("gh: network is unreachable") && !text().includes("PR 31") && !text().includes("Couldn't refresh the remote."));
+          requestPullRequestFocus(D, 31);
+          await until(() => detailOf(31)?.textContent.includes("by ada"));
+          check("a pull request can be opened while the list has failed", () =>
+            !!pinOf(31) && text().includes("gh: network is unreachable"));
           contextMode = "ok";
           button("Refresh").click();
-          await until(() => text().includes("PR 31"));
+          await until(() => !!rowOf(31));
           check("and Refresh from it reads the repository", () => text().includes("PR 31") && !text().includes("network is unreachable"));
+          check("the list arriving leaves the card up and does not open the number twice", () => !!pinOf(31) && $$('[data-pr-detail="31"]', stage).length === 1);
+          buttonLabelled("Show details for pull request #31").click();
+          await settle();
+          check("opening its row takes it over from the card", () => !pinOf(31) && rowOf(31).contains(detailOf(31)));
 
           // The error card is all there is for E, and the local check is not part of it.
           const outgoing = () => $('[data-testid="outgoing-commits"]', stage);

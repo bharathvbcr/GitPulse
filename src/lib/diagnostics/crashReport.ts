@@ -11,6 +11,7 @@
  * the text to the two ways it can leave the machine — the browser URL and
  * `gh` — each only after an explicit click.
  */
+import { fenceFor } from "../terminal/agentPromptText";
 import { REPOSITORY_URL } from "../updates/repoUrl";
 import { redactDiagnosticText } from "./diagnostics";
 import { scrubHomeDir } from "./logReport";
@@ -166,12 +167,6 @@ export function truncateUtf8(text: string, maxBytes: number): string {
 
 function encodedLength(text: string): number {
   return encodeURIComponent(wellFormed(text)).length;
-}
-
-/** A code fence longer than any run of backticks inside `text`. */
-function fenceFor(text: string): string {
-  const longest = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
-  return "`".repeat(Math.max(3, longest + 1));
 }
 
 function fenced(text: string): string {

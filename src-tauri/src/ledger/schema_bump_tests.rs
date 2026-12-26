@@ -113,6 +113,7 @@ fn assert_new_shape(conn: &Connection) {
     assert!(columns(conn, "events").contains(&"occurred_at".to_string()));
     assert!(columns(conn, "events").contains(&"reflog_ordinal".to_string()));
     assert!(columns(conn, "transcript_cursors").contains(&"fingerprint".to_string()));
+    assert!(columns(conn, "transcript_cursors").contains(&"parser_state".to_string()));
     for table in NEW_TABLES {
         assert!(has_object(conn, "table", table), "missing table {table}");
     }
@@ -750,4 +751,36 @@ fn a_current_ledger_missing_any_one_schema_object_is_repaired_on_the_next_open()
         let reopened = open(&db_path).unwrap();
         assert!(has_current_schema(&reopened).unwrap(), "{dropped:?}");
     }
+}
+
+/// `transcript_cursors.parser_state` came after generation 2 was stamped: a
+/// ledger with that stamp and without the column gains it on the next writable
+/// open, keeping its cursors, with no new stamp to shut other builds out.
+#[test]
+fn a_current_ledger_without_the_parser_state_column_gains_it_on_the_next_open() {
+    let (_dir, repo) = repo_dir();
+    let db_path = ledger_path(&repo);
+    drop(open(&db_path).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE transcript_cursors DROP COLUMN parser_state;
+             INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
+             VALUES ('w', 'f', 42, 'fp');",
+        )
+        .unwrap();
+        assert!(!has_current_schema(&conn).unwrap());
+    }
+    let reopened = open(&db_path).unwrap();
+    assert!(has_current_schema(&reopened).unwrap());
+    assert_new_shape(&reopened);
+    assert_eq!(version(&db_path), WRITER_VERSION);
+    let row: (i64, Option<String>, Option<String>) = reopened
+        .query_row(
+            "SELECT byte_offset, fingerprint, parser_state FROM transcript_cursors",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (42, Some("fp".to_string()), None));
 }

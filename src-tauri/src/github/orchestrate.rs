@@ -23,7 +23,7 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::process::capture_command;
 use crate::github::ast_dedup::{self, AstMatchKind, DiffFingerprint, DEFAULT_TYPE3_THRESHOLD};
-use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRepoRef};
+use crate::github::forge::{discover_named_forge_remote, ForgeKind, ForgeRepoRef};
 use crate::github::pr_coordinator::PrCoordinator;
 use crate::github::pr_order::{
     compute_topological_order, PrConflictPair, PrDependencyEdge, PrSnapshotEntry,
@@ -670,15 +670,19 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
     } else {
         validate_repo(&req.repo_path)?
     };
+    let discovered = discover_named_forge_remote(&req.repo_path).ok().flatten();
     let remote_name = req
         .remote
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        // The remote the forge was read from, so the refs and the listing
+        // describe one repository.
+        .or(discovered.as_ref().map(|found| found.remote_name.as_str()))
         .unwrap_or("origin")
         .to_string();
 
-    let forge = discover_forge_remote(&req.repo_path).ok().flatten();
+    let forge = discovered.map(|found| found.repo);
 
     let mut warnings = Vec::new();
     let mut synced_prs = Vec::new();

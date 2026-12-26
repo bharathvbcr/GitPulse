@@ -131,6 +131,7 @@ async fn shell_root_mounts_production_lappi_view_and_persists_toggles(cx: &mut T
         read_lappi_from_disk(&tools_json),
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: true,
         }
     );

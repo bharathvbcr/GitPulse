@@ -178,6 +178,26 @@ fn rows(ledger_repo: &str) -> Vec<ledger::LedgerEvent> {
         .collect()
 }
 
+/// Leaves the ledger's cursors as a build that saved no parser state wrote them.
+fn forget_saved_state(ledger_repo: &str) {
+    set_saved_state(ledger_repo, None);
+}
+
+fn set_saved_state(ledger_repo: &str, state: Option<&str>) {
+    rusqlite::Connection::open(ledger::ledger_path(ledger_repo))
+        .unwrap()
+        .execute("UPDATE transcript_cursors SET parser_state = ?1", [state])
+        .unwrap();
+}
+
+/// How many rollouts `f` replayed from their start.
+fn recoveries_in<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let count = || codex::RECOVERIES.with(std::cell::Cell::get);
+    let before = count();
+    let out = f();
+    (out, count() - before)
+}
+
 #[test]
 fn a_codex_rollout_yields_session_rows_with_actor_codex() {
     let repo_dir = tempfile::tempdir().unwrap();
@@ -658,6 +678,7 @@ fn a_resume_deferred_by_the_budget_leaves_the_pass_truncated_and_is_read_next_pa
 
     let (first, deferred, next) = with_roots(Some(claude.path()), Some(codex.path()), || {
         let first = pair.pass();
+        forget_saved_state(w1);
         append_text(&path, &(run(5, "later", w1) + "\n"));
         pass::RESUME_BUDGET.with(|budget| budget.set(Some(0)));
         let deferred = pair.pass();
@@ -1115,6 +1136,221 @@ fn multi_command_code_mode_exec_shares_call_id_and_fails_closed() {
             "shared code-mode output must fail closed: {detail}"
         );
     }
+}
+
+fn turn(second: u32, cwd: &str) -> String {
+    envelope(
+        second,
+        "turn_context",
+        serde_json::json!({ "turn_id": format!("t{second}"), "cwd": cwd, "model": "gpt-test" }),
+    )
+}
+
+/// The objects of the ledger's session rows, in the order they were recorded.
+fn objects(ledger_repo: &str) -> Vec<String> {
+    rows(ledger_repo)
+        .into_iter()
+        .filter_map(|e| e.object)
+        .collect()
+}
+
+#[test]
+fn a_resume_goes_on_from_the_saved_context_and_replays_nothing() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "SAVED");
+    write_lines(
+        &path,
+        &[
+            session_meta("SAVED", w1),
+            run(1, "first-cmd", w1),
+            turn(2, w2),
+        ],
+    );
+
+    let (second, recoveries) = with_roots(Some(claude.path()), Some(codex.path()), || {
+        assert_eq!(pair.pass().recorded, 1);
+        let progress = ledger::transcript_progress(w1, w1).unwrap();
+        let key = ledger::transcript_key(&path);
+        let saved: serde_json::Value = serde_json::from_str(&progress.parser_states[&key]).unwrap();
+        // The thread, directory, version and model, and nothing a session said.
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "at": progress.offsets[&key], "thread": "SAVED", "cwd": w2,
+                "version": "0.149.1", "model": "gpt-test",
+            })
+        );
+        append_text(&path, &(patch(3, "*** Update File: rel.rs") + "\n"));
+        // No byte of replay is left, which defers a resume that needs one.
+        pass::RESUME_BUDGET.with(|budget| budget.set(Some(0)));
+        let _restore = std::mem::DropGuard::new((), |()| {
+            pass::RESUME_BUDGET.with(|budget| budget.set(None));
+        });
+        recoveries_in(|| pair.pass())
+    });
+
+    assert!(second.finished(), "{second:?}");
+    assert_eq!((second.recorded, recoveries), (1, 0), "{second:?}");
+    assert_eq!(objects(w1)[1], format!("{w2}/rel.rs"));
+}
+
+/// The long session: past the most of a rollout a resume replays, its calls are
+/// placed by the saved context, on that resume and on the ones after it.
+#[test]
+fn a_rollout_past_the_replay_bound_keeps_recording() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().to_str().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "LONG");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // A hole, so nothing is written to make the file long.
+    let at: u64 = (128 << 20) + 4096;
+    std::fs::File::create(&path).unwrap().set_len(at).unwrap();
+    ledger::advance_transcripts(
+        repo,
+        repo,
+        vec![ledger::TranscriptAdvance {
+            file_key: ledger::transcript_key(&path),
+            from: None,
+            to: at,
+            fingerprint: None,
+            parser_state: Some(
+                serde_json::json!({
+                    "at": at, "thread": "LONG", "cwd": repo, "version": "0.149.1", "model": null,
+                })
+                .to_string(),
+            ),
+            drafts: Vec::new(),
+        }],
+    )
+    .unwrap();
+
+    with_roots(Some(claude.path()), Some(codex.path()), || {
+        for (second, file) in [(1, "one.rs"), (2, "two.rs")] {
+            append_text(
+                &path,
+                &(patch(second, &format!("*** Update File: {file}")) + "\n"),
+            );
+            let out = ingest_transcripts(repo);
+            assert_eq!((out.recorded, out.skipped_lines), (1, 0), "{out:?}");
+        }
+    });
+    assert_eq!(
+        objects(repo),
+        [format!("{repo}/one.rs"), format!("{repo}/two.rs")]
+    );
+}
+
+/// A cursor with no state, one that is not the format, and one an older build
+/// moved past (the state names another offset): each is replayed once, and what
+/// that finds is saved.
+#[test]
+fn a_saved_context_that_cannot_be_used_is_replayed_once_and_saved_again() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "STALE");
+    write_lines(&path, &[session_meta("STALE", w1)]);
+    let elsewhere = serde_json::json!({
+        "at": 1, "thread": "OTHER", "cwd": w2, "version": "0", "model": null,
+    })
+    .to_string();
+
+    with_roots(Some(claude.path()), Some(codex.path()), || {
+        pair.pass();
+        for (second, unusable) in [(1, None), (3, Some("{not json")), (5, Some(&*elsewhere))] {
+            set_saved_state(w1, unusable);
+            for (offset, wanted) in [(0, 1), (1, 0)] {
+                let file = format!("f{}.rs", second + offset);
+                append_text(
+                    &path,
+                    &(patch(second + offset, &format!("*** Update File: {file}")) + "\n"),
+                );
+                let (out, recoveries) = recoveries_in(|| pair.pass());
+                assert_eq!(
+                    (out.recorded, recoveries),
+                    (1, wanted),
+                    "{unusable:?}: {out:?}"
+                );
+                assert_eq!(objects(w1).last(), Some(&format!("{w1}/{file}")));
+            }
+        }
+    });
+}
+
+/// A cursor held back at an unanswered call resumes in the context of that
+/// call's line, not of the turn that moved the directory after it.
+#[test]
+fn a_cursor_held_at_a_call_resumes_in_that_calls_context() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "HELD");
+    let held = call(
+        1,
+        serde_json::json!({
+            "type": "custom_tool_call", "name": "apply_patch", "call_id": "p1",
+            "input": "*** Begin Patch\n*** Update File: held.rs\n+x\n*** End Patch",
+        }),
+    );
+    write_lines(&path, &[session_meta("HELD", w1), held, turn(2, w2)]);
+
+    let (first, (second, recoveries)) = with_roots(Some(claude.path()), Some(codex.path()), || {
+        let first = pair.pass();
+        let output = call(
+            3,
+            serde_json::json!({
+                "type": "custom_tool_call_output", "call_id": "p1", "output": "Success.",
+            }),
+        );
+        append_text(
+            &path,
+            &format!("{output}\n{}\n", patch(4, "*** Update File: after.rs")),
+        );
+        (first, recoveries_in(|| pair.pass()))
+    });
+
+    assert_eq!(first.recorded, 0, "{first:?}");
+    assert_eq!((second.recorded, recoveries), (2, 0), "{second:?}");
+    assert_eq!(
+        objects(w1),
+        [format!("{w1}/held.rs"), format!("{w2}/after.rs")]
+    );
+}
+
+/// A file edited before the cursor may have moved the directory: what was saved
+/// describes the old text, so the new one is replayed.
+#[test]
+fn a_rollout_edited_before_the_cursor_is_replayed_not_resumed_from_the_saved_context() {
+    let pair = Pair::new();
+    let [w1, w2] = &pair.wt;
+    let codex = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let path = rollout_path(codex.path(), "EDITED");
+    let last = run(1, "initial", w1);
+    write_lines(&path, &[session_meta("EDITED", w1), last.clone()]);
+
+    let (out, recoveries) = with_roots(Some(claude.path()), Some(codex.path()), || {
+        assert_eq!(pair.pass().recorded, 1);
+        write_lines(
+            &path,
+            &[
+                session_meta("EDITED", w2),
+                turn(1, w2),
+                last,
+                patch(2, "*** Update File: moved.rs"),
+            ],
+        );
+        recoveries_in(|| pair.pass())
+    });
+    assert_eq!((out.recorded, recoveries), (1, 1), "{out:?}");
+    assert_eq!(objects(w1)[1], format!("{w2}/moved.rs"));
 }
 
 mod adv2_w4l1;

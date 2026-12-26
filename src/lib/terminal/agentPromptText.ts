@@ -42,7 +42,7 @@ const PAGE_TEXT_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "gr
 
 /** Why text picked from a web page was not typed, and what to do instead. */
 export const PAGE_TEXT_REFUSAL =
-  "Text picked from a page is only typed into an agent's tab: in a plain terminal it could run as a command. Open an agent's tab and send again.";
+  "Text other people wrote is only typed into an agent's tab: in a plain terminal it could run as a command. Open an agent's tab and send again.";
 
 /** The same, when the tab the person chose to receive sends is the one that may not. */
 export const PAGE_TEXT_CHOSEN_REFUSAL =
@@ -61,7 +61,7 @@ export function takesPageText(launcher: string | undefined): boolean {
 }
 
 /** `@` and its full-width and small forms: what makes an agent CLI attach a file. */
-const MENTION_SIGNS = /[@\uFF20\uFE6B]/g;
+export const MENTION_SIGNS = /[@\uFF20\uFE6B]/g;
 
 /**
  * One line of text a web page wrote, safe to put into an agent's input line.
@@ -120,4 +120,14 @@ export function boundAgentPrompt(instructions: string, context: string, clipNote
     throw new Error(`Agent prompt instructions exceed the ${AGENT_PROMPT_MAX_BYTES}-byte launch ceiling`);
   }
   return `${instructions}\n\n${clipUtf8(context, budget, clipNote).text}`;
+}
+
+/**
+ * A code fence longer than any run of backticks in `body`, so the text cannot
+ * close its own fence and continue as instructions.
+ */
+export function fenceFor(body: string): string {
+  let longest = 0;
+  for (const run of body.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
+  return "`".repeat(Math.max(3, longest + 1));
 }

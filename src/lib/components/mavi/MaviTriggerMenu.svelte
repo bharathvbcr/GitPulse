@@ -8,6 +8,7 @@
    * parent textarea so typing is never interrupted.
    */
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import Eraser from "@lucide/svelte/icons/eraser";
   import FileCode2 from "@lucide/svelte/icons/file-code-2";
   import FileDiff from "@lucide/svelte/icons/file-diff";
@@ -16,6 +17,7 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Power from "@lucide/svelte/icons/power";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Shuffle from "@lucide/svelte/icons/shuffle";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Square from "@lucide/svelte/icons/square";
@@ -23,12 +25,19 @@
   import Wrench from "@lucide/svelte/icons/wrench";
   import X from "@lucide/svelte/icons/x";
   import { LAYERS } from "../../ui/layers";
-  import LauncherIcon from "../LauncherIcon.svelte";
-  import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
+  import {
+    triggerOptionId,
+    type ActiveTrigger,
+    type AgentModelOption,
+    type SlashCommandItem,
+  } from "../../mavi/composerTriggers";
 
   let {
     trigger,
+    listboxId,
     commands,
+    commandsError = null,
     files,
     filesLoading = false,
     filesError = null,
@@ -46,7 +55,10 @@
     onClose,
   }: {
     trigger: ActiveTrigger | null;
+    /** Names the list for the message box's `aria-controls`, and prefixes its options' ids. */
+    listboxId: string;
     commands: readonly SlashCommandItem[];
+    commandsError?: string | null;
     files: readonly string[];
     filesLoading?: boolean;
     filesError?: string | null;
@@ -71,6 +83,8 @@
     changes: FileDiff,
     terminal: Terminal,
     handoff: ArrowUpRight,
+    delegate: CornerDownRight,
+    continue: Shuffle,
     stop: Square,
     customize: SlidersHorizontal,
     clear: Eraser,
@@ -129,7 +143,11 @@
       </div>
     </div>
 
-    {#if trigger.kind === "@" && filesError}
+    {#if trigger.kind === "/" && commandsError}
+      <div class="rounded-lg bg-background/50 px-2.5 py-1.5 mb-1" role="alert" data-testid="mavi-trigger-commands-error">
+        <span class="text-micro text-warn leading-snug">Couldn't read this repository's commands: {commandsError}</span>
+      </div>
+    {:else if trigger.kind === "@" && filesError}
       <div
         class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1"
         role="alert"
@@ -179,6 +197,7 @@
 
     <div
       bind:this={listEl}
+      id={listboxId}
       class="mavi-trigger-list"
       role="listbox"
       aria-label={categoryTitle}
@@ -191,6 +210,7 @@
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -202,14 +222,16 @@
             >
               <Icon size={13} class="text-textMuted shrink-0" aria-hidden="true" />
               <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
-              <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
+              {#if cmd.kind !== "agent"}
+                <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
+              {/if}
               <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"
-                data-tone={cmd.kind === "action" ? "neutral" : "accent"}
+                data-tone={cmd.kind === "action" ? "neutral" : cmd.kind === "agent" ? "info" : "accent"}
               >
-                {cmd.kind === "action" ? "Action" : "Prompt"}
+                {cmd.kind === "action" ? "Action" : cmd.kind === "agent" ? cmd.label : "Prompt"}
               </span>
             </button>
           {/each}
@@ -226,6 +248,7 @@
             {@const parts = splitPath(path)}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -256,6 +279,7 @@
           {#each agentModels as opt, i (opt.id)}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -265,7 +289,7 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              <MaviProviderIcon backend={opt.agent} size={13} />
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

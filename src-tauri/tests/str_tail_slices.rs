@@ -33,6 +33,7 @@ use std::path::Path;
 /// file (relative to `src/`) -> (matches allowed, why each is safe).
 const ALLOWED: &[(&str, usize, &str)] = &[
     ("ai/prompt.rs", 1, "both ends were just checked to be the ASCII bytes b'\"' or b'\\'', so `[1..len - 1]` cuts on boundaries"),
+    ("delegation.rs", 1, "slice of `MODES`, a const array of six names, not a str; it is never empty"),
     ("ledger/mod.rs", 1, "`serde_json::json!({..}).to_string()` always starts with `{` and ends with `}`"),
     ("harness/mod.rs", 1, "`ShellToken::word`: `closing` counts the unquoted ')' bytes that `scan_shell_tokens` put at the very end of `text` (any other unquoted byte sets it back to 0), so the tail is ASCII and never longer than the text"),
     ("engine/worktree_hooks.rs", 1, "guarded by starts_with('[') and ends_with(']'), both ASCII"),
@@ -44,6 +45,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("secrets/report.rs", 1, "slice of a Vec<&str> (`parts`), not a str"),
     ("terminal/ring.rs", 1, "slice of a `&[u8]` ring chunk, not a str"),
     ("storage/mod.rs", 1, "slice of a Vec<Component> (`parts`), not a str"),
+    ("github/mod.rs", 1, "slice of a Vec<char> (`after`), not a str; `tail` counts characters of `after[head..]`, so the end is never before `head`"),
 ];
 
 /// file (relative to `vendored/`) -> (matches, "upstream DevCouncil" verdict).

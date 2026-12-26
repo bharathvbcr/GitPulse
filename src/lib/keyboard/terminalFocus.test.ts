@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { isEditingElsewhere, isTerminalKeyTarget, shellOwnsKey } from "./terminalFocus";
+import { isEditingElsewhere, isTerminalKeyTarget, isTypingBesideTerminal, shellOwnsKey } from "./terminalFocus";
 
 /** Just enough of an Element: `closest` answers for the selectors given. */
 function element(matches: string[]): { closest(selector: string): object | null } {
@@ -49,5 +49,23 @@ describe("a session that starts while the user types elsewhere", () => {
     expect(isEditingElsewhere({ tagName: "BUTTON" }, host)).toBe(false);
     expect(isEditingElsewhere(null, host)).toBe(false);
     expect(isEditingElsewhere({ tagName: "INPUT" }, null)).toBe(true);
+  });
+});
+
+describe("a pane shown again while the user types in it", () => {
+  const composer = { tagName: "TEXTAREA", closest: () => null };
+  const button = { tagName: "BUTTON", closest: () => null };
+  const xtermInput = { tagName: "TEXTAREA", ...inTerminal };
+  const pane = { contains: (node: unknown) => [composer, button, xtermInput].includes(node as never) };
+
+  it("leaves a text field beside the terminal alone", () => {
+    expect(isTypingBesideTerminal(composer, pane)).toBe(true);
+  });
+  it("still moves focus from the terminal's own input, a button, another pane or nothing", () => {
+    expect(isTypingBesideTerminal(xtermInput, pane)).toBe(false);
+    expect(isTypingBesideTerminal(button, pane)).toBe(false);
+    expect(isTypingBesideTerminal({ tagName: "INPUT", closest: () => null }, pane)).toBe(false);
+    expect(isTypingBesideTerminal(null, pane)).toBe(false);
+    expect(isTypingBesideTerminal(composer, null)).toBe(false);
   });
 });

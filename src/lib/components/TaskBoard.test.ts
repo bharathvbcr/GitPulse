@@ -90,4 +90,21 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("says when it could not read which cards are blocked, and holds the marks through a busy refusal", () => {
+    const read = source.slice(source.indexOf("async function loadReadiness("), source.indexOf("function loadCardReads("));
+    expect(read).toContain("readinessFailureMessage(read)");
+    expect(read).toContain("readinessGrace.failed(cause)");
+    expect(read).toContain("readinessError = explainError(cause)");
+    expect(source).toContain("held.readiness !== null");
+    expect(source).toContain('data-testid="board-readiness-error"');
+  });
+
+  it("reads verdicts, subtasks and blockers for the cards a search shows", () => {
+    const board = source.slice(source.indexOf('if (current.mode === "search") {'), source.indexOf("// Columns are re-read as far as they were paged in"));
+    expect(board).toContain("loadCardReads(set.cards.map((card) => card.id), generation);");
+    expect(source).toMatch(/candidates = shown = next; columns = bucketByStatus\(next\.cards\); grew = true;/);
+    const more = source.slice(source.indexOf("async function loadMoreCandidates("), source.indexOf("function tailUnknown("));
+    expect(more).toContain("loadCardReads(candidates.cards.map((card) => card.id), generation);");
+  });
 });

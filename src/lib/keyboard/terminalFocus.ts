@@ -42,11 +42,26 @@ export function shellOwnsKey(event: {
  * Pulling it into a terminal there would split the word being typed.
  */
 export function isEditingElsewhere(active: unknown, host: unknown): boolean {
+  return isTextField(active) && !containsNode(host, active);
+}
+
+/**
+ * Focus is in a text field of `pane` other than its terminal: the composer, the
+ * find box, a rename box. Showing the pane again must not move it to the
+ * terminal, or the rest of what is being typed lands on the command line.
+ */
+export function isTypingBesideTerminal(active: unknown, pane: unknown): boolean {
+  return isTextField(active) && containsNode(pane, active) && !isTerminalKeyTarget(active);
+}
+
+function isTextField(active: unknown): boolean {
   if (!active || typeof active !== "object") return false;
   const element = active as { tagName?: unknown; isContentEditable?: unknown };
   const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
-  const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
-  if (!editable) return false;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
+}
+
+function containsNode(host: unknown, node: unknown): boolean {
   const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
-  return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
+  return typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, node);
 }

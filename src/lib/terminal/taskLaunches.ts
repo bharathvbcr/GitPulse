@@ -5,6 +5,7 @@ import { get, writable } from "svelte/store";
 import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import { MAX_LIVE_RUNS } from "../workbench/vocabulary";
 import { isResumableSessionRef, type LauncherKind, type ResumeLaunch } from "./tabs";
+import { agentProvider } from "./hostedAgent";
 
 /**
  * Prepared task attempts waiting for their repository's terminal dock.
@@ -121,8 +122,8 @@ function requestKey(request: TaskTerminalRequest): string {
 }
 
 export function enqueueTaskTerminal(request: TaskTerminalRequest): void {
-  if (request.resume && ((request.provider !== "claude" && request.provider !== "agy") || !isResumableSessionRef(request.resume.sessionId, request.provider))) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+  if (request.resume && (!agentProvider(request.provider) || !isResumableSessionRef(request.resume.sessionId, request.provider))) {
+    throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
   }
   if (request.attach && (request.resume || !/^[\w-]{1,128}$/.test(request.attach.sessionId))) {
     throw new Error("That terminal session cannot be shown.");

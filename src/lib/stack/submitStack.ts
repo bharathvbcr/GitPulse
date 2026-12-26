@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { BranchInfo } from "../branches/types";
-import type { PullRequestInfo } from "../github/types";
+import type { GitHubContext, PrAction, PullRequestDetail, PullRequestInfo } from "../github/types";
+import { pullRequestsByHead } from "../github/pullRequestMatch";
+import { formatError } from "../ui/formatError";
 import type { StackedBranchNode } from "./types";
 
 export type StackPrSyncAction = "create" | "update_base" | "in_sync";
@@ -46,11 +48,9 @@ export function planStackPrChain(
 ): StackPrPlan {
   const byName = new Map(nodes.map((n) => [n.branch_name, n]));
   const branchInfoByName = new Map(branches.map((b) => [b.name, b]));
-  const prByHead = new Map(
-    existingPrs
-      .filter((pr) => pr.state.toUpperCase() === "OPEN")
-      .map((pr) => [pr.head_ref, pr]),
-  );
+  // A fork's branch of the same name is not this stack's: matched, it would
+  // report "in sync" or be retargeted, and leave the branch with no pull request.
+  const prByHead = pullRequestsByHead(existingPrs);
 
   // Determine the ordered chain from root downward.
   const orderedNodes: StackedBranchNode[] = [];
@@ -114,6 +114,26 @@ export function planStackPrChain(
   return { rootBranch, items };
 }
 
+/**
+ * What the preview must say about the GitHub read its plan rests on, or null
+ * when every open pull request was read. A failed read comes back as a
+ * resolved context with an empty list, which plans every branch as "create".
+ */
+export function stackReadNote(
+  context: Pick<GitHubContext, "available" | "error" | "prs_error" | "prs_truncated" | "pull_requests"> | null,
+  failure = "",
+): string | null {
+  const doubt = 'A branch marked "create PR" may already have one.';
+  const reason = (context ? context.error || context.prs_error : failure)?.trim().replace(/[.\s]+$/, "");
+  if (!context || !context.available || reason) {
+    return `Couldn't read this repository's open pull requests${reason ? `: ${reason}` : ""}. ${doubt}`;
+  }
+  if (context.prs_truncated) {
+    return `Only ${context.pull_requests.length} open pull requests were read, and there are more. ${doubt}`;
+  }
+  return null;
+}
+
 /** Builds a Markdown stack navigation table for PR bodies. */
 export function buildStackNavigationTable(
   plan: StackPrPlan,
@@ -156,4 +176,57 @@ export function upsertStackNavigationBody(existingBody: string, navBlock: string
     return [before, navBlock, after].filter(Boolean).join("\n\n");
   }
   return trimmed ? `${trimmed}\n\n${navBlock}` : navBlock;
+}
+
+/** The branches a description's stack table lists, bottom first. */
+function listedBranches(body: string): string[] {
+  const table = body.slice(body.indexOf(STACK_NAV_START), body.indexOf(STACK_NAV_END));
+  // The branch is the first name in backticks of its row; the heading rows have none.
+  const rows = table.split("\n").filter((line) => line.startsWith("| "));
+  return rows.flatMap((line) => /`([^`]+)`/.exec(line)?.[1] ?? []);
+}
+
+/** The pull request `gh pr create` reported, read from the URL it prints; null when it printed none. */
+export function createdPullRequest(output: string): { number: number; url: string } | null {
+  const match = /https:\/\/\S+\/pull\/(\d+)/.exec(output);
+  return match ? { number: Number(match[1]), url: match[0] } : null;
+}
+
+/**
+ * Brings the stack table in each pull request of `plan` up to date, once every
+ * number is known: a pull request opened early in a stack has "_pending_" for
+ * the ones above it. Only a description that already holds a table is changed.
+ * One too long to have been read whole is left alone, and so is a table that
+ * goes past the top of `plan`: a sync from the middle of a stack knows only the
+ * branches below it. A pull request that
+ * can't be updated does not stop the others.
+ */
+export async function fillStackTables(
+  plan: StackPrPlan,
+  created: ReadonlyMap<string, { number: number; url: string }>,
+  io: {
+    read: (number: number) => Promise<Pick<PullRequestDetail, "body" | "body_truncated">>;
+    edit: (action: Extract<PrAction, { kind: "edit" }>) => Promise<unknown>;
+  },
+): Promise<{ updated: number; failed: string[] }> {
+  let updated = 0;
+  const failed: string[] = [];
+  const branches = new Set(plan.items.map((item) => item.branch));
+  for (const item of plan.items) {
+    const number = created.get(item.branch)?.number ?? item.existingPr?.number;
+    if (!number) continue;
+    try {
+      const { body, body_truncated } = await io.read(number);
+      if (body_truncated || !body.includes(STACK_NAV_START) || !body.includes(STACK_NAV_END)) continue;
+      const top = listedBranches(body).at(-1);
+      if (top !== undefined && !branches.has(top)) continue;
+      const next = upsertStackNavigationBody(body, buildStackNavigationTable(plan, item.branch, created));
+      if (next === body.trim()) continue;
+      await io.edit({ kind: "edit", number, body: next, expected_body: body });
+      updated += 1;
+    } catch (error) {
+      failed.push(`#${number}: ${formatError(error)}`);
+    }
+  }
+  return { updated, failed };
 }

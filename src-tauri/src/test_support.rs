@@ -108,11 +108,37 @@ pub(crate) fn fake_lease_hook(path: &Path) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
+/// A home whose `lease-bin` links reach a working wrapper, with leases on as
+/// they are by default. The folder of links is last.
+#[cfg(all(test, unix))]
+pub(crate) fn lease_links(serial: &env::EnvGuard) -> (TempDir, env::EnvBinding<'_>, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    let binding = env::bind_env(serial)
+        .set("WAYLODE_STATE_DIR", &state)
+        .set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            home.path().join("tools.json"),
+        )
+        .invalidating(crate::tool_config::invalidate_cache);
+    let hook = home.path().join("waylode-hook");
+    fake_lease_hook(&hook);
+    crate::sysload::lease::ensure_links(&state, &hook).unwrap();
+    let bin = crate::sysload::lease::bin_dir(&state);
+    (home, binding, bin)
+}
+
+/// The folders of the `PATH` a command sets for its child, if it sets one.
+#[cfg(all(test, unix))]
+pub(crate) fn command_path(command: &std::process::Command) -> Option<Vec<PathBuf>> {
+    let (_, path) = command.get_envs().find(|(name, _)| *name == "PATH")?;
+    Some(std::env::split_paths(path?).collect())
+}
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -1056,6 +1082,87 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Whether a connect to `socket` is refused, without ever waiting: where nobody
+/// accepts and the queue is full, a blocking connect waits on Linux.
+#[cfg(unix)]
+pub(crate) fn nobody_listens(socket: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: all zeroes is a valid `sockaddr_un`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path = socket.as_os_str().as_bytes();
+    assert!(path.len() < addr.sun_path.len(), "{}", socket.display());
+    for (to, from) in addr.sun_path.iter_mut().zip(path) {
+        *to = *from as libc::c_char;
+    }
+    let probe = crate::procguard::with_inheritance_lock(|| {
+        // SAFETY: `socket` has no memory preconditions, and the descriptor it
+        // returns is owned by nobody else.
+        let probe = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: `probe` is open.
+        let set = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        probe
+    });
+    // SAFETY: `probe` is open, and `addr` is initialised, ends in a NUL and is
+    // as long as stated.
+    let connected = unsafe {
+        let set = libc::fcntl(probe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        libc::connect(
+            probe.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    connected != 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECONNREFUSED | libc::ENOENT)
+        )
+}
+
+/// Leaves at `path` the socket file of a listener that is gone, once nothing
+/// answers there: see [`wait_refused`].
+#[cfg(unix)]
+pub(crate) fn dead_socket(path: &Path) {
+    let listener =
+        crate::procguard::with_inheritance_lock(|| std::os::unix::net::UnixListener::bind(path));
+    drop(listener.expect("bind"));
+    assert!(
+        wait_until(Duration::from_secs(10), || nobody_listens(path)),
+        "something still listens at {}",
+        path.display()
+    );
+}
+
+/// Waits until nothing answers at `addr`. Closing a listener is not enough at
+/// once: a child another test has just forked keeps a copy until its exec.
+pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
+    // Bounded: with its queue full, a listener nobody accepts from leaves a
+    // connect hanging, and that is not a refusal either.
+    // Windows asks a closed port again for about two seconds before it says
+    // so, and a shorter bound there takes every refusal for a hang.
+    let bound = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(250)
+    };
+    let refused = || {
+        std::net::TcpStream::connect_timeout(&addr, bound)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+    };
+    assert!(
+        wait_until(Duration::from_secs(10), refused),
+        "something still listens at {addr}"
+    );
+}
+
 /// Waits for a pid to leave the process table, so an assertion never depends on
 /// how quickly `init` reaps a reparented orphan.
 #[cfg(all(test, unix))]
@@ -1443,6 +1550,8 @@ mod tests {
     /// rather than `GIT_CONFIG_GLOBAL`, so the home copy is the one checked.
     #[test]
     fn a_fresh_repository_resolves_the_hermetic_identity_not_the_hosts() {
+        // The app's own reader follows the process's HOME.
+        let _serial = crate::test_support::env::env_serial();
         let repo = tempfile::tempdir().unwrap();
         super::git_in(repo.path(), &["init", "-q"]);
         let identity =
@@ -2033,6 +2142,28 @@ mod diskio_guard {
             String::from_utf8_lossy(&unguarded.stderr)
         );
     }
+}
+
+/// A listener on a loopback port the system never hands out by itself, for a
+/// test that closes it and then expects nobody there. A port from `bind(":0")`
+/// goes back to the pool when it is closed, and another test's `bind(":0")` or
+/// outgoing connection can be given it at once.
+#[cfg(test)]
+pub(crate) fn listener_on_a_port_of_its_own() -> std::net::TcpListener {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Below every platform's ephemeral range (Linux starts lowest, at 32768).
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 10_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Test processes that run at once start in different places.
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    (0..COUNT)
+        .find_map(|_| {
+            let step = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+            let port = FIRST + (start + step) % COUNT;
+            std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+        })
+        .expect("a free loopback port below the ephemeral range")
 }
 
 /// Waits until another process holds the write lock on the SQLite database at

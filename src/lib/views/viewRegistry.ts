@@ -91,9 +91,11 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     sections: [
       {
         id: "overview",
-        label: "Overview",
+        // The id predates the name: saved sessions, the native menu and deep
+        // links all carry "overview", so only what a person reads changed.
+        label: "Dashboard",
         summary:
-          "The joined list of this repository's worktrees, pull requests and runs. A parked merge or rebase leads the page until it is finished.",
+          "Cards for what matters now: pull requests, issues, tasks and deadlines, running agents and branches. A parked merge or rebase leads the page until it is finished.",
       },
       {
         id: "remote",

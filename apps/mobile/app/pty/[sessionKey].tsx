@@ -1,19 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AppState, Pressable, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
+import { PtyTextBuffer } from "@/state/ptyTextBuffer";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
+/** Redraw at most this often: a build log can arrive thousands of chunks a second. */
+const REDRAW_MS = 100;
+
 /**
- * Quarantined xterm-compatible terminal viewport HTML.
- * Strict CSP blocks all network/remote scripts; read-only unless parent unlocks input.
+ * Quarantined text viewport HTML. `PtyTextBuffer` turns the stream into text;
+ * the page only shows it. Strict CSP blocks all network/remote scripts.
  */
 const QUARANTINED_PTY_HTML = `<!doctype html>
 <html>
@@ -29,9 +33,10 @@ const QUARANTINED_PTY_HTML = `<!doctype html>
     <pre id="term"></pre>
     <script>
       const term = document.getElementById('term');
-      window.__waylodeAppendChunk = function(text) {
-        term.textContent += text;
-        window.scrollTo(0, document.body.scrollHeight);
+      window.__waylodeSetText = function(text) {
+        const atEnd = window.innerHeight + window.scrollY >= document.body.scrollHeight - 24;
+        term.textContent = text;
+        if (atEnd) window.scrollTo(0, document.body.scrollHeight);
       };
     </script>
   </body>
@@ -59,10 +64,10 @@ function encodeUtf8ToBase64(input: string): string {
  * - Unlocking `pty_input` requires BOTH:
  *   1. An active, unexpired Desktop-granted time-boxed `PtyConsentGrant` for this session + device.
  *   2. Local hardware biometric step-up (`WaylodeCrypto.authenticateBiometricStepUp`).
- * - Auto-relocks immediately when grant expires or drawer unmounts.
+ * - Auto-relocks when the grant expires, the drawer unmounts or the app leaves the front.
  * - Accepted residual risk (Opus #23): Individual `pty.input` keystrokes sent within an
  *   active Desktop-granted time-boxed consent window + biometric step-up are authenticated
- *   by the Noise IK session and audited under `grant.audit_id`, not signed per keystroke.
+ *   by the Noise IK session and audited under `grant.consent_grant_id`, not signed per keystroke.
  */
 export default function PtyDrawerScreen() {
   const { sessionKey } = useLocalSearchParams<{ sessionKey: string }>();
@@ -75,6 +80,7 @@ export default function PtyDrawerScreen() {
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
@@ -84,6 +90,7 @@ export default function PtyDrawerScreen() {
     sessionKey: decodedKey,
     deviceId,
     biometricAttestedAtMs,
+    grantSeenAtMs: grant && state.ptyGrantSeenAtMs[grant.consent_grant_id],
     nowMs,
   });
 
@@ -96,27 +103,64 @@ export default function PtyDrawerScreen() {
     };
   }, []);
 
+  // A phone handed over or picked up again must prove itself again.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (next) => {
+      if (next === "background") setBiometricAttestedAtMs(null);
+    });
+    return () => subscription.remove();
+  }, []);
+
+  const bufferRef = useRef(new PtyTextBuffer());
+  const redraw = useCallback(() => {
+    const text = JSON.stringify(bufferRef.current.text());
+    webViewRef.current?.injectJavaScript?.(
+      `window.__waylodeSetText && window.__waylodeSetText(${text}); true;`,
+    );
+  }, []);
+
   // Stream read-only PTY output into quarantined WebView
   useEffect(() => {
     if (!client) return;
-    return client.subscribePtyOutput((key, chunkB64) => {
-      if (key !== decodedKey) return;
-      const safeJson = JSON.stringify(chunkB64);
-      webViewRef.current?.injectJavaScript?.(
-        `window.__waylodeAppendChunk && window.__waylodeAppendChunk(atob(${safeJson})); true;`,
-      );
+    bufferRef.current = new PtyTextBuffer();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = client.subscribePtyOutput((chunk) => {
+      if (chunk.sessionKey !== decodedKey) return;
+      if (chunk.gap) bufferRef.current.markGap();
+      bufferRef.current.push(chunk.dataB64);
+      timer ??= setTimeout(() => {
+        timer = null;
+        redraw();
+      }, REDRAW_MS);
     });
-  }, [client, decodedKey]);
+    return () => {
+      unsubscribe();
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [client, decodedKey, redraw]);
+
+  const send = (bytes: string) => {
+    try {
+      sendPtyInput(decodedKey, encodeUtf8ToBase64(bytes), biometricAttestedAtMs);
+      setSendError(null);
+    } catch (e) {
+      setSendError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const handleBiometricUnlock = async () => {
     setStepUpError(null);
-    const result = await WaylodeCrypto.authenticateBiometricStepUp(
-      `Unlock time-boxed PTY input for ${decodedKey}`,
-    );
-    if (result.ok && result.attested_at_ms) {
-      setBiometricAttestedAtMs(result.attested_at_ms);
-    } else {
-      setStepUpError(result.error_message ?? "Biometric step-up failed.");
+    try {
+      const result = await WaylodeCrypto.authenticateBiometricStepUp(
+        `Unlock time-boxed PTY input for ${decodedKey}`,
+      );
+      if (result.ok && result.attested_at_ms) {
+        setBiometricAttestedAtMs(result.attested_at_ms);
+      } else {
+        setStepUpError(result.error_message ?? "Biometric step-up failed.");
+      }
+    } catch (e) {
+      setStepUpError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -138,7 +182,7 @@ export default function PtyDrawerScreen() {
           {!grant || remainingSec <= 0
             ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
             : inputUnlocked
-              ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
+              ? `Audit ID: ${grant.consent_grant_id}. Input auto-relocks on expiry or drawer close.`
               : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
         </Text>
 
@@ -156,6 +200,7 @@ export default function PtyDrawerScreen() {
           </Pressable>
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
+        {sendError && <Text style={styles.error}>{sendError}</Text>}
       </View>
 
       {/* Quarantined WebView (CSP-locked, zero external scripts) */}
@@ -165,6 +210,7 @@ export default function PtyDrawerScreen() {
         originWhitelist={["about:blank"]}
         source={{ html: QUARANTINED_PTY_HTML }}
         javaScriptEnabled
+        onLoadEnd={redraw}
         allowFileAccess={false}
         allowUniversalAccessFromFileURLs={false}
       />
@@ -172,9 +218,7 @@ export default function PtyDrawerScreen() {
       {/* Native Accessory Bar — strictly disabled when read-only */}
       <PtyAccessoryBar
         enabled={inputUnlocked}
-        onSendSequence={(seq) => {
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
-        }}
+        onSendSequence={send}
       />
     </View>
   );

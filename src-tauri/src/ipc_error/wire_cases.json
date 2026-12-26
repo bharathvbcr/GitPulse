@@ -39,7 +39,7 @@
   },
   {
     "kind": "secret_scan_blocked",
-    "message": "Commit blocked by the secret scan. Nothing was committed.\n1 added line looks like a credential:\n  github personal access token at src/a.rs:3\nA credential committed to history stays there after the file is fixed: remove it from the staged changes.",
+    "message": "Commit blocked by the secret scan. Nothing was committed.\n1 added line looks like a credential:\n  github personal access token at src/a.rs:3\nA credential committed to history stays there after the file is fixed: remove it from the staged changes or the commit message.",
     "detail": {
       "gate": "commit",
       "engine": "<engine>",
@@ -66,5 +66,17 @@
   {
     "kind": "restore_would_overwrite",
     "message": "working tree has uncommitted changes; pass force=true to overwrite them"
+  },
+  {
+    "kind": "remote_cancelled",
+    "message": "git fetch was cancelled. Refs it had already updated stay updated."
+  },
+  {
+    "kind": "not_a_git_repository",
+    "message": "Not a Git repository: /work/notes"
+  },
+  {
+    "kind": "pre_remove_hook_failed",
+    "message": "The worktree was kept, because its pre_remove hook failed: worktree hook 'make down' exited with code 2"
   }
 ]

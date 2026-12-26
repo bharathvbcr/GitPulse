@@ -317,11 +317,29 @@ describe("tauri config helpers", () => {
   });
 
   /**
+   * The page holds repository contents, so where it may connect is part of the
+   * local-first promise. The check above refuses only wildcards; a single named
+   * host is the likelier way for a tracker or a hosted service to arrive.
+   */
+  it("lets the shipped page connect only to itself and the app", () => {
+    const conf = JSON.parse(
+      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
+    ) as { app: { security: { csp: Record<string, string> } } };
+    const { csp } = conf.app.security;
+    expect(csp["connect-src"]).toBe("'self' ipc: http://ipc.localhost");
+    expect(csp["default-src"]).toBe("'self'");
+    for (const [directive, value] of Object.entries(csp)) {
+      const remote = value.split(/\s+/).filter((source) => /^(https?|wss?):\/\//.test(source));
+      expect(remote, directive).toEqual(directive === "connect-src" ? ["http://ipc.localhost"] : []);
+    }
+  });
+
+  /**
    * Tauri gives every inline `<style>` of a bundled page a nonce and adds the
    * nonces to that page's `style-src`. A nonce in the directive makes the
    * webview ignore `'unsafe-inline'`, so a release build refused every style
-   * the app adds at run time (a diagram's stylesheet in its shadow root, a
-   * mod's CSS, the Pulse card's own `<style>`) and every inline style of the
+   * the app adds at run time (a mod's CSS, the
+   * Pulse card's own `<style>`) and every inline style of the
    * sandboxed HTML preview, whose `srcdoc` inherits this policy; `tauri dev`
    * carries no nonce and showed them all. The policy as written is the policy
    * that must ship. Only `style-src` is exempt: Tauri still manages

@@ -38,6 +38,12 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** The page's `ThreadRecord.key` this session runs for; null when it was started without one. */
+  readonly thread_key: string | null;
+  /** The thread that delegated this one, set by the host only. */
+  readonly parent_key: string | null;
+  /** The custom launcher profile an ACP thread runs. */
+  readonly launcher_id: string | null;
 }
 
 export interface MaviEntry {
@@ -90,6 +96,34 @@ export interface MaviConversationCheck {
   readonly reason: string | null;
   /** The canonical worktree root it would resume in, when found there. */
   readonly root: string | null;
+}
+
+/** `MaviProjectCommand` in mavi/commands.rs: a command or skill the repository keeps for Claude Code. */
+export interface MaviProjectCommand {
+  /** What is typed after the slash. */
+  readonly name: string;
+  readonly description: string;
+  readonly skill: boolean;
+}
+
+/** `MaviHistoryStatus` in mavi/mod.rs: whether a stopped thread's transcript could be read. */
+export type MaviHistoryStatus = "found" | "elsewhere" | "absent" | "unavailable";
+
+/** `HistoryRequest` in mavi/mod.rs: `repoPath` for a local thread, `host` and `dir` for an SSH one. */
+export interface MaviHistoryRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+}
+
+/** `MaviHistory` in mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistory {
+  readonly status: MaviHistoryStatus;
+  readonly lines: string[];
+  readonly turns: number;
+  readonly truncated: boolean;
+  readonly reason: string | null;
 }
 
 /** The `mavi-event` payload: a batch of one thread's lines. */
@@ -199,6 +233,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** What Waylode's own checks said (Codex and ACP threads); absent until they answer. */
+    policy?: { outcome: "passed" | "noted" | "refused"; text: string };
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -224,6 +260,18 @@ export interface NoticeItem {
   readonly text: string;
 }
 
+/**
+ * Results of threads this one delegated, sent to its agent by the host. Not
+ * the person's words, so never shown as their message.
+ */
+export interface DelegationResultsItem {
+  readonly kind: "delegation_results";
+  readonly id: string;
+  readonly turn: number;
+  readonly text: string;
+  readonly at: number | null;
+}
+
 export interface TurnSummary {
   /** `post_turn_summary.status_category`: completed, review_ready, blocked… */
   readonly category: string;
@@ -247,7 +295,14 @@ export interface TurnEndItem {
   readonly history: boolean;
 }
 
-export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
+export type TimelineItem =
+  | UserItem
+  | AssistantItem
+  | ThinkingItem
+  | ToolItem
+  | NoticeItem
+  | DelegationResultsItem
+  | TurnEndItem;
 
 /** A path that moved in the worktree during a turn (`Moved` in worktree.rs). */
 export interface MovedPath {
@@ -262,6 +317,23 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** One step of the plan the agent keeps (Claude Code's todo or task list, an ACP agent's plan). */
+export interface PlanStep {
+  readonly id: string;
+  readonly text: string;
+  /** What to call it while it is worked on; null when the agent gave no such wording. */
+  readonly activeText: string | null;
+  readonly status: "pending" | "in_progress" | "completed";
+}
+
+/** A usage limit the agent reported and has not got past yet. */
+export interface UsageLimit {
+  /** `rate_limit_info.rateLimitType`: `five_hour`, `seven_day`, …; null when not named. */
+  readonly type: string | null;
+  /** When it resets (Unix ms); null when the agent did not say. */
+  readonly resetsAt: number | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -271,12 +343,22 @@ export interface ThreadState {
   permissionMode: string | null;
   cwd: string | null;
   agentVersion: string | null;
+  /** Names Claude Code listed at its last turn, without the slash; the skills can be in both. */
+  slashCommands: string[];
+  skills: string[];
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** The agent is compacting its context: it writes nothing until that is done. */
+  compacting: boolean;
+  usageLimit: UsageLimit | null;
+  /** When the host received the turn now running (Unix ms); null between turns or when unknown. */
+  turnStartedAt: number | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** The agent's plan, in its order; replaced whole. Empty when it keeps none. */
+  plan: PlanStep[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

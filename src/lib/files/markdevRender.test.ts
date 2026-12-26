@@ -60,6 +60,8 @@ describe("markdevRender IPC", () => {
     // Both location fields go across, as null: Rust refuses one without the
     // other, so they must never be sent half-filled.
     expect(invoke).toHaveBeenCalledWith("cmd_markdown_render", { text: "# Hello", repoPath: null, filePath: null });
+    await renderMarkDevMarkdown("# Hello", null, true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_markdown_render", { text: "# Hello", repoPath: null, filePath: null, githubText: true });
     expect(rendered).toEqual(answer);
   });
 

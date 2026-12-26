@@ -124,7 +124,7 @@ fn try_lock(_file: &File) -> std::io::Result<bool> {
 /// already stopped, and a daemon starting at that instant could be refused as
 /// a second owner. `LOCK_UN` ends the lock on the description itself.
 #[cfg(unix)]
-fn unlock(file: &File) {
+pub(crate) fn unlock(file: &File) {
     use std::os::unix::io::AsRawFd;
     loop {
         // SAFETY: a valid descriptor owned by `file` for the whole call.
@@ -401,7 +401,7 @@ pub fn status_with_legacy(
 #[tauri::command(async)]
 pub async fn cmd_daemon_status() -> DaemonStatus {
     let app_version = env!("CARGO_PKG_VERSION");
-    tauri::async_runtime::spawn_blocking(daemon_status)
+    crate::logging::on_blocking_pool(daemon_status)
         .await
         .unwrap_or_else(|error| DaemonStatus {
             running: false,

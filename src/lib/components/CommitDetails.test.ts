@@ -36,7 +36,7 @@ describe("CommitDetails", () => {
         selected: null,
         manvi: { state: "ready", mode: "cloud", model: "claude-sonnet-5-5", selection: { provider: "anthropic", model: "claude-sonnet-5-5" } },
       } as unknown as AiStatus,
-      claudeCredential: { status: { keySaved: true, account: null, accountError: null }, error: null },
+      claudeCredential: { status: { keySaved: true, account: null, accountError: null, keyStoreAvailable: true, keyStoreError: null }, error: null },
     });
     expect(readiness.ready).toBe(true);
     expect(describeAiTarget(readiness)).toBe("claude-sonnet-5-5 (Claude API, via Manvi)");

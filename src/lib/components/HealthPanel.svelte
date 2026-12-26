@@ -114,6 +114,7 @@
   import { vulnerabilityEmptyMessage, type SectionCount } from "../health/counts";
   import { withoutTrailingPeriod } from "../format";
   import { keyedList } from "../ui/eachKeys";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
   import HostLoadSection from "./health/HostLoadSection.svelte";
@@ -764,8 +765,12 @@
     }
   }
 
-  /** The rendered text behind both "Copy report" and "Fix with MANVI". */
-  function renderedReport(): string | null {
+  /**
+   * The rendered text behind both "Copy report" and "Fix with MANVI". Pass
+   * `null` as `secrets` when no scan has been shown; leave it out for text
+   * that is only about dependencies.
+   */
+  function renderedReport(secrets?: SecretsReport | null): string | null {
     const current = report;
     const repoPath = $repoStore.currentPath;
     if (!current || !repoPath) return null;
@@ -780,7 +785,7 @@
             walk_incomplete: deadSymbolsIncomplete,
           }
         : null;
-    const text = formatHealthReport(current, repoPath, dependabot, codeScanning, deadCode);
+    const text = formatHealthReport(current, repoPath, dependabot, codeScanning, deadCode, secrets);
     const stamps: string[] = [];
     if (dependabot && dependabotCheckedAt !== null) {
       stamps.push(
@@ -792,6 +797,12 @@
         `Code scanning checked at: ${dependabotFreshness(codeScanningCheckedAt).iso} (result may be cached)`,
       );
     }
+    // A rescan that failed keeps the last result on screen, beside its age.
+    if (secrets && secrets.scanned_at_ms > 0) {
+      stamps.push(
+        `Working-tree secrets scanned at: ${new Date(secrets.scanned_at_ms).toISOString()} (result may be cached)`,
+      );
+    }
     if (stamps.length === 0) return text;
     return `${text}\n${stamps.join("\n")}`;
   }
@@ -800,7 +811,7 @@
   const planCopyFlash = createCopyFlash((value) => (planCopied = value));
 
   async function copyReport() {
-    const text = renderedReport();
+    const text = renderedReport(secretsReport);
     if (!text) return;
     await copyFlash.copy(text);
   }
@@ -811,7 +822,7 @@
    */
   async function fixWithManvi() {
     const repoPath = $repoStore.currentPath;
-    const text = renderedReport();
+    const text = renderedReport(secretsReport);
     if (!repoPath || !text || fixing) return;
     fixInflight?.cancel();
     const guard = createAsyncGuard();
@@ -1692,7 +1703,9 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textMuted">{plan.text}</div>
+                <div class="leading-relaxed text-textMuted" data-testid="health-plan-text">
+                  <MarkdownBody source={plan.text} class="select-text" />
+                </div>
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">
@@ -2065,18 +2078,20 @@
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
+
+    <!-- About this machine, not this repository's scan, so both sit outside the
+         state chain: a scan that is loading or failed, or no open repository,
+         must not take host load, its relief controls or terminal recovery off
+         the page. Last, because they are context for the findings above rather
+         than part of them. -->
+    <TerminalIncidentsSection />
+
+    <HealthSection id="host-load">
+      <HostLoadSection />
+      <HostReliefSection />
+    </HealthSection>
   </PageBody>
 </div>

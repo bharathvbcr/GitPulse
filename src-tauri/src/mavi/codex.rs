@@ -13,11 +13,12 @@ use crate::acp::protocol::{
 };
 use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
 use crate::remote::codex_app_server::{
-    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexLaunchConfig,
+    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexError, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use waylode_protocol::wire::ApprovalDecisionKind;
 
 /// Maps a Mavi permission mode onto immutable Codex host-owned policy settings.
@@ -36,10 +37,9 @@ pub fn codex_policy_for_mode(
     }
     match mode {
         "inspect" => Ok((CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly)),
-        "ask" => Ok((
-            CodexApprovalPolicy::OnRequest,
-            CodexSandboxMode::WorkspaceWrite,
-        )),
+        // Read-only, as `terminal_command`'s table has it: with a writable
+        // sandbox Codex edits files without asking anyone.
+        "ask" => Ok((CodexApprovalPolicy::OnRequest, CodexSandboxMode::ReadOnly)),
         "plan" => Ok((CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)),
         "edit" => Ok((
             CodexApprovalPolicy::OnFailure,
@@ -79,9 +79,217 @@ pub struct TranslatedCodexNotification {
     pub cost_usd: Option<f64>,
 }
 
+/// Kind of streaming content block tracked by [`StreamTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBlockKind {
+    Text,
+    Thinking,
+}
+
+/// Normalizes Codex and ACP incremental deltas into Claude Code's
+/// `stream_event` lifecycle (`message_start`, `content_block_start`, indexed
+/// `content_block_delta`, `content_block_stop`, then a final `assistant`
+/// message with the same id). The timeline reducer resolves a delta by its
+/// block `index` under the current message, so a bare delta is dropped; and
+/// deltas are live-only, so only the final message survives a replay.
+#[derive(Debug)]
+pub struct StreamTracker {
+    prefix: &'static str,
+    next_message_seq: u64,
+    message_id: Option<String>,
+    next_block_index: usize,
+    active_block: Option<(usize, StreamBlockKind)>,
+    active_buffer: String,
+    completed_blocks: Vec<(StreamBlockKind, String)>,
+}
+
+impl StreamTracker {
+    pub fn new(prefix: &'static str) -> Self {
+        Self {
+            prefix,
+            next_message_seq: 0,
+            message_id: None,
+            next_block_index: 0,
+            active_block: None,
+            active_buffer: String::new(),
+            completed_blocks: Vec::new(),
+        }
+    }
+
+    fn alloc_message_id(&mut self) -> String {
+        self.next_message_seq += 1;
+        format!("{}-msg-{}", self.prefix, self.next_message_seq)
+    }
+
+    fn ensure_message(&mut self, out: &mut Vec<String>) {
+        if self.message_id.is_some() {
+            return;
+        }
+        let id = self.alloc_message_id();
+        self.message_id = Some(id.clone());
+        self.next_block_index = 0;
+        self.active_block = None;
+        self.active_buffer.clear();
+        self.completed_blocks.clear();
+        out.push(
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": { "id": id }
+                }
+            })
+            .to_string(),
+        );
+    }
+
+    fn close_active_block(&mut self, out: &mut Vec<String>) {
+        let Some((index, kind)) = self.active_block.take() else {
+            return;
+        };
+        out.push(
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_stop",
+                    "index": index
+                }
+            })
+            .to_string(),
+        );
+        let text = std::mem::take(&mut self.active_buffer);
+        self.completed_blocks.push((kind, text));
+    }
+
+    /// Appends a streaming text or thinking delta, opening `message_start` and
+    /// a `content_block_start` with the next `index` as needed.
+    pub fn push_delta(&mut self, kind: StreamBlockKind, text: &str, out: &mut Vec<String>) {
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_message(out);
+        if self.active_block.is_some_and(|(_, active)| active != kind) {
+            self.close_active_block(out);
+        }
+        let index = match self.active_block {
+            Some((idx, _)) => idx,
+            None => {
+                let idx = self.next_block_index;
+                self.next_block_index += 1;
+                self.active_block = Some((idx, kind));
+                self.active_buffer.clear();
+                let content_block = match kind {
+                    StreamBlockKind::Text => json!({ "type": "text", "text": "" }),
+                    StreamBlockKind::Thinking => json!({ "type": "thinking", "thinking": "" }),
+                };
+                out.push(
+                    json!({
+                        "type": "stream_event",
+                        "event": {
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": content_block
+                        }
+                    })
+                    .to_string(),
+                );
+                idx
+            }
+        };
+        let delta = match kind {
+            StreamBlockKind::Text => json!({ "type": "text_delta", "text": text }),
+            StreamBlockKind::Thinking => json!({ "type": "thinking_delta", "thinking": text }),
+        };
+        out.push(
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": delta
+                }
+            })
+            .to_string(),
+        );
+        self.active_buffer.push_str(text);
+    }
+
+    /// Closes any open block and emits the final `assistant` message under the
+    /// streamed message id, so the live blocks finish in place and the prose
+    /// is kept for a replay. Does nothing when no message is being streamed.
+    pub fn flush_message(&mut self, out: &mut Vec<String>) {
+        self.close_active_block(out);
+        let Some(msg_id) = self.message_id.take() else {
+            return;
+        };
+        self.next_block_index = 0;
+        let content: Vec<Value> = self
+            .completed_blocks
+            .drain(..)
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(kind, text)| match kind {
+                StreamBlockKind::Text => json!({ "type": "text", "text": text }),
+                StreamBlockKind::Thinking => json!({ "type": "thinking", "thinking": text }),
+            })
+            .collect();
+        if !content.is_empty() {
+            out.push(
+                json!({
+                    "type": "assistant",
+                    "message": {
+                        "id": msg_id,
+                        "role": "assistant",
+                        "content": content
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    /// Finishes a completed assistant text message (Codex `item/completed`
+    /// `agentMessage`). The complete text replaces what was streamed for it,
+    /// so the prose is emitted once, under the streamed message id.
+    pub fn finish_text_message(&mut self, final_text: Option<String>, out: &mut Vec<String>) {
+        if self.message_id.is_some() {
+            self.close_active_block(out);
+            if let Some(text) = final_text {
+                if let Some((_, last_text)) = self
+                    .completed_blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|(kind, _)| *kind == StreamBlockKind::Text)
+                {
+                    *last_text = text;
+                } else if !text.is_empty() {
+                    self.completed_blocks.push((StreamBlockKind::Text, text));
+                }
+            }
+            self.flush_message(out);
+        } else if let Some(text) = final_text.filter(|t| !t.is_empty()) {
+            let msg_id = self.alloc_message_id();
+            out.push(
+                json!({
+                    "type": "assistant",
+                    "message": {
+                        "id": msg_id,
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": text }]
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+}
+
 /// Translates a `CodexNotification` from `codex app-server` into Mavi's
-/// timeline event vocabulary.
-pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCodexNotification {
+/// timeline event vocabulary. `tracker` carries the message being streamed
+/// from one notification to the next.
+pub fn translate_codex_notification(
+    tracker: &mut StreamTracker,
+    notif: &CodexNotification,
+) -> TranslatedCodexNotification {
     let mut out = TranslatedCodexNotification::default();
     let params = &notif.params;
 
@@ -101,30 +309,12 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
         }
         "item/agentMessage/delta" | "agentMessage/delta" | "codex/event/agent_message_delta" => {
             if let Some(delta) = extract_delta_text(params) {
-                out.lines.push(
-                    json!({
-                        "type": "stream_event",
-                        "event": {
-                            "type": "content_block_delta",
-                            "delta": { "type": "text_delta", "text": delta }
-                        }
-                    })
-                    .to_string(),
-                );
+                tracker.push_delta(StreamBlockKind::Text, delta, &mut out.lines);
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
             if let Some(delta) = extract_delta_text(params) {
-                out.lines.push(
-                    json!({
-                        "type": "stream_event",
-                        "event": {
-                            "type": "content_block_delta",
-                            "delta": { "type": "thinking_delta", "thinking": delta }
-                        }
-                    })
-                    .to_string(),
-                );
+                tracker.push_delta(StreamBlockKind::Thinking, delta, &mut out.lines);
             }
         }
         "item/started" | "item/completed" => {
@@ -135,18 +325,7 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             match item_type {
                 "agentMessage" | "agent_message" => {
                     if completed {
-                        if let Some(text) = extract_item_text(item) {
-                            out.lines.push(
-                                json!({
-                                    "type": "assistant",
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": [{ "type": "text", "text": text }]
-                                    }
-                                })
-                                .to_string(),
-                            );
-                        }
+                        tracker.finish_text_message(extract_item_text(item), &mut out.lines);
                     }
                 }
                 "commandExecution" | "command_execution" => {
@@ -156,6 +335,7 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if !completed {
+                        tracker.flush_message(&mut out.lines);
                         out.lines.push(
                             json!({
                                 "type": "assistant",
@@ -210,6 +390,7 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                     }
                     let item_id = item.get("id").and_then(Value::as_str).unwrap_or("edit");
                     if completed {
+                        tracker.flush_message(&mut out.lines);
                         if let Some(first) = paths.first() {
                             out.lines.push(
                                 json!({
@@ -243,6 +424,7 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                         .and_then(Value::as_str)
                         .unwrap_or("mcp_tool");
                     if !completed {
+                        tracker.flush_message(&mut out.lines);
                         out.lines.push(
                             json!({
                                 "type": "assistant",
@@ -306,6 +488,8 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             ));
         }
         "turn/completed" => {
+            // Whatever is still streaming ends with the turn.
+            tracker.flush_message(&mut out.lines);
             let status = params
                 .get("status")
                 .or_else(|| params.pointer("/turn/status"))
@@ -350,10 +534,16 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     if let Some(cmd) = parsed_params.get("command") {
         input["command"] = cmd.clone();
     }
+    if let Some(cwd) = parsed_params.get("cwd") {
+        input["cwd"] = cwd.clone();
+    }
     if let Some(reason) = parsed_params.get("reason") {
         input["reason"] = reason.clone();
     }
-    if let Some(changes) = parsed_params.get("changes") {
+    if let Some(changes) = parsed_params
+        .get("changes")
+        .or_else(|| parsed_params.get("fileChanges"))
+    {
         input["changes"] = changes.clone();
     }
 
@@ -378,37 +568,22 @@ pub struct TranslatedAcpEvent {
 }
 
 /// Translates an [`AcpEvent`] (`session/update` or `session/request_permission`)
-/// into Mavi's NDJSON timeline format.
-pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
+/// into Mavi's NDJSON timeline format. `tracker` carries the message being
+/// streamed from one event to the next; ACP sends chunks only, so the final
+/// `assistant` message comes from the tracker (a tool call, the end of the
+/// prompt or the stream closing flushes it).
+pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> TranslatedAcpEvent {
     let mut out = TranslatedAcpEvent::default();
     match event {
         AcpEvent::SessionUpdate(SessionUpdateNotification { update, .. }) => match update {
             SessionUpdate::AgentMessageChunk { content } => {
                 if let Some(text) = content.as_text() {
-                    out.lines.push(
-                        json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_delta",
-                                "delta": { "type": "text_delta", "text": text }
-                            }
-                        })
-                        .to_string(),
-                    );
+                    tracker.push_delta(StreamBlockKind::Text, text, &mut out.lines);
                 }
             }
             SessionUpdate::AgentThoughtChunk { content } => {
                 if let Some(text) = content.as_text() {
-                    out.lines.push(
-                        json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_delta",
-                                "delta": { "type": "thinking_delta", "thinking": text }
-                            }
-                        })
-                        .to_string(),
-                    );
+                    tracker.push_delta(StreamBlockKind::Thinking, text, &mut out.lines);
                 }
             }
             SessionUpdate::ToolCall {
@@ -419,6 +594,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 locations,
                 ..
             } => {
+                tracker.flush_message(&mut out.lines);
                 for loc in locations {
                     if !out.touched_paths.contains(&loc.path) {
                         out.touched_paths.push(loc.path.clone());
@@ -493,6 +669,14 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 Some("execute") => "Bash",
                 _ => req.params.tool_call.title.as_deref().unwrap_or("Tool"),
             };
+            let mut input = json!({
+                "title": req.params.tool_call.title,
+                "raw_input": req.params.tool_call.raw_input,
+                "options": req.params.options,
+            });
+            if !req.params.tool_call.locations.is_empty() {
+                input["locations"] = json!(req.params.tool_call.locations);
+            }
             out.lines.push(
                 json!({
                     "type": "control_request",
@@ -500,11 +684,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                     "request": {
                         "subtype": "can_use_tool",
                         "tool_name": tool_name,
-                        "input": {
-                            "title": req.params.tool_call.title,
-                            "raw_input": req.params.tool_call.raw_input,
-                            "options": req.params.options,
-                        },
+                        "input": input,
                         "tool_use_id": req.request_id,
                     }
                 })
@@ -521,7 +701,9 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
         AcpEvent::DiagnosticLine(line) => {
             out.lines.extend(super::wire::from_process(line.clone()));
         }
-        AcpEvent::Closed => {}
+        AcpEvent::Closed => {
+            tracker.flush_message(&mut out.lines);
+        }
     }
     out
 }
@@ -531,6 +713,8 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
+        /// Told whether the agent took the turn, when someone waits to know.
+        taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     },
     Answer {
         request_id: String,
@@ -538,6 +722,46 @@ pub(crate) enum BackendControl {
     },
     Interrupt,
     Stop,
+}
+
+/// Answers whoever waits to know whether a turn was taken.
+fn tell_taken(
+    taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    outcome: Result<(), String>,
+) {
+    if let Some(taken) = taken {
+        let _ = taken.send(outcome);
+    }
+}
+
+/// How long an agent's last output is waited for once it has exited, and its
+/// exit once it has closed its output.
+const EXIT_DRAIN: Duration = Duration::from_millis(1500);
+/// How often a driver looks whether its agent has exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
+/// Waits until the agent has exited by itself, and says how. The process is
+/// asked, not only its output: a program it started can hold that open.
+async fn agent_exit(
+    poll: impl Fn() -> Option<std::io::Result<std::process::ExitStatus>>,
+) -> (String, bool) {
+    loop {
+        match poll() {
+            Some(Ok(status)) => return (super::session::describe_exit(status), status.success()),
+            Some(Err(e)) => return (format!("could not be waited on: {e}"), false),
+            None => tokio::time::sleep(EXIT_POLL).await,
+        }
+    }
+}
+
+/// [`agent_exit`] for an agent whose output has closed. One that still runs
+/// can do nothing more for the thread; its driver stops it.
+async fn exit_after_output(
+    poll: impl Fn() -> Option<std::io::Result<std::process::ExitStatus>>,
+) -> (String, bool) {
+    tokio::time::timeout(EXIT_DRAIN, agent_exit(poll))
+        .await
+        .unwrap_or_else(|_| ("closed its output while still running".into(), false))
 }
 
 /// Spawns a background driver thread running a `CodexAppServerClient` session
@@ -585,7 +809,11 @@ pub(crate) fn spawn_codex_driver(
                 return;
             }
             let thread_res = match resume_thread_id.as_deref() {
-                Some(id) => client.thread_resume(id).await,
+                Some(id) => {
+                    client
+                        .thread_resume_with_options(id, model.as_deref())
+                        .await
+                }
                 None => client.thread_start_with_options(model.as_deref()).await,
             };
             let thread_id = match thread_res {
@@ -612,9 +840,10 @@ pub(crate) fn spawn_codex_driver(
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
             let notif_turn = Arc::clone(&active_turn_id);
-            let notif_task = tokio::spawn(async move {
+            let mut notif_task = tokio::spawn(async move {
+                let mut stream_tracker = StreamTracker::new("codex");
                 while let Some(notif) = notif_client.next_notification().await {
-                    let translated = translate_codex_notification(&notif);
+                    let translated = translate_codex_notification(&mut stream_tracker, &notif);
                     if let Some(tid) = translated.started_turn_id {
                         *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(tid);
                     }
@@ -640,14 +869,28 @@ pub(crate) fn spawn_codex_driver(
                 }
             });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
+            let exit = loop {
+                let cmd = tokio::select! {
+                    cmd = ctrl_rx.recv() => cmd,
+                    exit = agent_exit(|| client.poll_exit()) => {
+                        // What it said last still goes ahead of its end.
+                        let _ = tokio::time::timeout(EXIT_DRAIN, &mut notif_task).await;
+                        break exit;
+                    }
+                    _ = &mut notif_task => {
+                        break exit_after_output(|| client.poll_exit()).await;
+                    }
+                };
+                let Some(cmd) = cmd else {
+                    break ("ended".to_owned(), false);
+                };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
                         match client.turn_start(&thread_id, &text, None).await {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
+                                tell_taken(taken, Ok(()));
                             }
                             Err(err) => {
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -660,6 +903,13 @@ pub(crate) fn spawn_codex_driver(
                                     })
                                     .to_string(),
                                 ));
+                                // Without an answer in time the turn may have
+                                // begun all the same.
+                                let outcome = match err {
+                                    CodexError::RpcTimeout(_) => Ok(()),
+                                    refused => Err(refused.to_string()),
+                                };
+                                tell_taken(taken, outcome);
                             }
                         }
                     }
@@ -686,20 +936,14 @@ pub(crate) fn spawn_codex_driver(
                             }
                         }
                     }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                    BackendControl::Stop => break ("stopped".to_owned(), true),
                 }
-            }
+            };
 
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            let _ = msg_tx.send(super::session::Msg::Exit(exit));
         });
     })
     .map_err(|e| e.to_string())?;
@@ -714,6 +958,7 @@ pub(crate) fn spawn_acp_driver(
     config: AcpLaunchConfig,
     cwd: String,
     model: Option<String>,
+    guidance: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -731,6 +976,8 @@ pub(crate) fn spawn_acp_driver(
             return;
         };
         rt.block_on(async move {
+            // ACP has no field for it, so it goes ahead of the first message.
+            let mut guidance = guidance;
             let client = match AcpClient::spawn(config, None) {
                 Ok(c) => {
                     if let Some(group) = c.pid() {
@@ -774,12 +1021,19 @@ pub(crate) fn spawn_acp_driver(
                 .to_string(),
             ));
 
+            // Shared with the prompt task below, which ends the message when
+            // the prompt returns.
+            let stream_tracker = Arc::new(Mutex::new(StreamTracker::new("acp")));
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
-            let ev_task = tokio::spawn(async move {
+            let ev_tracker = Arc::clone(&stream_tracker);
+            let mut ev_task = tokio::spawn(async move {
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
-                    let translated = translate_acp_event(&ev);
+                    let translated = {
+                        let mut tracker = ev_tracker.lock().unwrap_or_else(|p| p.into_inner());
+                        translate_acp_event(&mut tracker, &ev)
+                    };
                     for line in translated.lines {
                         if ev_tx.send(super::session::Msg::Line(line)).is_err() {
                             return;
@@ -791,15 +1045,46 @@ pub(crate) fn spawn_acp_driver(
                 }
             });
 
-            let mut stopped = false;
-            while let Some(cmd) = ctrl_rx.recv().await {
+            let exit = loop {
+                let cmd = tokio::select! {
+                    cmd = ctrl_rx.recv() => cmd,
+                    exit = agent_exit(|| client.poll_exit()) => {
+                        // What it said last still goes ahead of its end.
+                        let _ = tokio::time::timeout(EXIT_DRAIN, &mut ev_task).await;
+                        break exit;
+                    }
+                    _ = &mut ev_task => {
+                        break exit_after_output(|| client.poll_exit()).await;
+                    }
+                };
+                let Some(cmd) = cmd else {
+                    break ("ended".to_owned(), false);
+                };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
+                        // Its answer comes only when the turn is over.
+                        tell_taken(taken, Ok(()));
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
+                        let turn_tracker = Arc::clone(&stream_tracker);
+                        let prompt: Vec<ContentBlock> = guidance
+                            .take()
+                            .into_iter()
+                            .chain([text])
+                            .map(ContentBlock::text)
+                            .collect();
                         tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
+                            let answer = c.prompt(sid, prompt).await;
+                            // The turn is over once its last text is in the
+                            // thread, not when the answer overtakes it.
+                            let _ = tokio::time::timeout(EXIT_DRAIN, async {
+                                while c.events_waiting() > 0 {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            })
+                            .await;
+                            let line = match answer {
                                 Ok(res) => {
                                     let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
                                     let subtype = match res.stop_reason {
@@ -829,6 +1114,16 @@ pub(crate) fn spawn_acp_driver(
                                     .to_string()
                                 }
                             };
+                            // The final message goes ahead of the `result`
+                            // that ends its turn.
+                            let mut flushed = Vec::new();
+                            turn_tracker
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .flush_message(&mut flushed);
+                            for flushed_line in flushed {
+                                let _ = tx.send(super::session::Msg::Line(flushed_line));
+                            }
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
                     }
@@ -868,19 +1163,13 @@ pub(crate) fn spawn_acp_driver(
                     BackendControl::Interrupt => {
                         let _ = client.cancel(&session_id).await;
                     }
-                    BackendControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                    BackendControl::Stop => break ("stopped".to_owned(), true),
                 }
-            }
+            };
 
             ev_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            let _ = msg_tx.send(super::session::Msg::Exit(exit));
         });
     })
     .map_err(|e| e.to_string())?;
@@ -965,10 +1254,7 @@ mod tests {
     fn codex_policy_mapping_enforces_bypass_acknowledgement() {
         assert_eq!(
             codex_policy_for_mode("ask", false).unwrap(),
-            (
-                CodexApprovalPolicy::OnRequest,
-                CodexSandboxMode::WorkspaceWrite
-            )
+            (CodexApprovalPolicy::OnRequest, CodexSandboxMode::ReadOnly)
         );
         assert_eq!(
             codex_policy_for_mode("plan", false).unwrap(),
@@ -994,28 +1280,37 @@ mod tests {
 
     #[test]
     fn translates_codex_turn_delta_diff_cost_and_completion_into_mavi_events() {
-        let delta = translate_codex_notification(&CodexNotification {
-            method: "item/agentMessage/delta".into(),
-            params: json!({ "delta": "Hello " }),
-        });
-        let prep_delta = wire::prepare(delta.lines[0].clone());
+        let mut tracker = StreamTracker::new("codex");
+        let delta = translate_codex_notification(
+            &mut tracker,
+            &CodexNotification {
+                method: "item/agentMessage/delta".into(),
+                params: json!({ "delta": "Hello " }),
+            },
+        );
+        // message_start, content_block_start, then the delta itself.
+        assert_eq!(delta.lines.len(), 3);
+        let prep_delta = wire::prepare(delta.lines[2].clone());
         assert!(!prep_delta.keep, "deltas remain live-only");
         assert_eq!(
             prep_delta.value.unwrap()["event"]["delta"]["text"],
             "Hello "
         );
 
-        let diff = translate_codex_notification(&CodexNotification {
-            method: "item/completed".into(),
-            params: json!({
-                "item": {
-                    "id": "fc-1",
-                    "type": "fileChange",
-                    "changes": [{ "path": "src/auth.rs", "kind": "modify" }],
-                    "diff": "@@ -1 +1 @@\n-old\n+new"
-                }
-            }),
-        });
+        let diff = translate_codex_notification(
+            &mut StreamTracker::new("codex"),
+            &CodexNotification {
+                method: "item/completed".into(),
+                params: json!({
+                    "item": {
+                        "id": "fc-1",
+                        "type": "fileChange",
+                        "changes": [{ "path": "src/auth.rs", "kind": "modify" }],
+                        "diff": "@@ -1 +1 @@\n-old\n+new"
+                    }
+                }),
+            },
+        );
         assert_eq!(diff.touched_paths, vec!["src/auth.rs"]);
         assert_eq!(diff.lines.len(), 2);
         let edit_line: Value = serde_json::from_str(&diff.lines[0]).unwrap();
@@ -1025,14 +1320,228 @@ mod tests {
             "src/auth.rs"
         );
 
-        let completed = translate_codex_notification(&CodexNotification {
-            method: "turn/completed".into(),
-            params: json!({ "status": "completed", "totalCostUsd": 0.125 }),
-        });
+        let completed = translate_codex_notification(
+            &mut StreamTracker::new("codex"),
+            &CodexNotification {
+                method: "turn/completed".into(),
+                params: json!({ "status": "completed", "totalCostUsd": 0.125 }),
+            },
+        );
         assert_eq!(completed.cost_usd, Some(0.125));
         let prep_done = wire::prepare(completed.lines[0].clone());
         assert_eq!(prep_done.signal, Signal::TurnEnded);
         assert_eq!(prep_done.value.unwrap()["total_cost_usd"], 0.125);
+    }
+
+    fn codex(tracker: &mut StreamTracker, method: &str, params: Value) -> Vec<Value> {
+        let notif = CodexNotification {
+            method: method.into(),
+            params,
+        };
+        translate_codex_notification(tracker, &notif)
+            .lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn acp_update(tracker: &mut StreamTracker, update: SessionUpdate) -> Vec<Value> {
+        let ev = AcpEvent::SessionUpdate(SessionUpdateNotification {
+            session_id: "s-1".into(),
+            update,
+        });
+        translate_acp_event(tracker, &ev)
+            .lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn codex_stream_opens_indexed_blocks_and_flushes_at_turn_end() {
+        let mut tracker = StreamTracker::new("codex");
+        let mut parsed = codex(
+            &mut tracker,
+            "item/reasoning/summaryTextDelta",
+            json!({ "delta": "Checking files..." }),
+        );
+        parsed.extend(codex(
+            &mut tracker,
+            "item/agentMessage/delta",
+            json!({ "delta": "Done." }),
+        ));
+        parsed.extend(codex(
+            &mut tracker,
+            "turn/completed",
+            json!({ "status": "completed" }),
+        ));
+
+        // message_start, block 0 start/delta/stop (thinking), block 1
+        // start/delta/stop (text), the final assistant message, the result.
+        assert_eq!(parsed.len(), 9);
+        assert_eq!(parsed[0]["event"]["type"], "message_start");
+        assert_eq!(parsed[1]["event"]["type"], "content_block_start");
+        assert_eq!(parsed[1]["event"]["index"], 0);
+        assert_eq!(parsed[1]["event"]["content_block"]["type"], "thinking");
+        assert_eq!(parsed[2]["event"]["index"], 0);
+        assert_eq!(parsed[2]["event"]["delta"]["type"], "thinking_delta");
+        assert_eq!(parsed[3]["event"]["type"], "content_block_stop");
+        assert_eq!(parsed[3]["event"]["index"], 0);
+        assert_eq!(parsed[4]["event"]["type"], "content_block_start");
+        assert_eq!(parsed[4]["event"]["index"], 1);
+        assert_eq!(parsed[4]["event"]["content_block"]["type"], "text");
+        assert_eq!(parsed[5]["event"]["index"], 1);
+        assert_eq!(parsed[5]["event"]["delta"]["type"], "text_delta");
+        assert_eq!(parsed[6]["event"]["type"], "content_block_stop");
+        assert_eq!(parsed[6]["event"]["index"], 1);
+        assert_eq!(parsed[7]["type"], "assistant");
+        assert_eq!(
+            parsed[7]["message"]["id"],
+            parsed[0]["event"]["message"]["id"]
+        );
+        assert_eq!(
+            parsed[7]["message"]["content"],
+            json!([
+                { "type": "thinking", "thinking": "Checking files..." },
+                { "type": "text", "text": "Done." }
+            ])
+        );
+        assert_eq!(parsed[8]["type"], "result");
+    }
+
+    #[test]
+    fn codex_completed_message_reuses_the_streamed_id_and_is_emitted_once() {
+        let mut tracker = StreamTracker::new("codex");
+        let streamed = codex(
+            &mut tracker,
+            "item/agentMessage/delta",
+            json!({ "delta": "Hel" }),
+        );
+        let done = codex(
+            &mut tracker,
+            "item/completed",
+            json!({ "item": { "type": "agentMessage", "text": "Hello" } }),
+        );
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0]["event"]["type"], "content_block_stop");
+        assert_eq!(done[1]["type"], "assistant");
+        assert_eq!(
+            done[1]["message"]["id"],
+            streamed[0]["event"]["message"]["id"]
+        );
+        assert_eq!(
+            done[1]["message"]["content"],
+            json!([{ "type": "text", "text": "Hello" }])
+        );
+        // Nothing is left to flush, so the turn end adds only its result.
+        let end = codex(
+            &mut tracker,
+            "turn/completed",
+            json!({ "status": "completed" }),
+        );
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["type"], "result");
+
+        // A message that was never streamed still arrives whole, and the next
+        // streamed message gets an id of its own.
+        let whole = codex(
+            &mut tracker,
+            "item/completed",
+            json!({ "item": { "type": "agentMessage", "text": "Second" } }),
+        );
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0]["message"]["content"][0]["text"], "Second");
+        let next = codex(
+            &mut tracker,
+            "item/agentMessage/delta",
+            json!({ "delta": "x" }),
+        );
+        let ids = [
+            &done[1]["message"]["id"],
+            &whole[0]["message"]["id"],
+            &next[0]["event"]["message"]["id"],
+        ];
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    }
+
+    #[test]
+    fn codex_tool_start_closes_the_streamed_message_first() {
+        let mut tracker = StreamTracker::new("codex");
+        codex(
+            &mut tracker,
+            "item/agentMessage/delta",
+            json!({ "delta": "Running tests." }),
+        );
+        let started = codex(
+            &mut tracker,
+            "item/started",
+            json!({ "item": { "id": "cmd-1", "type": "commandExecution", "command": "ls" } }),
+        );
+        assert_eq!(started.len(), 3);
+        assert_eq!(started[0]["event"]["type"], "content_block_stop");
+        assert_eq!(
+            started[1]["message"]["content"][0]["text"],
+            "Running tests."
+        );
+        assert_eq!(started[2]["message"]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn acp_chunks_become_indexed_deltas_and_a_final_assistant_message() {
+        let mut tracker = StreamTracker::new("acp");
+        let mut parsed = acp_update(
+            &mut tracker,
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("Planning "),
+            },
+        );
+        for chunk in ["Here is ", "the fix."] {
+            parsed.extend(acp_update(
+                &mut tracker,
+                SessionUpdate::AgentMessageChunk {
+                    content: ContentBlock::text(chunk),
+                },
+            ));
+        }
+        // What the driver does when the prompt returns.
+        let mut tail = Vec::new();
+        tracker.flush_message(&mut tail);
+        parsed.extend(
+            tail.iter()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap()),
+        );
+
+        assert_eq!(parsed.len(), 9);
+        assert_eq!(parsed[0]["event"]["type"], "message_start");
+        assert_eq!(parsed[1]["event"]["index"], 0);
+        assert_eq!(parsed[1]["event"]["content_block"]["type"], "thinking");
+        assert_eq!(parsed[2]["event"]["index"], 0);
+        assert_eq!(parsed[3]["event"]["type"], "content_block_stop");
+        assert_eq!(parsed[4]["event"]["index"], 1);
+        assert_eq!(parsed[4]["event"]["content_block"]["type"], "text");
+        assert_eq!(parsed[5]["event"]["delta"]["text"], "Here is ");
+        assert_eq!(parsed[6]["event"]["index"], 1);
+        assert_eq!(parsed[6]["event"]["delta"]["text"], "the fix.");
+        assert_eq!(parsed[7]["event"]["type"], "content_block_stop");
+        assert_eq!(parsed[8]["type"], "assistant");
+        assert_eq!(
+            parsed[8]["message"]["id"],
+            parsed[0]["event"]["message"]["id"]
+        );
+        assert_eq!(
+            parsed[8]["message"]["content"],
+            json!([
+                { "type": "thinking", "thinking": "Planning " },
+                { "type": "text", "text": "Here is the fix." }
+            ])
+        );
+        let kept = wire::prepare(tail.last().unwrap().clone());
+        assert!(kept.keep, "the final message survives a replay");
+
+        // A second flush has nothing to say.
+        let mut again = Vec::new();
+        tracker.flush_message(&mut again);
+        assert!(again.is_empty());
     }
 
     #[test]
@@ -1044,7 +1553,8 @@ mod tests {
             turn_id: "turn-1".into(),
             method: "item/commandExecution/requestApproval".into(),
             summary: "cargo test".into(),
-            canonical_bytes: r#"{"command":"cargo test","reason":"Run tests"}"#.into(),
+            canonical_bytes: r#"{"command":"cargo test","cwd":"/w/sub","reason":"Run tests"}"#
+                .into(),
             input_sha256: "abc123".into(),
         };
         let line = translate_codex_approval(&req);
@@ -1060,6 +1570,7 @@ mod tests {
         let (tool, input) = pending.peek("item-cmd-7").unwrap();
         assert_eq!(tool, "Bash");
         assert_eq!(input["command"], "cargo test");
+        assert_eq!(input["cwd"], "/w/sub");
     }
 
     #[test]
@@ -1078,7 +1589,7 @@ mod tests {
                 }],
             },
         });
-        let translated = translate_acp_event(&update_ev);
+        let translated = translate_acp_event(&mut StreamTracker::new("acp"), &update_ev);
         assert_eq!(translated.touched_paths, vec!["src/lib.rs"]);
         let v: Value = serde_json::from_str(&translated.lines[0]).unwrap();
         assert_eq!(v["message"]["content"][0]["name"], "Edit");
@@ -1102,7 +1613,7 @@ mod tests {
                 }],
             },
         });
-        let perm_out = translate_acp_event(&perm_ev);
+        let perm_out = translate_acp_event(&mut StreamTracker::new("acp"), &perm_ev);
         let prep = wire::prepare(perm_out.lines[0].clone());
         assert_eq!(
             prep.signal,
@@ -1115,8 +1626,13 @@ mod tests {
     /// The third way in: an ACP agent's stray output.
     #[test]
     fn an_acp_agents_stray_line_cannot_pass_for_waylodes() {
-        let lines =
-            |text: &str| translate_acp_event(&AcpEvent::DiagnosticLine(text.to_owned())).lines;
+        let lines = |text: &str| {
+            translate_acp_event(
+                &mut StreamTracker::new("acp"),
+                &AcpEvent::DiagnosticLine(text.to_owned()),
+            )
+            .lines
+        };
         assert!(lines(r#"{"type":"mavi_answered","request_id":"q1"}"#).is_empty());
         assert_eq!(lines("starting up"), ["starting up"]);
     }

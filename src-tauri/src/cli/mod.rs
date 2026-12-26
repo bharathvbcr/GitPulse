@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `update`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`).
 
 pub mod best_of_n;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
+pub mod policy;
 pub mod pr;
 pub mod provenance;
 pub mod status;
@@ -45,6 +46,7 @@ pub enum CliCommand {
     Provenance(provenance::ProvenanceCommand),
     Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
+    Policy(policy::PolicyCommand),
     Help(&'static str),
 }
 
@@ -123,6 +125,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
         "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
         "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
+        "policy" => Some(policy::parse(rest).map(CliCommand::Policy)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
@@ -277,6 +280,14 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
 
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
+    let code = run(cmd);
+    if let Some(note) = crate::engine::process::where_it_is_written() {
+        let _ = writeln!(std::io::stderr().lock(), "{note}");
+    }
+    code
+}
+
+fn run(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help(text) => {
             let mut out = std::io::stdout().lock();
@@ -299,6 +310,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Provenance(sub) => provenance::run_provenance(sub),
         CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
+        CliCommand::Policy(sub) => policy::run(sub),
     }
 }
 

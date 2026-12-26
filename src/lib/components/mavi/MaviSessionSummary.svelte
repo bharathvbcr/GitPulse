@@ -20,12 +20,15 @@
 
   let {
     summary,
+    root = null,
     loading,
     error,
     onRegenerate,
     onDismiss,
   }: {
     summary: ThreadWorkSummary | null;
+    /** The thread's own checkout; null when it runs on another machine. */
+    root?: string | null;
     loading: boolean;
     error: string | null;
     onRegenerate: () => void;
@@ -103,7 +106,7 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRegenerate}>Try again</button>
         </div>
       {:else if summary}
-        <MarkdownBody source={summary.text} class="text-xs text-textPrimary select-text" />
+        <MarkdownBody source={summary.text} repoPath={root} class="text-xs text-textPrimary select-text" />
         {#if summary.truncated || summary.warnings?.length}
           <div class="mt-2 flex flex-col gap-0.5 text-micro text-textMuted">
             {#if summary.truncated}

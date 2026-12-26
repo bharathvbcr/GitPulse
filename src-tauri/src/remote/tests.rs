@@ -183,6 +183,7 @@ done
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         rpc_timeout: Duration::from_secs(5),
+        ..CodexLaunchConfig::default_for_repo(temp.path())
     };
 
     let client = CodexAppServerClient::spawn(cfg).expect("spawn mock codex app-server");
@@ -257,6 +258,26 @@ done
     assert_eq!(intr["interrupted"], true);
 
     client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn a_codex_app_servers_builds_take_leases() {
+    let serial = crate::test_support::env::env_serial();
+    let (home, _env, bin) = crate::test_support::lease_links(&serial);
+    let config = CodexLaunchConfig::default_for_repo(home.path());
+    let command = CodexAppServerClient::launch_command(&config);
+    let path = crate::test_support::command_path(&command).unwrap();
+    assert_eq!(path[0], bin);
+    // What it would have inherited is still there behind the links.
+    assert!(path.len() > 1, "{path:?}");
+
+    // A thread's launch names its own PATH; the links still come first.
+    let mut config = config;
+    config.env.push(("PATH".into(), "/own/bin".into()));
+    let command = CodexAppServerClient::launch_command(&config);
+    let path = crate::test_support::command_path(&command).unwrap();
+    assert_eq!(path, [bin, "/own/bin".into()]);
 }
 
 #[test]

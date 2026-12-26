@@ -591,6 +591,10 @@ pub fn get_folder_file_blob(
     let mut disk_base = None;
     let bytes = match sandbox_join_canonical(&root, file_path) {
         Ok(dest) if dest.exists() => {
+            if let Some(blob) = crate::engine::asset_read::oversized_binary_blob(file_path, &dest)?
+            {
+                return Ok(blob);
+            }
             let bytes = read_working_tree_file(&dest, budget::MAX_FILE_BYTES)?;
             if with_base {
                 disk_base = Some(crate::diff::content_token(Some(&bytes)));

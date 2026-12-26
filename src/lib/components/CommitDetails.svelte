@@ -44,6 +44,10 @@
   import Skeleton from "./Skeleton.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import { commitPullRequest, unlistedPullRequestTitle } from "../github/commitPullRequest";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import { openPullRequest } from "../github/openPullRequest";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { formatPathParts } from "../files/formatPath";
   import { formatDate, shortHash, signatureLabel } from "../format";
   import { summarizeCommitFiles } from "../diff/commitFilesNotice";
@@ -186,6 +190,9 @@
   let activeParentIndex = $derived($repoStore.selectedCommitParentIndex ?? 1);
   let headerSummary = $derived(
     offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
+  );
+  let pullRequest = $derived(
+    selectedCommit ? commitPullRequest($currentPullRequests.read, selectedCommit.id, headerSummary) : null,
   );
   let headerAuthor = $derived(
     offGraph ? (readDetails?.author_name ?? "") : (selectedCommit?.author_name ?? ""),
@@ -492,6 +499,22 @@
           {#if suspect}
             <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
           {/if}
+          {#if pullRequest?.pr}
+            <PullRequestChip pr={pullRequest.pr} repoPath={$currentRepoPath ?? ""} />
+          {:else if pullRequest}
+            <!-- Not listed: merged, closed, past the list's cap, or an issue.
+                 A number to open, with no state claimed for it. -->
+            {@const { number, url } = pullRequest}
+            <button
+              type="button"
+              class="gp-btn shrink-0 font-mono"
+              data-variant="ghost"
+              data-size="sm"
+              title={unlistedPullRequestTitle(pullRequest, $currentPullRequests.read)}
+              data-testid="commit-pull-request"
+              onclick={() => void openPullRequest(number, { repoPath: $currentRepoPath, url })}
+            >#{number}</button>
+          {/if}
           <button
             type="button"
             onclick={() => copyMessage(headerSummary)}
@@ -656,7 +679,7 @@
         {/if}
         {#if details?.body}
           <div class="px-2 py-1">
-            <MarkdownBody source={details.body} />
+            <MarkdownBody source={details.body} repoPath={$currentRepoPath} />
           </div>
         {/if}
         {#if details && details.co_authors.length > 0}

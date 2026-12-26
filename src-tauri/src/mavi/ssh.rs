@@ -22,13 +22,10 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
+use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -79,20 +76,33 @@ pub(crate) const SSH_RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns `true` when an SSH process exit looks like a transient transport,
 /// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
-/// refusal.
-pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr_tail: &[String]) -> bool {
+/// refusal. `stderr` is what the ssh that just exited printed, no earlier one:
+/// a refusal is recognised only in ssh's own line forms, because the remote
+/// program's stderr shares the pipe and says "Permission denied" for itself.
+pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr: &[String]) -> bool {
     if exit_code != Some(255) {
         return false;
     }
-    let combined = stderr_tail.join("\n").to_ascii_lowercase();
-    let permanent = [
-        "host key verification failed",
-        "remote host identification has changed",
-        "permission denied",
-        "too many authentication failures",
-        "authentication failed",
-    ];
-    !permanent.iter().any(|needle| combined.contains(needle))
+    !stderr.iter().any(|line| is_ssh_refusal(line))
+}
+
+/// Whether `line` is OpenSSH saying it will not sign in or does not trust the
+/// host key: something a retry cannot change.
+fn is_ssh_refusal(line: &str) -> bool {
+    let line = line.trim();
+    // "Permission denied (publickey)." or "me@host: Permission denied (…).".
+    let denied = line
+        .split_once("Permission denied (")
+        .is_some_and(|(before, methods)| {
+            let who = before.strip_suffix(": ");
+            methods.ends_with(").")
+                && (before.is_empty()
+                    || who.is_some_and(|w| w.contains('@') && !w.contains(char::is_whitespace)))
+        });
+    denied
+        || line == "Host key verification failed."
+        || line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || line.ends_with("Too many authentication failures")
 }
 
 /// A non-interactive ssh command does not read the person's login profile,
@@ -161,10 +171,11 @@ pub(crate) fn in_sh(script: &str) -> String {
     format!("exec sh -c {}", quote(script))
 }
 
-/// The POSIX script that runs `program args…` in `dir`.
-pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String {
+/// The POSIX script that runs `program args…` in `dir`. `before` is a complete
+/// piece of script run just before the program, or empty.
+pub(crate) fn remote_script(dir: &str, before: &str, program: &str, args: &[String]) -> String {
     let mut script = format!(
-        "cd {} || exit 97; {REMOTE_PATH_PREFIX}; exec {}",
+        "cd {} || exit 97; {REMOTE_PATH_PREFIX}; {before}exec {}",
         quoted_dir(dir),
         quote(program)
     );
@@ -175,9 +186,125 @@ pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String
     script
 }
 
-/// The remote command (for ssh) that runs `program args…` in `dir`.
-pub(crate) fn remote_command(dir: &str, program: &str, args: &[String]) -> String {
-    in_sh(&remote_script(dir, program, args))
+/// The line a reconnected agent's script prints just before it starts the
+/// agent. Until it arrives ssh may still be connecting, and the agent itself
+/// prints nothing before its first message, so this is the only sign that a
+/// message sent now would be read.
+pub(crate) const REMOTE_UP_MARK: &str = "MAVI_UP";
+
+/// Names one agent Mavi starts on a host, so a later connection can find it.
+pub(crate) struct RemoteAgent<'a> {
+    /// The Claude Code conversation it holds (a UUID). A later thread that
+    /// resumes the conversation ends this agent first, whoever started it.
+    pub conversation: &'a str,
+    /// The Mavi thread that starts it (a UUID). Every agent of the thread
+    /// carries it, and a stop ends only those.
+    pub owner: &'a str,
+}
+
+/// What the agent records on a host are read and acted on with. A record is
+/// `~/.waylode-mavi/<conversation>.agent` (0600, in a 0700 directory), one
+/// line: pid, owner, host name, start identity. One line of script, like every
+/// other here, because csh takes no newline inside quotes, and expands a `!` there
+/// unless a space or `=` follows it.
+///
+/// A pid alone proves nothing (it may have been reused), so an agent is
+/// signalled only while the process's start identity is the recorded one,
+/// checked again right before each signal:
+/// - `mavi_id PID` prints that identity: the boot and start tick from `/proc`,
+///   which also tells one boot from another, or `ps -o lstart=` where there is
+///   no `/proc` (macOS). `gone` for an unreaped process, nothing when it
+///   cannot be read.
+/// - `mavi_end` ends the agent of the record just read: TERM, a bounded wait,
+///   KILL, a bounded wait. 0: not running any more. 1: still running. 2: it may
+///   be running, but could not be confirmed, so nothing was signalled.
+/// - `mavi_sweep` does so for each record of `mavi_conv` or `mavi_owner`, and
+///   removes the records whose process is gone. Sets `mavi_left` or
+///   `mavi_unsure` for the answers 1 and 2.
+const AGENT_RECORDS: &str = concat!(
+    r#"unset IFS; mavi_d="$HOME/.waylode-mavi"; mavi_node=$(uname -n 2>/dev/null); mavi_left=; mavi_unsure=; "#,
+    r#"mavi_id() { if [ -r "/proc/$$/stat" ]; then mavi_s=$(cat "/proc/$1/stat" 2>/dev/null); set -- ${mavi_s##*) }; case "${1:-}" in "") ;; Z|X) echo gone ;; *) echo "${20:-}-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ;; esac; else LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s " " _; fi; }; "#,
+    // A record replaced meanwhile is another agent's: it stays.
+    r#"mavi_drop() { read -r mavi_a mavi_b mavi_b mavi_c 2>/dev/null <"$mavi_f" && [ "$mavi_a $mavi_c" = "$mavi_p $mavi_i" ] && rm -f "$mavi_f"; return 0; }; "#,
+    r#"mavi_wait() { mavi_k=0; while [ "$mavi_k" -lt "$1" ]; do [ "$(mavi_id "$mavi_p")" = "$mavi_i" ] || return 0; sleep 0.2 2>/dev/null || sleep 1; mavi_k=$((mavi_k+1)); done; [ "$(mavi_id "$mavi_p")" != "$mavi_i" ]; }; "#,
+    r#"mavi_end() { [ "$mavi_h" = "$mavi_node" ] || return 2; kill -0 "$mavi_p" 2>/dev/null || { mavi_drop; return 0; }; mavi_now=$(mavi_id "$mavi_p"); if [ -z "$mavi_now" ] || [ -z "$mavi_i" ] || [ "$mavi_i" = unknown ]; then kill -0 "$mavi_p" 2>/dev/null && return 2; mavi_drop; return 0; fi; [ "$mavi_now" = "$mavi_i" ] || { mavi_drop; return 0; }; kill -TERM "$mavi_p" 2>/dev/null; if ! mavi_wait 15; then kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10 || return 1; fi; mavi_drop; return 0; }; "#,
+    r#"mavi_sweep() { for mavi_f in "$mavi_d"/*.agent; do [ -f "$mavi_f" ] || continue; mavi_p=; mavi_t=; mavi_h=; mavi_i=; read -r mavi_p mavi_t mavi_h mavi_i 2>/dev/null <"$mavi_f"; case "$mavi_p" in ""|0*|+*|-*) mavi_p=1 ;; esac; [ "$mavi_p" -gt 1 ] 2>/dev/null || { rm -f "$mavi_f"; continue; }; if [ "$mavi_f" != "$mavi_d/$mavi_conv.agent" ] && [ "$mavi_t" != "$mavi_owner" ]; then [ "$mavi_h" = "$mavi_node" ] && { kill -0 "$mavi_p" 2>/dev/null || mavi_drop; }; continue; fi; mavi_end; case $? in 1) mavi_left=1 ;; 2) mavi_unsure=1 ;; esac; done; }; "#
+);
+
+/// The exit code of a start refused because the conversation's earlier agent
+/// is still running and could not be stopped.
+pub(crate) const EXIT_AGENT_LEFT: i32 = 93;
+
+/// The remote command that starts `agent`. A dropped connection does not end
+/// the agent it carried (there is no terminal to hang up, and the host may not
+/// notice for hours), so an earlier agent of the same conversation is ended
+/// first: two would edit one tree and append to one transcript. Then this
+/// one's pid, which `exec` keeps, is recorded. `announce` prints
+/// [`REMOTE_UP_MARK`] last, on a line of its own.
+pub(crate) fn remote_agent_command(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    agent: &RemoteAgent<'_>,
+    announce: bool,
+) -> String {
+    let up = if announce {
+        format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
+    } else {
+        String::new()
+    };
+    let before = format!(
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
+        quote(agent.conversation),
+        quote(agent.owner),
+    );
+    in_sh(&remote_script(dir, &before, program, args))
+}
+
+/// The remote command that ends every agent `owner` started and left running.
+/// Exit 1 when one is, or may be, still running.
+fn remote_end_command(owner: &str) -> String {
+    in_sh(&format!(
+        r#"{AGENT_RECORDS}mavi_conv=; mavi_owner={}; mavi_sweep; [ -z "$mavi_left$mavi_unsure" ]"#,
+        quote(owner)
+    ))
+}
+
+/// How long ending a stopped thread's agents may take: a connection, then the
+/// waits of `mavi_end`.
+const REMOTE_END_DEADLINE: Duration = Duration::from_secs(18);
+
+/// Ends the agents `owner` left running on `host`. `Err` when the host could
+/// not be asked, or could not say that none is left.
+pub(crate) fn end_remote_agents(host: &str, owner: &str) -> Result<(), String> {
+    let (ended, _, _) = run_remote(
+        host,
+        &remote_end_command(owner),
+        REMOTE_END_DEADLINE,
+        MAX_PROBE_OUTPUT,
+    )?;
+    if ended {
+        Ok(())
+    } else {
+        Err("The host could not confirm that the agent ended.".into())
+    }
+}
+
+/// A random UUID (version 4), for a conversation or a thread on a host.
+pub(crate) fn new_uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("the system's random source failed: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }
 
 /// The remote command that prints one path's patch against `HEAD` in the
@@ -354,6 +481,247 @@ pub(crate) fn parse_remote_fingerprint_answer(
     }))
 }
 
+/// The largest file copied to a host as an attachment.
+const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+/// The most copied to a host for one message.
+const MAX_UPLOAD_TURN_BYTES: u64 = 50 * 1024 * 1024;
+/// How long copying one file may take, connection included.
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
+const UPLOAD_DIR_PREFIX: &str = "mavi-attachments.";
+/// Marks the line that names the upload directory, since a login shell may
+/// print lines of its own first.
+const UPLOAD_DIR_MARK: &str = "MAVI_UPLOAD_DIR ";
+
+/// The directory on the host that holds what one thread attached. `mktemp`
+/// makes it, so no other account on that machine can have prepared it or read
+/// what is in it.
+#[derive(Debug, Default)]
+pub(crate) struct Uploads {
+    dir: Option<String>,
+    /// How many files were copied, for a name none of them shares.
+    files: u64,
+    /// The thread has ended: nothing more is copied for it.
+    closed: bool,
+}
+
+/// `name` as a plain file name: ASCII letters, digits, `.`, `_` and `-`, at
+/// most 100 bytes, never starting with a dot or a dash.
+fn upload_name(name: &str) -> String {
+    let safe: String = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() => c,
+            '.' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    let safe = safe.trim_start_matches(['.', '-']);
+    // The end is kept: it holds the extension.
+    let from = safe.char_indices().rev().nth(99).map_or(0, |(at, _)| at);
+    let safe = &safe[from..];
+    if safe.is_empty() {
+        "attachment".into()
+    } else {
+        safe.into()
+    }
+}
+
+/// Whether `dir`, as the host printed it, is an upload directory [`Uploads`]
+/// may name to the agent and remove.
+fn valid_upload_dir(dir: &str) -> bool {
+    let last = dir.rsplit('/').next().unwrap_or_default();
+    dir.starts_with('/')
+        && valid_remote_dir(dir)
+        && !dir.chars().any(char::is_control)
+        && dir.split('/').all(|part| part != "..")
+        && last
+            .strip_prefix(UPLOAD_DIR_PREFIX)
+            .is_some_and(|rest| !rest.is_empty())
+}
+
+/// The POSIX script that writes its input to `name` in the upload directory
+/// and prints that directory. `dir` is used when it is still there and this
+/// account's own; otherwise a new one is made, readable by this account only.
+/// A link that drops ends the input early, and nobody is left to hear which
+/// directory that was, so anything but `size` bytes is removed again here.
+fn upload_script(dir: Option<&str>, name: &str, size: usize) -> String {
+    format!(
+        r#"umask 077; new=; d={}; if [ -z "$d" ] || [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then d=$(mktemp -d "${{TMPDIR:-/tmp}}/{UPLOAD_DIR_PREFIX}XXXXXXXXXX") && d=$(cd "$d" && pwd -P) || exit 94; new=1; fi; f="$d"/{}; cat >"$f" && [ "$(($(wc -c <"$f")))" -eq {size} ] || {{ rm -f -- "$f"; [ -z "$new" ] || rm -rf -- "$d"; exit 95; }}; printf '{UPLOAD_DIR_MARK}%s\n' "$d""#,
+        quote(dir.unwrap_or_default()),
+        quote(name)
+    )
+}
+
+/// The POSIX script that removes an upload directory this account owns.
+fn remove_uploads_script(dir: &str) -> String {
+    format!(
+        r#"d={}; [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] && rm -rf -- "$d"; exit 0"#,
+        quote(dir)
+    )
+}
+
+/// The upload directory [`upload_script`] printed.
+fn parse_upload_dir(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(UPLOAD_DIR_MARK))
+        .filter(|dir| valid_upload_dir(dir))
+        .map(str::to_owned)
+}
+
+/// The content of the file at `path`, or why it is not copied. `left` is what
+/// the message may still copy.
+fn read_for_upload(path: Option<&str>, left: u64) -> Result<Vec<u8>, &'static str> {
+    const UNREADABLE: &str = "File not found or unreadable.";
+    const TOO_LARGE: &str = "Not copied to the host: the file is larger than 20 MiB.";
+    let path = path.ok_or(UNREADABLE)?;
+    let meta = std::fs::metadata(path).map_err(|_| UNREADABLE)?;
+    if meta.is_dir() {
+        return Err("Not copied to the host: folders are not copied, only files.");
+    }
+    if !meta.is_file() {
+        return Err(UNREADABLE);
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_UPLOAD_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| UNREADABLE)?;
+    let size = bytes.len() as u64;
+    if size > MAX_UPLOAD_BYTES {
+        return Err(TOO_LARGE);
+    }
+    if size > left {
+        return Err("Not copied to the host: a message copies at most 50 MiB.");
+    }
+    Ok(bytes)
+}
+
+impl Uploads {
+    /// Copies one attachment to `host`. `sent` counts what the message has
+    /// copied so far. A file that cannot be copied is named with the reason; a
+    /// host that cannot be reached or written to is an error.
+    pub(crate) fn copy(
+        &mut self,
+        host: &str,
+        path: Option<&str>,
+        name: &str,
+        sent: &mut u64,
+    ) -> Result<super::wire::HostFile, String> {
+        use super::wire::HostFile;
+        self.copy_with(path, name, sent, |script, bytes| {
+            write_remote(host, &in_sh(script), bytes)
+                .map_err(|why| format!("Couldn't copy {name} to {host}: {why}"))
+        })
+        .map(|copied| match copied {
+            Ok(path) => HostFile::At(path),
+            Err(why) => HostFile::NotCopied(why.into()),
+        })
+    }
+
+    /// [`Uploads::copy`] with `run` in place of ssh: it runs a script with
+    /// input and answers what it printed.
+    fn copy_with(
+        &mut self,
+        path: Option<&str>,
+        name: &str,
+        sent: &mut u64,
+        run: impl FnOnce(&str, &[u8]) -> Result<String, String>,
+    ) -> Result<Result<String, &'static str>, String> {
+        if self.closed {
+            return Err("The agent has ended. Start or resume the thread.".into());
+        }
+        let bytes = match read_for_upload(path, MAX_UPLOAD_TURN_BYTES.saturating_sub(*sent)) {
+            Ok(bytes) => bytes,
+            Err(why) => return Ok(Err(why)),
+        };
+        self.files += 1;
+        let file = format!("{}-{}", self.files, upload_name(name));
+        let printed = run(
+            &upload_script(self.dir.as_deref(), &file, bytes.len()),
+            &bytes,
+        )?;
+        let dir = parse_upload_dir(&printed).ok_or_else(|| {
+            format!("Couldn't copy {name}: the host did not say where it put it.")
+        })?;
+        *sent += bytes.len() as u64;
+        let path = format!("{}/{file}", dir.trim_end_matches('/'));
+        self.dir = Some(dir);
+        Ok(Ok(path))
+    }
+
+    /// [`Uploads::close`] when there is no directory to remove; `false`, and
+    /// nothing closed, when there is one.
+    pub(crate) fn close_if_unused(&mut self) -> bool {
+        self.closed |= self.dir.is_none();
+        self.dir.is_none()
+    }
+
+    /// Nothing more is copied. Answers the directory to remove, once.
+    pub(crate) fn close(&mut self) -> Option<String> {
+        self.closed = true;
+        self.dir.take()
+    }
+}
+
+/// Removes an upload directory from `host`, as far as it can be reached.
+pub(crate) fn remove_uploads(host: &str, dir: &str) -> Result<(), String> {
+    let script = in_sh(&remove_uploads_script(dir));
+    match run_remote(host, &script, PROBE_DEADLINE, 4096)? {
+        (true, _, _) => Ok(()),
+        (false, _, _) => Err("the host did not answer".into()),
+    }
+}
+
+/// Runs `remote` on `host` as [`run_remote`] does, with `input` on its stdin,
+/// and answers what it printed, or in one sentence why it failed.
+fn write_remote(host: &str, remote: &str, input: &[u8]) -> Result<String, String> {
+    use crate::engine::process::{self, Incomplete};
+    if !valid_host(host) {
+        return Err("that is not a host name ssh accepts here.".into());
+    }
+    let program = process::find_external_tool("ssh")
+        .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
+    let args = ssh_args(host, remote);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = process::build_capture_command(
+        &program,
+        &refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    confine_env(&mut cmd);
+    let run =
+        process::run_bounded_capped(cmd, "ssh", UPLOAD_DEADLINE, Some(input), MAX_PROBE_OUTPUT)
+            .map_err(|e| e.message().to_string())?;
+    if matches!(run.incomplete, Some(Incomplete::Deadline { .. })) {
+        return Err("the host took too long to answer.".into());
+    }
+    if run.success {
+        return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    if run.status_code == 255 {
+        return Err(classify_probe(Some(255), "", &stderr).1);
+    }
+    let first = stderr.lines().find(|l| !l.trim().is_empty());
+    Err(first
+        .unwrap_or("the host refused it.")
+        .chars()
+        .take(300)
+        .collect())
+}
+
 /// The full ssh argument list for running `remote` on `host`.
 pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
@@ -363,55 +731,18 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     args
 }
 
-/// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
-pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
+/// The concrete hosts in the person's `~/.ssh/config` and the files it
+/// `Include`s, or none when it is absent.
+pub(crate) fn list_hosts() -> Vec<String> {
+    list_hosts_in(None)
 }
 
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+/// [`list_hosts`] for the home directory `home`, or the person's own when it is
+/// `None`. The transport's parser reads the config, so its caps on files,
+/// depth and size hold here too, and every host passes [`valid_host`]: it
+/// applies the same rules.
+fn list_hosts_in(home: Option<&Path>) -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(home)
 }
 
 /// What a probe of a host and directory found.
@@ -453,6 +784,27 @@ fn probe_script(dir: &str) -> String {
     ))
 }
 
+/// What to do about a host key that is not the accepted one. It names the
+/// `known_hosts` line ssh did, because an alias or a port can file the key under
+/// another name than the one typed here.
+fn changed_key_message(stderr: &str) -> String {
+    let entry = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("Offending "))
+        .find_map(|l| l.split_once(" key in "))
+        .map(|(_, at)| {
+            at.trim_end_matches('\r')
+                .chars()
+                .take(300)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "in known_hosts".to_owned());
+    format!(
+        "The host key is not the one you accepted before. The host may have been reinstalled, or someone may be intercepting the connection. Verify the new fingerprint with its administrator before removing anything. Then remove the old entry ({entry}) and connect once from a terminal."
+    )
+}
+
 /// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
 pub(crate) fn classify_probe(
     exit: Option<i32>,
@@ -461,12 +813,14 @@ pub(crate) fn classify_probe(
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
-        if err.contains("host key verification failed")
-            || err.contains("remote host identification has changed")
-        {
+        // Asked first: ssh ends a changed key with the unknown-key line too.
+        if err.contains("remote host identification has changed") {
+            return (MaviProbeKind::HostKey, changed_key_message(stderr), None);
+        }
+        if err.contains("host key verification failed") {
             return (
                 MaviProbeKind::HostKey,
-                "The host key is unknown or has changed. Connect once from a terminal to confirm it.".into(),
+                "The host key is unknown. Connect once from a terminal to confirm it.".into(),
                 None,
             );
         }
@@ -508,6 +862,22 @@ pub(crate) fn classify_probe(
         return (
             MaviProbeKind::NoSuchDir,
             "That directory does not exist on the host.".into(),
+            None,
+        );
+    }
+    // The script exits 0 whenever it runs to its end, so what is missing from
+    // its answer means nothing unless it did: a forced command or an account
+    // without a shell prints its own words and never checks anything.
+    if exit != Some(0) {
+        let code = exit.map_or_else(|| "stopped".to_owned(), |code| format!("exit {code}"));
+        let said = [stderr, stdout]
+            .iter()
+            .find_map(|text| text.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|line| format!(": {}", line.chars().take(300).collect::<String>()))
+            .unwrap_or_else(|| ".".to_owned());
+        return (
+            MaviProbeKind::Failed,
+            format!("The host accepted the sign-in but the check did not finish ({code}){said}"),
             None,
         );
     }
@@ -690,6 +1060,11 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
 
+    const AGENT: RemoteAgent<'static> = RemoteAgent {
+        conversation: "0d235a3d-03cf-44a9-ad04-effb59321456",
+        owner: "11111111-1111-4111-8111-111111111111",
+    };
+
     #[test]
     fn host_names_cannot_smuggle_options() {
         for ok in ["devbox", "me@devbox.lan", "build-01", "10.0.0.4", "a_b"] {
@@ -723,7 +1098,7 @@ mod tests {
 
     #[test]
     fn the_remote_command_quotes_every_argument() {
-        let script = remote_script("~/my 'app'", "claude", &["-p".into(), "it's".into()]);
+        let script = remote_script("~/my 'app'", "", "claude", &["-p".into(), "it's".into()]);
         assert!(
             script.starts_with(r"cd ~/'my '\''app'\''' || exit 97;"),
             "{script}"
@@ -732,9 +1107,9 @@ mod tests {
             script.ends_with(r"exec 'claude' '-p' 'it'\''s'"),
             "{script}"
         );
-        assert!(remote_script("/srv/$(x)", "claude", &[]).starts_with("cd '/srv/$(x)' ||"));
+        assert!(remote_script("/srv/$(x)", "", "claude", &[]).starts_with("cd '/srv/$(x)' ||"));
         // What the login shell sees is one quoted argument to `sh -c`.
-        let cmd = remote_command("/srv/app", "claude", &[]);
+        let cmd = remote_agent_command("/srv/app", "claude", &[], &AGENT, true);
         assert!(
             cmd.starts_with("exec sh -c '") && cmd.ends_with('\''),
             "{cmd}"
@@ -776,7 +1151,13 @@ mod tests {
             "$HOME".to_string(),
             "".to_string(),
         ];
-        let command = remote_command(dir.to_str().unwrap(), program.to_str().unwrap(), &args);
+        let command = remote_agent_command(
+            dir.to_str().unwrap(),
+            program.to_str().unwrap(),
+            &args,
+            &AGENT,
+            false,
+        );
         let out = Command::new("sh")
             .args(["-c", &command])
             .env("HOME", base.path())
@@ -798,13 +1179,44 @@ mod tests {
             vec!["[--flag]", "[a b]", "[it's]", "[$HOME]", "[]"]
         );
         // A directory that is not there stops before the program runs.
-        let missing = remote_command("/nonexistent/mavi", program.to_str().unwrap(), &[]);
+        let missing = remote_agent_command(
+            "/nonexistent/mavi",
+            program.to_str().unwrap(),
+            &[],
+            &AGENT,
+            true,
+        );
         let out = Command::new("sh")
             .args(["-c", &missing])
             .output_locked()
             .unwrap();
         assert_eq!(out.status.code(), Some(97));
         assert!(out.stdout.is_empty());
+    }
+
+    /// A csh or tcsh login shell reads the quoted script before `sh` does: a
+    /// newline ends its quote, and a `!` before anything but these is history.
+    #[test]
+    fn the_agent_scripts_survive_a_csh_login_shell() {
+        for command in [
+            remote_agent_command("/srv/app", "claude", &[], &AGENT, true),
+            remote_end_command(AGENT.owner),
+            in_sh(&upload_script(
+                Some("/tmp/mavi-attachments.Ab12"),
+                "1-a.txt",
+                5,
+            )),
+            in_sh(&remove_uploads_script("/tmp/mavi-attachments.Ab12")),
+        ] {
+            assert!(!command.contains('\n'), "{command}");
+            for (at, _) in command.match_indices('!') {
+                let next = command[at + 1..].chars().next();
+                assert!(
+                    matches!(next, Some(' ' | '=')),
+                    "history expansion at {at}: {command}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -817,9 +1229,209 @@ mod tests {
     }
 
     #[test]
-    fn config_hosts_lists_concrete_aliases_once() {
-        let text = "Host *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n";
-        assert_eq!(config_hosts(text), vec!["devbox", "gpu-1", "build"]);
+    fn hosts_from_included_config_files_are_listed_once() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(list_hosts_in(Some(home.path())).is_empty());
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh_dir.join("config.d")).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nHost *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh_dir.join("config.d/work.conf"),
+            "Host work\nHost gpu-1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            list_hosts_in(Some(home.path())),
+            vec!["work", "gpu-1", "devbox", "build"]
+        );
+    }
+
+    #[test]
+    fn an_upload_name_is_a_plain_file_name() {
+        for (name, safe) in [
+            ("stack.log", "stack.log"),
+            ("../../etc/passwd", "passwd"),
+            (r"C:\Users\me\my report (1).pdf", "my_report__1_.pdf"),
+            ("..hidden$(id);'x'.txt", "hidden__id___x_.txt"),
+            ("-rf", "rf"),
+            ("...", "attachment"),
+            ("", "attachment"),
+        ] {
+            assert_eq!(upload_name(name), safe, "{name}");
+        }
+        let long = format!("{}.log", "a".repeat(300));
+        assert_eq!(upload_name(&long).len(), 100);
+        assert!(upload_name(&long).ends_with(".log"));
+    }
+
+    #[test]
+    fn only_an_upload_directory_is_named_or_removed() {
+        let printed = "Welcome\nMAVI_UPLOAD_DIR /tmp/mavi-attachments.Ab12\n";
+        assert_eq!(
+            parse_upload_dir(printed).as_deref(),
+            Some("/tmp/mavi-attachments.Ab12")
+        );
+        for bad in [
+            "",
+            "/tmp/mavi-attachments.Ab12",
+            "MAVI_UPLOAD_DIR /tmp",
+            "MAVI_UPLOAD_DIR /tmp/mavi-attachments.",
+            "MAVI_UPLOAD_DIR mavi-attachments.Ab12",
+            "MAVI_UPLOAD_DIR /tmp/../mavi-attachments.Ab12",
+        ] {
+            assert_eq!(parse_upload_dir(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_copied_is_said_without_reaching_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(path("small"), b"12345").unwrap();
+        std::fs::File::create(path("huge"))
+            .unwrap()
+            .set_len(MAX_UPLOAD_BYTES + 1)
+            .unwrap();
+        let mut uploads = Uploads::default();
+        let mut why = |path: Option<String>, mut sent: u64| {
+            uploads
+                .copy_with(path.as_deref(), "a", &mut sent, |_, _| {
+                    panic!("nothing is sent")
+                })
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(why(None, 0).contains("not found"));
+        assert!(why(Some(path("missing")), 0).contains("not found"));
+        assert!(why(Some(path("")), 0).contains("folders are not copied"));
+        assert!(why(Some(path("huge")), 0).contains("20 MiB"));
+        assert!(why(Some(path("small")), MAX_UPLOAD_TURN_BYTES - 4).contains("50 MiB"));
+        // Once the thread has ended nothing is copied, whatever the file is.
+        assert_eq!(uploads.close(), None);
+        assert!(uploads
+            .copy_with(Some(&path("small")), "a", &mut 0, |_, _| {
+                panic!("nothing is sent")
+            })
+            .is_err());
+    }
+
+    /// The scripts, run here as the host would run them: one private directory
+    /// for the thread, a file per attachment, a new directory when the old one
+    /// is gone, and nothing left after the end.
+    #[cfg(unix)]
+    #[test]
+    fn uploads_share_one_private_directory_until_the_thread_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let tmp = base.path().join("it's tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let source = base.path().join("note.txt");
+        std::fs::write(&source, b"first\n").unwrap();
+        let source = source.to_string_lossy().into_owned();
+        // Its input comes from a file, so the shell needs no pipe pumped here.
+        // `output_locked` would close that input.
+        let run = |script: &str, bytes: &[u8]| {
+            let input = base.path().join("input");
+            std::fs::write(&input, bytes).unwrap();
+            let out = Command::new("sh")
+                .args(["-c", &in_sh(script)])
+                .env("TMPDIR", &tmp)
+                .stdin(std::fs::File::open(&input).unwrap())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let mut uploads = Uploads::default();
+        let mut sent = 0;
+        let mut copy = |uploads: &mut Uploads| {
+            uploads
+                .copy_with(Some(&source), "my note.txt", &mut sent, run)
+                .unwrap()
+                .unwrap()
+        };
+        let first = copy(&mut uploads);
+        let second = copy(&mut uploads);
+        assert!(first.ends_with("/1-my_note.txt"), "{first}");
+        assert!(second.ends_with("/2-my_note.txt"), "{second}");
+        let dir = Path::new(&first).parent().unwrap().to_path_buf();
+        assert_eq!(Path::new(&second).parent().unwrap(), dir);
+        assert_eq!(std::fs::read(&second).unwrap(), b"first\n");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(Path::new(&first)), 0o600);
+
+        // A host that cleaned its temporary files gets a new directory, even
+        // with a symbolic link left under the old name.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let third = copy(&mut uploads);
+        let new_dir = Path::new(&third).parent().unwrap().to_path_buf();
+        assert_ne!(new_dir, dir);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(sent, 18);
+
+        // A link that dropped part-way leaves nothing behind on the host: not
+        // the new directory, and not the cut file in one already in use.
+        let dropped = |dir: Option<&str>, tmp: &Path| {
+            let out = Command::new("sh")
+                .args(["-c", &in_sh(&upload_script(dir, "cut", 99))])
+                .env("TMPDIR", tmp)
+                .stdin(std::fs::File::open(&source).unwrap())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
+                .unwrap();
+            assert_eq!(out.status.code(), Some(95));
+            assert!(out.stdout.is_empty());
+        };
+        dropped(None, &elsewhere);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        dropped(new_dir.to_str(), &elsewhere);
+        assert!(!new_dir.join("cut").exists());
+        assert!(Path::new(&third).exists());
+
+        let remove = uploads.close().unwrap();
+        assert_eq!(Path::new(&remove), new_dir);
+        run(&remove_uploads_script(&remove), b"").unwrap();
+        assert!(!new_dir.exists());
+        assert_eq!(uploads.close(), None);
+    }
+
+    /// The suggestions come from the parser that follows `Include` and quotes
+    /// and survives a byte that is not UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn host_suggestions_follow_includes_and_quotes() {
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            b"# caf\xe9\nInclude config.d/*\nHost \"devbox\" *.lan\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("config.d").join("team"), "Host gpu-1\n").unwrap();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("HOME", home.path().to_str().unwrap());
+        let hosts = list_hosts();
+        assert_eq!(hosts, vec!["gpu-1", "devbox"]);
+        assert!(hosts.iter().all(|h| valid_host(h)));
     }
 
     #[test]
@@ -849,6 +1461,73 @@ mod tests {
         assert_eq!(root.as_deref(), Some("/srv/app"));
     }
 
+    /// A changed key is not an unknown one: ssh prints both lines for it, and
+    /// connecting from a terminal is refused too until the old entry is gone.
+    #[test]
+    fn a_changed_host_key_is_told_apart_from_an_unknown_one() {
+        let changed = "@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@\nOffending ECDSA key in /home/me/.ssh/known_hosts:12\nHost key verification failed.\n";
+        let (kind, message, _) = classify_probe(Some(255), "", changed);
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(
+            message.contains("not the one you accepted before"),
+            "{message}"
+        );
+        assert!(
+            message.contains("(/home/me/.ssh/known_hosts:12)"),
+            "{message}"
+        );
+        let verify = message.find("Verify the new fingerprint").unwrap();
+        assert!(verify < message.find("remove the old entry").unwrap());
+        let (kind, message, _) = classify_probe(
+            Some(255),
+            "",
+            "No ED25519 host key is known for x and you have requested strict checking.\nHost key verification failed.",
+        );
+        assert_eq!(kind, MaviProbeKind::HostKey);
+        assert!(
+            message.contains("unknown") && !message.contains("changed"),
+            "{message}"
+        );
+    }
+
+    /// Nothing is concluded from a check that did not run to its end.
+    #[test]
+    fn a_check_that_did_not_finish_is_not_a_missing_agent() {
+        for (exit, out, err, said) in [
+            (
+                Some(128),
+                "",
+                "\nfatal: Interactive git shell is not enabled.\n",
+                "(exit 128): fatal: Interactive git shell is not enabled.",
+            ),
+            (
+                Some(1),
+                "This account is currently not available.\n",
+                "",
+                "(exit 1): This account is currently not available.",
+            ),
+            (Some(97), "", "", "(exit 97)."),
+            (None, "", "", "(stopped)."),
+        ] {
+            let (kind, message, _) = classify_probe(exit, out, err);
+            assert_eq!(kind, MaviProbeKind::Failed, "{message}");
+            assert!(message.ends_with(said), "{message}");
+        }
+        let long = "x".repeat(5000);
+        assert!(classify_probe(Some(1), "", &long).1.len() < 400);
+        assert_eq!(
+            classify_probe(Some(1), "MAVI_NO_DIR\n", "").0,
+            MaviProbeKind::NoSuchDir
+        );
+    }
+
+    #[test]
+    fn new_uuids_are_uuids_and_differ() {
+        let id = new_uuid().unwrap();
+        assert!(is_uuid(&id) && id.as_bytes()[14] == b'4');
+        assert!(id != new_uuid().unwrap());
+    }
+
     #[test]
     fn uuids_are_checked_by_shape() {
         assert!(is_uuid("0d235a3d-03cf-44a9-ad04-effb59321456"));
@@ -875,6 +1554,28 @@ mod tests {
             Some(255),
             &["Host key verification failed.".into()]
         ));
+        // ssh's own refusals, in each form it prints them.
+        for refusal in [
+            "me@devbox: Permission denied (publickey,password).",
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+            "Received disconnect from 10.0.0.4 port 22:2: Too many authentication failures",
+        ] {
+            let said = ["Broken pipe".to_owned(), format!("{refusal}\r")];
+            assert!(!is_transient_ssh_disconnect(Some(255), &said), "{refusal}");
+        }
+        // The remote program's words on the same pipe.
+        for remote in [
+            "bash: /etc/foo: Permission denied",
+            "git@github.com: Permission denied",
+            "mcp server: authentication failed",
+            "cat: x: Permission denied (os error 13)",
+            "hint: Host key verification failed. Check known_hosts",
+        ] {
+            assert!(
+                is_transient_ssh_disconnect(Some(255), &[remote.to_owned()]),
+                "{remote}"
+            );
+        }
         assert!(!is_transient_ssh_disconnect(Some(1), &[]));
         assert!(!is_transient_ssh_disconnect(Some(0), &[]));
         assert!(!is_transient_ssh_disconnect(None, &[]));
@@ -956,6 +1657,244 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// The shells a host may have as `sh`, as far as they are here: the system's,
+    /// dash, and busybox's.
+    #[cfg(unix)]
+    fn shells() -> Vec<Vec<&'static str>> {
+        let mut shells = vec![vec!["sh"]];
+        for other in [vec!["dash"], vec!["busybox", "sh"]] {
+            let runs = Command::new(other[0])
+                .args(&other[1..])
+                .args(["-c", "exit 0"])
+                .output_locked()
+                .is_ok_and(|out| out.status.success());
+            if runs {
+                shells.push(other);
+            }
+        }
+        shells
+    }
+
+    /// A host with its own home, where `sh` is `shell` and `agent` is a program
+    /// that prints its pid and runs on, ignoring TERM when `stubborn` exists.
+    #[cfg(unix)]
+    struct FakeHost {
+        base: tempfile::TempDir,
+        children: Vec<std::process::Child>,
+    }
+
+    #[cfg(unix)]
+    impl FakeHost {
+        fn new(shell: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let base = tempfile::tempdir().unwrap();
+            let bin = base.path().join(".local/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // `.local/bin` is where the agent's PATH looks first.
+            let write = |name: &str, body: String| {
+                let path = bin.join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            write(
+                "agent",
+                "#!/bin/sh\n[ -e \"$HOME/stubborn\" ] && trap '' TERM\necho \"pid $$\"\nwhile :; do sleep 0.1; done\n".into(),
+            );
+            if shell != ["sh"] {
+                write(
+                    "sh",
+                    format!("#!/bin/sh\nexec {} \"$@\"\n", shell.join(" ")),
+                );
+            }
+            Self {
+                base,
+                children: Vec::new(),
+            }
+        }
+
+        fn command(&self, remote: &str) -> Command {
+            let bin = self.base.path().join(".local/bin");
+            let path = std::env::var("PATH").unwrap_or_default();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", remote])
+                .env("HOME", self.base.path())
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .stdin(std::process::Stdio::null());
+            command
+        }
+
+        /// Starts an agent and returns the pid it printed, and what came
+        /// before it.
+        fn start(&mut self, agent: &RemoteAgent<'_>, announce: bool) -> (i32, Vec<String>) {
+            use std::io::BufRead;
+            let dir = self.base.path().to_str().unwrap().to_owned();
+            let mut command =
+                self.command(&remote_agent_command(&dir, "agent", &[], agent, announce));
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = command.spawn_locked().unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            self.children.push(child);
+            let mut before = Vec::new();
+            for line in out.lines() {
+                let line = line.unwrap();
+                if let Some(pid) = line.strip_prefix("pid ") {
+                    return (pid.parse().unwrap(), before);
+                }
+                before.push(line);
+            }
+            panic!("the agent did not start: {before:?}");
+        }
+
+        /// Whether the `nth` agent started has ended.
+        fn ended(&mut self, nth: usize) -> bool {
+            self.children[nth].try_wait().unwrap().is_some()
+        }
+
+        fn end(&self, owner: &str) -> Option<i32> {
+            self.command(&remote_end_command(owner))
+                .output_locked()
+                .unwrap()
+                .status
+                .code()
+        }
+
+        fn record(&self) -> std::path::PathBuf {
+            self.base
+                .path()
+                .join(".waylode-mavi")
+                .join(format!("{}.agent", AGENT.conversation))
+        }
+
+        /// Files a record by hand: `pid`, then its owner, host and `identity`.
+        fn file(&self, pid: &str, node: Option<&str>, identity: &str) {
+            let node = node.map(str::to_owned).unwrap_or_else(|| {
+                let out = Command::new("uname").arg("-n").output_locked().unwrap();
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            });
+            std::fs::create_dir_all(self.record().parent().unwrap()).unwrap();
+            std::fs::write(
+                self.record(),
+                format!("{pid} {} {node} {identity}\n", AGENT.owner),
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeHost {
+        fn drop(&mut self) {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Resuming a conversation ends the agent a dropped connection left
+    /// running, whichever thread started it, before the new one starts; the
+    /// mark comes last.
+    #[cfg(unix)]
+    #[test]
+    fn resuming_a_conversation_ends_the_agent_left_running() {
+        use std::os::unix::fs::PermissionsExt;
+        for shell in shells() {
+            let mut host = FakeHost::new(&shell);
+            let (first, before) = host.start(&AGENT, false);
+            assert!(before.is_empty(), "{shell:?}: {before:?}");
+            let record = std::fs::read_to_string(host.record()).unwrap();
+            let expected = format!("{first} {} ", AGENT.owner);
+            assert!(record.starts_with(&expected), "{shell:?}: {record}");
+            assert!(!record.contains("unknown"), "{shell:?}: {record}");
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&host.record()), 0o600);
+            assert_eq!(mode(host.record().parent().unwrap()), 0o700);
+
+            let later = RemoteAgent {
+                owner: "22222222-2222-4222-8222-222222222222",
+                ..AGENT
+            };
+            let (second, before) = host.start(&later, true);
+            assert_eq!(before, vec!["", REMOTE_UP_MARK], "{shell:?}");
+            assert!(host.ended(0), "{shell:?}: two agents hold one conversation");
+            assert_ne!(first, second);
+
+            // A late stop of the first thread leaves the second's agent alone.
+            assert_eq!(host.end(AGENT.owner), Some(0));
+            assert!(!host.ended(1), "{shell:?}");
+            // An agent that ignores TERM is killed.
+            assert_eq!(host.end(later.owner), Some(0));
+            assert!(host.ended(1), "{shell:?}");
+            assert!(!host.record().exists(), "{shell:?}: a stale record stays");
+            std::fs::write(host.base.path().join("stubborn"), "").unwrap();
+            host.start(&AGENT, false);
+            assert_eq!(host.end(AGENT.owner), Some(0));
+            assert!(host.ended(2), "{shell:?}: a stubborn agent was left");
+        }
+    }
+
+    /// A pid is signalled only when it is still the recorded process. One that
+    /// is another's is let be, and one that cannot be told is reported.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_cannot_be_confirmed_is_never_signalled() {
+        for shell in shells() {
+            let mut host = FakeHost::new(&shell);
+            let bystander = Command::new("sleep").arg("60").spawn_locked().unwrap();
+            let pid = bystander.id().to_string();
+            host.children.push(bystander);
+            // Reused: another start identity. Nothing is left, so it is stale.
+            host.file(&pid, None, "1-another-boot");
+            assert_eq!(host.end(AGENT.owner), Some(0), "{shell:?}");
+            assert!(!host.record().exists(), "{shell:?}");
+            // No identity to compare, or another machine sharing the home.
+            for (node, identity) in [(None, "unknown"), (None, ""), (Some("elsewhere"), "1-x")] {
+                host.file(&pid, node, identity);
+                assert_eq!(host.end(AGENT.owner), Some(1), "{shell:?} {node:?}");
+                assert!(host.record().exists(), "{shell:?}");
+            }
+            // The new agent starts all the same.
+            host.start(&AGENT, false);
+            // Not pids at all; 0 and -1 would name whole groups.
+            for bad in ["0", "1", "-1", "12;x", "x"] {
+                host.file(bad, None, "1-x");
+                assert_eq!(host.end(AGENT.owner), Some(0), "{shell:?} {bad}");
+                assert!(!host.record().exists());
+            }
+            assert!(!host.ended(0), "{shell:?}: a bystander was signalled");
+            assert!(
+                !host.ended(1),
+                "{shell:?}: an unrecorded agent was signalled"
+            );
+        }
+    }
+
+    /// An agent that outlives KILL (here: `kill` does nothing) is not joined
+    /// by a second one.
+    #[cfg(unix)]
+    #[test]
+    fn no_second_agent_starts_beside_one_that_cannot_be_stopped() {
+        let mut host = FakeHost::new(&["sh"]);
+        host.start(&AGENT, false);
+        // The profile is read before the records are; `kill -0` still answers.
+        std::fs::write(
+            host.base.path().join(".profile"),
+            "kill() { [ \"$1\" = -0 ]; }\n",
+        )
+        .unwrap();
+        let dir = host.base.path().to_str().unwrap().to_owned();
+        let out = host
+            .command(&remote_agent_command(&dir, "agent", &[], &AGENT, true))
+            .output_locked()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_AGENT_LEFT));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(REMOTE_UP_MARK));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no second one was started"));
+        assert!(!host.ended(0));
     }
 
     /// The remote fingerprint, run in a real shell, names the same paths with
@@ -1404,9 +2343,9 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
                 (format!("{dir}/new.txt"), "??".to_string())
             ]
         );
-        assert_eq!(
-            resume.err().as_deref(),
-            Some("Claude Code saved no conversation with this id on the host.")
+        assert!(
+            matches!(resume, Ok(super::super::history::RemoteLoad::Absent)),
+            "{resume:?}"
         );
     }
 }

@@ -173,6 +173,9 @@ pub fn park_blocker(
     let provider = match kind {
         AgentKind::Claude => "claude",
         AgentKind::Antigravity => "agy",
+        AgentKind::Codex => {
+            return Some("Codex does not report when it is waiting, so it cannot be parked".into())
+        }
         _ => {
             return Some(format!(
                 "{} sessions cannot be resumed from Waylode",

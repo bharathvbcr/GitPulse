@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * What a thread has running right now that a turn's own rows do not show:
- * subagents still working, and the background tasks Claude Code lists.
+ * What a thread has under way that a turn's own rows do not show: the plan
+ * the agent keeps, subagents still working, and the background tasks Claude
+ * Code lists.
  *
  * The list is for the strip above the composer (`MaviProgress`). A thread
  * fanning out to dozens of subagents is a normal case here, so the strip
@@ -14,7 +15,8 @@
  * reload. A row with no known start (an older host) shows no time rather
  * than a wrong one.
  */
-import type { ThreadState } from "./types";
+import { limitName } from "./reduce";
+import type { PlanStep, ThreadState } from "./types";
 
 export type RunningKind = "subagent" | "background";
 
@@ -31,12 +33,14 @@ export interface ThreadProgress {
   readonly items: readonly RunningWork[];
   readonly subagents: number;
   readonly background: number;
+  /** The agent's plan while any of it is left to do, else empty. */
+  readonly plan: readonly PlanStep[];
 }
 
 /** How many rows the strip lists before "and N more". */
 export const PROGRESS_ROWS = 5;
 
-const EMPTY: ThreadProgress = { items: [], subagents: 0, background: 0 };
+const EMPTY: ThreadProgress = { items: [], subagents: 0, background: 0, plan: [] };
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -53,7 +57,7 @@ function backgroundLabel(description: string, type: string): string {
  * the background task Claude Code reports for it. Nothing runs once the
  * agent has ended.
  */
-export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTasks" | "ended"> | null): ThreadProgress {
+export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTasks" | "plan" | "ended"> | null): ThreadProgress {
   if (!state || state.ended) return EMPTY;
   const items: RunningWork[] = [];
   let subagents = 0;
@@ -71,9 +75,10 @@ export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTas
   for (const task of state.backgroundTasks) {
     items.push({ id: `bg:${task.id}`, kind: "background", label: backgroundLabel(task.description, task.type), since: task.since });
   }
-  if (items.length === 0) return EMPTY;
+  const plan = state.plan.some((step) => step.status !== "completed") ? state.plan : [];
+  if (items.length === 0 && plan.length === 0) return EMPTY;
   items.sort((a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY));
-  return { items, subagents, background: state.backgroundTasks.length };
+  return { items, subagents, background: state.backgroundTasks.length, plan };
 }
 
 function plural(n: number, one: string, many: string): string {
@@ -88,6 +93,17 @@ export function progressHeadline(progress: ThreadProgress): string {
   return parts.length ? `${parts.join(" and ")} running` : "";
 }
 
+/** "Plan: 2 of 5 steps done". */
+export function planHeadline(plan: readonly PlanStep[]): string {
+  const done = plan.filter((step) => step.status === "completed").length;
+  return `Plan: ${done} of ${plural(plan.length, "step", "steps")} done`;
+}
+
+/** The steps the strip lists: the next few to do, since the headline counts the done ones, or all of them. */
+export function planRows(plan: readonly PlanStep[], all: boolean): readonly PlanStep[] {
+  return all ? plan : plan.filter((step) => step.status !== "completed").slice(0, PROGRESS_ROWS);
+}
+
 /** Elapsed time for a row: "45s", "3m 05s", "1h 02m"; "" when the start is unknown. */
 export function elapsed(since: number | null, now: number): string {
   if (since === null || !Number.isFinite(since) || !Number.isFinite(now)) return "";
@@ -96,4 +112,27 @@ export function elapsed(since: number | null, now: number): string {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+export interface TurnWait {
+  readonly label: string;
+  /** The turn's running time, or the time left until a usage limit resets; "" when unknown. */
+  readonly timer: string;
+  /** Not the agent's own work: a compaction or a usage limit, said even beside a running call. */
+  readonly held: boolean;
+  readonly limited: boolean;
+}
+
+/** What the working chip says about the turn now running. A limit whose reset has passed is over. */
+export function turnWait(
+  state: Pick<ThreadState, "activity" | "compacting" | "usageLimit" | "turnStartedAt">,
+  now: number,
+): TurnWait {
+  const limit = state.usageLimit;
+  if (limit && (limit.resetsAt === null || limit.resetsAt > now)) {
+    const label = `Waiting: the ${limitName(limit.type)}usage limit was reached`;
+    return { label, timer: limit.resetsAt === null ? "" : `resets in ${elapsed(now, limit.resetsAt)}`, held: true, limited: true };
+  }
+  const label = state.compacting ? "Compacting the conversation…" : (state.activity ?? "Working…");
+  return { label, timer: elapsed(state.turnStartedAt, now), held: state.compacting, limited: false };
 }

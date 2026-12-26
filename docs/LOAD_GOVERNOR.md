@@ -139,7 +139,8 @@ a symlink (`O_NOFOLLOW`), must be a regular file, owned by this user, mode
   the sampler publishes, then counts the sample, so a record carries the
   verdict the previous count produced (pending on a writer's first tick, and
   disabled while the sensor is switched off). The hook reads it (see The command
-  gate). The extension opens with the magic `GPX3` (`GPX2` was the block before the two disk fill rates changed its layout; a branch build that reads `GPX2` ignores this one) and ends
+  gate), and `waylode_host_load` in a standalone `waylode-mcp` reports it while
+  the sensor is fresh or stale-recent. The extension opens with the magic `GPX3` (`GPX2` was the block before the two disk fill rates changed its layout; a branch build that reads `GPX2` ignores this one) and ends
   with a checksum of its own, which also covers the sequence.
 - **Metrics extension (version 2, bytes 712 to 816):** opens with magic `GPXM`
   after the unchanged `GPX3` block (so older `waylode-hook`/`gitpulse-hook` and `waylode-mcp`/`gitpulse-mcp`
@@ -457,8 +458,10 @@ the same way by cards 3 and 4. The two callers are thin:
 
 - **1b, `sysload::admit`.** Called before an agent launch's checkout probes
   (`terminal_launch::prepare_in`), before its capacity check and worktree
-  build (`ensure_room`), and before an agent CLI's PTY opens
-  (`terminal::spawn_session_inner`; the user's own shell is never gated).
+  build (`ensure_room`), before an agent CLI's PTY opens
+  (`terminal::spawn_session_inner`; the user's own shell is never gated), and
+  before a local agent outside a terminal starts (`mavi::start_inner`: Mavi
+  threads and best-of-N candidates; a thread on an ssh host is not gated).
   `tests/governor_sites.rs` pins those places by function name.
 - **1c, `sysload::shed`.** Read by the spawn gate (`process::gate::acquire_until`)
   and nowhere else. A shed spawn is refused at once with the existing
@@ -752,6 +755,13 @@ through too), a call that only asks for `--help` or `-h` before any `--`, `go
 run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE_LEASE_HELD`, `CARGO_SLOT_HELD`), a `mac_heavy` job
 (`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
 
+**Who is routed through it.** Every agent the app starts on this computer: an
+agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
+or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
+the Manvi that runs the workbench's work, with the settings in force when it
+starts; the one that only judges commands builds nothing. A plain shell tab is
+a person's own, and a thread on an ssh host builds on that host.
+
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links
 or reports them as working (`launch_env`, the session-start hook, Health), the
@@ -867,7 +877,7 @@ for reopening, because neither the terminal's listing (which marks a session
 as ending before its first signal) nor the agent's process (alive through its
 hangup grace) tells that case from a slow close. It is **not reachable over MCP** and
 nothing is parked on its own. An observed session is never parked, and Codex
-cannot be resumed from Waylode, so neither is offered.
+does not report when it is waiting, so neither is offered.
 
 ### Owner action: the shim cutover
 

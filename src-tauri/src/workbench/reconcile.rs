@@ -335,7 +335,7 @@ fn watch_lost_runs_with(
     let running = Arc::new(AtomicBool::new(false));
     let again = Arc::new(AtomicBool::new(false));
     worker.on_runs_lost(Arc::new(move |runs| {
-        log::warn!(target: "workbench", "the agent runtime was replaced after it stopped answering; run(s) it may have hosted: {}", runs.join(", "));
+        log::warn!(target: "workbench", "the agent runtime was replaced; run(s) it may have hosted: {}", runs.join(", "));
         again.store(true, Ordering::Release);
         if running.swap(true, Ordering::AcqRel) {
             return;

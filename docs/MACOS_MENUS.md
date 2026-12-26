@@ -40,7 +40,7 @@ Menu order: **Waylode · File · Edit · View · Go · Repository · Window · H
 | File | Open/Clone Repository, Open Recent, Clear Recent Repositories, Open Repositories, Close/Reopen Repository Tab, Next/Previous Repository Tab, Close Window. Recent history is capped at 12; identical names display distinguishing paths. Clearing history preserves repositories, tabs and closed-tab recovery. |
 | Edit | Native Undo, Redo, Cut, Copy, Paste, Select All for the focused control. |
 | View | Work, Code, History, Insights, Fleet, Show/Hide Dock, Search Commits, Command Palette, Refresh, System/Light/Dark Appearance, Toggle Dark/Light, Full Screen, Zoom In, Zoom Out, Actual Size. |
-| Go → Work | Overview, Remote, Tasks. |
+| Go → Work | Dashboard, Remote, Tasks. |
 | Go → Code | Explorer, Map. (Search and Blame are toggles inside Explorer.) |
 | Go → History | Graph, Diff. The reflog and regression suspects are Graph's *HEAD moves* and *Suspects* lists (command palette: *Open Reflog*, *Find regression suspects*). |
 | Go → Insights | Pulse, Coverage, Health (with secrets), Storage. |

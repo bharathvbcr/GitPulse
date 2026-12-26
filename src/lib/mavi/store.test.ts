@@ -23,6 +23,9 @@ const host = vi.hoisted(() => {
     status: null as null | ((summary: unknown) => void),
     live: [] as unknown[],
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
+    histories: new Map<string, { status: string; lines: string[]; turns: number; truncated: boolean; reason: string | null }>(),
+    historyCalls: [] as unknown[],
+    historyDeferred: null as null | (() => Promise<{ status: string; lines: string[]; turns: number; truncated: boolean; reason: string | null }>),
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
@@ -30,6 +33,8 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    setModels: [] as { id: string; model: string | null }[],
+    setModelError: null as Error | null,
   };
   return state;
 });
@@ -58,6 +63,19 @@ vi.mock("./client", () => ({
       entries: host.replays.get(id)?.entries ?? [],
       summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
     })),
+    history: vi.fn(async (request: { conversationId: string; repoPath?: string; host?: string; dir?: string }) => {
+      host.historyCalls.push(request);
+      if (host.historyDeferred) return host.historyDeferred();
+      return (
+        host.histories.get(request.conversationId) ?? {
+          status: "absent",
+          lines: [],
+          turns: 0,
+          truncated: false,
+          reason: "Claude Code saved no conversation with this id.",
+        }
+      );
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -70,14 +88,19 @@ vi.mock("./client", () => ({
       host.modes.set(id, mode);
       return summary(id, { mode, phase: "idle" });
     }),
+    setModel: vi.fn(async (id: string, model: string | null) => {
+      if (host.setModelError) throw host.setModelError;
+      host.setModels.push({ id, model });
+      return summary(id, { model, phase: "idle" });
+    }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
   },
 }));
 
-const closed = vi.hoisted(() => ({ keys: [] as string[] }));
+const closed = vi.hoisted(() => ({ keys: [] as string[], waiting: {} as Record<string, number> }));
 vi.mock("./childTabs.svelte", () => ({
-  childTabs: { forget: () => {} },
+  childTabs: { forget: () => {}, waiting: (key: string) => closed.waiting[key] ?? 0 },
   closeThreadChildren: vi.fn(async (key: string) => {
     closed.keys.push(key);
     return { closed: 0, skippedProtected: 0 };
@@ -103,6 +126,9 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    thread_key: null,
+    parent_key: null,
+    launcher_id: null,
     ...extra,
   } as MaviSummary;
 }
@@ -138,12 +164,17 @@ beforeEach(() => {
   host.status = null;
   host.live = [];
   host.replays.clear();
+  host.histories.clear();
+  host.historyCalls = [];
+  host.historyDeferred = null;
   host.nextId = 0;
   host.started = [];
   host.sent = [];
   host.sendError = null;
   host.modes.clear();
   host.setModes = [];
+  host.setModels = [];
+  host.setModelError = null;
   host.setModeError = null;
 });
 
@@ -167,6 +198,137 @@ describe("maviStore", () => {
     expect(store.recordFor("s1")?.key).toBe(key);
   });
 
+  describe("a replay that failed", () => {
+    const user = (seq: number, text: string) => ({ seq, line: line({ type: "mavi_user", text, turn: seq }) });
+
+    /** A thread whose agent still runs, found again by a page that has just started. */
+    async function reopened() {
+      const { THREADS_STORAGE_KEY } = await import("./threads");
+      storage.setItem(
+        THREADS_STORAGE_KEY,
+        JSON.stringify([{ key: "k", sessionId: "mavi-1", title: "T", target: { kind: "local", root: "/repo" }, mode: "ask", createdAt: 1, lastActivityAt: 1, seenAt: 1 }]),
+      );
+      host.live = [summary("mavi-1", { phase: "idle" })];
+      host.replays.set("mavi-1", { entries: [user(1, "one"), user(2, "two")] });
+      const store = await freshStore();
+      const { maviClient } = await import("./client");
+      const events = vi.mocked(maviClient.events);
+      events.mockClear();
+      const texts = () => store.timelines.k!.items.map((i) => (i.kind === "user" ? i.text : i.kind));
+      return { store, events, texts };
+    }
+
+    it("is tried again when the thread is opened again, from the first line", async () => {
+      const { store, events, texts } = await reopened();
+      events.mockRejectedValueOnce(new Error("The host is busy."));
+      await store.open("k");
+      expect(store.replayErrors.k).toBe("The host is busy.");
+      expect(store.errors.k).toBeUndefined();
+      // The thread is still live: what arrives now is shown, after a gap.
+      host.entries!("mavi-1", [user(3, "three")]);
+      expect(texts()).toEqual(["three"]);
+
+      host.replays.set("mavi-1", { entries: [user(1, "one"), user(2, "two"), user(3, "three")] });
+      await store.open("k");
+      expect(events).toHaveBeenLastCalledWith("mavi-1", 0);
+      expect(texts()).toEqual(["one", "two", "three"]);
+      expect(store.replayErrors.k).toBeUndefined();
+      // Loaded now: opening it once more reads nothing.
+      await store.open("k");
+      expect(events).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps what is on screen while a retry fails too, and says the newer reason", async () => {
+      const { store, events, texts } = await reopened();
+      events.mockRejectedValueOnce(new Error("first"));
+      await store.open("k");
+      host.entries!("mavi-1", [user(3, "three")]);
+      events.mockImplementationOnce(async () => {
+        host.entries!("mavi-1", [user(4, "four")]);
+        throw new Error("second");
+      });
+      await store.reload("k");
+      expect(store.replayErrors.k).toBe("second");
+      expect(texts()).toEqual(["three", "four"]);
+      store.forget("k");
+      expect(store.replayErrors.k).toBeUndefined();
+      await store.reload("k");
+      expect(events).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps an earlier run's turns when the new session cannot be replayed", async () => {
+      const store = await freshStore();
+      const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+      host.entries!("s1", [user(1, "go")]);
+      host.status!(summary("s1", { phase: "ended" }));
+      const { maviClient } = await import("./client");
+      vi.mocked(maviClient.events).mockRejectedValueOnce(new Error("no"));
+      await store.resume(key);
+      expect(store.errors[key]).toBe("no");
+      expect(store.replayErrors[key]).toBeUndefined();
+      expect(store.timelines[key]!.items[0]).toMatchObject({ kind: "user", text: "go" });
+      store.clearError(key);
+      expect(store.errors[key]).toBeUndefined();
+    });
+  });
+
+  describe("live lines between frames", () => {
+    const said = (seq: number, text: string) => ({ seq, line: line({ type: "assistant", message: { id: `m${seq}`, content: [{ type: "text", text }] } }) });
+
+    async function streaming() {
+      const frames: (() => void)[] = [];
+      vi.stubGlobal("requestAnimationFrame", (cb: () => void) => frames.push(cb));
+      vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+        frames[id - 1] = () => {};
+      });
+      const store = await freshStore();
+      const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+      const texts = () => store.timelines[key]!.items.map((i) => ("text" in i ? i.text : i.kind));
+      return { frames, store, key, texts };
+    }
+
+    it("applies every batch that arrived since the last frame at once, in order", async () => {
+      const { frames, texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      host.entries!("s1", [said(2, "two"), said(3, "three")]);
+      expect(texts()).toEqual([]);
+      expect(frames).toHaveLength(1);
+      frames[0]!();
+      expect(texts()).toEqual(["one", "two", "three"]);
+      host.entries!("s1", [said(4, "four")]);
+      expect(frames).toHaveLength(2);
+      frames[1]!();
+      expect(texts()).toEqual(["one", "two", "three", "four"]);
+    });
+
+    it("does not wait for a frame that never comes in a hidden window", async () => {
+      vi.useFakeTimers();
+      const { texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      vi.advanceTimersByTime(100);
+      expect(texts()).toEqual(["one"]);
+    });
+
+    it("applies waiting lines before the status that follows them", async () => {
+      const { frames, texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      host.status!(summary("s1", { phase: "idle" }));
+      expect(texts()).toEqual(["one"]);
+      frames[0]!();
+      expect(texts()).toEqual(["one"]);
+    });
+
+    it("keeps the last lines of a session the thread moves on from, and shares them", async () => {
+      const { store, key, texts } = await streaming();
+      const other = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "go" });
+      host.entries!("s1", [said(1, "one")]);
+      expect(await store.shareContext(key, other)).toMatchObject({ ok: true, context: { text: "Assistant: one" } });
+      host.entries!("s1", [said(2, "last words")]);
+      await store.resume(key);
+      expect(texts()).toEqual(["one", "last words", "Started a new agent for this thread."]);
+    });
+  });
+
   it("keeps the thread when its first message cannot be sent, with the message as its draft", async () => {
     const store = await freshStore();
     host.sendError = new Error("The agent has ended.");
@@ -187,6 +349,28 @@ describe("maviStore", () => {
     expect(refused).not.toHaveBeenCalled();
   });
 
+  it("counts a text placed twice and sent once a single time", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const again = vi.fn();
+    store.requestCompose("the batch", { onSent: first });
+    store.requestCompose("the batch", { onSent: again });
+    store.composeRequest?.onSent?.("the batch");
+    expect(first.mock.calls.length + again.mock.calls.length).toBe(1);
+  });
+
+  it("still tells an earlier sender when more is added to the form", async () => {
+    const store = await freshStore();
+    const first = vi.fn();
+    const second = vi.fn();
+    store.requestCompose("first batch", { onSent: first });
+    store.requestCompose("@src/a.ts ");
+    store.requestCompose("second batch", { onSent: second });
+    store.composeRequest?.onSent?.("first batch\n\nsecond batch");
+    expect(first).toHaveBeenCalledWith("first batch\n\nsecond batch");
+    expect(second).toHaveBeenCalledWith("first batch\n\nsecond batch");
+  });
+
   it("hands a compose request's sent callback to the form that takes it", async () => {
     const store = await freshStore();
     const onSent = vi.fn();
@@ -196,11 +380,114 @@ describe("maviStore", () => {
     const pane = read("../components/mavi/MaviPane.svelte");
     expect(pane).toContain("composeSent = request.onSent;");
     expect(pane).toContain("onSent={composeSent}");
-    // A form refilled for something else no longer answers to the batch.
-    expect(pane.split("composeSent = undefined;")).toHaveLength(3);
+    // A form refilled for something else no longer answers to that request, only
+    // to texts that are in what it sends: the draft it starts from may hold one.
+    expect(pane.split("composeSent = maviStore.tellOwed;")).toHaveLength(3);
+    expect(pane).not.toContain("composeSent = undefined;");
     const form = read("../components/mavi/MaviNewThread.svelte");
-    expect(form).toContain("onFirstMessageSent: () => onSent?.(finalMessage),");
-    expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
+    // The callback is taken as the send starts: the pane can be refilled while
+    // the worktree is still being made, and the prop is then another form's.
+    const start = form.slice(form.indexOf("async function start() {"), form.indexOf("async function createWorktree("));
+    expect(start.indexOf("const sent = onSent;")).toBeGreaterThan(-1);
+    expect(start.indexOf("const sent = onSent;")).toBeLessThan(start.indexOf("await "));
+    expect(start).not.toContain("onSent?.(");
+    expect(start).toContain("onFirstMessageSent: () => sent?.(finalMessage),");
+    expect(start).toMatch(/await opened;\s*sent\?\.\(finalMessage\);/);
+  });
+
+  it("places review text in a thread's draft once, and says so when a message carries it", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "idle" }));
+    store.setDraft(key, "half typed");
+    const onSent = vi.fn();
+    expect(store.placeInDraft(key, "review $& one\n", onSent)).toBe(true);
+    expect(store.placeInDraft(key, "review $& one, two", onSent)).toBe(true);
+    expect(store.drafts[key]).toBe("half typed\n\nreview $& one, two");
+    expect(store.placeInDraft("gone", "text", onSent)).toBe(false);
+
+    await store.send(key, "something else");
+    host.sendError = new Error("The agent has ended.");
+    await expect(store.send(key, store.drafts[key]!)).rejects.toThrow("ended");
+    expect(onSent).not.toHaveBeenCalled();
+    host.sendError = null;
+
+    // Written while a turn runs, it counts only when the queue goes out.
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "half typed\n\nreview $& one, two");
+    expect(onSent).not.toHaveBeenCalled();
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
+    await vi.waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
+    expect(onSent).toHaveBeenCalledWith("half typed\n\nreview $& one, two");
+    await store.send(key, "review $& one, two");
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts placed text that waits in the queue when more is placed meanwhile", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const first = vi.fn();
+    const second = vi.fn();
+    store.placeInDraft(key, "comment one", first);
+    await store.send(key, "comment one");
+    store.setDraft(key, "");
+    store.placeInDraft(key, "comment two", second);
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 60 }));
+    await vi.waitFor(() => expect(first).toHaveBeenCalledWith("comment one"));
+    expect(second).not.toHaveBeenCalled();
+    await store.send(key, store.drafts[key]!);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not repeat text a kept draft already holds", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    store.setDraft(key, "mine\n\ncomment one");
+    store.placeInDraft(key, "comment one");
+    expect(store.drafts[key]).toBe("mine\n\ncomment one");
+    // A comment removed since is gone from the message too.
+    store.placeInDraft(key, "comment");
+    expect(store.drafts[key]).toBe("mine\n\ncomment");
+  });
+
+  it("offers the thread a diff came from only where a message can still reach it", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "idle" }));
+    expect(store.diffThread("/repo")).toBeNull();
+    store.diffOrigin = { key, root: "/repo/" };
+    expect(store.diffThread("/repo")?.key).toBe(key);
+    expect(store.diffThread("/other")).toBeNull();
+    expect(store.diffThread(null)).toBeNull();
+
+    host.status!(summary("s1", { phase: "ended" }));
+    expect(store.diffThread("/repo")).toBeNull();
+    store.record(key)!.conversationId = "c1";
+    expect(store.diffThread("/repo")?.key).toBe(key);
+    store.markMoved(key, true);
+    expect(store.diffThread("/repo")).toBeNull();
+
+    store.forget(key);
+    expect(store.diffOrigin).toBeNull();
+  });
+
+  it("hands a compose request over once, however often the page is shown again", async () => {
+    const store = await freshStore();
+    store.requestCompose("Discuss #12");
+    const taken = store.composeRequest!;
+    store.takeCompose(taken.id);
+    expect(store.composeRequest).toBeNull();
+    // The next one is told apart from the one taken, and an old answer does not end it.
+    store.requestCompose("Something else");
+    expect(store.composeRequest!.id).toBe(taken.id + 1);
+    store.takeCompose(taken.id);
+    expect(store.composeRequest?.message).toBe("Something else");
+    // The page keeps no memory of its own: that was lost whenever it unmounted.
+    const view = readFileSync(new URL("../components/mavi/MaviView.svelte", import.meta.url), "utf8");
+    expect(view).toMatch(/maviStore\.takeCompose\(request\.id\);\s*target\.compose\(request\);/);
+    expect(view).not.toContain("handledCompose");
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -223,6 +510,78 @@ describe("maviStore", () => {
     await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "one\n\ntwo" }));
     expect(store.queues[key]).toEqual([]);
     expect(store.errors[key]).toBeUndefined();
+  });
+
+  it("rewrites and reorders queued messages, each keeping its attachments, and sends them in the new order", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const file: MaviAttachmentDraft = {
+      id: "a1",
+      path: "/repo/a.txt",
+      relativePath: "a.txt",
+      name: "a.txt",
+      kind: "file",
+      mimeType: "text/plain",
+      sizeBytes: 3,
+    };
+    await store.send(key, "one");
+    await store.send(key, "two", [file]);
+    await store.send(key, "three");
+
+    store.editQueued(key, 0, "  one, better ");
+    expect(store.queues[key]).toEqual(["one, better", "two", "three"]);
+    store.moveQueued(key, 1, 0);
+    expect(store.queues[key]).toEqual(["two", "one, better", "three"]);
+    expect(store.queuedAttachments[key]).toEqual([[file], [], []]);
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({ [key]: "two\n\none, better\n\nthree" });
+
+    // Places that do not exist change nothing.
+    store.moveQueued(key, 0, -1);
+    store.moveQueued(key, 2, 3);
+    store.editQueued(key, 3, "stray");
+    expect(store.queues[key]).toEqual(["two", "one, better", "three"]);
+
+    // Emptied words leave a message that still carries a file, and remove one that does not.
+    store.editQueued(key, 0, " ");
+    store.editQueued(key, 2, " ");
+    expect(store.queues[key]).toEqual(["", "one, better"]);
+    expect(store.queuedAttachments[key]).toEqual([[file], []]);
+
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toMatchObject({ id: "s1", text: "one, better" }));
+    expect(host.sent.at(-1)?.attachments).toHaveLength(1);
+  });
+
+  it("adds words from an unfinished edit after the draft, and after a queue the ended agent gave back", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "one");
+    host.status!(summary("s1", { phase: "ended" }));
+    store.addToDraft(key, " one, better ");
+    expect(store.drafts[key]).toBe("one\n\none, better");
+    store.addToDraft(key, "  ");
+    store.addToDraft("gone", "stray");
+    expect(store.drafts[key]).toBe("one\n\none, better");
+    expect(store.drafts.gone).toBeUndefined();
+  });
+
+  it("shows a thread as waiting while a terminal tab it started waits, and its own status apart from that", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const rec = store.record(key)!;
+    expect(store.status(rec)).toBe("working");
+    try {
+      closed.waiting[key] = 1;
+      expect(store.status(rec)).toBe("needs_you");
+      expect(store.attention()).toMatchObject({ needsYou: 1, firstNeedsYou: key });
+      expect(store.ownStatus(rec)).toBe("working");
+    } finally {
+      delete closed.waiting[key];
+    }
+    expect(store.status(rec)).toBe("working");
   });
 
   it("turns a queue left when the agent ends into the draft, and keeps drafts across a restart", async () => {
@@ -264,6 +623,35 @@ describe("maviStore", () => {
     await store.resume(key, true);
     expect(host.started.at(-1)).toMatchObject({ resume: "c-1", acknowledged: true });
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
+  });
+
+  it("shows a thread's first replay all at once, not a line at a time", async () => {
+    const store = await freshStore();
+    const record = { target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" } as const;
+    let key = "";
+    let seen: number[] = [];
+    // Each line, as it is read, notes how much of the thread the page has so far.
+    const lines = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        seq: i + 1,
+        get line() {
+          key ||= store.records[0]!.key;
+          seen.push(store.timelines[key]?.items.length ?? 0);
+          return line({ type: "mavi_user", text: `m${i}`, turn: i + 1 });
+        },
+      }));
+    host.replays.set("s1", { entries: lines(4) });
+    await store.create(record);
+    expect(seen).toEqual([0, 0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(4);
+
+    // A resumed conversation is built again from the new session's replay.
+    host.status!(summary("s1", { phase: "ended", conversation_id: "c-1" }));
+    seen = [];
+    host.replays.set("s2", { entries: lines(3) });
+    await store.resume(key);
+    expect(seen).toEqual([0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(3);
   });
 
   it("adopts a terminal's conversation under its first prompt's title, and reuses the thread it came from", async () => {
@@ -376,6 +764,24 @@ describe("maviStore", () => {
     const first = store.composeRequest!.id;
     store.requestCompose("And the docs", { newWorktree: true });
     expect(store.composeRequest).toEqual({ id: first + 1, message: "And the docs", newWorktree: true });
+  });
+
+  it("still tells who placed a text when the form comes back on the draft", async () => {
+    const store = await freshStore();
+    const onSent = vi.fn();
+    store.requestCompose("Review these", { onSent });
+    store.takeCompose(store.composeRequest!.id);
+    // The page went away and came back: no request is left to fill the form
+    // over what was typed since, and the draft still holds the placed text.
+    expect(store.composeRequest).toBeNull();
+    store.tellOwed("Something else");
+    expect(onSent).not.toHaveBeenCalled();
+    store.tellOwed("Review these\n\nand the tests");
+    store.tellOwed("Review these\n\nand the tests");
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledWith("Review these\n\nand the tests");
+    const pane = readFileSync(new URL("../components/mavi/MaviPane.svelte", import.meta.url), "utf8");
+    expect(pane).toContain("$state.raw<((message: string) => void) | undefined>(maviStore.tellOwed)");
   });
 
   it("keeps sessions as they were when the host cannot be asked, and can try again", async () => {
@@ -566,6 +972,40 @@ describe("maviStore", () => {
     expect(host.started.at(-1)).toMatchObject({ mode: "inspect", resume: "c-9" });
   });
 
+  it("switches a running thread's model, keeps it for the next start, and leaves it on a refusal", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const saved = () => JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].model;
+
+    await store.setModel(key, null);
+    expect(host.setModels).toEqual([]);
+
+    await store.setModel(key, "opus");
+    expect(host.setModels).toEqual([{ id: "s1", model: "opus" }]);
+    expect(store.summaries.s1?.model).toBe("opus");
+    expect(saved()).toBe("opus");
+
+    host.setModelError = new Error("No such model");
+    await expect(store.setModel(key, "sonnet")).rejects.toThrow("No such model");
+    expect(store.record(key)?.model).toBe("opus");
+    host.setModelError = null;
+
+    // A change the host confirmed late arrives as a status.
+    host.status!(summary("s1", { phase: "idle", model: "haiku" }));
+    expect(saved()).toBe("haiku");
+
+    // The next agent starts with it, and an ended thread asks no agent.
+    host.status!(summary("s1", { phase: "ended", model: "haiku", conversation_id: "c-9" }));
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ model: "haiku", resume: "c-9" });
+    host.status!(summary("s2", { phase: "ended", model: "haiku", conversation_id: "c-9" }));
+    const asked = host.setModels.length;
+    await store.setModel(key, null);
+    expect(host.setModels).toHaveLength(asked);
+    expect(saved()).toBeNull();
+  });
+
   it("preserves pre-resume mode across ended summaries, ignores stale setMode replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     storage.setItem(
@@ -673,6 +1113,65 @@ describe("maviStore", () => {
     expect(buildClientTranscript(tl)).toBe(
       "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
     );
+  });
+});
+
+describe("maviStore Codex and ACP threads", () => {
+  const local = { kind: "local", repoPath: "/repo" } as const;
+  const conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+
+  it("starts Claude Code without naming a backend", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "claude", launcherId: "stray", mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).not.toHaveProperty("backend");
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).not.toHaveProperty("backend");
+  });
+
+  it("starts a thread at a chosen effort and resumes it at the same one", async () => {
+    const store = await freshStore();
+    const plain = await store.create({ target: local, mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).not.toHaveProperty("effort");
+    expect(store.record(plain)).not.toHaveProperty("effort");
+
+    const key = await store.create({ target: local, mode: "ask", effort: "xhigh", firstMessage: "think" });
+    expect(host.started.at(-1)).toMatchObject({ effort: "xhigh" });
+    const reloaded = await freshStore();
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ effort: "xhigh", threadKey: key });
+  });
+
+  it("starts a Codex thread and resumes its conversation, keeping what the page showed", async () => {
+    const store = await freshStore();
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "run codex", turn: 1 }) }] });
+    const key = await store.create({ target: local, backend: "codex", launcherId: "stray", mode: "edit", model: "gpt-5", firstMessage: "run codex" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", mode: "edit", model: "gpt-5" });
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).toMatchObject({ backend: "codex" });
+    host.status!(summary("s1", { backend: "codex", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "codex", resume: conversation, model: "gpt-5" });
+    // The host replays no Codex transcript, so the page's copy is not thrown away.
+    expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["user", "notice"]);
+    expect(store.timelines[key]!.items.at(-1)).toMatchObject({ text: "Resumed this conversation." });
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "codex", conversationId: conversation });
+  });
+
+  it("starts an ACP thread with its launcher and resumes it as a new agent", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, backend: "acp", launcherId: "opencode", mode: "ask", firstMessage: "run acp" });
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "acp", launcherId: "opencode" });
+    expect(store.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    host.status!(summary("s1", { backend: "acp", conversation_id: conversation, phase: "ended", exit_ok: true }));
+
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode" });
+    expect(host.started.at(-1)).not.toHaveProperty("resume");
   });
 });
 
@@ -948,6 +1447,100 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("loads stopped local and SSH threads read-only without starting an agent, deduplicates loads, shares, and resumes cleanly", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const localConv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+    const sshConv = "1e346b4e-14d0-45ba-be15-f00c60432567";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "stopped-local",
+          sessionId: null,
+          title: "Stopped local",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: localConv,
+          createdAt: 1,
+          lastActivityAt: 10,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "stopped-ssh",
+          sessionId: null,
+          title: "Stopped SSH",
+          target: { kind: "ssh", host: "devbox", dir: "~/app" },
+          mode: "ask",
+          model: null,
+          conversationId: sshConv,
+          createdAt: 1,
+          lastActivityAt: 9,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.histories.set(localConv, {
+      status: "found",
+      turns: 1,
+      truncated: false,
+      reason: null,
+      lines: [
+        line({ type: "mavi_user", text: "Investigate timeout", turn: 1 }),
+        line({ type: "assistant", message: { id: "a1", content: [{ type: "text", text: "Root cause is missing keepalive." }] } }),
+      ],
+    });
+    host.histories.set(sshConv, {
+      status: "found",
+      turns: 1,
+      truncated: false,
+      reason: null,
+      lines: [line({ type: "mavi_user", text: "Profile remote build", turn: 1 })],
+    });
+
+    const store = await freshStore();
+    expect(host.started).toHaveLength(0);
+
+    // Deduplicates concurrent opens on the same stopped thread.
+    let release!: () => void;
+    host.historyDeferred = () =>
+      new Promise((resolve) => {
+        release = () => resolve(host.histories.get(localConv)!);
+      });
+    const p1 = store.open("stopped-local");
+    const p2 = store.open("stopped-local");
+    release();
+    await Promise.all([p1, p2]);
+    host.historyDeferred = null;
+
+    expect(host.historyCalls).toEqual([{ conversationId: localConv, repoPath: "/repo" }]);
+    expect(host.started).toHaveLength(0);
+    expect(store.record("stopped-local")?.sessionId).toBeNull();
+    expect(store.historyStatus["stopped-local"]).toEqual({ status: "found", reason: null });
+    expect(store.timelines["stopped-local"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+
+    // Sharing the stopped SSH thread hydrates it read-only and attaches its transcript.
+    const activeKey = await store.create({ target: local, mode: "ask", firstMessage: "Active thread" });
+    const shared = await store.shareContext("stopped-ssh", activeKey, "transcript");
+    expect(shared.ok).toBe(true);
+    expect(host.historyCalls.at(-1)).toEqual({ conversationId: sshConv, host: "devbox", dir: "~/app" });
+    expect(store.sharedContext[activeKey]![0]!.text).toContain("User: Profile remote build");
+
+    // Resuming the read-only hydrated local thread rebuilds cleanly from live replay without duplicating turns.
+    host.replays.set("s2", {
+      entries: [
+        { seq: 1, line: line({ type: "mavi_user", text: "Investigate timeout", turn: 1 }) },
+        { seq: 2, line: line({ type: "assistant", message: { id: "a1", content: [{ type: "text", text: "Root cause is missing keepalive." }] } }) },
+      ],
+    });
+    await store.resume("stopped-local");
+    expect(store.record("stopped-local")?.sessionId).toBe("s2");
+    expect(store.historyStatus["stopped-local"]).toBeUndefined();
+    expect(store.timelines["stopped-local"]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  });
 });
 
 describe("panes and the shell facade", () => {
@@ -992,5 +1585,83 @@ describe("panes and the shell facade", () => {
     expect(again.records).toHaveLength(1);
     expect(maviSummary.summaries()).toEqual([]);
     expect(maviSummary.liveThreads()).toEqual([]);
+  });
+
+  const stopped = (key: string, conversationId: string | null) => ({
+    key,
+    sessionId: null,
+    title: "Stopped",
+    target: { kind: "local", root: "/repo" },
+    mode: "ask",
+    model: null,
+    conversationId,
+    createdAt: 1,
+    lastActivityAt: 1,
+    seenAt: 1,
+    movedToTerminalAt: null,
+  });
+  const conversation = "0d235a3d-03cf-44a9-ad04-effb59321456";
+  const transcript = (text: string) => ({
+    status: "found",
+    turns: 1,
+    truncated: false,
+    reason: null,
+    lines: [line({ type: "mavi_user", text, turn: 1 })],
+  });
+
+  it("says why a transcript could not be read, and reads it again the next time", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([stopped("old", conversation), stopped("never", null)]));
+    host.historyDeferred = () => Promise.reject(new Error("The host could not be reached."));
+    const store = await freshStore();
+    await store.open("old");
+    expect(store.historyStatus.old).toEqual({ status: "unavailable", reason: "The host could not be reached." });
+    expect(store.timelines.old!.items).toEqual([]);
+    const refused = await store.shareContext("old", "never", "transcript");
+    expect(refused).toEqual({ ok: false, reason: "“Stopped” has nothing to share: The host could not be reached." });
+
+    host.historyDeferred = null;
+    host.histories.set(conversation, transcript("Read at last"));
+    await store.open("old");
+    expect(store.historyStatus.old).toEqual({ status: "found", reason: null });
+    expect(store.timelines.old!.items).toHaveLength(1);
+    const asked = host.historyCalls.length;
+    await store.open("old");
+    expect(host.historyCalls).toHaveLength(asked);
+
+    // A thread whose agent never saved a conversation has nothing to look for.
+    await store.open("never");
+    expect(host.historyCalls).toHaveLength(asked);
+    expect(store.timelines.never!.items).toEqual([]);
+  });
+
+  it.each(["codex", "acp"] as const)("never looks for a Claude Code transcript of a stopped %s thread", async (backend) => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([{ ...stopped("old", conversation), backend }]));
+    const store = await freshStore();
+    await store.open("old");
+    expect(host.historyCalls).toEqual([]);
+    expect(store.timelines.old!.items).toEqual([]);
+    expect(store.historyStatus.old).toEqual({
+      status: "absent",
+      reason: "Saved transcripts can be read only for Claude Code threads.",
+    });
+  });
+
+  it.each(["resume", "adopt"] as const)("a transcript still on its way never replaces the session %s starts", async (how) => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([stopped("old", conversation)]));
+    let release!: () => void;
+    host.historyDeferred = () => new Promise((resolve) => (release = () => resolve(transcript("From the file"))));
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "From the session", turn: 1 }) }] });
+    const store = await freshStore();
+    const opening = store.open("old");
+    await vi.waitFor(() => expect(host.historyCalls).toHaveLength(1));
+    if (how === "resume") await store.resume("old");
+    else await store.adopt({ root: "/repo", conversationId: conversation, mode: "ask" });
+    release();
+    await opening;
+    expect(store.historyStatus.old).toBeUndefined();
+    expect(store.timelines.old!.items).toMatchObject([{ kind: "user", text: "From the session" }]);
   });
 });

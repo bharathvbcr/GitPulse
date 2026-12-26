@@ -17,7 +17,7 @@
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import X from "@lucide/svelte/icons/x";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { portal } from "../dom/portal";
   import { invoke } from "../ipc/invoke";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -40,7 +40,8 @@
   } from "../terminal/pillSearch";
   import type { PillSessionView, TerminalPillView } from "../terminal/statusPill";
   import { stepSearchIndex, TERMINAL_SEARCH_QUERY_LIMIT } from "../terminal/tabSearch";
-  import { launcherLabel, offeredSessionKind, sessionTypesFor, type SessionKind } from "../terminal/tabs";
+  import { terminalLaunchers } from "../terminal/customLaunchers";
+  import { launchChoiceKey, launcherLabel, offeredSessionKind, sessionTypesFor, withCustomLaunchers, type CustomLauncherRef, type SessionKind } from "../terminal/tabs";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -98,7 +99,9 @@
     if (sessionFilter === "current" && filterCounts.current === 0) return "all";
     return sessionFilter;
   });
-  let quickLaunchers = $derived(sessionTypesFor($hostPlatform.browser_sessions));
+  let quickLaunchers = $derived(withCustomLaunchers(sessionTypesFor($hostPlatform.browser_sessions), $terminalLaunchers));
+  // The menu mounts on open: another window's Settings may have changed the list since.
+  onMount(() => void terminalLaunchers.refresh());
   let defaultLauncherKind = $derived(
     offeredSessionKind($interfaceStore.terminalLauncher, $hostPlatform.browser_sessions),
   );
@@ -112,6 +115,7 @@
       currentRepoPath: $repoStore.currentPath,
       defaultLauncher: $interfaceStore.terminalLauncher,
       browserSessions: $hostPlatform.browser_sessions,
+      customLaunchers: $terminalLaunchers,
       identity: pathOpts,
     }),
   );
@@ -180,7 +184,7 @@
     if (action.kind === "session") {
       void focusListed(action.key);
     } else {
-      void newTerminal(action.launch.repoPath, action.launch.launcher);
+      void newTerminal(action.launch.repoPath, action.launch.launcher, action.launch.customLauncher);
     }
   }
 
@@ -236,7 +240,7 @@
         const firstLaunch = searchResults.launches[0];
         event.preventDefault();
         event.stopPropagation();
-        void newTerminal(firstLaunch.repoPath, firstLaunch.launcher);
+        void newTerminal(firstLaunch.repoPath, firstLaunch.launcher, firstLaunch.customLauncher);
         return;
       }
       const selected = searchActions[clampedResultIndex] ?? searchActions[0];
@@ -307,6 +311,7 @@
   async function newTerminal(
     targetPath: string | null = $repoStore.currentPath,
     launcher: SessionKind = $interfaceStore.terminalLauncher,
+    customLauncher?: CustomLauncherRef,
   ) {
     if (!targetPath || launching) return;
     launching = true;
@@ -344,7 +349,7 @@
       }
       // Request first, then show the dock: the panel claims the request once
       // it is visible, which may be this open. Same order as the palette.
-      const launched = terminalLaunchRequests.request(launchPath, launcher);
+      const launched = terminalLaunchRequests.request(launchPath, launcher, undefined, undefined, { customLauncher });
       repoStore.setTerminalOpen(true);
       await launched;
       closeMenu();
@@ -722,7 +727,7 @@
             onpointerenter={() => {
               if (action !== undefined) selectedActionId = action.id;
             }}
-            onclick={() => void newTerminal(launch.repoPath, launch.launcher)}
+            onclick={() => void newTerminal(launch.repoPath, launch.launcher, launch.customLauncher)}
           >
             <span class="flex w-full min-w-0 items-center gap-1.5">
               <LauncherIcon kind={launch.launcher} size={13} />
@@ -769,16 +774,16 @@
     <div class="gp-menu-sep" role="separator"></div>
     <div class="px-1 py-1" role="group" aria-label="Quick start session" data-testid="terminal-pill-quick-launchers">
       <div class="flex flex-wrap items-center gap-1">
-        {#each quickLaunchers as item (item.kind)}
+        {#each quickLaunchers as item (launchChoiceKey(item))}
           <button
             type="button"
-            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
+            class="gp-btn h-6! gap-1! px-2! text-micro! {!item.customLauncher && item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
             data-size="sm"
             data-testid="terminal-pill-quick-launcher"
-            data-launcher={item.kind}
+            data-launcher={launchChoiceKey(item)}
             disabled={launching}
             title={`Start a new ${item.label} session in this repository`}
-            onclick={() => void newTerminal($repoStore.currentPath, item.kind)}
+            onclick={() => void newTerminal($repoStore.currentPath, item.kind, item.customLauncher)}
           >
             <LauncherIcon kind={item.kind} size={11} />
             <span>{item.label}</span>

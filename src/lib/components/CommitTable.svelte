@@ -6,6 +6,8 @@
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { commitPullRequest, commitPullRequestLine } from "../github/commitPullRequest";
+  import { currentPullRequests } from "../github/currentPullRequests";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
@@ -322,6 +324,8 @@
         `${which} outside the loaded history${$graphStore.hasMore ? "; load older history to follow it" : ""}.`,
       );
     }
+    const pullRequest = commitPullRequest($currentPullRequests.read, row.id, row.summary);
+    if (pullRequest) parts.push(`${commitPullRequestLine(pullRequest).replace(/\.$/, "")}.`);
     const count = authorCountFor(row);
     if (count !== null && count > 0) {
       parts.push(`${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`);
@@ -1025,15 +1029,22 @@
   // The accent is the second input to that palette: the graph reads
   // `--accent-color` for its selection ring, and an accent change writes
   // `--c-accent` without touching the theme class. Listed here so picking a
-  // new accent repaints the graph instead of leaving one blue ring behind.
+  // new accent repaints the graph instead of leaving one blue ring behind. A
+  // custom accent or theme rewrites the same tokens, also without a flip.
   //
   // Read through a strictly-equal derived: interfaceStore publishes a fresh
   // object for every preference write, and `$interfaceStore.accent` here would
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
   $effect(() => {
     $themeStore;
     graphAccent;
+    graphCustomAccent;
+    graphCustomTheme;
+    graphCustomThemeByAppearance;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;
@@ -1277,7 +1288,16 @@
         {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
           <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
         {:else}
-          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
+          <!-- The overlay lets the pointer through; the card has a button to press. -->
+          <div class="pointer-events-auto">
+            <EmptyState
+              icon={GitCommit}
+              title="No commits match the filters"
+              hint="Clear the search or the branch filter to see the full history."
+              compact
+              action={{ label: "Clear filters", onClick: () => filterStore.clear(), variant: "secondary" }}
+            />
+          </div>
         {/if}
       </div>
     {/if}
@@ -1327,6 +1347,7 @@
         authorCommitCount={authorCountFor(tooltipRow)}
         mainlineName={$graphStore.mainlineName}
         hasMore={$graphStore.hasMore}
+        pullRequest={commitPullRequest($currentPullRequests.read, tooltipRow.id, tooltipRow.summary)}
       />
     </div>
   {/if}

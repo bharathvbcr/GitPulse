@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#[cfg(target_os = "macos")]
+use super::process::is_outside;
 use super::process::plain_path_text;
 pub(crate) use super::process::read_cancel;
 #[cfg(all(test, target_os = "macos"))]
@@ -10,13 +12,14 @@ use super::process::{
     build_capture_command_in, is_deferred_under_load, is_injected_git_env, last_process_failure,
     process_failures, rev_parse_launches_from, PathSource, SLOT_WAIT_SUFFIX,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 use super::process::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
 use super::process::{
-    extended_child_path, find_in_dirs, grant_post_action_credit_now, note_process_failure,
-    pin_git_environment, run_bounded, run_bounded_capped, run_observed, run_read_shared,
-    text_from_bytes, with_spawn_source, BoundedRun, Incomplete, KeepDeadlinePrefix,
-    ProcessObserver, DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT, TIMEOUT_MARKER,
+    extended_child_path, git_outside, grant_post_action_credit_now, look_on_path_alone,
+    note_process_failure, pin_git_environment, run_bounded, run_bounded_capped, run_observed,
+    run_read_shared, text_from_bytes, with_spawn_source, with_working_folder, BoundedRun,
+    Incomplete, KeepDeadlinePrefix, ProcessObserver, RepositoryFolders, DEFAULT_TIMEOUT,
+    MAX_OUTPUT_BYTES, NETWORK_TIMEOUT, TIMEOUT_MARKER,
 };
 #[cfg(all(test, unix))]
 use super::process::{
@@ -24,7 +27,7 @@ use super::process::{
     take_post_action_credit, SpawnGate, POST_ACTION_CREDIT_SPAWNS,
 };
 use crate::diff::{Expect, WriteFailure};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -34,7 +37,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod hooks;
 pub use hooks::{
-    cancel as cancel_hooked_git, is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
+    cancel as cancel_hooked_git, cancel_remote as cancel_remote_git,
+    is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
 };
 
 mod preflight;
@@ -44,9 +48,13 @@ pub use preflight::{
 };
 pub(crate) use preflight::{
     git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
-    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED, WORKTREE_RELATIVE_PATHS,
+    HOOK_LIST, MERGE_TREE_STDIN_ANSWERS, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED,
+    WORKTREE_RELATIVE_PATHS,
 };
 
+#[cfg(test)]
+#[path = "git_cli/outside_tests.rs"]
+mod outside_tests;
 #[cfg(test)]
 #[path = "git_cli/run_errors_adversarial_tests.rs"]
 mod run_errors_adversarial_tests;
@@ -68,7 +76,7 @@ pub struct ResolvedRepo {
 /// everything that is not plainly Git or a read: a script, an install, an agent,
 /// a copy of the repository's caches.
 pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require(&canonical)?;
     Ok(canonical)
 }
@@ -78,7 +86,7 @@ pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
 /// (`repository_trust::TrustScope::Inert`). A caller that does anything else
 /// stays on [`validate_repo`], which an inert repository does not satisfy.
 pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require_git_safe(&canonical)?;
     Ok(canonical)
 }
@@ -91,6 +99,12 @@ pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> 
 /// Discovery never invokes Git.
 /// Always returns the canonical path.
 pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
+    validate_repo_path_typed(repo_path).map_err(CommandError::into_message)
+}
+
+/// [`validate_repo_path`], with a directory that is no repository reported as
+/// [`IpcErrorKind::NotAGitRepository`].
+fn validate_repo_path_typed(repo_path: &str) -> Result<PathBuf, CommandError> {
     if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(|c| c.is_control())
     {
         return Err("Invalid repository path".into());
@@ -103,12 +117,15 @@ pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("Cannot access path '{}': {}", repo_path, e))?;
     if !canonical.is_dir() {
-        return Err(format!("Not a directory: {}", canonical.display()));
+        return Err(format!("Not a directory: {}", canonical.display()).into());
     }
     if is_git_repository(&canonical) {
         return Ok(canonical);
     }
-    Err(format!("Not a Git repository: {}", canonical.display()))
+    Err(CommandError::typed(
+        IpcErrorKind::NotAGitRepository,
+        format!("Not a Git repository: {}", canonical.display()),
+    ))
 }
 
 pub(crate) fn is_git_repository(canonical: &Path) -> bool {
@@ -690,7 +707,7 @@ impl FileWriteError {
         }
     }
 
-    fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
+    pub(crate) fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
         match failure {
             WriteFailure::AlreadyExists => Self::AlreadyExists {
                 message: format!("'{path}' already exists"),
@@ -932,11 +949,70 @@ pub(crate) fn with_test_git_path<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> 
     f()
 }
 
+/// Whether this thread runs under [`with_test_git_path`], so what is known of
+/// the process's own git does not describe the git it drives.
+#[cfg(test)]
+fn test_git_path_is_set() -> bool {
+    TEST_GIT_PATH.with(|slot| slot.borrow().is_some())
+}
+
+/// Runs `f` with a git that says it is 2.48.1 and, as that release does, gives
+/// no `merge-tree --stdin` answer before its input ends. Everything else is
+/// this machine's git.
+#[cfg(all(test, unix))]
+pub(crate) fn with_git_that_holds_merge_answers<T>(f: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shim = dir.path().join("git");
+    let script = format!(
+        "#!/bin/sh\n\
+         merge=; stdin=\n\
+         for a in \"$@\"; do\n\
+         case \"$a\" in\n\
+         version) echo 'git version 2.48.1'; exit 0 ;;\n\
+         merge-tree) merge=1 ;;\n\
+         --stdin) stdin=1 ;;\n\
+         esac\n\
+         done\n\
+         if [ -n \"$merge\" ] && [ -n \"$stdin\" ]; then\n\
+         asked=$(cat)\n\
+         printf '%s\\n' \"$asked\" | '{0}' \"$@\"\n\
+         exit\n\
+         fi\n\
+         exec '{0}' \"$@\"\n",
+        real.display()
+    );
+    // Under the lock, so no child of another test inherits the open file: a
+    // program somebody still holds for writing does not start ("text file busy").
+    crate::procguard::with_inheritance_lock(|| {
+        std::fs::write(&shim, script).expect("write the stand-in git");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    });
+    let with_shim = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .expect("PATH");
+    with_test_git_path(&with_shim, f)
+}
+
 /// Reads `PATH`/`HOME` from the process and defers to
 /// [`git_command_with_env`], mirroring the [`capture_command`] /
 /// [`capture_command_with_env`] split so the environment stays injectable for
 /// tests instead of being read from under them.
 fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
+    git_command_with_folders(repo, args, RepositoryFolders::LeftOut)
+}
+
+fn git_command_with_folders(
+    repo: Option<&Path>,
+    args: &[&str],
+    folders: RepositoryFolders,
+) -> Command {
     #[cfg(test)]
     let path_var = TEST_GIT_PATH
         .with(|slot| slot.borrow().clone())
@@ -944,7 +1020,7 @@ fn git_command(repo: Option<&Path>, args: &[&str]) -> Command {
     #[cfg(not(test))]
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    git_command_with_env(repo, args, path_var.as_deref(), home.as_deref())
+    git_command_with_env(repo, args, path_var.as_deref(), home.as_deref(), folders)
 }
 
 /// What every Git command in a repository passes before it starts: the repository's trust,
@@ -963,7 +1039,17 @@ fn git_command_for_scope(
     args: &[&str],
     scope: Option<crate::repository_trust::TrustScope>,
 ) -> Command {
-    let mut cmd = git_command(repo, args);
+    // An approved repository's hooks run what it brings along (`node_modules/.bin`), so a
+    // command that can start one hands them the whole `PATH`. Git takes its own helpers
+    // from the same `PATH`, for these commands too.
+    let hooks = scope.is_some_and(crate::repository_trust::TrustScope::runs_code)
+        && hooks::may_run_hooks(subcommand(args));
+    let folders = if hooks {
+        RepositoryFolders::ForChildren
+    } else {
+        RepositoryFolders::LeftOut
+    };
+    let mut cmd = git_command_with_folders(repo, args, folders);
     if scope == Some(crate::repository_trust::TrustScope::Inert) {
         // Defense in depth: an inert-admitted repository has no explicit user
         // approval, so never allow Git to initiate lazy network fetches even if
@@ -974,12 +1060,15 @@ fn git_command_for_scope(
 }
 
 /// The `git` that [`git_command`] starts now, to name it to a person.
-pub(crate) fn git_program() -> String {
-    git_command(None, &[])
+pub(crate) fn git_program(repo: &Path) -> String {
+    git_command(Some(repo), &[])
         .get_program()
         .to_string_lossy()
         .into_owned()
 }
+
+/// Git's global options that name a folder. The last two also take it after a `=`.
+const FOLDER_OPTIONS: [&str; 3] = ["-C", "--git-dir", "--work-tree"];
 
 /// `args` with the folders that git's global options name (`-C`, `--git-dir`,
 /// `--work-tree`) spelled by `spell`. The repository's identity gives a path as the
@@ -987,7 +1076,6 @@ pub(crate) fn git_program() -> String {
 /// git process is started here, so no caller has to think of it. What follows the
 /// subcommand is left alone: it can be a message.
 fn with_plain_folders(args: &[&str], spell: impl Fn(&str) -> String) -> Vec<String> {
-    const FOLDERS: [&str; 3] = ["-C", "--git-dir", "--work-tree"];
     let global = subcommand_index(args).unwrap_or(args.len());
     args.iter()
         .enumerate()
@@ -995,17 +1083,46 @@ fn with_plain_folders(args: &[&str], spell: impl Fn(&str) -> String) -> Vec<Stri
             if at >= global {
                 return (*arg).to_string();
             }
-            if at > 0 && FOLDERS.contains(&args[at - 1]) {
+            if at > 0 && FOLDER_OPTIONS.contains(&args[at - 1]) {
                 return spell(arg);
             }
             match arg.split_once('=') {
-                Some((name, folder)) if FOLDERS[1..].contains(&name) => {
+                Some((name, folder)) if FOLDER_OPTIONS[1..].contains(&name) => {
                     format!("{name}={}", spell(folder))
                 }
                 _ => (*arg).to_string(),
             }
         })
         .collect()
+}
+
+/// The folders a git command is about: `repo`, those its global options name, and the one
+/// this process works in. The program must not come from the repository of any of them.
+fn folders_of(repo: Option<&Path>, args: &[&str]) -> Vec<PathBuf> {
+    let global = &args[..subcommand_index(args).unwrap_or(args.len())];
+    // Git goes into one `-C` after the other and reads the other two from where it ends up,
+    // in whatever order they come.
+    let mut from = repo.map(Path::to_path_buf).unwrap_or_default();
+    let mut named = Vec::new();
+    for (at, arg) in global.iter().enumerate() {
+        match at.checked_sub(1).map(|before| global[before]) {
+            Some("-C") => from.push(arg),
+            Some(option) if FOLDER_OPTIONS.contains(&option) => named.push(*arg),
+            _ => {
+                if let Some((name, folder)) = arg.split_once('=') {
+                    if FOLDER_OPTIONS[1..].contains(&name) {
+                        named.push(folder);
+                    }
+                }
+            }
+        }
+    }
+    let mut folders: Vec<PathBuf> = repo.map(Path::to_path_buf).into_iter().collect();
+    folders.extend(named.into_iter().map(|folder| from.join(folder)));
+    if !from.as_os_str().is_empty() {
+        folders.push(from);
+    }
+    with_working_folder(folders)
 }
 
 /// `path` as git takes it in one of its `GIT_*` variables; see [`with_plain_folders`].
@@ -1020,34 +1137,32 @@ fn git_command_with_env(
     args: &[&str],
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
+    folders: RepositoryFolders,
 ) -> Command {
     let args = with_plain_folders(args, plain_path_text);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let args = args.as_slice();
-    let child_path = (!cfg!(windows))
-        .then(|| extended_child_path(path_var, home))
-        .flatten();
-    // Rust falls back to fork when PATH is changed and the program is a
-    // bare name. Resolve against precisely the child's search path to retain
-    // posix_spawn on macOS, without lossy conversion or a permanent cache
-    // that would ignore a replaced/removed executable. Relative entries need
-    // the OS's child-cwd semantics and deliberately retain the fallback.
-    let program = child_path.as_deref().and_then(|path| {
-        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-        dirs.iter()
-            .all(|dir| dir.is_absolute())
-            .then(|| find_in_dirs("git", &dirs))
-            .flatten()
-    });
+    // Always a path, never a bare name: with a bare one the system would look on `PATH`
+    // again, and Rust falls back from posix_spawn to fork on macOS once `PATH` is changed.
+    // Looked for anew each time, so a git that was replaced or removed is noticed.
+    let roots = folders_of(repo, args);
+    let git = git_outside(path_var, home, &roots);
+    let child_path = match folders {
+        RepositoryFolders::LeftOut => git.child_path,
+        // Set there too: left alone, the runner would put one without them.
+        RepositoryFolders::ForChildren if cfg!(windows) => {
+            path_var.map(std::ffi::OsStr::to_os_string)
+        }
+        RepositoryFolders::ForChildren => extended_child_path(path_var, home),
+    };
+    let mut cmd = Command::new(&git.program);
+    // Apple's tools take the developer folder from here, and with it their programs.
     #[cfg(target_os = "macos")]
-    let program = program.map(|resolved| {
-        past_xcrun_git_shim(
-            resolved,
-            &REAL_GIT_DIRS.map(PathBuf::from),
-            &developer_dirs(),
-        )
-    });
-    let mut cmd = Command::new(program.as_deref().unwrap_or_else(|| Path::new("git")));
+    if let Some(dir) = std::env::var_os("DEVELOPER_DIR").filter(|dir| !dir.is_empty()) {
+        if !is_outside(Path::new(&dir), &roots, home) {
+            cmd.env_remove("DEVELOPER_DIR");
+        }
+    }
     // The pinned config goes ahead of the caller's arguments, so a `-c` the
     // caller passes itself still wins; `--no-ext-diff` goes right after the
     // subcommand of a patch-printing command.
@@ -1077,6 +1192,11 @@ fn git_command_with_env(
         // partial clone is then an error instead of a fetch from the remote.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
+    GIT_VARIABLES.with_borrow(|set| {
+        for (name, value) in set {
+            cmd.env(name, value);
+        }
+    });
     // Git resolves its own helpers through the child's PATH, so a GUI launch
     // handed them the same minimal `/usr/bin:/bin:/usr/sbin:/sbin` that hid
     // `gh` and `cargo` from us: `gpg` for a signed commit, the interpreter a
@@ -1092,6 +1212,9 @@ fn git_command_with_env(
     // that already resolved starts resolving somewhere else.
     if let Some(child_path) = child_path {
         cmd.env("PATH", child_path);
+    }
+    if folders == RepositoryFolders::LeftOut {
+        look_on_path_alone(&mut cmd);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1165,6 +1288,74 @@ pub(crate) fn git_text_once_with_config(
         return Ok(text_from_bytes(run.stdout));
     }
     let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnosis.is_empty() {
+        return Err(format!("git {sub} failed with status {}", run.status_code).into());
+    }
+    Err(clamp_failure_message(diagnosis, sub).into())
+}
+
+/// Runs `args`, a `git rebase -i`, with the file `todo` as its list of steps.
+///
+/// Run once: a second try would meet the rebase the first one left stopped. An
+/// `Err` is any end but success, a stop on a conflict included, so the caller
+/// has to look at the repository to tell what it left. The two settings would
+/// otherwise refuse the list for the commits it replaces, or add branches to
+/// move that nobody asked for.
+pub(crate) fn git_rebase_with_todo(
+    repo: &Path,
+    args: &[&str],
+    todo: &Path,
+) -> Result<(), CommandError> {
+    let scope = admit(repo, args)?;
+    let sub = subcommand(args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
+    add_git_config(
+        &mut cmd,
+        &[
+            ("rebase.missingCommitsCheck", "ignore"),
+            ("rebase.updateRefs", "false"),
+        ],
+    );
+    // Git runs an editor through its shell with the file to edit as the last
+    // argument. The path is only ever a variable, never part of the command.
+    cmd.env("GIT_SEQUENCE_EDITOR", r#"cp -- "$WAYLODE_REBASE_TODO""#)
+        .env("WAYLODE_REBASE_TODO", plain_variable(todo));
+    let hooked = hooks::HookedRun::enter(repo, sub);
+    let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
+    let run = run_observed(
+        &mut cmd,
+        &format!("git {sub}"),
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+        &mut HookObserver {
+            run: &hooked,
+            read: None,
+            sub,
+        },
+    )?;
+    if run.cancelled {
+        return Err(hooks::cancelled_error(repo, sub));
+    }
+    if let Some(Incomplete::Deadline { message, .. }) = &run.incomplete {
+        return Err(hooks::timeout_message(repo, sub, message).into());
+    }
+    if run.success {
+        return Ok(());
+    }
+    // A step's progress is overwritten in place, so what is left of a line is
+    // what follows its last carriage return.
+    let stderr = String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
     let stdout = String::from_utf8_lossy(&run.stdout);
     let diagnosis = if stderr.trim().is_empty() {
         stdout.trim()
@@ -1873,6 +2064,32 @@ pub(crate) fn without_lazy_fetch<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+thread_local! {
+    /// Set only by [`set_for_git`]: variables every git this thread builds gets.
+    static GIT_VARIABLES: std::cell::RefCell<Vec<(&'static str, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes back the last [`set_for_git`] of its thread when it is dropped.
+#[must_use]
+pub(crate) struct GitVariable(std::marker::PhantomData<*const ()>);
+
+impl Drop for GitVariable {
+    fn drop(&mut self) {
+        GIT_VARIABLES.with_borrow_mut(|set| {
+            set.pop();
+        });
+    }
+}
+
+/// Sets `name` for every git command built on this thread until the returned
+/// guard is dropped. Applied after the environment scrub, so an inherited
+/// `GIT_*` variable stays untrusted and one named here is used.
+pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitVariable {
+    GIT_VARIABLES.with_borrow_mut(|set| set.push((name, value.into())));
+    GitVariable(std::marker::PhantomData)
+}
+
 /// Detects transient git lock contention (a background agent or terminal
 /// holding `index.lock`) from git's OWN diagnosis: the first line of the
 /// message, which is where git states a lock it could not take.
@@ -2151,10 +2368,12 @@ fn git_run_inner(
     let mut attempts = 0;
     const MAX_LOCK_RETRIES: usize = 3;
     // A command that runs hooks can be cancelled from the UI while it lives,
-    // and its timeout or cancel names the hooks instead of blaming git.
+    // and its timeout or cancel names the hooks instead of blaming git. So can
+    // a fetch, which runs none but can wait on the network just as long.
+    let runs_hooks = hooks::hooks_run_by(sub).is_some();
     let hooked = repo
-        .filter(|_| hooks::hooks_run_by(sub).is_some())
-        .map(|repo| (repo, hooks::HookedRun::enter(repo)));
+        .filter(|_| hooks::is_cancellable(sub))
+        .map(|repo| (repo, hooks::HookedRun::enter(repo, sub)));
 
     // A deadline keeps the bytes git already printed. Callers that need the
     // whole stream (`git_timeout`, `git_text_shared`) still turn that prefix
@@ -2162,8 +2381,8 @@ fn git_run_inner(
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
     // The request this thread serves, when its caller can cancel it (see
     // [`read_cancel`]). A command that runs hooks is a write and has its own
-    // cancel, so it never takes this one.
-    let cancel = read_cancel::current().filter(|_| hooked.is_none());
+    // cancel, so it never takes this one. A fetch heeds both.
+    let cancel = read_cancel::current().filter(|_| repo.is_none() || !runs_hooks);
     loop {
         // A cancelled request starts nothing more: a reader that falls back to
         // a second command when the first fails must not spawn it for a caller
@@ -2185,9 +2404,13 @@ fn git_run_inner(
         // its own request.
         let ran = if shared && stdin_bytes.is_none() && hooked.is_none() {
             run_read_shared(cmd, &label, remaining, stdout_cap)
-        } else if let Some(cancel) = &cancel {
+        } else if let Some((_, run)) = &hooked {
             let mut cmd = cmd;
-            let mut observer = read_cancel::OwnCancel(cancel);
+            let mut observer = HookObserver {
+                run,
+                read: cancel.as_ref(),
+                sub,
+            };
             run_observed(
                 &mut cmd,
                 &label,
@@ -2196,9 +2419,9 @@ fn git_run_inner(
                 stdout_cap,
                 &mut observer,
             )
-        } else if let Some((_, run)) = &hooked {
+        } else if let Some(cancel) = &cancel {
             let mut cmd = cmd;
-            let mut observer = HookObserver(run);
+            let mut observer = read_cancel::OwnCancel(cancel);
             run_observed(
                 &mut cmd,
                 &label,
@@ -2214,14 +2437,17 @@ fn git_run_inner(
         // the same cancellation as one cancelled while it ran
         // (`ProcessObserver::cancellation`), not a refusal with a label of its own.
         let mut out = ran?;
-        if let Some((repo, _)) = &hooked {
+        if let Some((repo, _)) = hooked.as_ref().filter(|(_, run)| run.cancelled()) {
             if out.cancelled {
-                return Err(hooks::cancelled_message(repo, sub).into());
+                return Err(hooks::cancelled_error(repo, sub));
             }
+        }
+        if let Some((repo, _)) = hooked.as_ref().filter(|_| runs_hooks) {
             if let Some(Incomplete::Deadline { message, .. }) = &mut out.incomplete {
                 *message = hooks::timeout_message(repo, sub, message);
             }
-        } else if out.cancelled {
+        }
+        if out.cancelled {
             // Stopped because nobody waits for it. Not a result: the output
             // is a partial stream, and an error is what keeps every caller
             // from parsing, keeping or sharing it as one.
@@ -2257,11 +2483,24 @@ fn git_run_inner(
 
 /// [`hooks::HookedRun`] borrowed as the observer of one attempt; the run
 /// itself outlives the lock-retry loop so a cancel between attempts holds.
-struct HookObserver<'a>(&'a hooks::HookedRun);
+/// `read` is the request a fetch serves, when that can be cancelled as well.
+struct HookObserver<'a> {
+    run: &'a hooks::HookedRun,
+    read: Option<&'a read_cancel::ReadCancel>,
+    sub: &'a str,
+}
 
 impl ProcessObserver for HookObserver<'_> {
     fn cancelled(&self) -> bool {
-        self.0.cancelled()
+        self.run.cancelled() || self.read.is_some_and(read_cancel::ReadCancel::is_cancelled)
+    }
+
+    fn cancellation(&self) -> Option<CommandError> {
+        if self.run.cancelled() {
+            hooks::cancelled_before_start(self.sub)
+        } else {
+            Some(read_cancel::cancelled())
+        }
     }
 }
 
@@ -2432,6 +2671,8 @@ pub fn repo_name_from_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEFT_OUT: RepositoryFolders = RepositoryFolders::LeftOut;
 
     #[test]
     fn settings_for_one_command_are_added_to_those_it_already_has() {
@@ -3534,6 +3775,7 @@ mod tests {
             &["status"],
             Some(std::ffi::OsStr::new("/usr/bin:/bin")),
             Some(home.path().as_os_str()),
+            LEFT_OUT,
         );
         let path = cmd
             .get_envs()
@@ -3563,6 +3805,7 @@ mod tests {
     fn git_launch_resolves_the_child_path_without_loss_or_search_order_changes() {
         use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
         let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
         // APFS rejects invalid UTF-8 names; Unix filesystems that support
         // them exercise byte-preserving executable resolution as well.
         let name = if cfg!(target_os = "macos") {
@@ -3579,7 +3822,7 @@ mod tests {
             std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = std::env::join_paths([&first, &second]).unwrap();
-        let cmd = git_command_with_env(Some(root.path()), &["status"], Some(&path), None);
+        let cmd = git_command_with_env(Some(repo.path()), &["status"], Some(&path), None, LEFT_OUT);
         assert_eq!(cmd.get_program(), first.join("git"));
         assert!(
             Path::new(cmd.get_program()).is_absolute(),
@@ -3587,7 +3830,7 @@ mod tests {
         );
         std::fs::set_permissions(first.join("git"), std::fs::Permissions::from_mode(0o644))
             .unwrap();
-        let cmd = git_command_with_env(None, &["status"], Some(&path), None);
+        let cmd = git_command_with_env(None, &["status"], Some(&path), None, LEFT_OUT);
         assert_eq!(cmd.get_program(), second.join("git"));
     }
 
@@ -3605,7 +3848,7 @@ mod tests {
             &developer_dirs(),
         ) != shim;
         let gui_path = std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
-        let cmd = git_command_with_env(None, &["--version"], Some(gui_path), None);
+        let cmd = git_command_with_env(None, &["--version"], Some(gui_path), None, LEFT_OUT);
         let program = Path::new(cmd.get_program());
         if real_exists {
             assert_ne!(
@@ -3716,9 +3959,10 @@ mod tests {
             &["status"],
             Some(std::ffi::OsStr::new("relative:/usr/bin")),
             None,
+            LEFT_OUT,
         );
         assert!(Path::new(cmd.get_program()).is_absolute());
-        let cmd = git_command_with_env(None, &["status"], None, None);
+        let cmd = git_command_with_env(None, &["status"], None, None, LEFT_OUT);
         assert!(Path::new(cmd.get_program()).is_absolute());
     }
 
@@ -3771,6 +4015,7 @@ mod tests {
             ],
             Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
             Some(home.path().as_os_str()),
+            LEFT_OUT,
         );
         let out = cmd.output_locked().expect("spawn git");
         assert!(
@@ -5297,7 +5542,7 @@ mod tests {
     #[test]
     fn fsmonitor_pin_is_injected_for_every_git_but_config_and_version() {
         let args_of = |args: &[&str]| -> Vec<String> {
-            git_command_with_env(None, args, None, None)
+            git_command_with_env(None, args, None, None, LEFT_OUT)
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
+import { rememberRunnerSession } from "./runnerSessions";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
@@ -12,6 +13,7 @@ import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { agentProvider, type AgentProvider } from "./hostedAgent";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
@@ -61,9 +63,9 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(sessionId: string, prompt?: string, provider: AgentProvider = "claude"): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -86,6 +88,10 @@ interface LaunchRequest {
    */
   reference?: string;
   referenceCheckout?: string;
+  /** `reference` holds text strangers wrote, so only an agent's tab may take it. */
+  referenceUntrusted?: true;
+  /** Absolute paths to type instead of `reference`, quoted by the session that takes them (`requestPaths`). */
+  referencePaths?: string[];
   /** Absent for a plain session; a literal CLI argument when present. */
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
@@ -94,6 +100,8 @@ interface LaunchRequest {
   filePath?: string;
   fileOpenMode?: "tab" | "split";
   fileFocus?: boolean;
+  /** The worktree `filePath` is in, when that is not the panel's own checkout. */
+  fileCheckout?: string;
   /** Keep the pane on this file (a double-click) rather than open a preview. */
   fileKeep?: boolean;
   line?: number | null;
@@ -108,8 +116,12 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** The saved launcher a `shell` launch runs instead of the login shell. */
+  customLauncher?: CustomLauncherRef;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
   attachTerminal?: TerminalSpawned;
+  /** The ended tab `attachTerminal`'s tab takes the place of. */
+  replacesTabId?: string;
   complete(error?: string): void;
 }
 
@@ -201,22 +213,25 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
       // for every launcher, which is what makes "new shell" fit this channel.
       agentPromptArgs(launcher, prompt);
+      if (options?.customLauncher && launcher !== "shell") {
+        throw new Error("A custom launcher takes the place of a shell, not of another launcher.");
+      }
       if (options?.resume) {
         if (options.resume.fork) {
           if (launcher !== "claude" || !isSessionId(options.resume.sessionId)) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          !agentProvider(launcher)
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,
@@ -249,6 +264,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
       );
@@ -261,16 +277,26 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      */
     async requestAttach(
       repoPath: string,
-      options: { terminal: TerminalSpawned; launcher?: LauncherKind; title?: string },
+      options: {
+        terminal: TerminalSpawned;
+        launcher?: LauncherKind;
+        title?: string;
+        /** The runner session the terminal shows, kept so its tab can reconnect it. */
+        runnerSessionId?: string;
+        /** An ended tab this one takes the place of. */
+        replacesTabId?: string;
+      },
       signal?: AbortSignal,
     ): Promise<void> {
       if (!options.terminal.id.trim()) throw new Error("A terminal tab needs the session it is to show.");
+      if (options.runnerSessionId) rememberRunnerSession(options.terminal.id, options.runnerSessionId);
       const trimmedTitle = options.title?.trim();
       return enqueue(
         {
           repoPath,
           launcher: options.launcher ?? "shell",
           attachTerminal: options.terminal,
+          ...(options.replacesTabId ? { replacesTabId: options.replacesTabId } : {}),
           ...(trimmedTitle ? { name: trimmedTitle } : {}),
         },
         signal,
@@ -297,7 +323,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       line?: number | null,
       column?: number | null,
       signal?: AbortSignal,
-      options?: { mode?: "tab" | "split"; focus?: boolean; keep?: boolean },
+      options?: { mode?: "tab" | "split"; focus?: boolean; keep?: boolean; checkout?: string },
     ): Promise<void> {
       const cleanPath = normalizePaneFilePath(filePath);
       if (!cleanPath) {
@@ -313,8 +339,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.mode ? { fileOpenMode: options.mode } : {}),
           ...(options?.focus !== undefined ? { fileFocus: options.focus } : {}),
           ...(options?.keep ? { fileKeep: true } : {}),
+          ...(options?.checkout ? { fileCheckout: options.checkout } : {}),
         },
         signal,
+        "The dock did not open the file in time. Try again.",
       );
     },
     /**
@@ -322,17 +350,48 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * session `repoPath`'s terminal panel would send it to, unsubmitted. Resolves
      * once the panel has inserted it; rejects with the reason when no session
      * could take it, the panel never claimed it, or `signal` aborted. `checkout`
-     * is the checkout of the file the text is about.
+     * is the checkout of the file the text is about. `untrusted` marks text
+     * strangers wrote (a GitHub comment, a CI log): it goes to an agent's tab or nowhere,
+     * because in a plain shell a line of it could run.
      */
-    async requestReference(repoPath: string, reference: string, checkout: string, signal?: AbortSignal): Promise<void> {
+    async requestReference(
+      repoPath: string,
+      reference: string,
+      checkout: string,
+      signal?: AbortSignal,
+      options?: { untrusted?: boolean },
+    ): Promise<void> {
       if (!reference.trim()) throw new Error("There is nothing to send.");
       if (new TextEncoder().encode(reference).length > AGENT_MESSAGE_MAX_BYTES) {
         throw new Error(`The text is longer than the ${AGENT_MESSAGE_MAX_BYTES} bytes that can be sent to an agent.`);
       }
       return enqueue(
-        { repoPath, launcher: "reference", reference, referenceCheckout: checkout },
+        {
+          repoPath,
+          launcher: "reference",
+          reference,
+          referenceCheckout: checkout,
+          ...(options?.untrusted ? { referenceUntrusted: true as const } : {}),
+        },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
+      );
+    },
+    /**
+     * Types `paths` into the session `requestReference` would choose. The paths
+     * go as they are: only the session knows its program and its folder, and so
+     * how they are to be quoted.
+     */
+    async requestPaths(repoPath: string, paths: readonly string[], checkout: string): Promise<void> {
+      const named = paths.filter((path) => path.trim());
+      if (named.length === 0) throw new Error("There is nothing to send.");
+      if (new TextEncoder().encode(named.join(" ")).length > AGENT_MESSAGE_MAX_BYTES) {
+        throw new Error("Too many files to send at once.");
+      }
+      return enqueue(
+        { repoPath, launcher: "reference", referencePaths: named, referenceCheckout: checkout },
+        undefined,
+        "The terminal did not take the files in time. Open a terminal session and drop them again.",
       );
     },
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */
@@ -376,14 +435,15 @@ export interface ClaimedFileOpen {
   focus: boolean;
   keep: boolean;
   /**
-   * The checkout the file is opened in and kept in: always the panel's own,
+   * The checkout the file is opened in and kept in: the worktree the request
+   * names, else the panel's own,
    * spelled "" because `setTabFile` reads an absent checkout as "keep the
    * pane's current one", which would leave a repointed pane in an agent's
    * worktree. A request names a repository, and `take` hands it to the panel
    * whose checkout is that repository, so the file belongs there even when
    * the active tab is an agent hosted in another checkout of it.
    */
-  checkout: "";
+  checkout: string;
 }
 
 /**
@@ -392,7 +452,7 @@ export interface ClaimedFileOpen {
  * vitest does not run) is testable.
  */
 export function claimedFileOpen(
-  request: Pick<LaunchRequest, "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep">,
+  request: Pick<LaunchRequest, "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep" | "fileCheckout">,
 ): ClaimedFileOpen | null {
   if (request.launcher !== "file" || !request.filePath) return null;
   const mode = request.fileOpenMode === "tab" ? "tab" : "split";
@@ -403,7 +463,7 @@ export function claimedFileOpen(
     column: request.column ?? null,
     focus: request.fileFocus ?? mode === "tab",
     keep: request.fileKeep === true,
-    checkout: "",
+    checkout: request.fileCheckout ?? "",
   };
 }
 
@@ -414,10 +474,14 @@ export function claimedFileOpen(
  * treats any other request as a session to open.
  */
 export function claimedReference(
-  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout">,
-): { text: string; checkout: string } | null {
+  request: Pick<LaunchRequest, "launcher" | "reference" | "referenceCheckout" | "referenceUntrusted">,
+): { text: string; checkout: string; untrusted?: true } | null {
   if (request.launcher !== "reference" || !request.reference) return null;
-  return { text: request.reference, checkout: request.referenceCheckout ?? "" };
+  return {
+    text: request.reference,
+    checkout: request.referenceCheckout ?? "",
+    ...(request.referenceUntrusted ? { untrusted: true as const } : {}),
+  };
 }
 
 export const AGENT_KICKOFF_EVENT = "gitpulse-agent-kickoff";

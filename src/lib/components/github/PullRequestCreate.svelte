@@ -6,15 +6,18 @@
   /**
    * Opens a pull request from the current branch with `gh pr create`.
    *
-   * The backend always passes `--head`, so gh never pushes or forks: the
-   * branch must already be on GitHub, and when it is not, gh's refusal is
-   * what the reader sees. Sending goes through `confirmAndRunPrAction`.
+   * The backend always passes `--head`, so gh never pushes or forks. A branch
+   * that tracks no existing remote branch is pushed here first (unless the
+   * reader turns that off), through the store's own secret-scanned push and
+   * only after the confirmation has said so. Sending goes through
+   * `confirmAndRunPrAction`.
    */
   import { untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { verdictLabel } from "../../stores/harnessStore";
+  import { repoStore } from "../../stores/repoStore";
   import { confirmAndRunPrAction } from "../../github/prActions";
   import type { PrPreflightReport } from "../../github/types";
   import {
@@ -33,6 +36,7 @@
     repoPath,
     slug,
     headBranch,
+    unpublished = false,
     defaultBase,
     onCreated,
     onCancel,
@@ -41,6 +45,8 @@
     slug: string;
     /** Null when HEAD is detached: there is nothing to open a PR from. */
     headBranch: string | null;
+    /** The head branch tracks no existing remote branch, so pushing it first is offered. */
+    unpublished?: boolean;
     defaultBase: string;
     onCreated: (message: string) => void;
     onCancel: () => void;
@@ -54,6 +60,9 @@
   // Seeded once from the saved draft or repository's default branch; the reader owns it after.
   let base = $state(untrack(() => initialDraft?.base ?? defaultBase));
   let draft = $state(initialDraft?.draft ?? false);
+  // Off for a branch that is on GitHub already, only not tracked here.
+  let pushFirst = $state(true);
+  const publishing = $derived(unpublished && pushFirst);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
@@ -225,8 +234,28 @@
     onCancel();
   }
 
+  /** Pushes the checked-out branch and sets its upstream. False says why in `error`. */
+  async function publish(branch: string, target: ReturnType<typeof repoStore.captureTarget>): Promise<boolean> {
+    // The push and gh both act on what is checked out now, not when the form was sent.
+    if (headBranch !== branch) {
+      error = `Couldn't push ${branch}: it is no longer the branch checked out here.`;
+      return false;
+    }
+    const pushed = await repoStore.push(undefined, undefined, false, target);
+    if (pushed.ok) return true;
+    const copy = describeFailure({ verb: "push", object: branch }, pushed.error ?? pushed.cause);
+    error = `${copy.headline} No pull request was opened.${copy.detail ? ` ${copy.detail}` : ""}`;
+    return false;
+  }
+
   async function submit() {
-    if (!ready || busy) return;
+    if (!ready || busy || !headBranch) return;
+    // Fixed before the first wait: a tab switch while the preflight loads must not
+    // push in one repository and open the pull request in another.
+    const branch = headBranch;
+    const repo = repoPath;
+    const repoSlug = slug;
+    const target = repoStore.captureTarget();
     busy = true;
     error = null;
     try {
@@ -247,7 +276,7 @@
       }
       const trimmedReason = overrideReason.trim();
       const result = await confirmAndRunPrAction(
-        repoPath,
+        repo,
         {
           kind: "create",
           title,
@@ -257,8 +286,8 @@
           override_preflight: overridePreflight,
           ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
         },
-        slug,
-        { headBranch },
+        repoSlug,
+        { headBranch: branch, ...(publishing ? { publish: () => publish(branch, target) } : {}) },
       );
       if (!result) return;
       composerDraftStore.delete(draftKey);
@@ -286,6 +315,12 @@
     <div class="text-warn">HEAD is detached. Check out a branch to open a pull request from it.</div>
   {:else}
     <div class="text-meta text-textMuted font-mono">{headBranch} → <input class="gp-field inline-block w-40 text-meta!" data-size="sm" aria-label="Base branch" bind:value={base} disabled={busy} /></div>
+    {#if unpublished}
+      <div class="gp-notice flex flex-col gap-1" data-tone="info" role="status" data-testid="pr-create-unpublished">
+        <span><span class="font-mono">{headBranch}</span> does not track an existing remote branch.</span>
+        <Checkbox label="Push it before opening the pull request" checked={pushFirst} disabled={busy} onchange={(next) => (pushFirst = next)} />
+      </div>
+    {/if}
     <input class="gp-field w-full" placeholder="Title" aria-label="Pull request title" bind:value={title} disabled={busy} />
     <textarea class="gp-field-multi w-full min-h-20 font-sans" placeholder="Description" aria-label="Pull request description" bind:value={body} disabled={busy}></textarea>
     <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-create-preflight">
@@ -399,7 +434,7 @@
       {/if}
       <span class="flex-1"></span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCancel()} disabled={busy}>Cancel</button>
-      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>Open pull request…</button>
+      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>{publishing ? "Push and open pull request…" : "Open pull request…"}</button>
     </div>
   {/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}

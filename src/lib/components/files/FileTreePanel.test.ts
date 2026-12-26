@@ -49,7 +49,7 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("openInPreferredEditor(repo, filePath)");
     expect(source).toContain("reportEditorFailure(err)");
     expect(source.match(/<span>Open in editor<\/span>/g)).toHaveLength(1);
-    expect(source.match(/<span>Open in viewer<\/span>/g)).toHaveLength(1);
+    expect(source.match(/<span>Open in Code<\/span>/g)).toHaveLength(1);
   });
 
   /**
@@ -73,11 +73,11 @@ describe("FileTreePanel source contracts", () => {
   });
 
   it("discards against the repository it asked about, and keeps every index outcome", () => {
+    // discardFlow.test.ts drives the target held across the question and the outcome.
     const discard = functionBody(source, "discardFile");
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
-    expect(discard).toContain("repoStore.discardChanges(path, target)");
-    expect(discard).toContain("reportFailure(");
+    expect(discard).toContain("await runFileDiscard({");
+    expect(discard).toContain("store: repoStore,");
+    expect(discard).not.toContain("discardChanges(");
     expect(functionBody(source, "stageFile")).toContain("return await repoStore.stageFile(path);");
     expect(functionBody(source, "unstageFile")).toContain("return await repoStore.unstageFile(path);");
   });
@@ -324,7 +324,8 @@ describe("FileTreePanel source contracts", () => {
       const body = functionBody(source, name);
       const guard = body.indexOf("if (isOverrideRepo) return;");
       expect(guard, name).toBeGreaterThan(-1);
-      expect(guard, name).toBeLessThan(body.indexOf("repoStore."));
+      expect(body, name).toContain("repoStore");
+      expect(guard, name).toBeLessThan(body.indexOf("repoStore"));
     }
   });
 
@@ -341,7 +342,9 @@ describe("FileTreePanel source contracts", () => {
     const block = source.slice(source.indexOf("{#if !isOverrideRepo}"), source.indexOf("Rename or move…"));
     expect(block).toContain("View in diff tab");
     expect(block).toContain("View Git blame");
-    expect(source).toContain("if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer');");
+    // "Open in Code" names the checkout the row is in, so it brings that one forward.
+    expect(functionBody(source, "openInCodeView")).toContain("openFileInCode({ root: effectiveRepoPath, path })");
+    expect(functionBody(source, "openInDock")).toContain("openFileInDock(path, effectiveRepoPath, mode)");
     expect(source.match(/setActiveTab\('(history', 'diff|code', 'blame)'\)/g)).toHaveLength(2);
   });
 
@@ -415,5 +418,36 @@ describe("FileTreePanel source contracts", () => {
   it("shows a flagged row's counts even when they are zero", () => {
     expect(source).toContain("{@const churnTitle = understatedChurnTitle(status)}");
     expect(source).toContain("{#if status.additions > 0 || status.deletions > 0 || churnTitle}");
+  });
+
+  it("sends nothing from a browsed folder, and offers host actions only when the host gave one", () => {
+    expect(source).toContain("const canSend = $derived(!isBrowseFolder && Boolean(effectiveRepoPath));");
+    expect(source.match(/\{#if canSend\}/g)).toHaveLength(2);
+    expect(source).toContain("{#if onOpenToSide && (!isBrowseFolder || supportsBrowseFolder)}");
+    expect(source).toContain('{#if onOpenChanges && status && classifyFileChange(status) !== "clean"}');
+    // The panel's checkout, never the repository in front, is what a reference is about.
+    expect(functionBody(source, "sendToAgent")).toContain("const checkout = effectiveRepoPath;");
+    expect(functionBody(source, "addToContextTray")).toContain("addFilesToTray(chosen.map((row) => row.path), repo, checkout)");
+  });
+
+  it("keeps a plain click the open it always was, and a modified click from opening anything", () => {
+    const click = functionBody(source, "handleRowClick");
+    expect(click).toContain("if (event.shiftKey) pickTo(index);");
+    expect(click).toContain("else if (event.ctrlKey || event.metaKey) togglePicked(index);");
+    expect(click).toContain("else rowAction(row);");
+    for (const name of ["pickTo", "togglePicked"]) expect(functionBody(source, name)).not.toContain("chooseFile(");
+  });
+
+  /** The tree is virtualized for very large repositories: per-row work is a lookup, nothing more. */
+  it("reads agent edits once for the tree, and walks the rows for a selection only while there is one", () => {
+    expect(source.match(/\$agentFileActivity/g)).toHaveLength(1);
+    expect(source).toContain("const pickedRows = $derived(picked.size === 0 ? [] : rows.filter((row) => picked.has(row.key)));");
+    const row = source.slice(source.indexOf("{#snippet row(r, index)}"), source.indexOf("</VirtualList>"));
+    expect(row).toContain("agentEdits.files.get(r.path)");
+    expect(row).not.toContain("pickedRows");
+  });
+
+  it("loads the send code only when something is sent", () => {
+    expect(source).not.toMatch(/from "[^"]*(sendFromPage|contextTray)"/);
   });
 });
