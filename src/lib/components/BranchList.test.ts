@@ -952,7 +952,7 @@ describe("BranchList upstream and remote delete menu items", () => {
     const unset = local.slice(local.indexOf("{#if b.upstream}"));
     expect(unset.slice(0, unset.indexOf("{/if}"))).toContain("runUnsetUpstream(b)");
     // The item list changes height with the upstream, so the menu re-measures.
-    expect(source).toContain("|${!!b.upstream}`");
+    expect(source).toContain("|${!!b.upstream}|");
   });
 
   it("offers the remote delete on a remote row, named for its remote", () => {

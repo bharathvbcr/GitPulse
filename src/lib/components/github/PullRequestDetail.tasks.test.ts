@@ -11,7 +11,8 @@ describe("PullRequestDetail: a task from a failed check or the review threads", 
     expect(source).toContain('data-testid="pr-check-add-task"');
     expect(source).toContain('addToTasks({ kind: "check", check, logs: logReport ?? null })');
     // Not before its log was asked for: the task would be found again without one.
-    expect(source).toContain("disabled={addingTask || !logReport}");
+    // A check with no run on GitHub (a commit status) has no log to ask for.
+    expect(source).toContain("disabled={addingTask || (!logReport && Boolean(check.check_run_id))}");
     expect(source).toContain('data-testid="pr-threads-add-task"');
     const add = source.slice(source.indexOf("async function addToTasks("), source.indexOf("async function loadThreads("));
     expect(add).toContain("if (!detail || addingTask) return;");
