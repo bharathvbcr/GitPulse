@@ -3119,6 +3119,7 @@ exit 2
     /// an echo must not hide the build it replaces.
     #[test]
     fn an_echo_parked_over_an_uncollected_build_still_says_to_read_again() {
+        let _lock = crate::harness::sidecar::test_serial();
         let ended = |ok: bool, unchanged: bool| LiveRefreshOutcome {
             build: Some(BuildOutcome {
                 ok,
@@ -3889,6 +3890,88 @@ exit 2
             crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
             "the seeded worktree was never built"
         );
+    }
+
+    /// An ask that finds the probe pending holds the repository until it has
+    /// said so, and builds nothing. A seeded worktree's one refresh must not be
+    /// lost to it, whether it meets the seeding caller or the probe's thread.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_outlasts_an_ask_that_holds_the_repository_and_builds_nothing() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for case in [
+            "probe thread",
+            "caller, probe running",
+            "caller, probe done",
+        ] {
+            clear_all_live_echo_cooldowns();
+            let _reset = std::mem::DropGuard::new((), |()| {
+                clear_all_live_echo_cooldowns();
+            });
+            let (repo, bound) = stub_repository(
+                r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  : > build-ran
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+            );
+            let release_probe = bound.set_status_delayed(
+                cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#),
+                Duration::from_secs(60),
+            );
+            let path = repo.path().to_string_lossy().into_owned();
+            let _release = ReleaseStub(repo.path().to_path_buf());
+
+            // The other ask, which started the probe or found it running.
+            let hold = || match cli::claim_build(&path) {
+                Ok(permit) => permit,
+                Err(_) => panic!("nothing else holds the stub repository"),
+            };
+            let turned_away = || {
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert_eq!(asked.decision, LiveRefreshDecision::SkipBuilding, "{case}");
+            };
+            let answer = || {
+                release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(30), || matches!(
+                        lock_live_probes().get(&path),
+                        Some(ProbeSlot::Done { .. })
+                    )),
+                    "the probe never answered ({case})"
+                );
+            };
+            let held = if case == "probe thread" {
+                let asked = refresh_seeded(&path, SeededRefresh::Background, false);
+                assert!(asked.probe_pending, "{asked:?}");
+                let held = hold();
+                answer();
+                held
+            } else {
+                assert!(start_refresh(&path, false).probe_pending);
+                let held = hold();
+                if case == "caller, probe running" {
+                    turned_away();
+                    answer();
+                } else {
+                    answer();
+                    turned_away();
+                }
+                held
+            };
+            // Long enough for the thread that asks again to be turned away too.
+            std::thread::sleep(Duration::from_millis(300));
+            let ran = repo.path().join("build-ran");
+            assert!(!ran.exists(), "built while another ask held the repository");
+            drop(held);
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
+                "never built (turned away: {case})"
+            );
+        }
     }
 
     #[test]
