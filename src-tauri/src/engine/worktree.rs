@@ -3940,7 +3940,36 @@ mod diff_stamp {
         evictions: u64,
     }
 
+    #[cfg(all(test, unix))]
+    thread_local! {
+        static OWN_TABLE: std::cell::Cell<Option<&'static Mutex<TableState>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Puts the calling thread back on the shared table when dropped.
+    #[cfg(all(test, unix))]
+    pub(super) struct OwnTableGuard(());
+
+    #[cfg(all(test, unix))]
+    impl Drop for OwnTableGuard {
+        fn drop(&mut self) {
+            OWN_TABLE.set(None);
+        }
+    }
+
+    /// Gives the calling thread an empty table of its own until the guard is
+    /// dropped, as `gix_pool::own_pool_for_test` does for the pool.
+    #[cfg(all(test, unix))]
+    pub(super) fn own_table_for_test() -> OwnTableGuard {
+        OWN_TABLE.set(Some(Box::leak(Box::default())));
+        OwnTableGuard(())
+    }
+
     fn table() -> &'static Mutex<TableState> {
+        #[cfg(all(test, unix))]
+        if let Some(own) = OWN_TABLE.get() {
+            return own;
+        }
         static TABLE: OnceLock<Mutex<TableState>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(TableState::default()))
     }
@@ -24747,6 +24776,10 @@ mod scan_once_adversarial_tests {
     #[test]
     fn seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp() {
         let clock = ManualClock::install();
+        // The counters below are about this sweep only: the other tests of the
+        // process fill the shared pool and table while this one sets up.
+        let _own_pool = crate::engine::gix_pool::own_pool_for_test();
+        let _own_table = diff_stamp::own_table_for_test();
         crate::engine::gix_pool::reset_for_tests();
         diff_stamp::reset_for_tests();
 
@@ -24793,6 +24826,10 @@ mod scan_once_adversarial_tests {
 
         let status: Arc<str> = Arc::from(" M f.txt\0");
         let pass = ScanPass::now();
+
+        // Both caches stamp the user's git config files, which are found through
+        // the environment, so no other test may move `HOME` between the sweeps.
+        let _env = env_serial();
 
         // Sweep 1: warm both caches.
         for wt in &worktrees {

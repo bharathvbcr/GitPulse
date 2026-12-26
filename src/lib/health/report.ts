@@ -131,7 +131,7 @@ export const AUDIT_FAILURE_LABELS: Readonly<Record<string, string>> = Object.fre
 
 /**
  * Audits that ran and failed — as opposed to [`skippedAudits`], which covers
- * only audits that never started because their CLI was missing.
+ * only audits that never started because their CLI was not available (missing, or it did not answer its version probe).
  *
  * Between them these are the two reasons `audit_complete` goes false with a
  * scan that otherwise looks finished, and until now the UI could name only
@@ -168,7 +168,7 @@ export function coverageGap(report: DepsHealthReport): string | null {
   const skipped = skippedAudits(report);
   const failed = failedAudits(report);
   const clauses: string[] = [];
-  if (skipped.length > 0) clauses.push(`not installed: ${skipped.join(", ")}`);
+  if (skipped.length > 0) clauses.push(`not available: ${skipped.join(", ")}`);
   if (failed.length > 0) clauses.push(`failed: ${failed.join(", ")}`);
   if (clauses.length === 0) return null;
   return clauses.join("; ");
@@ -236,13 +236,13 @@ export function formatHealthReport(
   const outdatedTotal = observedTotal(report, "outdated npm packages", report.outdated.length);
   const auditSummary = auditsRan || auditComplete
     ? formatAuditCounts(report.audit, { complete: auditComplete, ran: auditsRan })
-    : `audit did not run${skipped.length > 0 ? ` (CLI missing: ${skipped.join(", ")})` : ""}`;
+    : `audit did not run${skipped.length > 0 ? ` (CLI not available: ${skipped.join(", ")})` : ""}`;
   out.push(`Audit summary: ${auditSummary}; ${outdatedTotal} outdated npm package(s).`);
   const coverageLine = formatAuditCoverage(report.audit_coverage);
   if (coverageLine) out.push(`Audit coverage: ${coverageLine}.`);
   if (skipped.length > 0) {
     out.push(
-      `NOTE: checks that did NOT run (CLI missing): ${skipped.join(", ")}. The counts above are not complete coverage.`,
+      `NOTE: checks that did NOT run (CLI not available): ${skipped.join(", ")}. The counts above are not complete coverage.`,
     );
   }
   // A scanner that was installed, dispatched and then errored is the other

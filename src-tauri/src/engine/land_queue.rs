@@ -7466,6 +7466,18 @@ fn plan_batches_from_report(
         }
     }
 
+    // A plan that names none of these commits ordered nothing: what follows
+    // is plain FIFO, and is reported as that.
+    if assigned.is_empty() {
+        return fifo_fallback(
+            remaining,
+            Some(
+                "merge-queue plan named none of the queued commits; falling back to FIFO order"
+                    .to_string(),
+            ),
+        );
+    }
+
     // Any remaining indices not covered by the plan (e.g., invalid OIDs or targets past max_targets)
     // are appended in original FIFO order so no lane is ever dropped.
     let tail: Vec<usize> = remaining
@@ -16195,6 +16207,20 @@ qa = "require_full_suite"
         }
     }
 
+    /// Keeps the `devmap` stand-ins that other tests bind for a landing worker
+    /// away until the guards are dropped. A batch of two or more lanes is planned
+    /// by whatever `devmap` is bound in the process, and a stand-in answers for
+    /// its own test's repository or writes its own map into this one.
+    #[cfg(unix)]
+    fn no_worker_stand_ins() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let endpoint = crate::devmap::serve::hold_worker_endpoint();
+        let binary = crate::devmap::cli::hold_worker_binary();
+        (endpoint, binary)
+    }
+
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
     /// and returns for each check, in order, whether it ran a selection. Every lane
     /// but `bad` must land: one refused before its check leaves no check to see.
@@ -16259,6 +16285,8 @@ qa = "require_full_suite"
             },
             verifier,
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let outcomes = reqs
             .chunks(per_batch)
             .flat_map(|batch| submit_batch_within_limit(&registry, batch.to_vec()));
@@ -17061,6 +17089,59 @@ qa = "require_full_suite"
     }
 
     #[test]
+    fn plan_batches_from_report_says_fifo_when_the_plan_names_none_of_the_lanes() {
+        let first_oid = "1111111111111111111111111111111111111111".to_string();
+        let second_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "clean".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(false),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec!["3".repeat(40)],
+            conflict_matrix: vec![],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec!["3".repeat(40)],
+                max_risk_score: 50,
+                total_risk_score: 50,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(first_oid, vec![0]);
+        oid_to_indices.insert(second_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "a plan for other commits ordered nothing"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+        assert!(planned.batch_indices.is_empty());
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("named none of the queued commits")),
+            "the reason is reported, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
     fn plan_batches_from_report_legacy_json_without_cycle_break_edge_defaults_false_and_fails_closed(
     ) {
         let caller_oid = "1111111111111111111111111111111111111111".to_string();
@@ -17358,6 +17439,8 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-body", "main", &caller_oid),
             app_request(repo, "feat/callee-body", "main", &callee_oid),
@@ -17429,6 +17512,8 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-edit", "main", &caller_oid),
             app_request(repo, "feat/callee-comment", "main", &callee_comment_oid),
@@ -17786,6 +17871,8 @@ exit 0
 
         let req_c = app_request(stale_repo, "feat/c", "main", &c_oid);
         let req_d = app_request(stale_repo, "feat/d", "main", &d_oid);
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let stale_results = reg.submit_batch_with_plan(vec![req_c, req_d]);
         assert_eq!(stale_results.len(), 2);
         for (res, meta) in &stale_results {

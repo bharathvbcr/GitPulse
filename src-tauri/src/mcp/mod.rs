@@ -4385,7 +4385,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_spawn",
             "Spawn a scoped child terminal session",
-            "Spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Supports alias names, key=value labels, worktree isolation (isolate_worktree / worktree_branch), outlive_parent pools (pool_id + pool_token), and conversation resume. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN; standalone callers spawn under mcp-<pid>. When no desktop GUI window is running, falls back headlessly to waylode-ptyd",
+            "Spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Supports alias names, key=value labels, worktree isolation (isolate_worktree / worktree_branch), outlive_parent pools (pool_id + pool_token), and conversation resume. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN; standalone callers spawn under mcp-<pid>. A POSIX shell that is not isolated is given its command at its first prompt, waited for up to 15 s; any other gets it at once. If it was not typed, command_sent is false, command_error says why and spawn leaves the shell as it is. When no desktop GUI window is running, falls back headlessly to waylode-ptyd",
             TerminalSpawnArgs::properties(),
             &TerminalSpawnArgs::required(),
             json!({
@@ -4398,6 +4398,8 @@ fn build_tools() -> Vec<Value> {
                     "cwd": { "type": "string" },
                     "split": { "type": "boolean" },
                     "baseline_seq": { "type": "integer", "minimum": 0 },
+                    "command_sent": { "type": ["boolean", "null"] },
+                    "command_error": { "type": ["string", "null"] },
                     "gate_checked": { "type": "boolean" },
                     "gate_notice": { "type": ["string", "null"] },
                     "name": { "type": ["string", "null"] },
@@ -4426,7 +4428,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_exec",
             "Run a gated shell command and wait for its output",
-            "Run a policy-gated command in a scoped child shell session (reusing an owned 'shell' session or spawning a fresh one), wait for OSC 133 completion or exit, and return secret-redacted command output and exit code. A reused session is refused on the same terms as waylode_terminal_send: a program in front of the shell, an open permission dialog, or a person typing there. To answer a program's question, give the answer on the command's standard input. Commands that change what a later command runs, such as function and alias definitions, are refused; write files with your file tool. Needs sh, bash, zsh, dash or ksh as the shell Waylode starts: otherwise, as with cmd.exe or PowerShell, spawn with command, then wait and read",
+            "Run a policy-gated command in a scoped child shell session (reusing an owned 'shell' session or spawning a fresh one), wait for OSC 133 completion or exit, and return secret-redacted command output and exit code. Without child_session_id, exec first waits up to 15 seconds, on top of timeout_ms, for the new shell's first prompt. If it does not come, the command is not run, the shell is closed and the answer is child_state_unseen; a shell a person has typed in is left open and named in the answer. A reused session is refused on the same terms as waylode_terminal_send: a program in front of the shell, an open permission dialog, or a person typing there. To answer a program's question, give the answer on the command's standard input. Commands that change what a later command runs, such as function and alias definitions, are refused; write files with your file tool. Needs sh, bash, zsh, dash or ksh as the shell Waylode starts: otherwise, as with cmd.exe or PowerShell, spawn with command, then wait and read",
             TerminalExecArgs::properties(),
             &TerminalExecArgs::required(),
             json!({

@@ -468,7 +468,10 @@ mod tests {
     /// A port nothing listens on: bound, read, and released.
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        crate::test_support::wait_refused(addr);
+        addr.port()
     }
 
     #[test]
@@ -500,6 +503,7 @@ mod tests {
         assert!(answers(&format!("http://localhost:{port}/app")));
         assert!(answers(&format!("http://127.0.0.1:{port}/")));
         drop(listener);
+        crate::test_support::wait_refused(([127, 0, 0, 1], port).into());
         assert!(!answers(&format!("http://localhost:{port}/app")));
         let closed = closed_port();
         assert!(!answers(&format!("http://127.0.0.1:{closed}/")));

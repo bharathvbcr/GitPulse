@@ -3366,6 +3366,8 @@ mod tests {
 
     #[test]
     fn legacy_base_store_ref_and_cross_repository_stack_lease_are_refused_cleanly() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3459,6 +3461,8 @@ mod tests {
 
     #[test]
     fn dirty_or_ahead_donor_is_refused_by_provision_worktree_devmap_zero_copy() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3638,6 +3642,8 @@ mod tests {
 
     #[test]
     fn zero_copy_worktree_supports_all_codeintel_queries_and_tracks_worktree_freshness() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
         let anchor_status = crate::codeintel::status(anchor.to_str().unwrap());
@@ -4111,6 +4117,9 @@ mod tests {
 
     #[test]
     fn readonly_dirty_scan_fails_loudly_on_corrupt_stack_lease_or_delta_sqlite() {
+        // DevMap's own git reads inherit `GIT_WORK_TREE`, which a neighbour
+        // test sets for the whole process while it holds this lock.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -4279,6 +4288,8 @@ mod tests {
 
     #[test]
     fn sparse_worktree_prefers_stacked_monorepo_base_over_cone_only_local_store() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -4337,6 +4348,8 @@ mod tests {
 
     #[test]
     fn zero_copy_affected_tests_passes_on_disjoint_edit_and_fails_closed_on_new_caller() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -4399,6 +4412,8 @@ mod tests {
 
     #[test]
     fn forged_gitlink_worktree_is_refused_by_stacked_store_openers() {
+        // DevMap's git reads inherit a neighbour's `GIT_WORK_TREE`.
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 

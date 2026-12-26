@@ -2643,6 +2643,30 @@ mod stream_tests {
 
     #[test]
     fn merge_conflicts_within_discovers_pr_refs_and_memoizes_unchanged_pairs() {
+        // Its own process: the counter below also counts the merges of every
+        // other test that runs meanwhile.
+        const CHILD: &str = "GITPULSE_MERGE_MEMO_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "insights::merge_conflicts::stream_tests::merge_conflicts_within_discovers_pr_refs_and_memoizes_unchanged_pairs",
+            );
+            command.env(CHILD, "1");
+            let run = crate::engine::process::run_bounded_capped(
+                command,
+                "merge memo fixture",
+                Duration::from_secs(180),
+                None,
+                256 * 1024,
+            )
+            .expect("run fixture");
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.success && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
         let main = git_repo();
         let root = main.path().canonicalize().unwrap();
         write(&root, "seed.txt", "base\n");
