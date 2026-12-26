@@ -133,8 +133,9 @@ function sampleFrames(durationMs: number): Promise<Sample> {
     const step = (stamp: number) => {
       if (finished) return;
       if (document.hidden) sample.hidden = true;
-      sample.stamps.push(stamp);
-      const elapsed = stamp - sample.stamps[0];
+      const elapsed = stamp - (sample.stamps[0] ?? stamp);
+      // A frame that arrives after the limit is not one the phase waited for.
+      if (elapsed <= durationMs * MAX_WINDOWS) sample.stamps.push(stamp);
       const enough = elapsed >= durationMs && usableIntervals(sample.stamps).length >= MIN_FRAMES;
       if (enough || elapsed >= durationMs * MAX_WINDOWS) finish(false);
       else requestAnimationFrame(step);

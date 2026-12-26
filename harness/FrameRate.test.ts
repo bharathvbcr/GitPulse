@@ -54,6 +54,17 @@ describe("a frame-rate phase", () => {
     expect(result.took).toBeLessThan(7000);
   });
 
+  it("does not count a frame that arrives after the limit", async () => {
+    // 29 usable intervals by 3.1 s, then nothing until 8 s.
+    const start = Date.now();
+    vi.stubGlobal("requestAnimationFrame", (callback: (stamp: number) => void) => {
+      const now = Date.now() - start;
+      setTimeout(() => callback(Date.now() - start), now < 3200 ? 100 : 4900);
+      return 0;
+    });
+    expect(await phase()).toMatchObject({ status: "too-few-frames", frames: 29 });
+  });
+
   it.each([["from the start", 0], ["part-way", 1000]])("calls a page that is not painted %s stalled", async (_, stopAfterMs) => {
     paint(16, stopAfterMs);
     const result = await phase();
