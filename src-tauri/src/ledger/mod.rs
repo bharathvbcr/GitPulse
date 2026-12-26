@@ -1745,7 +1745,13 @@ fn checked_state_file_metadata_with(
     // again from the start: gone is absent, and whatever took its place gets
     // the same validation. The bound is for a file that never settles.
     const LOOKS: usize = 32;
-    for _ in 0..LOOKS {
+    // Looks made back to back can fall in step with whatever removes the file
+    // and meet every removal, however many there are. A pause breaks the step.
+    const LOOKS_WITHOUT_PAUSE: usize = 4;
+    for look in 0..LOOKS {
+        if look >= LOOKS_WITHOUT_PAUSE {
+            std::thread::sleep(std::time::Duration::from_micros(50 * look as u64));
+        }
         match look_at_state_file(path, allowed_root, &mut resolve)? {
             StateFileLook::Seen(metadata) => return Ok(metadata),
             StateFileLook::Vanished => {}
