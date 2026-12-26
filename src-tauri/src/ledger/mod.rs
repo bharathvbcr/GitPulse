@@ -1711,9 +1711,25 @@ fn checked_state_directory(
     Ok(Some(resolved))
 }
 
+/// How often [`checked_state_file_metadata`] starts over for a file that goes
+/// while it is looked at.
+const VANISHED_FILE_RETRIES: u32 = 32;
+
+/// The metadata of a state file, or `None` if there is none. SQLite deletes
+/// `-wal` and `-shm` when the last connection closes, and the next writer makes
+/// new ones, so a file that goes between two looks is looked at afresh: absent,
+/// back, or a link planted in its place, which is refused as ever.
 fn checked_state_file_metadata(
     path: &Path,
     allowed_root: Option<&Path>,
+) -> Result<Option<std::fs::Metadata>, LedgerError> {
+    checked_state_file_metadata_within(path, allowed_root, VANISHED_FILE_RETRIES)
+}
+
+fn checked_state_file_metadata_within(
+    path: &Path,
+    allowed_root: Option<&Path>,
+    retries: u32,
 ) -> Result<Option<std::fs::Metadata>, LedgerError> {
     let parent = path.parent().ok_or_else(|| {
         LedgerError::new(
@@ -1754,12 +1770,18 @@ fn checked_state_file_metadata(
                 format!("resolve {}: {error}", root.display()),
             )
         })?;
-        let resolved = std::fs::canonicalize(path).map_err(|error| {
-            LedgerError::new(
-                "state_path_unreadable",
-                format!("resolve {}: {error}", path.display()),
-            )
-        })?;
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && retries > 0 => {
+                return checked_state_file_metadata_within(path, allowed_root, retries - 1);
+            }
+            Err(error) => {
+                return Err(LedgerError::new(
+                    "state_path_unreadable",
+                    format!("resolve {}: {error}", path.display()),
+                ))
+            }
+        };
         if !resolved.starts_with(&root) {
             return Err(LedgerError::new(
                 "state_path_escape",
