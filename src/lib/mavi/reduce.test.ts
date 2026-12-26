@@ -196,6 +196,39 @@ describe("approvals and live changes", () => {
     expect(exited.items.at(-1)).toMatchObject({ kind: "notice", tone: "error" });
   });
 
+  it("settles what a dropped connection left open, in one notice that follows the reconnect", () => {
+    const state = withOpenEdit();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", description: "dev server" }] }));
+    applyLine(state, JSON.stringify({ type: "system", subtype: "task_summary", detail: "Editing" }));
+    const notices = () => state.items.filter((i) => i.kind === "notice");
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4 }));
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(state.items.some((i) => i.kind === "tool" && i.status === "running")).toBe(false);
+    expect(state.backgroundTasks).toEqual([]);
+    expect(state.activity).toBeNull();
+    expect(state.ended).toBeNull();
+    expect(notices()).toMatchObject([
+      { tone: "warn", text: "Connection to the host lost; reconnecting (1 of 4). The running turn was interrupted." },
+    ]);
+    const id = notices()[0]!.id;
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 2, max: 4 }));
+    expect(notices()).toMatchObject([
+      { id, text: "Connection to the host lost; reconnecting (2 of 4). The running turn was interrupted." },
+    ]);
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }));
+    expect(notices()).toMatchObject([
+      { id, tone: "info", text: "Reconnected to the host. The running turn was interrupted." },
+    ]);
+    // A later drop is its own, and between turns it interrupts nothing.
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4 }));
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]).toMatchObject({ text: "Connection to the host lost; reconnecting (1 of 4)." });
+    // Given up: the notice no longer says it is being retried.
+    applyLine(state, JSON.stringify({ type: "mavi_exit", exit: "exited with code 255", ok: false, stderr: [] }));
+    expect(notices()[1]).toMatchObject({ tone: "warn", text: "Connection to the host lost." });
+    expect(notices()).toHaveLength(3);
+  });
+
   it("lists paths the edit tools never named as other changes", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "allow" }));

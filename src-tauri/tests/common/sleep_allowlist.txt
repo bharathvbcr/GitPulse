@@ -326,6 +326,11 @@ site | src/runner/launch.rs | a_mac_that_aborts_is_told_apart_from_a_timeout | 0
 site | src/runner/launch.rs | a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent | 0 | bounded-poll   # polls try_wait for the script to end, with a 15 s deadline
 site | src/runner/launch.rs | drive_mac_signin | 0 | bounded-poll   # polls try_wait for the script to end, with a 20 s deadline
 
+# src/runner/local_sshd_tests.rs
+site | src/runner/local_sshd_tests.rs | Farm::drop | 0 | bounded-poll
+site | src/runner/local_sshd_tests.rs | Tab::wait_ended | 0 | linger
+site | src/runner/local_sshd_tests.rs | local_sshd_stream_survives_cuts_and_reattaches | 0 | spacing
+
 # src/runner/runner_tests.rs
 site | src/runner/runner_tests.rs | RunningTabs::finish | 0 | bounded-poll   # polls try_wait for each tab command, with a 60 s deadline
 

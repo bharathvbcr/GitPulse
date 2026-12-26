@@ -4508,14 +4508,14 @@ pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
             let _ = cleanup_state.unregister_remote_session(id);
         })),
     };
-    let spawned = if create {
+    let request = if create {
         let worktree = remote_worktree.ok_or_else(|| {
             CommandError::plain("Remote worktree path is missing for waylode-ptyd spawn.")
         })?;
         let start_script = remote_start_script.ok_or_else(|| {
             CommandError::plain("Remote start.sh path is missing for waylode-ptyd spawn.")
         })?;
-        let request = SpawnRequest {
+        Some(SpawnRequest {
             session_id: remote_session_id.to_string(),
             place: Place::Repo {
                 repo_path: worktree.to_string(),
@@ -4532,21 +4532,25 @@ pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
             child_title: None,
             token_hash_hex: None,
             isolation: None,
-        };
-        client
-            .spawn(request, binding)
-            .map_err(|err| CommandError::plain(err.message))?
+        })
     } else {
-        client
-            .attach(remote_session_id, rows, cols, binding)
-            .map_err(|err| CommandError::plain(err.message))?
+        None
     };
+    // Before the call: a program that exits at once is unregistered by its exit,
+    // which can arrive before the call returns.
     state.register_remote_session(
         local_id.clone(),
-        client.handle_for(remote_session_id.to_string()),
+        client.handle_for(remote_session_id.to_string(), local_id.clone()),
     );
+    let spawned = match request {
+        Some(request) => client.spawn(request, binding),
+        None => client.attach(remote_session_id, rows, cols, binding),
+    };
     let _ = (repo_path, hints);
-    Ok(spawned)
+    spawned.map_err(|err| {
+        let _ = state.unregister_remote_session(&local_id);
+        CommandError::plain(err.message)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5314,6 +5318,7 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
             log::warn!(target: "terminal", "the terminal host could not be told the page reloaded: {error}");
             0
         });
+        let detached = detached + detach_all_remote(state);
         state.session_ledger().record_lifecycle(
             "page_reload_detach",
             serde_json::json!({ "detached": detached, "session_ids": ids }),
@@ -5324,6 +5329,39 @@ pub fn detach_all(state: &TerminalSessions) -> usize {
     {
         engine_detach_all(&state.engine)
     }
+}
+
+/// Lets go of every runner session the replaced page showed, so a tab of the new
+/// page can take it over. On a thread of its own: each is a call to its runner,
+/// and the caller is the main thread.
+#[cfg(unix)]
+fn detach_all_remote(state: &TerminalSessions) -> usize {
+    let handles: Vec<_> = state
+        .remote_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .map(|(_, handle)| handle)
+        .collect();
+    let count = handles.len();
+    if count == 0 {
+        return 0;
+    }
+    let started = crate::supervisor::spawn_one_of_many(
+        "terminal-remote-detach",
+        "runner terminal detach",
+        move || {
+            for handle in handles {
+                if let Err(error) = handle.detach() {
+                    log::warn!(target: "terminal", "a runner session could not be told its page went away: {error}");
+                }
+            }
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(target: "terminal", "runner sessions were not detached: {error}");
+    }
+    count
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
@@ -15378,6 +15416,40 @@ mod tests {
         let json = serde_json::to_value(&telemetry).unwrap();
         assert!(json["agent_prompt"].is_null(), "{json}");
         assert_eq!(json["last_prompt_event_seq"], 0);
+    }
+
+    /// A reloaded page left its runner sessions held by views nobody has, so
+    /// they could not be opened again.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_reload_lets_go_of_runner_sessions_too() {
+        struct Remote(std::sync::mpsc::Sender<()>);
+        impl RemoteTerminalHandle for Remote {
+            fn write(&self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+                Ok(())
+            }
+            fn ack(&self, _: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn detach(&self) -> Result<bool, String> {
+                self.0.send(()).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+        let state = TerminalSessions::default();
+        let (tell, detached) = std::sync::mpsc::channel();
+        for id in ["term-remote-1", "term-remote-2"] {
+            state.register_remote_session(id.into(), Arc::new(Remote(tell.clone())));
+        }
+        assert_eq!(detach_all(&state), 2);
+        for _ in 0..2 {
+            detached.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert!(state.remote_session("term-remote-1").is_none());
+        assert_eq!(detach_all(&state), 0, "each is let go of once");
     }
 
     /// Every event an engine session reports, kept for a test to read.

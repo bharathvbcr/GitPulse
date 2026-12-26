@@ -45,12 +45,12 @@ function makeAntigravityIdleSession(): SessionSnapshot {
     repo_label: "Waylode",
     worktree_path: "/Users/dev/GitPulse",
     branch: "main",
-    harness: "antigravity",
+    harness: "agy",
     title: "Antigravity IDE Session",
     presence: "idle",
     fully_idle: true,
     capabilities: {
-      harness: "antigravity",
+      harness: "agy",
       approval_channel: "native_only",
       supports_remote_approval: false,
       supports_active_steering: true,
@@ -114,7 +114,7 @@ function createHarness() {
 
 describe("ControlPlaneClient state machine", () => {
   it("handles cursor_gap by requesting snapshot_resync_req and replacing state on inbox_snapshot", () => {
-    const { client, sent, getSocket } = createHarness();
+    const { client, sent, urls, getSocket, getTimers } = createHarness();
     client.connect();
     getSocket().onopen?.();
 
@@ -125,8 +125,6 @@ describe("ControlPlaneClient state machine", () => {
     // Seed a stale ticket
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 5,
       ticket: makeTicket("tkt-stale"),
     });
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-stale"]);
@@ -139,23 +137,26 @@ describe("ControlPlaneClient state machine", () => {
       latest_seq: 55,
     });
 
-    expect(client.getState().resyncing).toBe(true);
+    // The tunnel was bound to the old epoch, so it is replaced, not reused.
+    expect(sent).toEqual([]);
+    expect(client.getState().connectionState).toBe("disconnected");
     expect(client.getState().hostEpoch).toBe(2);
-    expect(sent).toContainEqual({
-      type: "snapshot_resync_req",
-      after_epoch: 2,
-      after_seq: 5,
-    });
     expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
+    getTimers().at(-1)!.fn();
+    getSocket().onopen?.();
+    expect(urls.at(-1)).toContain("after_epoch=2&after_seq=55");
+    expect(client.getState().resyncing).toBe(true);
+    expect(sent).toContainEqual(expect.objectContaining({ type: "snapshot_resync_req" }));
 
     // Authoritative host inbox_snapshot arrives with current open ticket
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 2,
       seq: 55,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [makeTicket("tkt-fresh")],
-      probe_gaps: [],
+      open_approvals: [makeTicket("tkt-fresh")],
+      generated_at_ms: 1_700_000_000_000,
     });
 
     expect(client.getState().resyncing).toBe(false);
@@ -167,20 +168,18 @@ describe("ControlPlaneClient state machine", () => {
     const { client } = createHarness();
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 10,
       ticket: makeTicket("tkt-late"),
     });
 
     client.applyEvent({
       type: "approval_resolved",
-      host_epoch: 1,
-      seq: 11,
-      ticket_id: "tkt-late",
-      host_id: "host-1",
-      outcome: "not_applied",
-      reason: "User returned to desktop keyboard; prompt released to native terminal.",
-      resolved_at: 1_700_000_050,
+      resolved: {
+        ticket_id: "tkt-late",
+        host_id: "host-1",
+        outcome: "not_applied",
+        reason: "User returned to desktop keyboard; prompt released to native terminal.",
+        resolved_at: 1_700_000_050,
+      },
     });
 
     expect(client.getState().openTickets).toHaveLength(0);
@@ -198,23 +197,35 @@ describe("ControlPlaneClient state machine", () => {
 
     client.applyEvent({
       type: "inbox_snapshot",
+      host_id: "host-1",
       host_epoch: 1,
       seq: 1,
       sessions: [makeAntigravityIdleSession()],
-      open_tickets: [],
-      probe_gaps: [],
+      open_approvals: [],
+      generated_at_ms: 1_700_000_000_000,
     });
 
-    const preview = await client.previewSteering({
+    const previewing = client.previewSteering({
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
     });
+    client.applyEvent({
+      type: "steering_preview_resp",
+      resp: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+      },
+    });
+    const preview = await previewing;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
 
-    const confirm = await client.confirmSteering({
+    const confirming = client.confirmSteering({
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
@@ -232,15 +243,21 @@ describe("ControlPlaneClient state machine", () => {
         sig_p256_der_b64: "MEUCIQDagy==",
       },
     });
-    expect(confirm.status).toBe("queued");
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      resp: { request_id: "req-agy-1", session_key: "agy:repo:1", status: "queued" },
+    });
+    expect((await confirming).status).toBe("queued");
     expect(sent).toContainEqual(
       expect.objectContaining({
         type: "steering_confirm_req",
-        request_id: "req-agy-1",
-        expect_route: "queued_next_turn",
-        signed: expect.objectContaining({
-          text_sha256: "e".repeat(64),
-          device_id: "ios-device-1",
+        req: expect.objectContaining({
+          request_id: "req-agy-1",
+          expect_route: "queued_next_turn",
+          signed: expect.objectContaining({
+            text_sha256: "e".repeat(64),
+            device_id: "ios-device-1",
+          }),
         }),
       }),
     );
@@ -258,12 +275,9 @@ describe("ControlPlaneClient state machine", () => {
 
     client.applyEvent({
       type: "steering_expired",
-      host_epoch: 1,
-      seq: 2,
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
-      harness: "antigravity",
-      message: "Queued steering message expired after 2h TTL without a new turn.",
+      expired_at: 1_700_007_200,
     });
 
     expect(client.getState().banners[0]?.kind).toBe("steering_expired");
@@ -276,8 +290,6 @@ describe("ControlPlaneClient state machine", () => {
     getSocket().onopen?.();
     client.applyEvent({
       type: "approval_created",
-      host_epoch: 1,
-      seq: 1,
       ticket: makeTicket("tkt-1"),
     });
 
@@ -470,8 +482,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     rawSocket!.onmessage?.({
       data: JSON.stringify({
         type: "approval_created",
-        host_epoch: 7,
-        seq: 1,
         ticket: makeTicket("forged-plaintext"),
       }),
     });
@@ -481,8 +491,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Encrypted OuterFrame with mismatched stream_id must also be rejected
     const badStreamPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 1,
       ticket: makeTicket("wrong-stream"),
     });
     rawSocket!.onmessage?.({
@@ -504,8 +512,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     // Valid encrypted OuterFrame decrypts & updates state
     const validPlain = JSON.stringify({
       type: "approval_created",
-      host_epoch: 7,
-      seq: 2,
       ticket: makeTicket("tkt-e2ee-ok"),
     });
     rawSocket!.onmessage?.({

@@ -16,6 +16,7 @@
 
 use super::proto::{self, Envelope};
 use super::server;
+use super::takeover;
 use crate::procguard::LockedSpawn as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -29,11 +30,15 @@ use std::time::{Duration, Instant};
 /// Maximum time `waylode-ptyd connect` waits for an auto-started daemon socket.
 const CONNECT_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long our input may take to say how it ended after the host is gone.
+const INPUT_GRACE: Duration = Duration::from_millis(100);
 const COPY_BUF_BYTES: usize = 16 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = proto::MAX_HEADER_BYTES + proto::MAX_PAYLOAD_BYTES * 2;
 
 /// Connects to the `waylode-ptyd` socket in `dir`, spawning a detached daemon
-/// if needed, and bridges process stdin/stdout to the socket.
+/// if needed, and bridges process stdin/stdout to the socket. Takes the place of
+/// an earlier `connect` for `dir` ([`takeover`]), unless [`takeover::RESPECT_ENV`]
+/// says to leave it.
 pub fn run_connect(dir: Option<PathBuf>, idle_exit: Option<Duration>) -> i32 {
     let Some(dir) = dir.or_else(super::default_dir) else {
         eprintln!(
@@ -41,7 +46,24 @@ pub fn run_connect(dir: Option<PathBuf>, idle_exit: Option<Duration>) -> i32 {
         );
         return server::exit_code::FAILED;
     };
-    let stream = match connect_or_spawn(&dir, idle_exit) {
+    let hook_dir = dir.clone();
+    crate::procguard::set_shutdown_hook(move || {
+        if takeover::displaced(&hook_dir) {
+            eprintln!("waylode-ptyd connect: {}", takeover::TAKEN_OVER);
+        }
+    });
+    let earlier = if std::env::var_os(takeover::RESPECT_ENV).is_some_and(|v| v == "1") {
+        takeover::Earlier::Respect
+    } else {
+        takeover::Earlier::End
+    };
+    let Ok(turn) = takeover::take_turn(&dir, earlier) else {
+        eprintln!("waylode-ptyd connect: {}", takeover::IN_USE);
+        return server::exit_code::FAILED;
+    };
+    let connected = connect_or_spawn(&dir, idle_exit);
+    drop(turn);
+    let stream = match connected {
         Ok(stream) => stream,
         Err(err) => {
             eprintln!("waylode-ptyd connect: {err}");
@@ -92,6 +114,8 @@ fn spawn_detached_daemon(dir: &Path, idle_exit: Option<Duration>) -> io::Result<
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--dir").arg(dir);
+    // This `connect`'s own; the host and its sessions outlive it.
+    cmd.env_remove(takeover::RESPECT_ENV);
     if let Some(idle) = idle_exit {
         cmd.arg("--idle-exit-ms").arg(idle.as_millis().to_string());
     }
@@ -165,11 +189,21 @@ impl Copying {
         Ok(Self { thread, ended })
     }
 
-    fn join(self) -> io::Result<()> {
-        let _ = self.thread.join();
-        self.ended
-            .try_recv()
-            .unwrap_or_else(|_| Err(io::Error::other("stdin bridge thread panicked")))
+    /// How the direction ended, once the host closed its side. It may still wait
+    /// on an input that stays open and silent (SSH keeps it open until this
+    /// process ends), so one that has not ended is left behind, not waited for.
+    fn result(self) -> io::Result<()> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.ended.recv_timeout(INPUT_GRACE) {
+            Ok(result) => {
+                let _ = self.thread.join();
+                result
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("stdin bridge thread panicked"))
+            }
+        }
     }
 }
 
@@ -217,7 +251,7 @@ where
         }
     }
     let _ = sock_read.shutdown(Shutdown::Both);
-    let in_res = to_sock.join();
+    let in_res = to_sock.result();
     out_err?;
     in_res
 }
@@ -307,7 +341,7 @@ where
         }
     }
     let _ = sock_read.get_ref().shutdown(Shutdown::Both);
-    let in_res = to_sock.join();
+    let in_res = to_sock.result();
     out_err?;
     in_res
 }
@@ -456,6 +490,28 @@ mod tests {
         bridge_thread.join().unwrap().unwrap();
         retire_test_server(&socket);
         assert_eq!(server_thread.join().unwrap(), 0);
+    }
+
+    /// The host died while SSH still held our input open: `connect` must end, or
+    /// the app keeps a connection that looks alive and never answers.
+    #[test]
+    fn a_host_that_goes_away_ends_the_bridge_while_input_stays_open() {
+        for first in [&b"\0"[..], b"\n"] {
+            let (host, stream) = UnixStream::pair().unwrap();
+            let (in_read, mut in_write) = UnixStream::pair().unwrap();
+            let (_out_read, out_write) = UnixStream::pair().unwrap();
+            in_write.write_all(first).unwrap();
+            let (tell, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tell.send(bridge_streams(in_read, out_write, stream));
+            });
+            drop(host);
+            // Whether it ends in an error depends on whether the byte was sent.
+            let _ = ended
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the bridge ends with the host");
+            drop(in_write);
+        }
     }
 
     #[test]

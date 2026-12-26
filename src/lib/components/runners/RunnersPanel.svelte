@@ -2,11 +2,12 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import Cloud from "@lucide/svelte/icons/cloud";
   import Cpu from "@lucide/svelte/icons/cpu";
   import Download from "@lucide/svelte/icons/download";
   import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
@@ -19,6 +20,7 @@
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
+  import RunnerReach from "./RunnerReach.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
     VM_SIZES,
@@ -49,6 +51,7 @@
     probeRunner,
     reconnectRunnerSession,
     removeRunner,
+    renameRunner,
     saveCloudVmsConfig,
     setProvisionBudget,
     startRunnerSession,
@@ -68,6 +71,16 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import {
+    MAX_PARALLEL_CHECKS,
+    pinInputError,
+    reachFailure,
+    runLimited,
+    settledRunners,
+    suggestedHosts,
+    type ReachFailure,
+  } from "./reach";
+  import { maviClient } from "../../mavi/client";
   import type { TerminalSpawned } from "../../terminal/runResult";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
@@ -78,6 +91,8 @@
     terminal: TerminalSpawned;
     launcher: RunnerLauncher;
     title: string;
+    /** The runner session it shows, so its tab can reconnect it. */
+    runnerSessionId?: string;
   }
 
   let {
@@ -105,6 +120,19 @@
   let newAlias = $state("");
   let newLabel = $state("");
   let newHostKey = $state("");
+  let newHostCa = $state("");
+  /** Hosts ssh already knows, offered while the alias is typed. */
+  let sshHosts = $state<string[]>([]);
+  const hostSuggestions = $derived(suggestedHosts(sshHosts, runners));
+
+  /** Failed checks by runner. The backend keeps the last good probe, so a host that is down is only known here. */
+  let reach = $state<Record<string, ReachFailure>>({});
+  /** Runners being checked now; several can be at once. */
+  let probing = $state<ReadonlySet<string>>(new Set());
+  let checkingAll = $state(false);
+
+  let renamingId = $state<string | null>(null);
+  let renameLabel = $state("");
 
   // Start session form
   let startRunnerId = $state("");
@@ -138,9 +166,12 @@
 
   /** Switching repositories starts a new read; an older one must not draw over it. */
   let refreshTicket = 0;
+  /** Counts changes to the runners' rows, so a slow refresh does not undo one made meanwhile. */
+  let runnerEdits = 0;
 
   async function refreshAll() {
     const ticket = ++refreshTicket;
+    const edits = runnerEdits;
     loading = true;
     error = null;
     try {
@@ -151,14 +182,17 @@
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      // The sessions read asks every host, which takes a while when one is down.
+      const settled = await settledRunners(nextRunners, edits !== runnerEdits, listRunners);
       if (ticket !== refreshTicket) return;
+      const labels = new Map(settled.map((r) => [r.id, r.label]));
       status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
+      runners = settled;
+      sessions = nextSessions.map((s) => ({ ...s, runner_label: labels.get(s.runner_id) ?? s.runner_label }));
       budget = nextBudget;
       cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
+      if (!startRunnerId && settled[0]) {
+        startRunnerId = settled[0].id;
       }
       if (nextCfg) {
         cfgRegion = nextCfg.region || "us-east-1";
@@ -182,6 +216,11 @@
     if (active) void refreshAll();
   });
 
+  $effect(() => {
+    // Suggestions only: a failed read leaves the field to be typed.
+    if (active) void maviClient.sshHosts().then((list) => (sshHosts = list)).catch(() => {});
+  });
+
   onMount(() => {
     if (active && !status && !loading) void refreshAll();
   });
@@ -192,21 +231,29 @@
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+    const pinError = pinInputError(newHostKey, newHostCa, isValidHostPublicKeyFormat);
+    if (pinError) {
+      error = pinError;
       return;
     }
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const how = newHostKey.trim()
+        ? "with the host key you pinned"
+        : newHostCa.trim()
+          ? "with the host CA you pinned"
+          : "with the host key you confirmed. If the dialog said none is pinned, approving this host needs its key pasted";
+      const added = await addRunner(newAlias, newLabel || null, newHostKey || null, newHostCa || null);
+      runnerEdits++;
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      newHostCa = "";
+      notice = `Added SSH runner "${added.label}" ${how}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -214,14 +261,90 @@
     }
   }
 
+  /** The host answered since its last failed check. */
+  function clearReach(runnerId: string) {
+    const { [runnerId]: _cleared, ...rest } = reach;
+    reach = rest;
+  }
+
+  /** Checks one runner and keeps the outcome on its row, so checks running together never overwrite each other. */
+  async function checkRunner(runnerId: string) {
+    if (probing.has(runnerId)) return null;
+    probing = new Set([...probing, runnerId]);
+    try {
+      const probe = await probeRunner(runnerId);
+      runnerEdits++;
+      runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
+      clearReach(runnerId);
+      return probe;
+    } catch (err) {
+      reach = { ...reach, [runnerId]: reachFailure(err) };
+      return null;
+    } finally {
+      probing = new Set([...probing].filter((id) => id !== runnerId));
+    }
+  }
+
   async function handleProbe(runnerId: string) {
-    busyId = `probe:${runnerId}`;
+    error = null;
+    notice = null;
+    const probe = await checkRunner(runnerId);
+    if (probe) notice = probeNotice(probe);
+  }
+
+  /** Only ever on a click: each check runs commands on the host. */
+  async function handleCheckAll() {
+    if (checkingAll) return;
+    checkingAll = true;
     error = null;
     notice = null;
     try {
-      const probe = await probeRunner(runnerId);
-      runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
-      notice = probeNotice(probe);
+      await runLimited(runners.map((r) => r.id), MAX_PARALLEL_CHECKS, async (id) => { await checkRunner(id); });
+    } finally {
+      checkingAll = false;
+    }
+  }
+
+  function startRename(runner: RunnerView) {
+    renamingId = runner.id;
+    renameLabel = runner.label;
+  }
+
+  /** Closes the form and hands the keyboard back to the row's rename button. */
+  function endRename() {
+    const id = renamingId;
+    renamingId = null;
+    void tick().then(() => document.getElementById(`runner-rename-${id}`)?.focus());
+  }
+
+  function escapeRename(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    endRename();
+  }
+
+  function focusRename(input: HTMLInputElement) {
+    input.focus();
+    input.select();
+  }
+
+  async function handleRename(event: SubmitEvent, runnerId: string) {
+    event.preventDefault();
+    if (!renameLabel.trim()) {
+      error = "Enter a name for the runner.";
+      return;
+    }
+    busyId = `rename:${runnerId}`;
+    error = null;
+    notice = null;
+    try {
+      const renamed = await renameRunner(runnerId, renameLabel);
+      runnerEdits++;
+      runners = runners.map((r) => (r.id === runnerId ? { ...r, label: renamed.label } : r));
+      sessions = sessions.map((s) => (s.runner_id === runnerId ? { ...s, runner_label: renamed.label } : s));
+      if (renamingId === runnerId) endRename();
+      // The approvals name the runner too.
+      void refreshApprovals();
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -235,6 +358,7 @@
     notice = null;
     try {
       await removeRunner(runnerId);
+      runnerEdits++;
       runners = runners.filter((r) => r.id !== runnerId);
       if (startRunnerId === runnerId) startRunnerId = runners[0]?.id ?? "";
       notice = "Removed runner.";
@@ -271,6 +395,7 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      clearReach(started.session.runner_id);
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
@@ -296,6 +421,7 @@
         terminal,
         launcher,
         title: `${launcher} · ${session?.runner_label || terminal.id}`,
+        runnerSessionId: session?.id,
       });
     } catch (err) {
       error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
@@ -308,6 +434,7 @@
     try {
       const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      if (session) clearReach(session.runner_id);
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
       await showTerminalTab(session, term, $currentRepoPath ?? "");
     } catch (err) {
@@ -551,10 +678,25 @@
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
     <!-- Left column: SSH Runners + Add + Launch -->
     <div class="flex flex-col gap-3">
-      <h4 class="gp-label flex items-center gap-1.5">
-        <Server size={12} />
-        <span>BYOK SSH Runners ({runners.length})</span>
-      </h4>
+      <div class="flex items-center justify-between gap-2">
+        <h4 class="gp-label flex items-center gap-1.5">
+          <Server size={12} />
+          <span>BYOK SSH Runners ({runners.length})</span>
+        </h4>
+        {#if runners.length > 0}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={checkingAll}
+            onclick={() => void handleCheckAll()}
+            data-testid="runners-check-all"
+          >
+            <Wrench size={11} />
+            <span>Check all</span>
+          </button>
+        {/if}
+      </div>
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -564,8 +706,14 @@
             placeholder="SSH Host alias (e.g. devbox)"
             bind:value={newAlias}
             aria-label="SSH Host alias"
+            list="runner-ssh-hosts"
+            autocomplete="off"
+            spellcheck="false"
             data-testid="runner-alias-input"
           />
+          <datalist id="runner-ssh-hosts">
+            {#each hostSuggestions as host (host)}<option value={host}></option>{/each}
+          </datalist>
           <input
             type="text"
             class="gp-field"
@@ -577,13 +725,21 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Host public key (optional, e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
           bind:value={newHostKey}
           aria-label="Pinned SSH host public key"
           data-testid="runner-hostkey-input"
         />
+        <input
+          type="text"
+          class="gp-field font-mono text-micro"
+          placeholder="Host CA line (optional, e.g. @cert-authority *.lan ssh-ed25519 AAAA…)"
+          bind:value={newHostCa}
+          aria-label="SSH host CA line"
+          data-testid="runner-hostca-input"
+        />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Leave blank to use your known hosts, or to check the fingerprint in a native dialog (no TOFU). A host behind a proxy needs its key pasted.</span>
           <button
             type="submit"
             class="gp-btn"
@@ -600,7 +756,7 @@
 
       {#if runners.length === 0}
         <p class="text-meta text-textMuted" data-testid="runners-empty">
-          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host key above.
+          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias above.
         </p>
       {:else}
         <ul class="flex flex-col gap-2">
@@ -608,9 +764,28 @@
             <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="runner-row">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="text-xs font-medium text-textPrimary truncate">
-                    {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
-                  </div>
+                  {#if renamingId === runner.id}
+                    <form
+                      class="flex items-center gap-1"
+                      onsubmit={(event) => void handleRename(event, runner.id)}
+                    >
+                      <input
+                        type="text"
+                        class="gp-field"
+                        bind:value={renameLabel}
+                        use:focusRename
+                        onkeydown={escapeRename}
+                        aria-label={`New name for ${runner.label}`}
+                        data-testid="runner-rename-input"
+                      />
+                      <button type="submit" class="gp-btn" data-size="sm" onkeydown={escapeRename} disabled={busyId === `rename:${runner.id}`}>Save</button>
+                      <button type="button" class="gp-btn" data-size="sm" onkeydown={escapeRename} onclick={endRename}>Cancel</button>
+                    </form>
+                  {:else}
+                    <div class="text-xs font-medium text-textPrimary truncate">
+                      {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
+                    </div>
+                  {/if}
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
@@ -618,12 +793,23 @@
                     type="button"
                     class="gp-btn"
                     data-size="sm"
-                    disabled={busyId === `probe:${runner.id}`}
+                    disabled={probing.has(runner.id)}
                     onclick={() => void handleProbe(runner.id)}
                     data-testid="runner-probe-btn"
                   >
                     <Wrench size={11} />
                     <span>Probe</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    onclick={() => startRename(runner)}
+                    aria-label={`Rename runner ${runner.label}`}
+                    id={`runner-rename-${runner.id}`}
+                    data-testid="runner-rename-btn"
+                  >
+                    <Pencil size={12} />
                   </button>
                   <button
                     type="button"
@@ -638,11 +824,9 @@
                   </button>
                 </div>
               </div>
+              <RunnerReach failure={reach[runner.id] ?? null} probe={runner.last_probe} />
               {#if runner.last_probe}
                 <div class="flex flex-wrap items-center gap-1.5 text-micro">
-                  <span class="gp-chip" data-tone={runner.last_probe.ready ? "ok" : "warn"}>
-                    {runner.last_probe.ready ? "Ready" : "Check failed"}
-                  </span>
                   {#if runner.last_probe.os || runner.last_probe.arch}
                     <span class="text-textMuted font-mono">
                       {runner.last_probe.os ?? "?"}/{runner.last_probe.arch ?? "?"}
@@ -890,6 +1074,11 @@
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
+              {#if session.attached}
+                <span class="gp-chip" data-tone="warn" title="Reconnect adds one more view: each shows the same screen and can type into it" data-testid="runner-session-attached">
+                  Open in {session.attached} {session.attached === 1 ? "place" : "places"}
+                </span>
+              {/if}
               <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session.id)} disabled={busyId === `reconnect:${session.id}`}>
                 <RotateCcw size={11} />
                 <span>Reconnect</span>

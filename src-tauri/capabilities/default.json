@@ -536,6 +536,7 @@
     "allow-cmd-runner-list",
     "allow-cmd-runner-add",
     "allow-cmd-runner-probe",
+    "allow-cmd-runner-rename",
     "allow-cmd-runner-remove",
     "allow-cmd-runner-approval-list",
     "allow-cmd-runner-approval-grant",
