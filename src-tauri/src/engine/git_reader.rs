@@ -7607,7 +7607,7 @@ fn parse_blame_previous(rest: &str, oid_len: Option<usize>) -> Option<(String, S
 /// Reverses git's `quote_c_style`: a double-quoted string with `\a \b \t \n
 /// \v \f \r \" \\` escapes and `\ooo` octal bytes. `None` for anything that is
 /// not a well-formed quoted name, so a malformed path never becomes a target.
-fn unquote_c_style(quoted: &str) -> Option<String> {
+pub(crate) fn unquote_c_style(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
     let bytes = inner.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

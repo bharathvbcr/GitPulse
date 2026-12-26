@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "./UnifiedPatchView.svelte";
+import { splitUnifiedPatch, type UnifiedPatchFile } from "../diff/unifiedPatch";
 
 const source = readFileSync(new URL("./UnifiedPatchView.svelte", import.meta.url), "utf8");
 
@@ -26,5 +27,35 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Showing first 400 of 900 lines in big.ts");
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
+  });
+
+  it("shows a file list with lines not loaded, a failed load and a cut file", () => {
+    const file = (path: string, hunks: UnifiedPatchFile["hunks"] = []): UnifiedPatchFile => ({
+      path, oldPath: null, status: "modified", additions: 3200, deletions: 0, binary: false, hunks,
+    });
+    const props = {
+      patch: "",
+      fileList: [
+        file("waiting.ts"),
+        file("failed.ts"),
+        file("cut.ts", splitUnifiedPatch("@@ -0,0 +7 @@\n+const seen = 1;")[0].hunks),
+      ],
+      fileStates: {
+        "waiting.ts": { missing: true },
+        "failed.ts": { missing: true, error: "Couldn't load failed.ts." },
+        "cut.ts": { truncated: true, totalBytes: 3 * 1024 * 1024 },
+      },
+      onLoadFile: () => {},
+      onAddComment: () => {},
+    };
+    const { body } = render(UnifiedPatchView, { props });
+    expect(body).toContain("This file's diff is not loaded yet.");
+    expect(body).toContain("Load diff");
+    expect(body).toContain("Couldn't load failed.ts.");
+    expect(body).toContain("Try again");
+    expect(body).toContain("total size 3.0 MB");
+    // The anchor a review comment gets is the file's own path and line.
+    expect(body).toContain('aria-label="Comment on cut.ts:7"');
+    expect(body).not.toContain("No line hunks");
   });
 });

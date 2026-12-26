@@ -12,7 +12,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError,
+    RunnerQuarantineAccepted, RunnerQuarantineEntry, SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -34,6 +35,7 @@ use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
@@ -322,6 +324,7 @@ impl From<LocalBundleError> for RunnerError {
             LocalBundleError::SnapshotRefused(message) => {
                 Self::Refused(refuse(Code::SnapshotRefused, message))
             }
+            LocalBundleError::Declined(message) => Self::Refused(refuse(Code::Declined, message)),
             LocalBundleError::Command(command) => Self::Command(command),
         }
     }
@@ -4386,8 +4389,10 @@ impl RunnerService {
 
     // ------------------------------------------------------------ bring back, clean up
 
-    /// Brings the session's work back into the repository's quarantine, to be
-    /// reviewed and accepted by the person as any snapshot is.
+    /// Brings the session's work back into the repository's quarantine, where the
+    /// person reviews it and then accepts or discards it. An agent that amended or
+    /// rebased the commit the session started from is not refused: the review then
+    /// compares with the newest commit both histories have, and says so.
     pub fn bring_back(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
         self.gate(true)?;
         let file = self.load()?;
@@ -4498,37 +4503,48 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        // The start itself when the work builds on it. Any other answer is one of
+        // its ancestors, so it is on a ref here as the start is.
+        let base = git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
                 &bare,
                 "merge-base",
-                "--is-ancestor",
                 &session.head,
                 &fetched.tip,
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
-        {
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|oid| is_hex_oid(oid))
+        .ok_or_else(|| {
+            refuse(
+                Code::SnapshotRefused,
+                "No commit was found that what the runner holds shares with the commit the \
+                 session started from, so it was not brought back.",
+            )
+        })?;
+        if base == fetched.tip {
             return Err(refuse(
                 Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+                "The runner went back to a commit from before the session and added nothing to \
+                 it, so there is nothing to bring back.",
             )
             .into());
         }
+        let diverged = base != session.head;
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle, diverged)?;
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
@@ -4540,6 +4556,52 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    // These four work on refs of a repository here and reach no runner, so what
+    // was brought back stays in reach where ssh or the platform is missing.
+
+    /// The brought-back work in `repo_path` that waits for a review.
+    pub fn quarantine_list(
+        &self,
+        repo_path: &str,
+    ) -> Result<Vec<RunnerQuarantineEntry>, RunnerError> {
+        Ok(local_bundle::quarantine_list(repo_path)?)
+    }
+
+    pub fn quarantine_review(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        Ok(local_bundle::quarantine_review(repo_path, id)?)
+    }
+
+    /// Asks natively, then puts `branch` at the entry's work. `judge` is the
+    /// write gate; see [`local_bundle::quarantine_accept`].
+    pub fn quarantine_accept<V>(
+        &self,
+        repo_path: &str,
+        id: &str,
+        branch: &str,
+        judge: &mut dyn FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    ) -> Result<(Option<V>, RunnerQuarantineAccepted), RunnerError> {
+        Ok(local_bundle::quarantine_accept(
+            repo_path,
+            id,
+            branch,
+            &*self.deps().confirm,
+            judge,
+        )?)
+    }
+
+    /// Asks natively, then deletes the entry.
+    pub fn quarantine_reject(&self, repo_path: &str, id: &str) -> Result<(), RunnerError> {
+        Ok(local_bundle::quarantine_reject(
+            repo_path,
+            id,
+            &*self.deps().confirm,
+        )?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks

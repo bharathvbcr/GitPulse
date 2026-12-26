@@ -354,7 +354,7 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
@@ -382,7 +382,7 @@
   import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
-  import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
+  import { createTitleCoalescer, launcherLabel, tabLauncherLabel, type CustomLauncherRef, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
   import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
@@ -528,6 +528,7 @@
     initialPrompt,
     initialAutoWake = false,
     purpose,
+    customLauncher,
     startDir,
     taskRunId,
     resume,
@@ -579,6 +580,8 @@
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
     purpose?: "commit";
+    /** The saved launcher this `shell` session runs instead of the login shell (`cmd_terminal_spawn`'s `customLauncherId`). */
+    customLauncher?: CustomLauncherRef;
     /** Directory below the checkout to start in; absent starts at its root. */
     startDir?: string;
     taskRunId?: string;
@@ -2313,7 +2316,7 @@
 
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: tabLauncherLabel({ launcher, customLauncher }), launcher, customLauncher: Boolean(customLauncher), bus: ptyBus, registry: terminalSessions,
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2411,6 +2414,7 @@
             purpose: purpose ?? null,
             prompt: initialPrompt ?? null,
             overrideConflicts: overridePreflightConflicts,
+            customLauncherId: customLauncher?.id ?? null,
             onOutput,
           }));
         },
@@ -2422,7 +2426,11 @@
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
       idle: async (sessionId) => {
-        if (launcher !== "shell") return false;
+        // A saved launcher is the terminal's own process, so the host sees no
+        // job under it and would report a working agent as an idle shell.
+        if (launcher !== "shell" || customLauncher) return false;
+        // Taken over from Sessions, a saved launcher's tab says only `shell`.
+        if (attachSessionId && !isShellProgram(shellPath)) return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
         return context !== null && isProvablyIdle(context);
@@ -2527,7 +2535,7 @@
           if (spawned.id !== attachSessionId) harnessStore.recordAction({
             repoPath,
             kind: "terminal-session",
-            label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
+            label: `${tabLauncherLabel({ launcher, customLauncher })} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
             ok: true,
           });
           // Not while the user is typing somewhere else — a rename field, a
@@ -2722,7 +2730,7 @@
    * conversation continues. Its task lists both, so both link back to it.
    */
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
-  const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
+  const startingLabel = $derived(`Starting ${tabLauncherLabel({ launcher, customLauncher })}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
   const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");

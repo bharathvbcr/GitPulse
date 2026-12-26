@@ -66,6 +66,7 @@ pub(crate) fn hooks_run_by(sub: &str) -> Option<&'static [&'static str]> {
         "rebase" => &[
             "pre-rebase",
             "prepare-commit-msg",
+            "commit-msg",
             "post-commit",
             "post-rewrite",
             "post-checkout",

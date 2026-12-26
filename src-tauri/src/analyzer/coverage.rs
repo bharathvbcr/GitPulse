@@ -8,6 +8,7 @@
 //! into one report. A Rust tree is not searched for JaCoCo; a Python tree is
 //! not searched for `coverage.out`.
 
+use crate::analyzer::diff_coverage::{compute_diff_coverage, DiffCoverageSummary, ReportTimes};
 use crate::analyzer::language::LanguageDetector;
 use crate::coverage_toolchain::{
     gcovr_install_arguments, managed_venv_python, pytest_install_arguments,
@@ -27,10 +28,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 type HitMap = BTreeMap<usize, u64>;
-type FileHitMaps = HashMap<String, HitMap>;
+pub(crate) type FileHitMaps = HashMap<String, HitMap>;
 
 const MAX_LINE_NO: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 64;
@@ -181,7 +182,7 @@ pub struct CoverageTotals {
 }
 
 impl CoverageTotals {
-    fn from_counts(found: usize, hit: usize) -> Self {
+    pub(crate) fn from_counts(found: usize, hit: usize) -> Self {
         let percentage = if found == 0 {
             0.0
         } else {
@@ -194,7 +195,7 @@ impl CoverageTotals {
         }
     }
 
-    fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
+    pub(crate) fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
         let found = lines.len();
         let hit = lines.values().filter(|h| **h > 0).count();
         Self::from_counts(found, hit)
@@ -279,6 +280,10 @@ pub struct CoverageArtifact {
     /// Hit lines past the end of their source file, dropped.
     #[serde(default)]
     pub lines_past_eof: usize,
+    /// When the report file was last written, in Unix epoch milliseconds.
+    /// Absent when it was not read or its timestamp is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at_ms: Option<u64>,
 }
 
 impl CoverageArtifact {
@@ -293,6 +298,7 @@ impl CoverageArtifact {
             stale_files: 0,
             unresolved_files: 0,
             lines_past_eof: 0,
+            modified_at_ms: None,
         }
     }
 }
@@ -372,6 +378,11 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// How the uncommitted edits to tracked files map onto the measured lines.
+    /// Absent when no language was detected or the diff could not be read,
+    /// which is not the same as "nothing was edited".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_coverage: Option<DiffCoverageSummary>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -434,6 +445,15 @@ struct CoverageCacheEntry {
     fingerprint: Vec<(String, u64, u64, u64)>,
     report: std::sync::Arc<CoverageReport>,
     hit_maps: std::sync::Arc<FileHitMaps>,
+    report_times: std::sync::Arc<ReportTimes>,
+}
+
+/// One scan's report with what it was measured from.
+struct Scanned {
+    report: CoverageReport,
+    hit_maps: Arc<FileHitMaps>,
+    report_times: Arc<ReportTimes>,
+    watch: ArtifactLocations,
 }
 
 static COVERAGE_CACHE: std::sync::OnceLock<
@@ -513,8 +533,29 @@ pub struct CoverageScanner;
 
 impl CoverageScanner {
     pub fn scan(repo_path: &str) -> Result<CoverageReport, CommandError> {
-        Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())
-            .map(|(report, _)| report)
+        Self::scan_for_watch(repo_path).map(|(report, _)| report)
+    }
+
+    /// [`Self::scan`], plus where its artifacts live, for the coverage
+    /// artifact watcher ([`crate::watcher::coverage_watch`]).
+    pub(crate) fn scan_for_watch(
+        repo_path: &str,
+    ) -> Result<(CoverageReport, ArtifactLocations), CommandError> {
+        let limits = ScanLimits::default().with_audit_deadline();
+        let repo = validate_repo(repo_path)?;
+        let mut scanned = Self::scan_repo(&repo, limits)?;
+        // Read on every scan, cached report or not: edits and source
+        // timestamps move without the artifacts moving.
+        if !scanned.report.families.is_empty() {
+            scanned.report.diff_coverage = compute_diff_coverage(
+                &repo,
+                &scanned.hit_maps,
+                &scanned.report_times,
+                scanned.report.truncated,
+                limits.deadline,
+            );
+        }
+        Ok((scanned.report, scanned.watch))
     }
 
     pub fn file_coverage(repo_path: &str, file_path: &str) -> Result<FileCoverage, CommandError> {
@@ -580,11 +621,15 @@ impl CoverageScanner {
         limits: ScanLimits,
     ) -> Result<(CoverageReport, Arc<FileHitMaps>), CommandError> {
         let repo = validate_repo(repo_path)?;
-        let mut detected = detect_families(&repo)?;
+        Self::scan_repo(&repo, limits).map(|scanned| (scanned.report, scanned.hit_maps))
+    }
+
+    fn scan_repo(repo: &Path, limits: ScanLimits) -> Result<Scanned, CommandError> {
+        let mut detected = detect_families(repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
-            return Ok((
-                CoverageReport {
+            return Ok(Scanned {
+                report: CoverageReport {
                     families: Vec::new(),
                     languages: Vec::new(),
                     artifacts: Vec::new(),
@@ -596,13 +641,17 @@ impl CoverageScanner {
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    diff_coverage: None,
                 },
-                Arc::new(HashMap::new()),
-            ));
+                hit_maps: Arc::default(),
+                report_times: Arc::default(),
+                watch: ArtifactLocations::default(),
+            });
         }
 
         let mut truncated = detected.listing_partial;
         let mut limit_notices: Vec<CoverageScanLimit> = Vec::new();
+        let mut probed = BTreeSet::new();
         let candidates = {
             let mut c = collect_candidates(
                 &families,
@@ -611,12 +660,13 @@ impl CoverageScanner {
                 &detected.jvm_dirs,
             );
             if extend_directory_candidates(
-                &repo,
+                repo,
                 &families,
                 &detected.cargo_dirs,
                 &detected.jvm_dirs,
                 &detected.package_swift_dirs,
                 &mut c,
+                &mut probed,
             ) {
                 // A probed directory dropped an artifact-shaped entry beyond
                 // the MAX_DIR_ENTRIES window; readdir order is arbitrary, so
@@ -625,6 +675,9 @@ impl CoverageScanner {
             }
             c
         };
+        // Recorded before any artifact is read, so a report rewritten while
+        // this scan runs still differs from what the watcher was told.
+        let watch = ArtifactLocations::new(repo, &candidates, probed);
 
         // Stat once up front and consider existing artifacts first: static
         // spec paths that don't exist must not burn the `max_artifacts` cap
@@ -662,7 +715,7 @@ impl CoverageScanner {
                     .unwrap_or(0);
                 // Probe regular files only — opening a FIFO would block.
                 let probe = if meta.is_file() {
-                    content_probe(&repo, &repo.join(&cand.rel), limits.max_artifact_bytes)
+                    content_probe(repo, &repo.join(&cand.rel), limits.max_artifact_bytes)
                 } else {
                     0
                 };
@@ -678,7 +731,7 @@ impl CoverageScanner {
         }
 
         let key = CacheKey {
-            repo: repo.clone(),
+            repo: repo.to_path_buf(),
             limits_tag: limits_tag(&limits),
         };
         let cache = COVERAGE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
@@ -697,24 +750,34 @@ impl CoverageScanner {
                 {
                     // The report is cloned (its suggestions are refreshed
                     // below); the hit maps are shared, never copied.
-                    Some((entry.report.as_ref().clone(), Arc::clone(&entry.hit_maps)))
+                    Some((
+                        entry.report.as_ref().clone(),
+                        Arc::clone(&entry.hit_maps),
+                        Arc::clone(&entry.report_times),
+                    ))
                 }
                 _ => None,
             }
         };
-        if let Some((mut report, maps)) = cache_hit {
+        if let Some((mut report, hit_maps, report_times)) = cache_hit {
             // Suggestions read live manifests (package.json, Cargo.toml), not
             // the artifact fingerprint, so a cache hit must still refresh them.
             fill_suggested_commands(
-                &repo,
+                repo,
                 &mut report.families,
                 CoverageCommandLayout::from_scan(&detected),
             );
-            return Ok((report, maps));
+            return Ok(Scanned {
+                report,
+                hit_maps,
+                report_times,
+                watch,
+            });
         }
 
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
+        let mut report_times = ReportTimes::default();
         let mut budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
@@ -746,7 +809,7 @@ impl CoverageScanner {
                 });
                 break;
             }
-            match read_artifact(&repo, &cand.rel, limits.max_artifact_bytes) {
+            match read_artifact(repo, &cand.rel, limits.max_artifact_bytes) {
                 ArtifactRead::Missing => continue,
                 ArtifactRead::Skipped { reason } => {
                     artifacts.push(CoverageArtifact::skipped(&cand, reason));
@@ -769,7 +832,7 @@ impl CoverageScanner {
                     let parsed = parse_artifact(
                         cand.format,
                         &text,
-                        &repo,
+                        repo,
                         module_dir_of(&cand.rel),
                         &mut artifact_budget,
                         &mut go_expansion_capped,
@@ -792,8 +855,14 @@ impl CoverageScanner {
                             // nothing: drop files edited after the report was
                             // written, and lines past the end of what is on
                             // disk, before they can be merged by max.
-                            let (map, stale_files, lines_past_eof) =
-                                drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                            let (map, stale_files, lines_past_eof) = drop_stale_and_out_of_range(
+                                repo,
+                                &cand.rel,
+                                map,
+                                &mut checks,
+                                &mut report_times,
+                            );
+                            let modified_at_ms = artifact_modified_at_ms(repo, &cand.rel);
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -814,6 +883,7 @@ impl CoverageScanner {
                                 row.stale_files = stale_files;
                                 row.unresolved_files = unresolved_files;
                                 row.lines_past_eof = lines_past_eof;
+                                row.modified_at_ms = modified_at_ms;
                                 artifacts.push(row);
                                 continue;
                             }
@@ -833,6 +903,7 @@ impl CoverageScanner {
                                 stale_files,
                                 unresolved_files,
                                 lines_past_eof,
+                                modified_at_ms,
                             });
                             if exhausted {
                                 truncated = true;
@@ -946,7 +1017,7 @@ impl CoverageScanner {
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
         family_list.sort_by(|a, b| a.family.cmp(&b.family));
         fill_suggested_commands(
-            &repo,
+            repo,
             &mut family_list,
             CoverageCommandLayout::from_scan(&detected),
         );
@@ -965,7 +1036,7 @@ impl CoverageScanner {
         let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
         let (go_modules, go_modules_partial) =
             if go_root_command_planned && family_list.iter().any(|f| f.family == "go") {
-                discover_go_modules(&repo)
+                discover_go_modules(repo)
             } else {
                 (Vec::new(), false)
             };
@@ -980,15 +1051,22 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            diff_coverage: None,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
         // serving it again for the same fingerprint would make the next scan
         // as partial as this one without the time that explains it.
         let merged = Arc::new(merged);
+        let report_times = Arc::new(report_times);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
         if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
-            return Ok((report, merged));
+            return Ok(Scanned {
+                report,
+                hit_maps: merged,
+                report_times,
+                watch,
+            });
         }
 
         let mut guard = cache
@@ -1002,6 +1080,7 @@ impl CoverageScanner {
                     fingerprint,
                     report: Arc::new(report.clone()),
                     hit_maps: Arc::clone(&merged),
+                    report_times: Arc::clone(&report_times),
                 },
                 tick,
             ),
@@ -1028,7 +1107,102 @@ impl CoverageScanner {
             }
         }
 
-        Ok((report, merged))
+        Ok(Scanned {
+            report,
+            hit_maps: merged,
+            report_times,
+            watch,
+        })
+    }
+}
+
+/// Files in one directory: name to (size, modification time in nanoseconds).
+pub(crate) type ArtifactStamps = BTreeMap<String, (u64, u128)>;
+
+/// Where one repository's coverage artifacts can appear, as the scanner reads
+/// them: the exact paths it looks for, and the directories it lists for
+/// artifact-shaped names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ArtifactLocations {
+    /// Known artifact file names by repo-relative directory (`""` is the root).
+    pub(crate) files: BTreeMap<String, BTreeSet<String>>,
+    /// Repo-relative directories listed for artifact-shaped names.
+    pub(crate) probed: BTreeSet<String>,
+    /// The artifacts on disk just before this scan read them.
+    pub(crate) seen: ArtifactStamps,
+}
+
+impl ArtifactLocations {
+    fn new(repo: &Path, candidates: &[Candidate], probed: BTreeSet<String>) -> Self {
+        let mut locations = Self {
+            probed,
+            ..Self::default()
+        };
+        for cand in candidates {
+            let (dir, name) = cand.rel.rsplit_once('/').unwrap_or(("", &cand.rel));
+            locations
+                .files
+                .entry(dir.to_string())
+                .or_default()
+                .insert(name.to_string());
+        }
+        locations.seen = locations.stamps(repo, locations.dirs());
+        locations
+    }
+
+    /// Every directory an artifact can appear in.
+    pub(crate) fn dirs(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .keys()
+            .chain(
+                self.probed
+                    .iter()
+                    .filter(|dir| !self.files.contains_key(*dir)),
+            )
+            .map(String::as_str)
+    }
+
+    /// The regular artifact files now in `dirs`, by repo-relative path.
+    pub(crate) fn stamps<'a>(
+        &self,
+        repo: &Path,
+        dirs: impl Iterator<Item = &'a str>,
+    ) -> ArtifactStamps {
+        let mut out = ArtifactStamps::new();
+        for dir in dirs {
+            let mut names = self.files.get(dir).cloned().unwrap_or_default();
+            if self.probed.contains(dir) {
+                if let Ok(entries) = std::fs::read_dir(repo.join(dir)) {
+                    names.extend(
+                        entries
+                            .flatten()
+                            .take(MAX_DIR_ENTRIES)
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .filter(|name| is_artifact_name(name, dir)),
+                    );
+                }
+            }
+            for name in names {
+                let rel = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                let Ok(meta) = std::fs::metadata(repo.join(&rel)) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |since| since.as_nanos());
+                out.insert(rel, (meta.len(), modified));
+            }
+        }
+        out
     }
 }
 
@@ -3225,6 +3399,9 @@ fn swift_codecov_dirs(repo: &Path, package_dir: &str) -> (Vec<String>, bool) {
 /// chip. Within the window behavior is unchanged; past it we stop collecting
 /// candidates but still screen names, so a genuinely missed artifact still
 /// fires exactly once, at the first hit.
+///
+/// Every directory looked in is added to `probed`, whether or not it exists
+/// yet: that is where a later report can appear.
 fn extend_directory_candidates(
     repo: &Path,
     families: &BTreeMap<String, CoverageFamilyStatus>,
@@ -3232,6 +3409,7 @@ fn extend_directory_candidates(
     jvm_dirs: &[String],
     package_swift_dirs: &[String],
     out: &mut Vec<Candidate>,
+    probed: &mut BTreeSet<String>,
 ) -> bool {
     let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
     let mut was_truncated = false;
@@ -3246,6 +3424,7 @@ fn extend_directory_candidates(
             let Ok(joined) = sandbox_join(repo, &dir) else {
                 continue;
             };
+            probed.insert(dir.clone());
             let Ok(entries) = std::fs::read_dir(&joined) else {
                 continue;
             };
@@ -3344,6 +3523,14 @@ fn format_for_family(name: &str, family: &str, dir: &str) -> Option<CoverageForm
         }
         _ => format_from_filename(name),
     }
+}
+
+/// True when some family's reports are named `name` in `dir`.
+fn is_artifact_name(name: &str, dir: &str) -> bool {
+    // Each falls back to the names every family shares.
+    ["dart", "swift"]
+        .iter()
+        .any(|family| format_for_family(name, family, dir).is_some())
 }
 
 fn format_from_filename(name: &str) -> Option<CoverageFormat> {
@@ -4695,7 +4882,7 @@ fn resolve_reported(repo: &Path, reported: &str) -> Option<String> {
 }
 
 /// A report older than a source it describes describes the old source.
-const STALE_TOLERANCE: Duration = Duration::from_secs(2);
+pub(crate) const STALE_TOLERANCE: Duration = Duration::from_secs(2);
 /// The end-of-file check reads at most this many bytes of one source file. A
 /// file whose recorded lines are not decided within them is kept unchecked.
 const MAX_EOF_CHECK_BYTES: u64 = 2 * 1024 * 1024;
@@ -4794,17 +4981,26 @@ impl SourceChecks {
     }
 }
 
+/// When the report at `rel` was last written, in Unix epoch milliseconds.
+fn artifact_modified_at_ms(repo: &Path, rel: &str) -> Option<u64> {
+    let modified = std::fs::metadata(repo.join(rel)).ok()?.modified().ok()?;
+    u64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
 /// Drops, per file, what a report cannot truthfully say about the code now on
 /// disk: files modified after the report was written (stale), and hit lines
 /// past the file's last line. Returns the kept map, the stale file count and
 /// the dropped-line count. A file that cannot be inspected is kept — it
 /// resolved to a real path already. The stale check is metadata only and
 /// always runs; the end-of-file check is byte reads and runs within `checks`.
+/// `times` records which report measured each file, and what a report that is
+/// now stale had measured.
 fn drop_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
     map: HashMap<String, BTreeMap<usize, u64>>,
     checks: &mut SourceChecks,
+    times: &mut ReportTimes,
 ) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
@@ -4823,6 +5019,7 @@ fn drop_stale_and_out_of_range(
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
             if edited > report + STALE_TOLERANCE {
                 stale += 1;
+                times.note_stale(path, report, &lines);
                 continue;
             }
         }
@@ -4836,6 +5033,9 @@ fn drop_stale_and_out_of_range(
             }
         }
         if !lines.is_empty() {
+            if let Some(report) = report_mtime {
+                times.note_fresh(&path, report);
+            }
             kept.insert(path, lines);
         }
     }
@@ -8784,6 +8984,7 @@ mod mapping_tests {
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            &mut ReportTimes::default(),
         );
         assert_eq!(stale, 2, "both sources are newer than the old report");
         assert!(kept.is_empty());
@@ -8807,6 +9008,7 @@ mod mapping_tests {
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            &mut ReportTimes::default(),
         );
         assert_eq!((stale, past_eof), (0, 2));
         assert_eq!(
@@ -9057,8 +9259,13 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
-            drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
+        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+            repo.path(),
+            "lcov.info",
+            map,
+            &mut checks,
+            &mut ReportTimes::default(),
+        );
         assert_eq!(stale, 2);
         assert!(kept.is_empty());
         assert_eq!(past_eof, 0);
@@ -9075,8 +9282,13 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
-            drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
+        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+            repo.path(),
+            "lcov.info",
+            map,
+            &mut checks,
+            &mut ReportTimes::default(),
+        );
         assert_eq!((stale, past_eof), (0, 0));
         assert_eq!(kept.len(), 2);
         assert_eq!(
@@ -9338,6 +9550,7 @@ mod mapping_tests {
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            &mut ReportTimes::default(),
         );
         assert_eq!(stale, 0);
         assert_eq!(past_eof, 1, "line 500 of a 3-line file");
@@ -9533,6 +9746,49 @@ mod native_report_tests {
             &export.to_string(),
         );
         assert!(found(&scan(repo.path()), "swift"));
+    }
+
+    /// SwiftPM and Dart name their reports in ways no other family does, in
+    /// folders found by looking, so the watcher is told those folders too.
+    #[test]
+    fn swift_and_dart_reports_are_in_the_watched_locations() {
+        let repo = git_repo();
+        write(repo.path(), "Package.swift", "// swift-tools-version:5.9\n");
+        write(repo.path(), "Sources/App/Calc.swift", CALC_SWIFT);
+        write(repo.path(), "pubspec.yaml", "name: app\n");
+        write(repo.path(), "lib/app.dart", "void main() {}\n");
+        let swift = ".build/arm64-apple-macosx/debug/codecov";
+        write(repo.path(), &format!("{swift}/App.json"), "{}");
+        write(
+            repo.path(),
+            "coverage/test/widgets/button_test.dart.vm.json",
+            "{}",
+        );
+        let (_, locations) =
+            CoverageScanner::scan_for_watch(repo.path().to_str().expect("utf-8")).expect("scan");
+        let dirs: BTreeSet<&str> = locations.dirs().collect();
+        for dir in [swift, "coverage/test", "coverage/test/widgets"] {
+            assert!(dirs.contains(dir), "{dir} missing from {dirs:?}");
+        }
+        assert!(locations.seen.contains_key(&format!("{swift}/App.json")));
+
+        // Reports the scan did not see, beside a file that is not one.
+        write(repo.path(), &format!("{swift}/Other.json"), "{}");
+        write(repo.path(), "coverage/test/new_test.dart.vm.json", "{}");
+        write(repo.path(), "coverage/test/notes.txt", "");
+        let now = locations.stamps(repo.path(), locations.dirs());
+        let new: Vec<&str> = now
+            .keys()
+            .filter(|path| !locations.seen.contains_key(*path))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            new,
+            [
+                ".build/arm64-apple-macosx/debug/codecov/Other.json",
+                "coverage/test/new_test.dart.vm.json"
+            ]
+        );
     }
 
     /// `.build/debug` links to the triple's directory. Following it would list

@@ -140,13 +140,19 @@
                      command_mode: "all" }],
         languages: [{ language: "Rust", color_hex: "#dea584", files: 3, lines_found: 50, lines_hit: 40, percentage: 80 }],
         artifacts: [{ path: "lcov.info", format: "lcov", family: "rust", skipped: false,
-                      skip_reason: null, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
+                      skip_reason: null, modified_at_ms: 1700000000000, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
         files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", lines_found: 50, lines_hit: 40, percentage: 80 }],
         overall: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
         limit_notices: [],
         go_modules: [],
         go_modules_partial: false,
+        diff_coverage: {
+          files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", verdict: "partial", changed_lines_total: 2, changed_lines_found: 2,
+                    changed_lines_hit: 1, changed_percentage: 50, changed_lines: [1, 2] }],
+          changed_lines_found: 2, changed_lines_hit: 1, percentage: 50, verified_files: 0, partial_files: 1, stale_files: 0, unmeasured_files: 0,
+          truncated: false,
+        },
       });
       // Complete FileCoverage, per src/lib/coverage/types.ts. CoverageViewer
       // loads this when a file is selected; a null here would throw on

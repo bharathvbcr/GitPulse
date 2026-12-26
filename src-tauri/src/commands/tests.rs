@@ -815,10 +815,9 @@ fn run_git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// The planned sequence for pick+squash on a branch mirrors
-/// execute_rebase_sequence exactly: detach onto the base, replay the
-/// steps (squash picks -n and amends --no-edit), then move the branch
-/// and check it back out. The rollback pair is gated proactively.
+/// The planned sequence for pick+squash on a branch: the one rebase that
+/// runs, then what git does inside it. Each commit is picked (squash picks -n
+/// and amends --no-edit) and the branch is moved.
 #[test]
 fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -837,32 +836,21 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     assert_eq!(
         planned,
         vec![
-            vec!["git", "checkout", "--detach", &base],
+            vec!["git", "rebase", "-i", "--no-ff", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
             vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", "main"],
             vec!["git", "branch", "-f", "main", "HEAD"],
-            vec!["git", "checkout", "main"],
         ]
     );
 }
 
-/// Detached sessions have no branch to fast-forward: the restore target
-/// is the detached HEAD oid and there is no branch -f / checkout tail.
+/// Detached sessions have no branch to move, so the plan ends with the steps.
+/// An `edit` is a pick as far as the gate is concerned.
 #[test]
-fn rebase_planned_commands_detached_session_restores_to_head_oid() {
+fn rebase_planned_commands_detached_session_moves_no_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
     let path = dir.path().to_str().unwrap();
-    let head = {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output_locked()
-            .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
     let detached = std::process::Command::new("git")
         .args(["checkout", "-q", "--detach"])
         .current_dir(dir.path())
@@ -879,7 +867,7 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
         &[
             RebaseStep {
                 commit_id: c_a.clone(),
-                action: crate::engine::git_writer::RebaseActionKind::Pick,
+                action: crate::engine::git_writer::RebaseActionKind::Edit,
             },
             RebaseStep {
                 commit_id: c_b.clone(),
@@ -892,12 +880,10 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     assert_eq!(
         planned,
         vec![
-            vec!["git", "checkout", "--detach", &base],
+            vec!["git", "rebase", "-i", "--no-ff", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
             vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", &head],
         ]
     );
 }
@@ -1003,6 +989,10 @@ fn rebase_planned_commands_with_update_refs_gates_stacked_branch_moves() {
             .iter()
             .any(|cmd| cmd == &["git", "branch", "-f", "stack/part1", "HEAD"]),
         "update_refs=true must plan git branch -f for stacked branches: {planned_on:?}"
+    );
+    assert_eq!(
+        planned_on[0],
+        ["git", "rebase", "-i", "--no-ff", "--update-refs", &base]
     );
 }
 

@@ -809,14 +809,11 @@ fn start_inner(
                 .ok_or_else(|| {
                     CommandError::plain("Select an ACP custom launcher profile first.")
                 })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
-            }
+            let profile = crate::tool_config::custom_launcher_for(
+                launcher_id,
+                crate::tool_config::CustomLauncherMode::Acp,
+            )
+            .map_err(CommandError::plain)?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };

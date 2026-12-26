@@ -166,6 +166,19 @@ repoMetrics.register(coverageMetric as never);
 repoMetrics.register(storageMetric as never);
 
 /**
+ * A coverage report was written: measure coverage again, and nothing else.
+ *
+ * Forced past the cost floor. That floor paces rescans on edits, which may not
+ * have moved the numbers; a new report is the numbers. A repository no visible
+ * panel shows is only marked stale, and one never measured is left alone.
+ */
+export function handleCoverageArtifactsChanged(repoPath: string): void {
+  if (coverageMetric.trackedRepos.includes(repoPath)) {
+    void coverageMetric.refresh(repoPath, { force: true, automatic: true });
+  }
+}
+
+/**
  * Total lines of code in a report, or null when there is nothing measured.
  *
  * Documentation is left out: a docs-heavy repository's Markdown would

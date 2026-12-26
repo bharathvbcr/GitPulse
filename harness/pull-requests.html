@@ -88,6 +88,28 @@
           state: "", review_comments: [], review_comments_truncated: false,
         },
       ];
+      /** #7's review threads; thread actions edit them, as GitHub would. */
+      const reviewThreads = [
+        {
+          id: "PRRT_1", path: "src/search.ts", line: 2, original_line: 2, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: false, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T1", author: "grace", body: "Bound this query.", body_truncated: false,
+            path: "src/search.ts", line: 2, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r2",
+          }],
+        },
+        {
+          id: "PRRT_2", path: "src/search.ts", line: null, original_line: 40, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: true, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T2", author: "linus", body: "This moved.", body_truncated: false,
+            path: "src/search.ts", line: 40, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r3",
+          }],
+        },
+      ];
+      let threadReads = 0;
       /** Comments sent from here; they follow the last page. */
       const posted = [];
       const sent = [];
@@ -99,6 +121,12 @@
       let failView10 = true;
       /** While set, a sent action answers only once this resolves. */
       let holdAction = null;
+      const fileEntry = (filename, patch) => ({ filename, previous_filename: null, status: "modified", additions: 1, deletions: 0, patch });
+      const filePatch = (path, text) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +7 @@\n+${text}\n`;
+      /** Files whose diff was asked for on its own. */
+      const fileDiffs = [];
+      /** The second page of files fails once. */
+      let failFilesPage2 = true;
       mockIPC((cmd, args) => {
         switch (cmd) {
           case "cmd_markdown_render":
@@ -116,6 +144,29 @@
               return { number: args.number, items: timelinePage2, total_count: timelinePage1.length + timelinePage2.length, has_next_page: false, end_cursor: "cursor-page-2" };
             }
             return { number: args.number, items: [...timelinePage1], total_count: timelinePage1.length + timelinePage2.length, has_next_page: true, end_cursor: "cursor-page-1" };
+          case "cmd_github_pr_diff":
+            // #9 is too large: its diff comes back cut, and #10's is refused whole.
+            if (args.number === 10) throw new Error("HTTP 406: Sorry, the diff exceeded the maximum number of files (300).");
+            if (args.number === 9) return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024 };
+            return {
+              number: args.number, truncated: false, total_bytes: 120,
+              patch: "diff --git a/src/search.ts b/src/search.ts\n--- a/src/search.ts\n+++ b/src/search.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+const b = query();\n",
+            };
+          case "cmd_github_pr_files":
+            if (args.page === 2 && failFilesPage2) { failFilesPage2 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
+            return args.page === 2
+              ? { number: args.number, page: 2, has_more: false, files: [fileEntry("src/last.ts", "@@ -0,0 +7 @@\n+last file")] }
+              : { number: args.number, page: 1, has_more: true, files: [
+                  fileEntry("src/first.ts", "@@ -0,0 +7 @@\n+first file"),
+                  fileEntry("src/second.ts", "@@ -0,0 +7 @@\n+second file"),
+                  fileEntry("src/huge.ts", null),
+                ] };
+          case "cmd_github_pr_file_diff":
+            fileDiffs.push(args.filePath);
+            return { number: args.number, file_path: args.filePath, patch: filePatch(args.filePath, "huge file"), truncated: false, total_bytes: 90, found: true };
+          case "cmd_github_pr_threads":
+            threadReads += 1;
+            return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -126,6 +177,13 @@
                 url: `https://github.com/acme/gitpulse/pull/${args.action.number}#issuecomment-new`,
                 state: "", review_comments: [], review_comments_truncated: false,
               });
+            }
+            if (args.action.kind === "reply_thread") {
+              const thread = reviewThreads.find(t => t.id === args.action.thread_id);
+              thread.comments.push({ ...thread.comments[0], id: `PRRC_NEW_${sent.length}`, author: "reviewer", body: args.action.body });
+            }
+            if (args.action.kind === "resolve_thread") {
+              reviewThreads.find(t => t.id === args.action.thread_id).is_resolved = args.action.resolved;
             }
             if (args.action.kind === "toggle_checklist_item" && args.action.number === 10) {
               pr10Body = pr10Body.replace("- [ ] Run unit tests", "- [x] Run unit tests");
@@ -399,6 +457,44 @@
             open.textContent.includes("Initial walkthrough notes") && open.textContent.includes("Second page reply") &&
             open.textContent.includes("Showing 4 of 4 entries"));
 
+          // --- review threads on the diff: read, reply, resolve ----------------
+          check("review threads are read only when the Files tab is opened", () => threadReads === 0);
+          [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
+          const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
+          await until(() => !!card("PRRT_1") && !!card("PRRT_2"));
+          check("a thread sits under its line, and an outdated one is listed above the files", () =>
+            !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
+            open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
+            card("PRRT_2").textContent.includes("src/search.ts:40"));
+          check("and the header counts the unresolved ones", () =>
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "2 unresolved threads");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-open"]').click();
+          await tick();
+          await set(card("PRRT_1").querySelector("textarea"), "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          check("a reply is quoted before it is sent", () =>
+            prompt().options.message.includes("Bounded now") && !sent.some(a => a.kind === "reply_thread"));
+          completePrompt(false); await wait(); await tick();
+          check("a cancelled reply sends nothing and keeps its text", () =>
+            !sent.some(a => a.kind === "reply_thread") && card("PRRT_1").querySelector("textarea").value === "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
+          check("a confirmed reply goes to its thread and is shown there", () => {
+            const reply = sent.find(a => a.kind === "reply_thread");
+            return reply.number === 7 && reply.thread_id === "PRRT_1" && reply.body === "Bounded now" && card("PRRT_1").textContent.includes("Bounded now");
+          });
+          card("PRRT_1").querySelector('[data-testid="review-thread-resolve"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("Resolved"));
+          check("a resolved thread folds up and leaves the count", () =>
+            sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
+            card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
+
           // --- a row closed while its comment is on the way ---------------------
           const openRow = async () => {
             const row = mount(Detail, {
@@ -443,6 +539,37 @@
             const toggle = sent.find(a => a.kind === "toggle_checklist_item" && a.number === 10);
             return toggle.item_index === 0 && toggle.expected_checked === false && toggle.expected_body.includes("- [ ] Run unit tests");
           });
+
+          // --- a diff too large to load whole is read file by file (#9) ---------
+          const fileRow = (root, path) => [...root.querySelectorAll("button[aria-expanded]")].find(node => node.textContent.includes(path));
+          const filesTab = root => [...root.querySelectorAll('[role="tab"]')].find(node => node.textContent.trim().startsWith("Files"));
+          filesTab(pane(9)).click();
+          await until(() => !!pane(9).querySelector('[data-testid="pr-files-listed"]'));
+          check("a cut diff lists its files, the ones past the cut included", () =>
+            pane(9).textContent.includes("first file") && pane(9).textContent.includes("second file") && !!fileRow(pane(9), "src/huge.ts"));
+          check("a file GitHub left out offers its diff instead of reading it", () =>
+            fileDiffs.length === 0 && !!button(pane(9), "Load diff"));
+          fileRow(pane(9), "src/first.ts").click();
+          // A short list starts open, so close the file and open it again.
+          fileRow(pane(9), "src/huge.ts").click();
+          await tick();
+          fileRow(pane(9), "src/huge.ts").click();
+          await until(() => pane(9).textContent.includes("huge file"));
+          check("opening a file GitHub left out loads that file once", () => fileDiffs.join() === "src/huge.ts");
+          check("and leaves the other files as the reader had them", () =>
+            fileRow(pane(9), "src/first.ts").getAttribute("aria-expanded") === "false" && pane(9).textContent.includes("second file"));
+          check("a loaded file takes review comments on its own lines", () =>
+            !!pane(9).querySelector('button[aria-label="Comment on src/huge.ts:7"]'));
+          pane(9).querySelector('[data-testid="pr-files-load-more"]').click();
+          await until(() => !!button(pane(9), "Try again"));
+          check("a page that fails keeps the files already listed", () => pane(9).textContent.includes("huge file"));
+          button(pane(9), "Try again").click();
+          await until(() => !!fileRow(pane(9), "src/last.ts"));
+          check("the next page adds its files, and the last one ends the list", () =>
+            pane(9).textContent.includes("huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
+          filesTab(pane(10)).click();
+          await until(() => !!pane(10).querySelector('[data-testid="pr-files-listed"]'));
+          check("a diff GitHub refuses whole is listed the same way", () => pane(10).textContent.includes("first file"));
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();

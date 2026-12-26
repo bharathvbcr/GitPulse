@@ -735,3 +735,16 @@ describe("startup chunk warming", () => {
     expect(source).not.toMatch(/\bwarmLazyChunks\(\);/);
   });
 });
+
+describe("coverage report writes", () => {
+  it("reach the coverage metric only, and only for an approved repository", () => {
+    const { script } = scriptAndTemplate(source);
+    const at = script.indexOf('listen<CoverageArtifactsChangedPayload>("coverage-artifacts-changed"');
+    expect(at).toBeGreaterThan(-1);
+    const handler = script.slice(at, script.indexOf(").then(", at));
+    expect(handler).toContain("tab.trustRequired === true");
+    expect(handler).toContain("if (!blocked) handleCoverageArtifactsChanged(path)");
+    expect(handler).not.toContain("handleRepoChanged");
+    expect(script).toMatch(/coverageArtifactsListenReady,\n/);
+  });
+});

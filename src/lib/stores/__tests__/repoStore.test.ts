@@ -2794,6 +2794,22 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({});
   });
 
+  it("a rebase that stopped is a success that carries what it stopped in", async () => {
+    const output = {
+      status: "paused",
+      operation: { kind: "Rebase", pause_reason: "Edit" },
+      detail: null,
+    };
+    const calls: unknown[] = [];
+    const { store } = makeStore(makeInvoke({
+      cmd_rebase_interactive: async (_cmd, args) => { calls.push(args); return { policy: null, output } as never; },
+    }));
+    await store.openRepo("/r/rebase");
+    const steps = [{ commit_id: "a".repeat(40), action: "Edit" as const }];
+    expect(await store.rebaseInteractive("main", steps)).toMatchObject({ ok: true, output });
+    expect(calls).toEqual([{ repoPath: "/r/rebase", ontoCommit: "main", steps }]);
+  });
+
   it("interactive rebase uses the same policy outcome and activity owner", async () => {
     const result = deferred<unknown>();
     const { store } = makeStore(makeInvoke({ cmd_rebase_interactive: async () => { await result.promise; throw new Error("Rebase blocked"); } }));

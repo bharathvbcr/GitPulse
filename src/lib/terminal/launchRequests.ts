@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -108,6 +108,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** The saved launcher a `shell` launch runs instead of the login shell. */
+  customLauncher?: CustomLauncherRef;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
   attachTerminal?: TerminalSpawned;
   complete(error?: string): void;
@@ -201,12 +203,15 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
       // for every launcher, which is what makes "new shell" fit this channel.
       agentPromptArgs(launcher, prompt);
+      if (options?.customLauncher && launcher !== "shell") {
+        throw new Error("A custom launcher takes the place of a shell, not of another launcher.");
+      }
       if (options?.resume) {
         if (options.resume.fork) {
           if (launcher !== "claude" || !isSessionId(options.resume.sessionId)) {
@@ -249,6 +254,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
       );

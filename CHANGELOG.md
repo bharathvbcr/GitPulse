@@ -13,6 +13,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Coverage of the lines you changed.** Insights → Coverage → **Changed files**
+  marks each tracked file with uncommitted edits as covered, partial, stale
+  (edited after its report was written) or unmeasured. Untracked files are not
+  checked. The page also shows when the newest report was written, and rescans by
+  itself when a report is written, gitignored ones included.
+- **Review, accept and discard work brought back from a runner.** The review now
+  shows the diff and names lines that look like secrets. **Accept onto branch** puts
+  a branch at the work, and **Discard** deletes it; both ask in a system dialog. A
+  branch that exists moves only from the commit the review compares with, and never
+  while it is checked out. Work waiting for review is listed in the Runners panel
+  after a restart, work brought back by older versions included. Bringing back the
+  same session twice keeps both.
+- Work an agent amended or rebased on a runner can be brought back. It was refused.
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
   commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
@@ -165,6 +178,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
   drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
   it changed on GitHub.
+- **Review every file of a large pull request.** When a pull request's diff is over 512 KiB, or GitHub refuses to
+  send it whole, the **Files** tab lists its files 100 at a time and loads the lines GitHub left out of that list
+  per file, on demand. The files past the cut used to be missing.
+
+- **An interactive rebase can stop.** The rebase dialog has an **edit** step: the rebase
+  stops at that commit so you can amend it, and Overview offers to continue, skip or
+  abort. A conflict stops it too, where it used to undo the whole rebase. Git runs the
+  plan itself, so a stopped rebase survives a restart and a terminal can finish it.
+  New messages for later commits are kept, and stacked branches move only at the end.
+  Moving stacked branches this way needs Git 2.38 or newer.
+- **Answer a pull request's review threads in the app.** The **Files** tab shows each review thread under the line it
+  is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. Each of these
+  asks first, because it is published on GitHub.
 
 ### Changed
 
@@ -565,6 +591,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the file and line, and the other branches in the batch still land. A squash is
   judged on its net change, so a key that was added and deleted again does not
   stop it. If a finding is not a real credential, merge the branch in a checkout.
+- **The secret scan can run as Git hooks.** `waylode-hook install-pre-push
+  --secret-scan` makes Git refuse a commit, commit message or push that holds a
+  credential, also when you or an agent run Git in a shell. Your own hooks still
+  run, and `waylode-hook uninstall-pre-push` ends it.
 
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not

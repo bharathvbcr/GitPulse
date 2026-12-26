@@ -88,9 +88,40 @@ export function offeredDockTabKind(kind: unknown, browserSessions: boolean): Tab
   return dockTabTypesFor(browserSessions).find((type) => type.kind === kind)?.kind ?? "shell";
 }
 
+/** A Terminal launcher saved in Settings (`custom_launchers` in `tools.json`), by its id there. */
+export interface CustomLauncherRef {
+  id: string;
+  label: string;
+}
+
+/** One row of a launch menu: a built-in kind, or a saved launcher (whose `kind` is `shell`). */
+export interface LaunchChoice<K extends TabKind = TabKind> {
+  kind: K;
+  label: string;
+  customLauncher?: CustomLauncherRef;
+}
+
+/** `types`, then the saved launchers. */
+export function withCustomLaunchers<K extends TabKind>(
+  types: readonly { kind: K; label: string }[],
+  custom: readonly CustomLauncherRef[],
+): readonly LaunchChoice<K | "shell">[] {
+  return [...types, ...custom.map((entry) => ({ kind: "shell" as const, label: entry.label, customLauncher: entry }))];
+}
+
+/** A key no two choices share: a saved launcher may be called `browser` or `file`. */
+export function launchChoiceKey(choice: LaunchChoice): string {
+  return choice.customLauncher ? `custom:${choice.customLauncher.id}` : choice.kind;
+}
+
 export interface TerminalTab {
   id: string;
   launcher: TabKind;
+  /**
+   * The saved launcher this tab's process is, instead of a login shell;
+   * `launcher` is `shell` then. Every start of the tab sends its id.
+   */
+  customLauncher?: CustomLauncherRef;
   /**
    * What the running program last called itself (an OSC 0/2 title), or null
    * while it has said nothing. Null is not "no title" — it is "nothing has
@@ -849,6 +880,25 @@ export function setTabAutoWake(state: TabState, id: string, autoWake: boolean): 
 export function setTabPurpose(state: TabState, id: string, purpose: "commit"): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, purpose } : tab)) };
+}
+
+/** Makes a newly opened shell tab run a saved launcher, named after it until something renames it. */
+export function setTabCustomLauncher(state: TabState, id: string, customLauncher: CustomLauncherRef): TabState {
+  if (!state.tabs.some((tab) => tab.id === id && tab.launcher === "shell")) return state;
+  const name = cleanTabName(customLauncher.label, 120) || customLauncher.id;
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) =>
+      tab.id === id
+        ? { ...tab, customLauncher, launchName: tab.launchName ?? name, name: tab.name ?? name }
+        : tab,
+    ),
+  };
+}
+
+/** What a tab runs, as text: the saved launcher's label, or the kind's. */
+export function tabLauncherLabel(tab: Pick<TerminalTab, "launcher" | "customLauncher">): string {
+  return tab.customLauncher?.label ?? launcherLabel(tab.launcher);
 }
 
 /** Records an explicit permission mode requested before tab spawn (e.g. kickoff). */

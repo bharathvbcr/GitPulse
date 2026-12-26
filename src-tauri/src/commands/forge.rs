@@ -220,6 +220,29 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// One page of a pull request's changed files, for a diff too large to load
+/// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page)).await
+}
+
+/// One file's part of a pull request's diff, for a file whose patch
+/// [`cmd_github_pr_files`] left out. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
+        .await
+}
+
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 /// Read-only and ungated, with explicit `available: false` unavailable states.
 #[tauri::command(async)]
@@ -468,9 +491,20 @@ pub async fn cmd_github_pr_timeline(
     .await
 }
 
-/// Creates, reviews, comments on, edits checklist items in, or merges a pull
-/// request through gh. Each is published on GitHub, so the frontend confirms
-/// first. The argv is built once, judged, and that same argv is what runs.
+/// A pull request's review threads: the inline conversations on its diff.
+/// Read-only and lazily loaded when the reviewer opens the Files tab.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestThreadsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
+}
+
+/// Creates, reviews, comments on, edits checklist items in, answers review
+/// threads of, or merges a pull request through gh. Each is published on
+/// GitHub, so the frontend confirms first. The argv is built once, judged, and
+/// that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
@@ -537,7 +571,9 @@ pub async fn cmd_github_pr_action(
             }
             crate::github::PrAction::Review { .. }
             | crate::github::PrAction::Comment { .. }
-            | crate::github::PrAction::ToggleChecklistItem { .. } => {}
+            | crate::github::PrAction::ToggleChecklistItem { .. }
+            | crate::github::PrAction::ReplyThread { .. }
+            | crate::github::PrAction::ResolveThread { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

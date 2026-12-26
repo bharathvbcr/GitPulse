@@ -11,7 +11,7 @@
  * normalized `[0, 1]` pane boxes and interactive sash descriptors.
  */
 import { MAX_VISIBLE_SESSIONS } from "./attendance";
-import { cleanTabName, type TabKind } from "./tabs";
+import { cleanTabName, type CustomLauncherRef, type TabKind } from "./tabs";
 import { storableAddress } from "../browser/browserSession";
 
 export type SplitDirection = "row" | "col";
@@ -687,6 +687,8 @@ export interface PersistedSplitLeafMeta {
   readonly launcher: TabKind;
   readonly slotIndex: number;
   readonly backendSessionId?: string;
+  /** The saved launcher a `shell` tab runs (`TerminalTab.customLauncher`). */
+  readonly customLauncher?: CustomLauncherRef;
   readonly parentSessionId?: string;
   readonly filePath?: string;
   readonly revealLine?: number | null;
@@ -1877,6 +1879,14 @@ function parseRawSplitNode(value: unknown, depth: number): SplitNode | null {
   return null;
 }
 
+/** A saved launcher read back from storage, or null when it is not one. */
+export function parseCustomLauncher(value: unknown): CustomLauncherRef | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, label } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !id || id.length > 64) return null;
+  return { id, label: (typeof label === "string" && cleanTabName(label, 120)) || id };
+}
+
 export function parsePersistedLeaves(rawLeaves: unknown): Record<string, PersistedSplitLeafMeta> {
   const leavesRaw =
     rawLeaves && typeof rawLeaves === "object" && !Array.isArray(rawLeaves)
@@ -1901,11 +1911,13 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
             content: rawSnippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS),
           }
         : undefined;
+    const customLauncher = meta.launcher === "shell" ? parseCustomLauncher(meta.customLauncher) : null;
     const storedUrl = typeof meta.url === "string" && meta.url ? storableAddress(meta.url) : null;
     leaves[id] = {
       launcher: meta.launcher as TabKind,
       slotIndex: typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
       ...(typeof meta.backendSessionId === "string" && meta.backendSessionId ? { backendSessionId: meta.backendSessionId } : {}),
+      ...(customLauncher ? { customLauncher } : {}),
       ...(typeof meta.parentSessionId === "string" && meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
       ...(typeof meta.filePath === "string" && meta.filePath ? { filePath: meta.filePath } : {}),
       ...(typeof meta.revealLine === "number" ? { revealLine: meta.revealLine } : {}),

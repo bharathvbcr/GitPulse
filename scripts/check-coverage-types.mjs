@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 215 contracts over
- * 575 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 218 contracts over
+ * 587 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -125,6 +125,7 @@ export const CONTRACTS = Object.freeze([
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
+  { label: "diff-coverage", rustPath: rust("analyzer", "diff_coverage.rs"), tsPath: DEFAULT_TS_SOURCE, structs: ["ChangedFileCoverage", "DiffCoverageSummary"] },
   { label: "terminal", rustPath: TERMINAL_RUST_SOURCE, tsPath: TERMINAL_TS_SOURCE, structs: TERMINAL_STRUCTS },
   // Whether Claude Code saved a hosted conversation (`cmd_terminal_conversations`):
   // Resume is offered only when `transcript` reads "found".
@@ -242,7 +243,7 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
@@ -365,6 +366,7 @@ export const CONTRACTS = Object.freeze([
   // Rust field would otherwise surface as a silently `undefined` property in
   // the operation banner, the stash list, or the remotes panel.
   { label: "repo-operation", rustPath: rust("engine", "repo_op.rs"), tsPath: ts("repos", "operation.ts"), structs: ["RepoOperation"] },
+  { label: "rebase-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseOutcome"] },
   { label: "stash-options", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashSaveOptions"] },
   { label: "file-delete", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("files", "types.ts"), structs: ["DeleteOutcome"] },
   { label: "checkout-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["CheckoutOutcome"] },
@@ -378,6 +380,7 @@ export const CONTRACTS = Object.freeze([
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
+  { label: "coverage-artifact-events", rustPath: rust("watcher", "coverage_watch.rs"), tsPath: ts("repos", "events.ts"), structs: ["CoverageArtifactsChangedPayload"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },
   { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },
@@ -458,7 +461,7 @@ export const CONTRACTS = Object.freeze([
   // ApprovalView is not here; see UNCHECKED in scripts/ipc-type-coverage-contract.test.ts.
   { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
   { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
-  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview", "RunnerSecretFinding", "RunnerQuarantineEntry", "RunnerQuarantineAccepted"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   // The channel updater's status, staged payload and swap results. An install

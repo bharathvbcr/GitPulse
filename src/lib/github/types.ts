@@ -436,12 +436,66 @@ export interface PullRequestTimelinePage {
   end_cursor: string | null;
 }
 
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  /** Line in the current diff; null when the thread is outdated or on the whole file. */
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  /** `"LEFT"` (the old side) or `"RIGHT"`. */
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+  comments_truncated: boolean;
+}
+
+/** Mirrors `PullRequestThreadsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestThreadsReport {
+  number: number;
+  threads: PullRequestReviewThread[];
+  total_count: number;
+  /** GitHub has threads that are not in `threads`. */
+  truncated: boolean;
+}
+
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileEntry {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  /** `null` when GitHub left it out: a binary file or a large diff. */
+  patch: string | null;
+}
+
+/** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilesPage {
+  number: number;
+  page: number;
+  has_more: boolean;
+  files: PullRequestFileEntry[];
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileDiff {
+  number: number;
+  file_path: string;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+  found: boolean;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
@@ -690,7 +744,9 @@ export type PrAction =
       expected_checked: boolean;
       expected_body: string;
       item_label: string;
-    };
+    }
+  | { kind: "reply_thread"; number: number; thread_id: string; body: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

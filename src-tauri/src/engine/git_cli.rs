@@ -1078,6 +1078,11 @@ fn git_command_with_env(
         // partial clone is then an error instead of a fetch from the remote.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
+    GIT_VARIABLES.with_borrow(|set| {
+        for (name, value) in set {
+            cmd.env(name, value);
+        }
+    });
     // Git resolves its own helpers through the child's PATH, so a GUI launch
     // handed them the same minimal `/usr/bin:/bin:/usr/sbin:/sbin` that hid
     // `gh` and `cargo` from us: `gpg` for a signed commit, the interpreter a
@@ -1166,6 +1171,74 @@ pub(crate) fn git_text_once_with_config(
         return Ok(text_from_bytes(run.stdout));
     }
     let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnosis.is_empty() {
+        return Err(format!("git {sub} failed with status {}", run.status_code).into());
+    }
+    Err(clamp_failure_message(diagnosis, sub).into())
+}
+
+/// Runs `args`, a `git rebase -i`, with the file `todo` as its list of steps.
+///
+/// Run once: a second try would meet the rebase the first one left stopped. An
+/// `Err` is any end but success, a stop on a conflict included, so the caller
+/// has to look at the repository to tell what it left. The two settings would
+/// otherwise refuse the list for the commits it replaces, or add branches to
+/// move that nobody asked for.
+pub(crate) fn git_rebase_with_todo(
+    repo: &Path,
+    args: &[&str],
+    todo: &Path,
+) -> Result<(), CommandError> {
+    let scope = admit(repo, args)?;
+    let sub = subcommand(args);
+    let mut cmd = git_command_for_scope(Some(repo), args, Some(scope));
+    add_git_config(
+        &mut cmd,
+        &[
+            ("rebase.missingCommitsCheck", "ignore"),
+            ("rebase.updateRefs", "false"),
+        ],
+    );
+    // Git runs an editor through its shell with the file to edit as the last
+    // argument. The path is only ever a variable, never part of the command.
+    cmd.env("GIT_SEQUENCE_EDITOR", r#"cp -- "$WAYLODE_REBASE_TODO""#)
+        .env("WAYLODE_REBASE_TODO", plain_variable(todo));
+    let hooked = hooks::HookedRun::enter(repo, sub);
+    let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
+    let run = run_observed(
+        &mut cmd,
+        &format!("git {sub}"),
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+        &mut HookObserver {
+            run: &hooked,
+            read: None,
+            sub,
+        },
+    )?;
+    if run.cancelled {
+        return Err(hooks::cancelled_error(repo, sub));
+    }
+    if let Some(Incomplete::Deadline { message, .. }) = &run.incomplete {
+        return Err(hooks::timeout_message(repo, sub, message).into());
+    }
+    if run.success {
+        return Ok(());
+    }
+    // A step's progress is overwritten in place, so what is left of a line is
+    // what follows its last carriage return.
+    let stderr = String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
     let stdout = String::from_utf8_lossy(&run.stdout);
     let diagnosis = if stderr.trim().is_empty() {
         stdout.trim()
@@ -1872,6 +1945,32 @@ pub(crate) fn without_lazy_fetch<T>(body: impl FnOnce() -> T) -> T {
         NO_LAZY_FETCH.set(prev);
     });
     body()
+}
+
+thread_local! {
+    /// Set only by [`set_for_git`]: variables every git this thread builds gets.
+    static GIT_VARIABLES: std::cell::RefCell<Vec<(&'static str, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes back the last [`set_for_git`] of its thread when it is dropped.
+#[must_use]
+pub(crate) struct GitVariable(std::marker::PhantomData<*const ()>);
+
+impl Drop for GitVariable {
+    fn drop(&mut self) {
+        GIT_VARIABLES.with_borrow_mut(|set| {
+            set.pop();
+        });
+    }
+}
+
+/// Sets `name` for every git command built on this thread until the returned
+/// guard is dropped. Applied after the environment scrub, so an inherited
+/// `GIT_*` variable stays untrusted and one named here is used.
+pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitVariable {
+    GIT_VARIABLES.with_borrow_mut(|set| set.push((name, value.into())));
+    GitVariable(std::marker::PhantomData)
 }
 
 /// Detects transient git lock contention (a background agent or terminal

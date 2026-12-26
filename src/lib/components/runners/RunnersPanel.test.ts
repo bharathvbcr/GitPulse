@@ -58,6 +58,15 @@ describe("RunnersPanel", () => {
     expect(source).toContain("teardownProvisionedVm");
   });
 
+  it("lists the work waiting for review, and settles a review in the repository it is in", () => {
+    expect(source).toContain("await listRunnerQuarantine(repo).catch(() => null)");
+    // The open repository can change while a review is on screen.
+    expect(source).toContain("repoPath={openReview.repoPath}");
+    expect(source).toContain("repoPath: sessions.find((s) => s.id === sessionId)?.repo_path");
+    // An unread list is said, never shown as an empty one.
+    expect(source).toContain("{#if quarantine === null}");
+  });
+
   it("reads approvals after the rest of the panel, and takes the hourly estimate from a number input", () => {
     // The approvals read asks ssh about each approved host; it must not hold the first render.
     const refresh = source.slice(source.indexOf("async function refreshAll"), source.indexOf("async function refreshApprovals"));

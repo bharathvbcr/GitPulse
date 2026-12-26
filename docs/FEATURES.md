@@ -8,7 +8,7 @@ code on `main` today. Some features were added after `v0.2.0-beta.1` (which inst
 
 On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
 **History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
-the terminal dock sit beside them. The native layer exposes 559 commands to the frontend (at HEAD).
+the terminal dock sit beside them. The native layer exposes 566 commands to the frontend (at HEAD).
 
 Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent control plane](#2-agent-control-plane) ·
 [3. Agent guards](#3-agent-guards-with-manvi) · [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) ·
@@ -81,7 +81,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Scope fences**: with a task scope bound, writes into another checkout (`sed -i`, `tee`, `rm`, `mv` and
   similar) are refused.
 - **Per-repository trust**: the desktop grants it on macOS, and `waylode-mcp trust <path>` grants it on a headless Linux host (built from source; run by the person in a terminal; `--yes` for a setup script, recorded as scripted; it refuses inside an agent session, which on a same-user host is a speed bump, not a gate). The refusal recognises Claude Code, Codex, Cursor, Gemini CLI, OpenCode 2.x, GitHub Copilot in VS Code and the Copilot CLI, Antigravity, and sessions Waylode launched. OpenCode 1.x, Copilot's cloud agent, Windsurf, Aider and Amp have no marker that is both citable and agent-only, so they are not recognised (as of 2026-11-30). The MCP server never grants it. A repository whose own Git files run no program is inert and needs no approval for Git and the repository read tools (not the task board, which still needs trust); a trusted folder (`waylode-mcp trust --folder <dir>`, or Settings) trusts every repository inside it, and revoking a repository means it always asks.
-- **Secret gate** on commits and pushes Waylode makes, and on branches it lands without a checkout (`dc-redact`). A landing is refused for a credential it finds, not for input it could not read. It does not catch an agent's own raw `git commit`.
+- **Secret gate** on commits and pushes Waylode makes, and on branches it lands without a checkout (`dc-redact`). A landing is refused for a credential it finds, not for input it could not read. It does not catch an agent's own raw `git commit`, unless you put the same scan in the repository's Git hooks with `waylode-hook install-pre-push --secret-scan`.
 - **Pre-operation undo snapshots** (`refs/gitpulse/ops/`) with a compare-and-swap-checked restore, from HEAD moves. For agents they cover Claude Code's gated git commands only, on macOS only, best effort (a command is logged as unsnapshotted if the snapshot deadline is missed). Of Waylode's own operations, force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint take one. Reset, merge, cherry-pick, revert and branch delete do not.
 - **Signal Guard** (Claude Code only): refuses a Claude Code agent's `pkill` / `killall` pattern kills that would reach Waylode or an agent session.
 - **Limits**: the command gate, the collision hook and Signal Guard cover Claude Code only. Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes, and answering "allow" would override your own approvals), so Antigravity runs without the command gate and edit hook; `waylode-hook` there delivers peer messages, session briefs and notifications. Codex, Grok and Cursor get no Waylode hooks, so their own shell commands are not gated. Git writes made through Waylode's own MCP tools pass the same gate for any MCP client, and Manvi-managed runs (Claude Code, Codex, Antigravity) ask you to approve actions in the app unless you pick a preapproved permission mode. In Claude Code's `bypassPermissions` mode the command gate, the collision ask and Signal Guard report what they would have refused instead of enforcing it; only the host-load refusal and `enforce`-mode claims still deny. A worktree is not an OS sandbox.
@@ -119,7 +119,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 
 ## 6. Remote and GitHub
 
-- **Pull requests**: view, read the conversation, comment, tick checklist items, review, approve, merge, check out, open as a worktree, create.
+- **Pull requests**: view, read the conversation, comment, tick checklist items, review, reply to and resolve review threads, approve, merge, check out, open as a worktree, create.
 - **Issues**, and issue to task.
 - **Actions**: workflows, runs, dispatch, rerun, cancel and timelines.
 - **Releases** and tag publishing with a preflight.
@@ -187,6 +187,7 @@ _Generated by `node scripts/generate-perf-docs.mjs` from `src-tauri/benches/base
 - **Coverage**: 10 formats parsed (LCOV, Cobertura, Go cover, Istanbul, SimpleCov, JaCoCo, Clover, LLVM JSON from
   `swift test`, Dart VM JSON from `dart test`, ExCoveralls JSON). A
   coverage.py `.coverage` database is detected but not parsed; the panel asks you to export `coverage.xml` or `lcov.info`.
+  **Changed files** checks uncommitted edits to tracked files line by line, and a rewritten report is read again by itself.
 - **Health**: 13 sections (summary, plan, vulnerabilities, Dependabot, code scanning, secrets, issues,
   outdated packages, packages, code graph, dead code, terminal incidents and host load).
 - **Secrets scan** runs in-process; Kingfisher is an optional second opinion on an explicit Rescan.

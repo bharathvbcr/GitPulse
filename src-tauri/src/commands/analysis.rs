@@ -63,8 +63,19 @@ pub async fn cmd_get_pulse_snapshots(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+pub async fn cmd_scan_coverage(
+    app: AppHandle,
+    state: State<'_, WatcherState>,
+    repo_path: String,
+) -> Result<CoverageReport, IpcError> {
+    let watcher_state = state.inner().clone();
+    off_thread(move || {
+        let (report, locations) = CoverageScanner::scan_for_watch(&repo_path)?;
+        // A repository on screen hears about the next report written there.
+        crate::watcher::coverage_watch::follow(&app, &watcher_state, &repo_path, locations);
+        Ok(report)
+    })
+    .await
 }
 
 #[tauri::command(async)]

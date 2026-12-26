@@ -6419,6 +6419,56 @@ pub fn custom_launcher(id: &str) -> Option<CustomLauncherProfile> {
         .find(|profile| profile.id == trimmed)
 }
 
+/// The saved custom launcher `id`, for a caller that starts it as `expected`:
+/// an unknown id, or one saved for the other mode, is refused by name.
+pub fn custom_launcher_for(
+    id: &str,
+    expected: CustomLauncherMode,
+) -> Result<CustomLauncherProfile, String> {
+    let id = id.trim();
+    let profile = custom_launcher(id).ok_or_else(|| format!("Unknown custom launcher '{id}'."))?;
+    if profile.mode != expected {
+        let name = |mode| match mode {
+            CustomLauncherMode::Terminal => "Terminal",
+            CustomLauncherMode::Acp => "ACP",
+        };
+        return Err(format!(
+            "Custom launcher '{id}' is configured for {} mode, not {}.",
+            name(profile.mode),
+            name(expected)
+        ));
+    }
+    Ok(profile)
+}
+
+/// The saved Terminal launcher `id`, with `binary` resolved to an absolute path
+/// on the `PATH` a terminal session gets.
+///
+/// A binary that resolves to no file is refused here, by name. So is a relative
+/// path, which would be read against whatever directory Waylode was started in.
+pub fn terminal_launcher(id: &str) -> Result<CustomLauncherProfile, String> {
+    let mut profile = custom_launcher_for(id, CustomLauncherMode::Terminal)?;
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let resolved = crate::engine::process::resolve_spawn_program_with(
+        &profile.binary,
+        path.as_deref(),
+        home.as_deref(),
+    );
+    if !Path::new(&resolved).is_absolute() || !Path::new(&resolved).is_file() {
+        return Err(format!(
+            "Custom launcher '{}' was not started: '{}' is not a program on the \
+             terminal PATH or an absolute path to one.",
+            profile.id, profile.binary
+        ));
+    }
+    profile.binary = resolved;
+    Ok(profile)
+}
+
 /// Validates and persists BYO custom CLI launcher profiles to `tools.json`.
 pub fn set_custom_launchers(
     profiles: Vec<CustomLauncherProfile>,
@@ -9878,6 +9928,54 @@ mod model_setting_tests {
             &format!("{} {token}", "y".repeat(PROMPT_ENV_VALUE_CHARS - 10)),
         );
         assert!(!long.contains(&token[..12]), "{long}");
+    }
+
+    // Unix: a Windows temporary path can hold the `~` a saved binary may not.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_launcher_resolves_the_binary_and_refuses_what_it_cannot_start() {
+        with_temp_config(|path| {
+            let bin = path.parent().unwrap().join("my-term-cli");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            let profile = |id: &str, binary: String, mode| CustomLauncherProfile {
+                id: id.into(),
+                label: id.into(),
+                binary,
+                args: vec!["--interactive".into()],
+                env: [("CUSTOM_FLAG".to_string(), "1".to_string())]
+                    .into_iter()
+                    .collect(),
+                mode,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+            let bin = bin.to_string_lossy().into_owned();
+            set_custom_launchers(vec![
+                profile("my-term", bin.clone(), CustomLauncherMode::Terminal),
+                profile("my-acp", bin.clone(), CustomLauncherMode::Acp),
+                profile(
+                    "missing",
+                    "waylode-no-such-cli".into(),
+                    CustomLauncherMode::Terminal,
+                ),
+                profile("relative", "bin/tool".into(), CustomLauncherMode::Terminal),
+            ])
+            .unwrap();
+
+            let found = terminal_launcher(" my-term ").unwrap();
+            assert_eq!(found.binary, bin);
+            assert_eq!(found.args, vec!["--interactive"]);
+            assert_eq!(found.env.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+
+            let refusal = |id: &str| terminal_launcher(id).unwrap_err();
+            assert!(refusal("my-acp").contains("ACP mode, not Terminal"));
+            assert!(refusal("nobody").contains("Unknown custom launcher 'nobody'"));
+            assert!(refusal("missing").contains("waylode-no-such-cli"));
+            assert!(refusal("relative").contains("bin/tool"));
+            assert!(custom_launcher_for("my-term", CustomLauncherMode::Acp)
+                .unwrap_err()
+                .contains("Terminal mode, not ACP"));
+        });
     }
 
     #[test]
