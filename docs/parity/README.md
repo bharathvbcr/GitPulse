@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [Matrix](MATRIX.md) · [Gaps and owners](GAPS.md) · [Advantages](ADVANTAGES.md) · [What changed](CHANGES.md) · [Why Waylode](../WHY_WAYLODE.md)
 
-This folder records where Waylode stands against the tools a developer would otherwise use: six Git clients and eight agent workbenches. Its job is to be accurate, including where Waylode is behind. [Why Waylode](../WHY_WAYLODE.md) makes the case for the product; this makes no case.
+This folder records where Waylode stands against the tools a developer would otherwise use: six Git clients, eight agent workbenches and two code editors. Its job is to be accurate, including where Waylode is behind. [Why Waylode](../WHY_WAYLODE.md) makes the case for the product; this makes no case.
 
 ## What a cell means
 
@@ -18,7 +18,7 @@ A **†** marks a Waylode cell that rests on work on `main` that is in no publis
 
 Not finding a feature is never a ❌. Every source carries the date it was read. Competitor cells cite the vendor's own public pages. Waylode's cells cite code or tests in this repository, because our own docs are a claim like any other.
 
-A performance cell stays **?** until a reproduced head-to-head run is committed, whatever a vendor says about its speed, and whatever we say about ours.
+A performance cell stays **?** until a reproduced head-to-head run is committed, whatever a vendor says about its speed, and whatever we say about ours. [Head-to-head runs](runs/README.md) says how a result becomes a cell.
 
 Waylode's cells come from reading the source and tracing each feature to something a user can reach. The app was not run for them, so a cell says a feature is built and wired, not that it was watched working.
 
@@ -29,6 +29,9 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 - A vendor's preview feature counts, with the preview named in the evidence, except on the platform rows, where a beta is `partial`.
 - Recovery through the reflog without an undo command is `partial`, for Waylode as for the others.
 - Agents on a machine the user supplies are `partial` for "run with the computer off".
+- An app that relays another vendor's permission requests with its own allow and deny buttons is `partial` for "command and policy guard". Rules have to be enforced by the app, or by the agent its vendor ships.
+- A list that covers only some agents, such as the vendor's own or those in the open repository, is still `yes` for "finds agents it did not start", with the limit named. Waylode's list is limited too.
+- A feature found on one of a product's platforms counts, with the platform named.
 
 ## Files
 
@@ -36,12 +39,13 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | --- | --- |
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
 | `data/<product>.json` | Yes. One product's cells and sources |
-| `MATRIX.md` | No. Run `node scripts/parity-matrix.mjs` |
+| `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
+| `runs/` | The `.md` pages. The `.json` results are written by the harness |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
 | `ADVANTAGES.md` | Yes. What Waylode does that others do not, and the test that guards each promise |
 
-`scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a `MATRIX.md` that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
+`scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a table that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
 
 ## Monthly re-check
 
