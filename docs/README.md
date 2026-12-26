@@ -47,6 +47,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 
 - [Security and repository trust](SECURITY.md): execution authority, local state,
   network boundaries, remote E2EE tunnel guarantees, MCP access, and vulnerability reporting.
+- [Threat model](security/threat-model.md): attackers, entry points and the control at each trust boundary.
 - [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): telemetry posture
   (no analytics dependency added; full network audit pending), network egress inventory, on-device storage, and user controls.
 - [Legal & licensing checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md):
