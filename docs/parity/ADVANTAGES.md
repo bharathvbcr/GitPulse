@@ -91,11 +91,11 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 - **Spec:** no overlaps with anything unscanned or cut is "unverified".
 - **Done when:** a test covers both, and a known overlap still shows in both.
 
-### V5. The privacy notice leaves out author pictures
+### V5. The telemetry page leaves out author pictures
 
 - **Owner:** parity loop.
-- **Evidence:** pictures are on by default (`showGithubAvatars`). Opening the graph of a GitHub repository asks GitHub about its commits' authors and loads pictures from `avatars.githubusercontent.com`. `docs/SECURITY.md` says so; `PRIVACY.md` and `TELEMETRY.md` do not.
-- **Spec:** add it to both, with how to turn it off.
+- **Evidence:** pictures are on by default (`showGithubAvatars`). Opening the graph of a GitHub repository asks GitHub about its commits' authors and loads pictures from `avatars.githubusercontent.com`. `PRIVACY.md` and `docs/SECURITY.md` say so; `TELEMETRY.md` does not.
+- **Spec:** add it there, with how to turn it off.
 - **Done when:** a test ties every preference that is on by default and uses the network to a line in `PRIVACY.md`.
 
 ### V6. An edit the hook cannot read passes without a word

@@ -380,15 +380,6 @@ fn daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable() {
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     assert!(sock_path.exists(), "daemon socket was not created");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "another account could open the daemon's socket"
-        );
-    }
 
     let list_res = call_daemon_rpc(
         "best_of_n.list",
@@ -400,6 +391,16 @@ fn daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable() {
         list_res.is_array(),
         "expected array of races from best_of_n.list, got {list_res}"
     );
+    // After an answer: the socket exists for an instant before its mode is set.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "another account could open the daemon's socket"
+        );
+    }
     assert_eq!(list_res[0]["id"], race.id);
     let compared = call_daemon_rpc(
         "best_of_n.compare",
