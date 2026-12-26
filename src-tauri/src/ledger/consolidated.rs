@@ -80,8 +80,10 @@ struct Imported {
 const MAX_ANCHORS: usize = 64;
 const MAX_SOURCES: usize = 1024;
 
-fn imported() -> &'static Mutex<LruMap<PathBuf, Imported>> {
-    static IMPORTED: OnceLock<Mutex<LruMap<PathBuf, Imported>>> = OnceLock::new();
+type Memory = LruMap<PathBuf, Imported>;
+
+fn imported() -> &'static Mutex<Memory> {
+    static IMPORTED: OnceLock<Mutex<Memory>> = OnceLock::new();
     IMPORTED.get_or_init(|| Mutex::new(LruMap::new(MAX_ANCHORS)))
 }
 
@@ -96,6 +98,18 @@ pub(super) fn is_current(
     let mut held = imported()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    is_current_in(&mut held, anchor, anchor_db, source, stamp)
+}
+
+/// [`is_current`] of a given memory, so a test can fill one of its own instead
+/// of pushing every other test's anchors out of the process's.
+fn is_current_in(
+    held: &mut Memory,
+    anchor: &Path,
+    anchor_db: Option<FileId>,
+    source: &Path,
+    stamp: &SourceStamp,
+) -> bool {
     held.get_mut(anchor).is_some_and(|entry| {
         entry.anchor.is_some()
             && entry.anchor == anchor_db
@@ -111,6 +125,17 @@ pub(super) fn record(anchor: &Path, anchor_db: Option<FileId>, source: &Path, st
     let mut held = imported()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    record_in(&mut held, anchor, anchor_db, source, stamp);
+}
+
+/// [`record`] into a given memory.
+fn record_in(
+    held: &mut Memory,
+    anchor: &Path,
+    anchor_db: Option<FileId>,
+    source: &Path,
+    stamp: SourceStamp,
+) {
     let entry = held.get_or_insert_with(anchor.to_path_buf(), || Imported {
         anchor: anchor_db,
         sources: LruMap::new(MAX_SOURCES),
@@ -139,23 +164,25 @@ mod tests {
     /// anchor may go, and a read that finds it current is a use.
     #[test]
     fn a_full_memory_forgets_only_the_anchors_gone_unused() {
+        let mut memory = Memory::new(MAX_ANCHORS);
         let id = Some(FileId(7, 7));
         let source = Path::new("/gp-consolidated-lru-test/source");
         let hot = Path::new("/gp-consolidated-lru-test/hot");
-        record(hot, id, source, stamp());
+        record_in(&mut memory, hot, id, source, stamp());
 
         for i in 0..MAX_ANCHORS * 3 {
             let filler = PathBuf::from(format!("/gp-consolidated-lru-test/filler-{i}"));
-            record(&filler, id, source, stamp());
+            record_in(&mut memory, &filler, id, source, stamp());
             if i % 8 == 0 {
                 assert!(
-                    is_current(hot, id, source, &stamp()),
+                    is_current_in(&mut memory, hot, id, source, &stamp()),
                     "the anchor in use was forgotten after {i} others arrived"
                 );
             }
         }
         assert!(
-            !is_current(
+            !is_current_in(
+                &mut memory,
                 Path::new("/gp-consolidated-lru-test/filler-0"),
                 id,
                 source,

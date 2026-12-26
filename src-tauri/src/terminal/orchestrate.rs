@@ -7910,10 +7910,53 @@ pub(crate) mod tests {
         let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
     }
 
-    /// A throwaway home whose `bash` start-up file is `profile`, as the
-    /// default shell of this process until dropped.
+    /// Whether this is the process `test` has to itself, where its body runs.
+    /// Elsewhere it runs `test` in such a process, fails if that fails, and
+    /// answers `false`.
     #[cfg(unix)]
-    fn with_start_up_file<T>(profile: &str, body: impl FnOnce(&Path) -> T) -> T {
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "GITPULSE_TEST_START_UP_FILE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        use std::process::Stdio;
+        let (mut command, _harness) = crate::test_support::isolated_libtest_command(&format!(
+            "terminal::orchestrate::tests::{test}"
+        ));
+        command
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            // The child keeps the environment it starts with, so no other
+            // test's override may be in place at that moment.
+            let _env = crate::test_support::env::env_serial();
+            command
+                .spawn_locked()
+                .expect("start the test's own process")
+        };
+        let run = child.wait_with_output().expect("wait for the test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // `--exact` with a name that matches nothing also exits 0.
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
+    /// Runs `body`, the body of `test`, with a throwaway home whose `bash`
+    /// start-up file is `profile`, and `bash` as the default shell.
+    ///
+    /// In a process of its own: a shell started by any other test reads the
+    /// same `HOME` and `SHELL`, and would run `profile` too.
+    #[cfg(unix)]
+    fn with_start_up_file(test: &str, profile: &str, body: impl FnOnce(&Path)) {
+        if !in_own_process(test) {
+            return;
+        }
         let home = tempfile::tempdir().expect("home");
         std::fs::write(home.path().join(".bash_profile"), profile).expect("profile");
         let serial = crate::test_support::env::env_serial();
@@ -7963,7 +8006,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_send_right_after_the_start_waits_for_the_first_prompt() {
-        with_start_up_file("sleep 1\n", |_| {
+        let test = "a_send_right_after_the_start_waits_for_the_first_prompt";
+        with_start_up_file(test, "sleep 1\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
@@ -7988,7 +8032,8 @@ pub(crate) mod tests {
             "read -r answer\n",
             "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
         );
-        with_start_up_file(profile, |home| {
+        let test = "a_question_from_a_start_up_file_is_not_a_prompt_and_nothing_answers_it";
+        with_start_up_file(test, profile, |home| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
@@ -8023,7 +8068,9 @@ pub(crate) mod tests {
             "read -r -p \"Update now? \" answer; ",
             "printf \"%s\" \"$answer\" > \"$HOME/answer\"; fi'\n",
         );
-        with_start_up_file(profile, |home| {
+        let test =
+            "a_question_from_a_persons_prompt_command_is_asked_before_the_prompt_is_reported";
+        with_start_up_file(test, profile, |home| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
@@ -8050,7 +8097,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn output_after_the_first_prompt_cannot_close_the_shell_again() {
-        with_start_up_file("", |_| {
+        let test = "output_after_the_first_prompt_cannot_close_the_shell_again";
+        with_start_up_file(test, "", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();
@@ -8090,7 +8138,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn an_exec_right_after_the_start_waits_for_the_first_prompt() {
-        with_start_up_file("sleep 1\n", |_| {
+        let test = "an_exec_right_after_the_start_waits_for_the_first_prompt";
+        with_start_up_file(test, "sleep 1\n", |_| {
             let state = TerminalSessions::default();
             let ui = TestUiSink::default();
             let (_guard, repo) = init_trusted_repo();

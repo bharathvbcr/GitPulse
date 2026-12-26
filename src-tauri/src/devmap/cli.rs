@@ -298,6 +298,44 @@ fn build_guards() -> &'static Mutex<HashSet<String>> {
 #[cfg(test)]
 static TEST_BINARY: Mutex<Option<String>> = Mutex::new(None);
 
+/// [`TEST_BINARY`] for the Land Queue's threads. A slot of its own, because the
+/// two bindings take different locks: sharing one, each overwrote and cleared
+/// the other's stub in a test running alongside.
+#[cfg(all(test, unix))]
+static TEST_WORKER_BINARY: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Set on a thread that holds a [`TestBinaryOverrideGuard`]: a test may
+    /// call the planner itself as well as through the queue.
+    static HOLDS_WORKER_BINARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the Land Queue's, which names every thread it
+/// starts `land-…`.
+#[cfg(all(test, unix))]
+pub(super) fn on_land_queue_thread() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with("land-"))
+}
+
+/// The override that applies to the calling thread.
+#[cfg(test)]
+fn test_binary() -> Option<String> {
+    #[cfg(unix)]
+    let slot = if HOLDS_WORKER_BINARY.get() || on_land_queue_thread() {
+        &TEST_WORKER_BINARY
+    } else {
+        &TEST_BINARY
+    };
+    #[cfg(not(unix))]
+    let slot = &TEST_BINARY;
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Test seam: a canned [`status`] answer returned instead of running the probe.
 ///
 /// A test that is about the *decision* taken from a status payload must not
@@ -462,17 +500,43 @@ pub(crate) struct TestBinaryOverrideGuard {
 #[cfg(all(test, unix))]
 impl Drop for TestBinaryOverrideGuard {
     fn drop(&mut self) {
-        set_test_binary(None);
+        set_test_worker_binary(None);
+        HOLDS_WORKER_BINARY.set(false);
     }
 }
 
 #[cfg(all(test, unix))]
+fn set_test_worker_binary(path: Option<String>) {
+    *TEST_WORKER_BINARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
+#[cfg(all(test, unix))]
 pub(crate) fn bind_test_binary_for_worker(path: impl Into<String>) -> TestBinaryOverrideGuard {
+    bind_worker_binary(Some(path.into()))
+}
+
+/// [`bind_test_binary_for_worker`] with the devmap the product itself resolves,
+/// or no override where none is installed. The serial is held only to resolve:
+/// no other test's stub or tool environment can be the answer then.
+#[cfg(all(test, unix))]
+pub(crate) fn bind_resolved_test_binary_for_worker() -> TestBinaryOverrideGuard {
+    let resolved = {
+        let _serial = crate::test_support::env::env_serial();
+        resolve_binary().ok()
+    };
+    bind_worker_binary(resolved.map(|devmap| devmap.path))
+}
+
+#[cfg(all(test, unix))]
+fn bind_worker_binary(path: Option<String>) -> TestBinaryOverrideGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    set_test_binary(Some(path.into()));
+    set_test_worker_binary(path);
+    HOLDS_WORKER_BINARY.set(true);
     TestBinaryOverrideGuard { _lock: lock }
 }
 
@@ -530,11 +594,7 @@ const DEVMAP_EXPLICIT_ENVS: &[&str] = &["WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_B
 pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
     #[cfg(test)]
     {
-        if let Some(explicit) = TEST_BINARY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
+        if let Some(explicit) = test_binary() {
             return Ok(ResolvedDevmap {
                 path: explicit,
                 lookup: DevmapLookup::TestOverride,
@@ -576,11 +636,7 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
 pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
     #[cfg(test)]
     {
-        if let Some(explicit) = TEST_BINARY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
+        if let Some(explicit) = test_binary() {
             return Ok(ResolvedDevmap {
                 path: explicit,
                 lookup: DevmapLookup::TestOverride,
@@ -2281,6 +2337,44 @@ mod tests {
         );
     }
 
+    /// Whether this is the process `test` has to itself, where its body runs.
+    /// Elsewhere it runs `test` in such a process, fails if that fails, and
+    /// answers `false`. For a test that replaces PATH: a landing beside it
+    /// looks up its checks' programs there.
+    #[cfg(unix)]
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "GITPULSE_TEST_DEVMAP_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        use crate::procguard::LockedSpawn;
+        use std::process::Stdio;
+        let (mut command, _harness) =
+            crate::test_support::isolated_libtest_command(&format!("devmap::cli::tests::{test}"));
+        command
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            // The child keeps the environment it starts with, so no other
+            // test's override may be in place at that moment.
+            let _env = crate::test_support::env::env_serial();
+            command
+                .spawn_locked()
+                .expect("start the test's own process")
+        };
+        let run = child.wait_with_output().expect("wait for the test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // `--exact` with a name that matches nothing also exits 0.
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
     /// The reported fault this whole change exists for, end to end.
     ///
     /// GitPulse resolves `devmap` through `PATH` *plus* the GUI-launch
@@ -2304,6 +2398,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn devmap_is_spawned_with_a_path_that_can_see_devmap() {
+        if !in_own_process("devmap_is_spawned_with_a_path_that_can_see_devmap") {
+            return;
+        }
         const LAUNCHD_MINIMAL: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
         let _serial = crate::harness::sidecar::test_serial();
         let dir = tempfile::TempDir::new().unwrap();

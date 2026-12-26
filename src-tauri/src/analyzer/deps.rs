@@ -7231,7 +7231,7 @@ exit 0
         let path_var =
             std::env::join_paths([stubs.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
 
-        DepsScanner::scan_with(
+        let report = DepsScanner::scan_with(
             repo.path().to_str().unwrap(),
             ScanOptions {
                 run_cli: true,
@@ -7241,6 +7241,12 @@ exit 0
         )
         .expect("scan");
 
+        assert!(
+            report.scanners_ran.contains(&"govulncheck".to_string()),
+            "govulncheck did not run: {:?}, issues: {:?}",
+            report.scanners_ran,
+            report.issues
+        );
         let seen = fs::read_to_string(&env_log).expect("govulncheck recorded no invocation");
         let mut lines: Vec<&str> = seen.lines().collect();
         lines.sort_unstable();

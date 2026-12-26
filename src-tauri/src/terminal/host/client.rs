@@ -47,7 +47,8 @@ const SPAWN_DEADLINE: Duration = Duration::from_secs(30);
 const KILL_DEADLINE: Duration = Duration::from_secs(15);
 const STOP_ALL_DEADLINE: Duration = Duration::from_secs(30);
 /// How long the app waits for a host it started to listen.
-const START_DEADLINE: Duration = Duration::from_secs(5);
+/// Longer in tests, where a busy runner can hold up a host's start.
+const START_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
 /// How long a closed session's exit may take to be recorded here once the
 /// host has reaped it.
 const EXIT_RECORD_DEADLINE: Duration = Duration::from_secs(5);

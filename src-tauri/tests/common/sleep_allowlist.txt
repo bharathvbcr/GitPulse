@@ -28,6 +28,9 @@ prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 2
 site | src/adv_w3l2_tests.rs | BandWatch::start | 0 | unbounded-poll
 site | src/adv_w3l2_tests.rs | never_settled | 0 | bounded-poll
 
+# src/adv_w4b_tests.rs
+site | src/adv_w4b_tests.rs | adv_w4b_hook_survives_fork_beside_allocating_threads | 0 | unbounded-poll
+
 # src/agent_mailbox/tests.rs
 site | src/agent_mailbox/tests.rs | a_waiter_arriving_at_a_full_session_waits_and_hears_the_message | 0 | bounded-poll
 site | src/agent_mailbox/tests.rs | a_waiter_beyond_the_global_cap_is_told_to_leave | 0 | mtime-gap
@@ -112,12 +115,14 @@ site | src/devmap/live.rs | LockHolder::hold | 0 | bounded-poll
 site | src/devmap/live.rs | LockHolder::release_and_reap | 0 | bounded-poll
 site | src/devmap/live.rs | ReleaseStub::drop | 0 | bounded-poll
 site | src/devmap/live.rs | a_build_running_when_live_refresh_is_turned_off_is_still_collected | 0 | bounded-poll
+site | src/devmap/live.rs | a_seeded_refresh_that_was_deferred_still_builds | 0 | bounded-poll
 site | src/devmap/live.rs | activation_still_builds_a_stale_index_when_live_refresh_is_off | 0 | bounded-poll
 site | src/devmap/live.rs | RemovalFixture::release_and_wait | 0 | bounded-poll
 site | src/devmap/live.rs | concurrency_stress_multiple_distinct_repositories | 0 | hold
 site | src/devmap/live.rs | removal_waits_for_the_seeded_refresh_and_leaves_no_directory | 1 | bounded-poll
 site | src/devmap/live.rs | start_refresh_answers_before_a_hung_status_probe_and_collects_it_once | 0 | bounded-poll
 site | src/devmap/live.rs | start_refresh_answers_before_the_build_and_the_next_ask_collects_it | 0 | bounded-poll
+site | src/devmap/live.rs | wait_for | 0 | bounded-poll
 site | src/devmap/live.rs | xproc_writer_lock_holder | 0 | bounded-poll
 
 # src/docs/rename_tests.rs
@@ -261,6 +266,7 @@ site | src/ingest/flight.rs | an_abandoned_pass_still_records_its_result | 0 | b
 site | src/ingest/mod.rs | serialize_single_flight_and_condvar_wakeup | 0 | race-widen
 site | src/ingest/mod.rs | serialize_stress_ten_plus_concurrent_threads_contention | 0 | spacing
 site | src/ingest/mod.rs | serialize_wakeup_latency_via_cvar_notification | 0 | race-widen
+site | src/ingest/mod.rs | wait | 0 | fixture-delay
 
 # src/ingest/reflog_replay_tests.rs
 site | src/ingest/reflog_replay_tests.rs | adv_a_future_dated_entry_is_not_recorded_twice_after_a_kill_before_the_watermark | 0 | mtime-gap
@@ -318,6 +324,7 @@ site | src/procguard/mod.rs | a_reaped_child_is_forgotten | 0 | bounded-poll
 site | src/procguard/mod.rs | adv_a_kept_pid_that_later_becomes_a_leader_is_not_killed | 0 | bounded-poll
 site | src/procguard/mod.rs | locked_spawns_wait_behind_the_inheritance_lock | 0 | hold
 site | src/procguard/mod.rs | reap_within | 0 | bounded-poll
+site | src/procguard/mod.rs | spawn_under_lock | 0 | bounded-poll
 site | src/procguard/mod.rs | spawning_waits_behind_the_inheritance_lock | 0 | hold
 site | src/procguard/mod.rs | the_sweep_asks_before_it_insists | 0 | bounded-poll
 

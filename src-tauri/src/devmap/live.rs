@@ -72,7 +72,7 @@
 //! of the child.
 
 use super::cli::{self, BuildOutcome, CliStatus};
-use crate::engine::process::is_deferred_under_load;
+use crate::engine::process::{is_deferred_under_load, is_slot_wait_timeout};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -80,7 +80,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Inputs the pure gate needs — assembled by [`maybe_refresh`] or tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,9 +139,9 @@ pub enum LiveRefreshDecision {
     SkipDaemon,
     /// The spawn gate declined to start the status probe or the build under
     /// load (background work is shed first), or the probe was started and has
-    /// not answered yet ([`LiveRefreshOutcome::probe_pending`]). Nothing was
-    /// examined, so this is
-    /// not [`Self::SkipUnavailable`]: the same request may succeed in a few
+    /// not answered yet ([`LiveRefreshOutcome::probe_pending`]), or a removal
+    /// or move is waiting for this worktree and no build may start in it. This
+    /// is not [`Self::SkipUnavailable`]: the same request may succeed in a few
     /// seconds, and reporting it as unavailable let the frontend settle a
     /// repository that was never looked at.
     SkipDeferred,
@@ -770,9 +770,10 @@ const UNEXAMINED: LiveRefreshFacts = LiveRefreshFacts {
     daemon_pending: None,
 };
 
-/// A request the spawn gate refused to start, carrying whatever the status
-/// probe did establish ([`UNEXAMINED`] when the probe itself was refused) and
-/// the gate's own sentence as the reason.
+/// A request the spawn gate refused to start, or one a waiting removal keeps
+/// out, carrying whatever the status probe did establish ([`UNEXAMINED`] when
+/// the probe itself was refused) and why: the gate's own sentence, if it was
+/// the gate.
 fn skip_deferred_outcome(facts: LiveRefreshFacts, reason: String) -> LiveRefreshOutcome {
     LiveRefreshOutcome {
         decision: LiveRefreshDecision::SkipDeferred,
@@ -1241,7 +1242,10 @@ fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveR
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeededRefresh {
     /// A long-lived process (the app, `gitpulse-mcp` serving): the build runs
-    /// on a supervised background thread and this returns at once.
+    /// on a supervised background thread and this returns within
+    /// [`PROBE_GRACE`]. A refresh put off under load, before or after its
+    /// build was started, is asked for again from a background thread; see
+    /// [`ask_again_for_seeded`] for how long.
     ///
     /// In a process that declared itself short-lived
     /// ([`run_process_short_lived`]) this runs as [`SeededRefresh::Inline`]:
@@ -1304,9 +1308,224 @@ pub fn refresh_seeded_worktree(path: &str, run: SeededRefresh) -> LiveRefreshOut
 /// states it without flipping a flag every other test in the process reads.
 fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefreshOutcome {
     let outcome = match effective_seeded_run(run, short_lived) {
-        SeededRefresh::Background => start_refresh(path, false),
+        SeededRefresh::Background => {
+            let outcome = start_refresh(path, false);
+            if seeded_undecided(&outcome) {
+                ask_again_for_seeded(path, SEEDED_RETRY_FOR);
+            }
+            outcome
+        }
         SeededRefresh::Inline => maybe_refresh(path, false),
     };
+    log_seeded_refresh(path, &outcome);
+    outcome
+}
+
+/// [`start_refresh`] for a retry nobody hears the answer of. It collects only a
+/// build that was shed. One that ran stays parked, even if it ended just now:
+/// the ask that collects it is how the app learns to read the index again.
+fn refresh_leaving_finished_builds(repo_path: &str) -> LiveRefreshOutcome {
+    {
+        let mut parked = lock_finished_builds();
+        let shed = parked
+            .entries
+            .get(repo_path)
+            .is_some_and(|outcome| outcome.decision == LiveRefreshDecision::SkipDeferred);
+        if let Some(outcome) = shed.then(|| parked.remove(repo_path)).flatten() {
+            return outcome;
+        }
+    }
+    live_refresh_uncollected(
+        repo_path,
+        false,
+        Instant::now(),
+        LiveBuildRun::Detached,
+        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+    )
+}
+
+/// How often [`ask_again_for_seeded`] looks.
+const SEEDED_RETRY_EVERY: Duration = Duration::from_secs(1);
+
+/// The most it waits between looks once load has shed a build: each new try
+/// costs a status child on a host that is already busy.
+const SEEDED_RETRY_PAUSE_CAP: Duration = Duration::from_secs(8);
+
+/// How long it goes on starting new tries. A probe takes at most about 62 s:
+/// 2 s for a read slot, then [`cli::STATUS_DEADLINE`] for a process slot and
+/// the same again to run. So the probes that fill [`PROBE_LIMIT`] and then this
+/// worktree's own fit in about two minutes, and the rest is for a shed build.
+const SEEDED_RETRY_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a seeded refresh still has no build and no reason not to run one.
+/// `Started` is undecided because load can still shed the build, and
+/// `SkipBuilding` because the build in the way can be shed too. A probe that
+/// waited out its deadline for a process slot never ran, so it decides nothing.
+fn seeded_undecided(outcome: &LiveRefreshOutcome) -> bool {
+    match outcome.decision {
+        LiveRefreshDecision::SkipDeferred
+        | LiveRefreshDecision::Started
+        | LiveRefreshDecision::SkipBuilding => true,
+        LiveRefreshDecision::SkipUnavailable => {
+            outcome.reason.as_deref().is_some_and(is_slot_wait_timeout)
+        }
+        _ => false,
+    }
+}
+
+/// One worktree folder. The creation time tells it from another folder made
+/// later at the same path; where the filesystem has none, only the path does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeededFolder {
+    path: PathBuf,
+    created: Option<SystemTime>,
+}
+
+impl SeededFolder {
+    fn at(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        meta.is_dir().then(|| Self {
+            path,
+            created: meta.created().ok(),
+        })
+    }
+
+    fn still_there(&self) -> bool {
+        Self::at(self.path.clone()).as_ref() == Some(self)
+    }
+}
+
+/// The folders a retry thread is asking for: at most one thread each.
+static SEEDED_RETRIES: Mutex<Vec<SeededFolder>> = Mutex::new(Vec::new());
+
+fn lock_seeded_retries() -> std::sync::MutexGuard<'static, Vec<SeededFolder>> {
+    SEEDED_RETRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A folder's place in [`SEEDED_RETRIES`], given up on drop.
+struct SeededRetry(SeededFolder);
+
+impl SeededRetry {
+    /// `None` when a thread is already asking for this folder.
+    fn claim(folder: SeededFolder) -> Option<Self> {
+        let mut asking = lock_seeded_retries();
+        if asking.contains(&folder) {
+            return None;
+        }
+        asking.push(folder.clone());
+        Some(Self(folder))
+    }
+
+    /// The body of the retry thread; see [`ask_again_for_seeded`].
+    fn ask_until_decided(&self, repo: &str, limit: Duration) {
+        let began = Instant::now();
+        let mut pause = SEEDED_RETRY_EVERY;
+        // Whether a probe of an earlier ask may still have an answer to collect.
+        let mut probe_pending = true;
+        loop {
+            std::thread::sleep(pause);
+            if !self.0.still_there() {
+                return;
+            }
+            // Something is running for this worktree, or a removal holds it or
+            // is about to. All of these end by themselves.
+            if RemovalWaiting::on(&self.0.path) || cli::is_build_in_flight(repo) {
+                continue;
+            }
+            let parked = lock_finished_builds()
+                .entries
+                .get(repo)
+                .map(|outcome| outcome.decision);
+            match parked {
+                // The build was shed. The ask below collects that, and the
+                // next one tries again.
+                Some(LiveRefreshDecision::SkipDeferred) => {
+                    pause = (pause * 2).min(SEEDED_RETRY_PAUSE_CAP);
+                }
+                // A build ran; its outcome is for the next ask from elsewhere.
+                Some(_) => return,
+                // The build in the way outlasted the limit, and its outcome
+                // went to another ask: asking now would be a new try.
+                None if !probe_pending && began.elapsed() >= limit => {
+                    log::warn!(
+                        target: "devmap",
+                        "seeded worktree {repo}: gave up on its index refresh after {}s, once the build in the way had ended; if that build did not run, it keeps the seeded index until something asks again",
+                        began.elapsed().as_secs()
+                    );
+                    return;
+                }
+                None => {}
+            }
+            let outcome = refresh_leaving_finished_builds(repo);
+            if !seeded_undecided(&outcome) {
+                log_seeded_refresh(repo, &outcome);
+                return;
+            }
+            probe_pending = outcome.probe_pending;
+            // A probe still running is waited for, whatever the limit.
+            if !outcome.probe_pending && began.elapsed() >= limit {
+                // A build this try started, or found running, goes on.
+                if matches!(
+                    outcome.decision,
+                    LiveRefreshDecision::SkipDeferred | LiveRefreshDecision::SkipUnavailable
+                ) {
+                    log::warn!(
+                        target: "devmap",
+                        "seeded worktree {repo}: index refresh still deferred after {}s; it keeps the seeded index until something asks again ({})",
+                        began.elapsed().as_secs(),
+                        outcome.reason.as_deref().unwrap_or("no reason given")
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for SeededRetry {
+    fn drop(&mut self) {
+        lock_seeded_retries().retain(|folder| *folder != self.0);
+    }
+}
+
+/// Repeat a seeded refresh in the background until a build has run or the gate
+/// has said none is needed.
+///
+/// A deferred answer means "ask again", and an open repository is asked about
+/// by its watcher and its tab. A worktree just seeded may have neither, so one
+/// slow status probe, or one build shed after it was started, left it on the
+/// main checkout's index.
+///
+/// New tries stop after `limit`. A probe already running then is waited for,
+/// and has its own deadline, so the thread ends. It also ends
+/// once the folder is gone or is another one: a moved worktree is not followed.
+fn ask_again_for_seeded(path: &str, limit: Duration) {
+    let Some(retry) =
+        SeededFolder::at(canonical_repo_path(Path::new(path))).and_then(SeededRetry::claim)
+    else {
+        return;
+    };
+    let repo = path.to_string();
+    let started = crate::supervisor::spawn_one_of_many(
+        "devmap-seeded-refresh",
+        "devmap-seeded-refresh",
+        move || {
+            crate::engine::process::with_background_processes(|| {
+                retry.ask_until_decided(&repo, limit);
+            });
+        },
+    );
+    if let Err(error) = started {
+        log::warn!(
+            target: "devmap",
+            "seeded worktree {path}: could not start the thread that repeats the index refresh: {error}"
+        );
+    }
+}
+
+fn log_seeded_refresh(path: &str, outcome: &LiveRefreshOutcome) {
     log::info!(
         target: "devmap",
         "seeded worktree {path}: index refresh {:?}{}",
@@ -1317,7 +1536,6 @@ fn refresh_seeded(path: &str, run: SeededRefresh, short_lived: bool) -> LiveRefr
             .map(|reason| format!(" ({reason})"))
             .unwrap_or_default()
     );
-    outcome
 }
 
 /// How long a worktree's removal waits for a live index build still writing
@@ -1430,6 +1648,42 @@ fn lock_store_writers(
     Ok(locks)
 }
 
+/// Worktrees a removal or move is waiting to take. No detached build starts in
+/// one: it could win the writer slot between two of the removal's polls and
+/// make it wait again, or refuse.
+static REMOVALS_WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn lock_removals_waiting() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    REMOVALS_WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One entry in [`REMOVALS_WAITING`], taken back on drop.
+struct RemovalWaiting(PathBuf);
+
+impl RemovalWaiting {
+    fn announce(path: &str) -> Self {
+        let path = canonical_repo_path(Path::new(path));
+        lock_removals_waiting().push(path.clone());
+        Self(path)
+    }
+
+    /// Whether one waits for `path`, which must be canonical.
+    fn on(path: &Path) -> bool {
+        lock_removals_waiting().iter().any(|held| held == path)
+    }
+}
+
+impl Drop for RemovalWaiting {
+    fn drop(&mut self) {
+        let mut waiting = lock_removals_waiting();
+        if let Some(at) = waiting.iter().position(|held| *held == self.0) {
+            waiting.swap_remove(at);
+        }
+    }
+}
+
 /// Quiesce live index work in `path` before its worktree is removed.
 ///
 /// Two claims, one deadline of `bound` for both. First the repository's
@@ -1457,12 +1711,15 @@ fn quiesce_for_removal_within(path: &str, bound: Duration) -> Result<RemovalHold
 /// away from under a build.
 fn quiesce_within(path: &str, bound: Duration, act: &str) -> Result<RemovalHold, String> {
     let deadline = Instant::now() + bound;
+    let _waiting = RemovalWaiting::announce(path);
     let permit = loop {
         match cli::claim_build(path) {
             Ok(permit) => {
                 // An outcome parked for a worktree that is going away is
-                // never collected.
+                // never collected, and a status read from it must not answer
+                // for the next worktree at this path.
                 lock_finished_builds().remove(path);
+                forget_probe(path);
                 break Some(permit);
             }
             Err(cli::ClaimRefusal::Invalid(_)) => break None,
@@ -1529,6 +1786,18 @@ fn live_refresh_gated(
             live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
         return finished;
     }
+    live_refresh_uncollected(repo_path, repo_changed, now, run, edits_refresh)
+}
+
+/// [`live_refresh_gated`] past the collecting: an outcome that is parked for
+/// `repo_path` stays parked.
+fn live_refresh_uncollected(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // Held from the first question to the last answer: the probe and the build
     // are one operation per repository, so a concurrent caller is turned away
     // here rather than running a status child of its own and then, if it
@@ -1693,6 +1962,14 @@ fn live_refresh_gated(
             return skip_cooldown_outcome(remaining, WaitKind::Rest);
         }
     }
+    if run == LiveBuildRun::Detached
+        && RemovalWaiting::on(&canonical_repo_path(Path::new(repo_path)))
+    {
+        return skip_deferred_outcome(
+            facts,
+            "this worktree is about to be removed or moved; no index build was started".into(),
+        );
+    }
     let slot = match LiveBuildSlot::claim(repo_path) {
         Ok(slot) => slot,
         Err(holder) => {
@@ -1741,12 +2018,20 @@ fn live_refresh_gated(
         }
         LiveBuildRun::Detached => {
             let thread_settle = settle.clone();
+            #[cfg(test)]
+            let shed_key = repo_path.to_string();
             let started = crate::supervisor::spawn_once(
                 "devmap-live-build",
                 "devmap-live-build",
                 move || {
                     crate::engine::process::with_background_processes(|| {
                         run_detached_build(slot, thread_settle, build_clock, |settler| {
+                            #[cfg(test)]
+                            if take_test_shed_build(&shed_key) {
+                                return crate::engine::process::with_forced_deferral(|| {
+                                    prepared.run_then(settler)
+                                });
+                            }
                             prepared.run_then(settler)
                         })
                     });
@@ -1777,6 +2062,21 @@ fn live_refresh_gated(
             }
         }
     }
+}
+
+/// Test seam: repositories whose next detached build the spawn gate sheds, one
+/// build per entry. The gate's own forced deferral is per thread, and the build
+/// thread is started here.
+#[cfg(test)]
+static TEST_SHED_BUILDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn take_test_shed_build(repo_path: &str) -> bool {
+    let mut shed = TEST_SHED_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = shed.iter().position(|path| path == repo_path);
+    at.map(|at| shed.swap_remove(at)).is_some()
 }
 
 /// What a detached build hands the child's result to once it has run.
@@ -3520,6 +3820,37 @@ exit 2
 
     #[test]
     #[cfg(unix)]
+    fn a_seeded_retry_collects_a_shed_build_and_leaves_one_that_ran() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository("#!/bin/sh\nexit 2\n");
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":true,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+        let ended = |decision| LiveRefreshOutcome {
+            decision,
+            reason: Some("the build another ask started".into()),
+            ..skip_deferred_outcome(UNEXAMINED, String::new())
+        };
+
+        park_finished_build(&path, ended(LiveRefreshDecision::Started));
+        let asked = refresh_leaving_finished_builds(&path);
+        assert_eq!(asked.decision, LiveRefreshDecision::SkipFresh, "{asked:?}");
+        let collected = start_refresh(&path, false);
+        assert_eq!(collected.decision, LiveRefreshDecision::Started);
+
+        park_finished_build(&path, ended(LiveRefreshDecision::SkipDeferred));
+        let asked = refresh_leaving_finished_builds(&path);
+        assert_eq!(asked.decision, LiveRefreshDecision::SkipDeferred);
+        assert!(lock_finished_builds().remove(&path).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn adversarial_hung_30s_status_probe_returns_within_grace_and_does_not_block_ipc() {
         let _lock = crate::harness::sidecar::test_serial();
         clear_all_live_echo_cooldowns();
@@ -4683,6 +5014,394 @@ exit 2
             "a long-lived process keeps the background build"
         );
         fixture.finish();
+    }
+
+    /// A stub `devmap` whose build leaves a `built` file.
+    #[cfg(unix)]
+    const BUILT_STUB: &str = r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  : > built
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#;
+
+    #[cfg(unix)]
+    fn stale_status() -> CliStatus {
+        cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#)
+    }
+
+    /// Waits, bounded, for `done`.
+    #[cfg(unix)]
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + cli::STATUS_DEADLINE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Retry threads asking for `path`, a canonical one.
+    #[cfg(unix)]
+    fn retries_for(path: &Path) -> usize {
+        lock_seeded_retries()
+            .iter()
+            .filter(|folder| folder.path == path)
+            .count()
+    }
+
+    /// A seeded refresh whose status probe is slow, or could not start because
+    /// others were running, used to be dropped: nothing asks about a new
+    /// worktree again, so it kept the main checkout's index. No ask is repeated
+    /// here either; the build has to start on its own.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_that_was_deferred_still_builds() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for others_running in [0, PROBE_LIMIT] {
+            clear_all_live_echo_cooldowns();
+            let _reset = std::mem::DropGuard::new((), |()| {
+                clear_all_live_echo_cooldowns();
+            });
+            let (repo, bound) = stub_repository(BUILT_STUB);
+            let _release = ReleaseStub(repo.path().to_path_buf());
+            // Longer than the first ask waits; ended below once it has given up.
+            let release_probes = bound.set_status_delayed(
+                cli::available_status(r#"{"is_fresh":false,"schema_outdated":false}"#),
+                Duration::from_secs(60),
+            );
+            for index in 0..others_running {
+                let other = start_refresh(&format!("/gitpulse-test/seeded-defer/{index}"), false);
+                assert!(other.probe_pending, "{other:?}");
+            }
+
+            let path = repo.path().to_string_lossy().into_owned();
+            let first = refresh_seeded(&path, SeededRefresh::Background, false);
+            assert_eq!(
+                first.decision,
+                LiveRefreshDecision::SkipDeferred,
+                "{first:?}"
+            );
+            assert_eq!(first.probe_pending, others_running == 0, "{first:?}");
+            assert!(!repo.path().join("built").exists());
+
+            release_probes.store(true, std::sync::atomic::Ordering::SeqCst);
+            let deadline = Instant::now() + cli::STATUS_DEADLINE;
+            while !repo.path().join("built").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{others_running} other probes: the deferred build never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// The retry used to stop at a fixed time, though a probe waits for its
+    /// slot and then runs, each up to the status deadline: one that answered
+    /// after that was dropped. A second ask for the same folder adds no thread.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_waits_for_a_probe_that_outlasts_the_limit() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        let release_probe = bound.set_status_delayed(stale_status(), Duration::from_secs(60));
+        let path = repo.path().to_string_lossy().into_owned();
+        let first = start_refresh(&path, false);
+        assert!(first.probe_pending, "{first:?}");
+
+        ask_again_for_seeded(&path, Duration::ZERO);
+        ask_again_for_seeded(&path, Duration::ZERO);
+        let canon = canonical_repo_path(repo.path());
+        assert_eq!(retries_for(&canon), 1);
+        // Two looks past the limit with the probe still running.
+        std::thread::sleep(SEEDED_RETRY_EVERY * 2 + Duration::from_millis(500));
+        release_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+        wait_for("the late probe's build never started", || {
+            repo.path().join("built").exists()
+        });
+        wait_for("the retry thread never ended", || retries_for(&canon) == 0);
+    }
+
+    /// Builds that fill the background slots make a new worktree's probe time
+    /// out before it starts. That is load, not an answer about the worktree.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_whose_probe_never_got_a_slot_still_builds() {
+        use crate::engine::process::{refusal_message, Refusal};
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        let refused = refusal_message(
+            "devmap",
+            Refusal::TimedOut {
+                deadline: cli::STATUS_DEADLINE,
+            },
+        );
+        bound.set_status(cli::unavailable_status(refused.message()));
+        let first = refresh_seeded(
+            &repo.path().to_string_lossy(),
+            SeededRefresh::Background,
+            false,
+        );
+        assert_eq!(
+            first.decision,
+            LiveRefreshDecision::SkipUnavailable,
+            "{first:?}"
+        );
+
+        bound.set_status(stale_status());
+        wait_for("the build never started once a slot was free", || {
+            repo.path().join("built").exists()
+        });
+    }
+
+    /// With nothing running for the worktree, the limit ends the retry.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_refresh_that_never_gets_a_probe_gives_up_at_the_limit() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release_probes = bound.set_status_delayed(stale_status(), Duration::from_secs(60));
+        for index in 0..PROBE_LIMIT {
+            let other = start_refresh(&format!("/gitpulse-test/seeded-limit/{index}"), false);
+            assert!(other.probe_pending, "{other:?}");
+        }
+        ask_again_for_seeded(&repo.path().to_string_lossy(), Duration::ZERO);
+        let canon = canonical_repo_path(repo.path());
+        wait_for("the retry thread never ended", || retries_for(&canon) == 0);
+        assert!(!repo.path().join("built").exists());
+    }
+
+    /// `Started` only means a build thread exists: the spawn gate can still
+    /// shed its child, and then no build ran. Whether the first ask or a
+    /// repeated one started it, it is started again.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_build_shed_after_it_started_is_started_again() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for first_ask_starts_it in [true, false] {
+            clear_all_live_echo_cooldowns();
+            let _reset = std::mem::DropGuard::new((), |()| {
+                clear_all_live_echo_cooldowns();
+            });
+            let (repo, bound) = stub_repository(BUILT_STUB);
+            let _release = ReleaseStub(repo.path().to_path_buf());
+            let path = repo.path().to_string_lossy().into_owned();
+            let still_to_shed = || {
+                TEST_SHED_BUILDS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&path)
+            };
+            TEST_SHED_BUILDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(path.clone());
+            let release_probe = if first_ask_starts_it {
+                bound.set_status(stale_status());
+                None
+            } else {
+                Some(bound.set_status_delayed(stale_status(), Duration::from_secs(60)))
+            };
+
+            let first = refresh_seeded(&path, SeededRefresh::Background, false);
+            let expected = if first_ask_starts_it {
+                LiveRefreshDecision::Started
+            } else {
+                LiveRefreshDecision::SkipDeferred
+            };
+            assert_eq!(first.decision, expected, "{first:?}");
+            if let Some(release) = release_probe {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            wait_for("no build was shed", || !still_to_shed());
+            wait_for("the shed build was never started again", || {
+                repo.path().join("built").exists()
+            });
+        }
+    }
+
+    /// The limit also holds when every build is shed and another asker collects
+    /// each outcome first, so that the retry only ever sees builds start.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_keeps_its_limit_when_others_collect_the_shed_builds() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        bound.set_status(stale_status());
+        let path = repo.path().to_string_lossy().into_owned();
+        let canon = canonical_repo_path(repo.path());
+        let shed_builds = || {
+            TEST_SHED_BUILDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        shed_builds().extend(std::iter::repeat_n(path.clone(), 100));
+        ask_again_for_seeded(&path, Duration::ZERO);
+        wait_for("the retry went on past its limit", || {
+            lock_finished_builds().remove(&path);
+            retries_for(&canon) == 0
+        });
+        // That one try's build thread may still be about to be shed.
+        wait_for("no build was shed", || shed_builds().len() < 100);
+        assert_eq!(shed_builds().len(), 99, "one try, then the limit");
+        shed_builds().clear();
+        assert!(!repo.path().join("built").exists());
+    }
+
+    /// Another build can hold the worktree past the limit and leave nothing to
+    /// collect. The retry does not start a new try after that.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_starts_no_try_after_a_build_that_outlasts_its_limit() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        bound.set_status(stale_status());
+        let path = repo.path().to_string_lossy().into_owned();
+        let canon = canonical_repo_path(repo.path());
+        let shed_builds = || {
+            TEST_SHED_BUILDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        shed_builds().extend(std::iter::repeat_n(path.clone(), 100));
+        let limit = Duration::from_secs(3);
+        ask_again_for_seeded(&path, limit);
+        wait_for("no build was shed", || shed_builds().len() < 100);
+
+        let held = std::cell::RefCell::new(None);
+        wait_for("the worktree was never free", || {
+            *held.borrow_mut() = cli::claim_build(&path).ok();
+            held.borrow().is_some()
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        lock_finished_builds().remove(&path);
+        let left = shed_builds().len();
+        drop(held);
+        wait_for("the retry went on past its limit", || {
+            retries_for(&canon) == 0
+        });
+        // A try counts once its build is shed, which can follow the retry's end.
+        wait_for("a build is still running", || {
+            !cli::is_build_in_flight(&path)
+        });
+        assert_eq!(shed_builds().len(), left, "a try began after the limit");
+        shed_builds().clear();
+        assert!(!repo.path().join("built").exists());
+    }
+
+    /// A worktree removed while its refresh is being repeated: the removal
+    /// succeeds, and the retry ends without asking about the path again, also
+    /// when another worktree has been made there since.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_ends_when_its_worktree_is_removed_or_replaced() {
+        let _lock = crate::harness::sidecar::test_serial();
+        for replaced in [false, true] {
+            clear_all_live_echo_cooldowns();
+            let fixture = removal_fixture(0);
+            let calls_before = cli::test_status_calls();
+            let _release_probe = fixture
+                ._bound
+                .set_status_delayed(stale_status(), Duration::from_secs(60));
+            let first = refresh_seeded(
+                fixture.wt.to_str().unwrap(),
+                SeededRefresh::Background,
+                false,
+            );
+            assert!(first.probe_pending, "{first:?}");
+            assert_eq!(retries_for(&fixture.canon), 1);
+            wait_for("the first probe never ran", || {
+                cli::test_status_calls() > calls_before
+            });
+            let calls = cli::test_status_calls();
+
+            let removal = fixture.remove().expect("removal succeeds");
+            assert_eq!(removal.cleanup_error, None);
+            assert!(!fixture.wt.exists());
+            if replaced {
+                let out = std::process::Command::new("git")
+                    .args(["worktree", "add", fixture.wt.to_str().unwrap(), "lane"])
+                    .current_dir(fixture.main.path())
+                    .output_locked()
+                    .expect("git worktree add");
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+
+            wait_for("the retry outlived its worktree", || {
+                retries_for(&fixture.canon) == 0
+            });
+            assert_eq!(
+                cli::test_status_calls(),
+                calls,
+                "the retry probed a worktree that is not the one it was for"
+            );
+            assert_eq!(fixture.wt.exists(), replaced);
+            fixture.finish();
+        }
+    }
+
+    /// While a removal waits for the worktree neither the first ask nor the
+    /// retry starts a build in it. A removal that is then refused leaves the
+    /// worktree in place, and its build still runs.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_stands_aside_for_a_waiting_removal() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        bound.set_status(stale_status());
+        let path = repo.path().to_string_lossy().into_owned();
+
+        let waiting = RemovalWaiting::announce(&path);
+        let first = refresh_seeded(&path, SeededRefresh::Background, false);
+        assert_eq!(
+            first.decision,
+            LiveRefreshDecision::SkipDeferred,
+            "{first:?}"
+        );
+        let calls = cli::test_status_calls();
+        std::thread::sleep(SEEDED_RETRY_EVERY * 2 + Duration::from_millis(500));
+        assert_eq!(cli::test_status_calls(), calls, "the retry asked meanwhile");
+        assert!(!repo.path().join("built").exists());
+
+        drop(waiting);
+        wait_for("the build never started once the removal ended", || {
+            repo.path().join("built").exists()
+        });
     }
 
     /// Removing a worktree moments after it was created used to race the

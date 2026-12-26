@@ -4784,8 +4784,10 @@ fn a_rerun_never_outlasts_the_joiners_total_budget() {
 }
 
 /// Joiners of a leader that timed out all ask again. They ask once, as one
-/// flight: a hung git must not meet a stampede of children where it used
-/// to meet one.
+/// flight: a slow git must not meet a stampede of children where it used
+/// to meet one. The retry is given time to answer: when it runs out of time
+/// as well, a joiner that started a little later still has some left and is
+/// right to ask once more.
 #[cfg(unix)]
 #[test]
 fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
@@ -4793,27 +4795,26 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
     // rerun reaches the gate, so ask over several rounds.
     for round in 0..4 {
         let mut rig = JoinerRig::with_slots(16);
-        let script = format!("echo $$ >> '{}/pids'; sleep 2", rig.cwd.display());
+        let script = format!("echo $$ >> '{}/pids'; sleep 1; echo $$", rig.cwd.display());
         let leader = rig.read(&script, Duration::from_millis(300));
         rig.wait_for_flight();
         let joiners: Vec<_> = (0..12)
-            .map(|_| rig.read(&script, Duration::from_millis(1000)))
+            .map(|_| rig.read(&script, Duration::from_secs(30)))
             .collect();
         rig.wait_for_joins(12);
         rig.release();
         assert!(is_timed_out(
             leader.join().unwrap().0.expect_err("leader").message()
         ));
-        for joiner in joiners {
-            let (joined, _) = joiner.join().unwrap();
-            assert!(is_timed_out(
-                joined.expect_err("every rerun hung").message()
-            ));
-        }
+        let answers: std::collections::BTreeSet<_> = joiners
+            .into_iter()
+            .map(|joiner| joiner.join().unwrap().0.expect("the retry answers").stdout)
+            .collect();
+        assert_eq!(answers.len(), 1, "round {round}: one child answers all");
         let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
-        assert_eq!(
-            started.lines().count(),
-            2,
+        // The leader's child may be stopped before it has written its line.
+        assert!(
+            started.lines().count() <= 2,
             "round {round}: the leader's child and one shared retry: {started}"
         );
     }

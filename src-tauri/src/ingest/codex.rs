@@ -83,6 +83,12 @@ impl TranscriptSource for CodexSource {
     }
 
     fn roots(&self) -> SourceRoots {
+        // A test that gave its thread a transcript root reads that one only: the
+        // variables below may be another test's.
+        #[cfg(test)]
+        if super::test_transcript_root::get().is_some() {
+            return SourceRoots::one(None);
+        }
         if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
             return SourceRoots::one(Some(SourceRoot {
                 path: PathBuf::from(path),

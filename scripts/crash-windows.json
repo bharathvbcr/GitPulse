@@ -22,6 +22,12 @@
   "ignoredHooks": [
     {
       "kind": "fn",
+      "name": "own_table_for_test",
+      "file": "src-tauri/src/engine/worktree.rs",
+      "reason": "gives a test a diff-stamp table of its own, so tests in one process do not count each other's entries; an in-memory cache, no durable step"
+    },
+    {
+      "kind": "fn",
       "name": "clone_repo_with",
       "file": "src-tauri/src/engine/git_writer.rs",
       "reason": "takes a progress callback, not a fault seam; cloning is none of the three write paths"
@@ -67,6 +73,18 @@
       "name": "GITPULSE_TEST_MUTATION_TAG",
       "file": "src-tauri/src/engine/git_writer.rs",
       "reason": "test-only worker label for repo_mutation_lock_race_child to name distinct files committed concurrently under the mutation lock, not a crash-window fault seam"
+    },
+    {
+      "kind": "env",
+      "name": "GITPULSE_TEST_WORKTREE_SWEEP_CHILD",
+      "file": "src-tauri/src/engine/worktree.rs",
+      "reason": "test-only marker that tells the 72-worktree sweep test it is running in its own process, so the process-wide caches it counts are its own; not a crash-window fault seam"
+    },
+    {
+      "kind": "env",
+      "name": "GITPULSE_TEST_FTS_METRICS_CHILD",
+      "file": "src-tauri/src/ledger/transcript_fts.rs",
+      "reason": "test-only marker that tells a transcript search metrics test it is running in its own process, so the process-wide counters it reads are its own; not a crash-window fault seam"
     }
   ],
   "rows": [
