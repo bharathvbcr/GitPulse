@@ -1,0 +1,161 @@
+# Organization policy
+
+An administrator can decide some of Waylode's settings on a managed machine with
+two local files. Both are part of Waylode Primary: no account, no server, and
+nothing is sent anywhere. Install them with whatever already manages your
+machines.
+
+| File | Decides |
+| --- | --- |
+| `policy.json` | Updates, and settings the person may not change |
+| `enterprise-isolation-floor.json` (signed) | The weakest isolation a session may run under |
+
+Hosted policy distribution, central audit export, single sign-on and MDM builds
+are not in this repository; see [Waylode Labs](LABS.md).
+
+## Where the files go
+
+| Platform | Directory |
+| --- | --- |
+| macOS | `/Library/Application Support/Waylode/managed/` |
+| Linux | `/etc/waylode/` |
+| Windows | Not supported yet. No policy file is read, and Waylode says so. |
+
+The file, its directory and the directory above must belong to root and not be
+writable by group or others. The file must not be a symbolic link. A
+`policy.json` that fails this, or is not valid, is **rejected**.
+
+## `policy.json`
+
+```json
+{
+  "schema_version": 1,
+  "updates_disabled": false,
+  "pinned_channel": "oss-stable",
+  "custom_update_base_url": "https://updates.example.com/waylode/",
+  "locked_tool_config": {
+    "mcp": { "terminal": false, "browser": false },
+    "browser": { "local_only": true },
+    "review_gate": { "default_on": true },
+    "shared_checkout_guard": "enforce",
+    "features": { "disabled": ["surface:fleet"] }
+  }
+}
+```
+
+| Key | Effect |
+| --- | --- |
+| `updates_disabled` | `true` blocks update checks and installs |
+| `pinned_channel` | Fixes the update channel; the person cannot choose another |
+| `custom_update_base_url` | Uses your own HTTPS address for updates |
+| `locked_tool_config` | Locks settings, in the shape they have in `tools.json` |
+
+### Settings you can lock
+
+`wl policy --help` prints this list for the version you have.
+
+| Setting | Value |
+| --- | --- |
+| `mcp.devmap` | `false` only: `WAYLODE_MCP_NO_DEVMAP` can hide these tools even when the setting is on |
+| `mcp.tasks`, `mcp.terminal`, `mcp.worktrees`, `mcp.insights`, `mcp.browser`, `mcp.awake` | `true` or `false`: whether agents get that family of MCP tools |
+| `features.disabled` | Feature ids to turn off. The person can turn off more, not fewer. An id this version does not have is reported |
+| `review_gate.default_on` | `true` or `false`. Repository overrides do not apply while it is locked |
+| `browser.local_only` | `true` limits Browser sessions to this machine's addresses |
+| `shared_checkout_guard`, `cross_worktree_claim_guard` | `"off"`, `"ask"` or `"enforce"` |
+| `commit_trailers.assisted_by` | `true` or `false` |
+| `lappi.ask_on_ambiguous_commit_type`, `lappi.ask_on_pr_triage` | `true` or `false` |
+| `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |
+| `turn_checkpoints.enabled` | `true` or `false` |
+| `land_queue.post_land_restack` | `"off"` or `"suggest"`. A policy cannot turn automatic restacking on, because it rewrites the person's branches |
+
+Any other setting is **not** locked and is reported as not in force. The list is
+short on purpose: a value that an environment variable or a single launch can
+override is not accepted, so that a lock is never claimed where it would not hold.
+
+### How a lock behaves
+
+- It applies in the app, in `waylode-mcp`, in the hooks and in `wl`. A changed
+  policy is in force within about five seconds. A window that is already open may
+  show the old value until it reads its settings again.
+- Trying to change a locked setting is refused, and the message names the policy.
+- The person's own value stays in their `tools.json` and applies again when the
+  lock is removed.
+- An unreadable `tools.json` does not lift a lock.
+
+A lock governs Waylode. It does not stop a person from running other programs, or
+a build of Waylode they changed themselves. Use operating system controls for that.
+
+### When a policy is rejected
+
+Waylode cannot tell what a rejected policy meant to lock. Until it is fixed,
+updates are blocked, and the settings in the table above keep the person's value
+and cannot be changed. Other settings still work.
+
+A bad `schema_version`, `updates_disabled`, `pinned_channel` or
+`custom_update_base_url`, or a `locked_tool_config` that is not an object, rejects
+the whole file, so none of its locks hold. Run `wl policy check` before a rollout.
+
+An unknown key, or a bad entry inside `locked_tool_config`, does not reject the
+policy. That entry is not in force, the rest is, and the entry is listed wherever
+the policy is shown.
+
+## See what is in force
+
+- **Settings → Privacy & Permissions → Organization policy** shows the policy file, what is locked, every
+  entry that is not in force, and the isolation floor.
+- `wl policy status` prints the same; `--json` is for your management tool. It
+  exits 0 when there is no policy or all of it is in force, and 1 when the policy
+  is rejected, part of it is not in force, or the floor cannot be verified.
+- `wl policy check <file>` validates a file before you roll it out. It does not
+  check ownership, because the file is not installed yet.
+
+```bash
+wl policy check ./policy.json && wl policy status --json
+```
+
+## Write a policy in the browser
+
+**Open more controls in browser**, under **Organization policy** in Settings, opens a
+page with more room than Settings has. On a machine without the app,
+`wl policy console` serves the same page, without the logs.
+
+- **This machine** shows what is in force, as Settings does.
+- **Policy editor** has a control for every key and every setting you can lock. It
+  starts from the installed policy, a file you open, or nothing. Waylode checks the
+  policy as you edit, with the reader that will load it, and lists what differs from
+  the installed one. Keys it has no control for are kept.
+- **Activity** searches the egress and signing logs and exports them as CSV or JSON.
+
+The page never changes the machine. A policy has to belong to root, so you download
+the file and install it with your management tool, or with the commands shown.
+
+It is served by Waylode on `127.0.0.1` and needs no network. The address works once
+and for two minutes, other sites and other names for this machine are refused, and
+it stops after 30 minutes without use or when Waylode quits. While you keep the page open, a
+program running as you could read what it shows.
+
+## The isolation floor
+
+The floor is a separate file, signed with Ed25519 and verified against
+`enterprise-isolation-pubkey.b64` in the same directory. It sets a minimum
+isolation level, paths sessions may never read, and the domains an allowlist may
+contain. If it is there but cannot be verified, new sessions are refused. The same
+holds for a key the file format does not have, and for a read-denied path that is
+not absolute (`~/` is allowed) or contains `..`.
+
+What a floor can hold depends on the level a session runs at:
+
+- **Native** has no sandbox, so read denials and the domain list do not apply. Set
+  `min_posture` to `contained` or `container` when you use them; Waylode reports a
+  floor that does not.
+- **Contained**: Codex and Antigravity use their own sandboxes, which do not enforce
+  the read denials or the domain list. Waylode says so on those sessions and does
+  not refuse them.
+- **Container**: on a default bridge network the domain list is advisory, because a
+  program can connect without the proxy.
+
+See [Security](SECURITY.md) for what each provider enforces.
+
+**Settings → Agents → Runtime isolation level** has the egress log and the signing
+log. Both are kept in memory only: entries are gone when the process that runs the
+sessions ends, which on macOS and Linux is the terminal host.

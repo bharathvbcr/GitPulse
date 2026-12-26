@@ -46,7 +46,9 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_console;
 pub mod enterprise_policy;
+pub mod enterprise_status;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -1480,6 +1482,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
+            cmd_isolation_signing_log,
+            cmd_enterprise_policy_status,
+            cmd_enterprise_console_open,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,

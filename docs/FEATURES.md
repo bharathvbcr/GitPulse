@@ -8,7 +8,7 @@ code on `main` today. Some features were added after `v0.2.0-beta.1` (which inst
 
 On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
 **History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
-the terminal dock sit beside them. The native layer exposes 552 commands to the frontend (at HEAD).
+the terminal dock sit beside them. The native layer exposes 555 commands to the frontend (at HEAD).
 
 Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent control plane](#2-agent-control-plane) ·
 [3. Agent guards](#3-agent-guards-with-manvi) · [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) ·

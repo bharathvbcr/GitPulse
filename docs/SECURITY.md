@@ -924,6 +924,7 @@ flowchart TD
   at most once a day for the automatic check. Its signature is verified against
   the public keys built into the app. An enterprise `policy.json` can move this to
   its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).
+  It can also lock some settings; see [Organization policy](ORGANIZATION_POLICY.md).
 - On the open-source channels (`oss-stable`, `oss-beta`) the request carries no
   token, account, repository path, install ID or hardware telemetry. GitHub sees
   what any download shows it: your IP address, the time, and the file asked for.
@@ -1081,6 +1082,28 @@ duplication from malformed wikilinks such as `[[a|]]`) and `RUSTSEC-2026-0433`
 (quadratic parsing of nested `![[`); `cargo deny check advisories` fails if the
 lockfile ever resolves an older 0.13 release. Pictures beside a note are read only from inside its
 repository, through the same containment check as `cmd_get_file_blob`.
+
+### Policy Console: A Local Page That Changes Nothing
+
+**Open more controls in browser** and `wl policy console` start a small web server
+(`src-tauri/src/enterprise_console.rs`) for the [organization policy](ORGANIZATION_POLICY.md)
+page. Nothing listens until someone opens it.
+
+- It binds `127.0.0.1` on a port the system picks, and stops after 30 minutes without use.
+- It has no request that changes anything. It answers with the policy status, a check of
+  a policy it is sent, and the isolation logs.
+- The address holds a random code after `#`. It works once and for two minutes; the page
+  trades it for a random token it sends in a header. There are no cookies.
+- Launching a browser can put the address on a command line, which other accounts on a
+  Linux machine can read. There, a code opened from the app is refused from a client of
+  another account (`/proc/net/tcp`; not checked if that cannot be read). On macOS the app
+  opens the address without a command line.
+- A `Host` header other than its own address is refused (DNS rebinding), and so is an
+  `Origin` of another site.
+- The page loads only its own files (`default-src 'none'`), cannot be framed, and shows
+  log entries as text, because a sandboxed program chose what is in them.
+- It is not a boundary against your own programs: one running as you, outside a
+  sandbox, can already read these files.
 
 ### Browser Sessions: Pages With No Route to Waylode
 
