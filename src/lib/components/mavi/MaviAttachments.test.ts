@@ -322,8 +322,9 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain('{@render agentChoice("acp", profile.id, profile.label, profile.binary)}');
     expect(launchersSource).toContain("(await listCustomLaunchers()) ?? []");
     expect(launchersSource).toContain('all.filter((p) => p.mode === "acp")');
-    expect(newThreadSource).toContain("backend: agent,");
-    expect(newThreadSource).toContain("...(selectedAcpLauncher ? { launcherId: selectedAcpLauncher.id } : {}),");
+    expect(newThreadSource).toContain("backend: chosen.agent,");
+    expect(newThreadSource).toContain("launcherId: selectedAcpLauncher?.id,");
+    expect(newThreadSource).toContain("...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),");
   });
 
   it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
@@ -337,8 +338,10 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("(agent !== \"acp\" || !!selectedAcpLauncher) &&");
     expect(newThreadSource).toContain("{#if hasModes}");
     expect(newThreadSource).toContain('const startMode: MaviModeId = hasModes ? mode : "ask";');
+    expect(newThreadSource).toContain("mode: startMode,");
+    expect(newThreadSource).toContain('local: where === "local" || !supportsSsh,');
     expect(newThreadSource).toContain('{#if mode === "bypass" && hasModes}');
-    expect(newThreadSource).toContain('model: agent === "acp" ? undefined : model.trim() || undefined,');
+    expect(newThreadSource).toContain('model: chosen.agent === "acp" ? undefined : chosen.model || undefined,');
   });
 });
 
