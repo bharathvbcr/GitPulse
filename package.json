@@ -106,7 +106,7 @@
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@vitest/coverage-v8": "^5.1.2",
-    "svelte": "5.63.0",
+    "svelte": "5.60.1",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
