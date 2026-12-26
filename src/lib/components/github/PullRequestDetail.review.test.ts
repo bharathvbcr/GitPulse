@@ -315,5 +315,7 @@ describe("review threads sent to an agent", () => {
   it("put the same commit on a task made from them", () => {
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
     expect(source).toContain('headOid: subject.kind === "threads" ? threadsHead : detail.head_oid');
+    // A file path in the conversation is spelled out as the thread card spells it.
+    expect(source).toContain("{visiblePath(rc.path)}");
   });
 });

@@ -89,6 +89,7 @@
   import type { PullRequestTab } from "../../github/pullRequestFocus";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
   import { associationLabel, hiddenLabel } from "../../github/reviewThread";
+  import { visiblePath } from "../../files/preview/archiveModel";
   import { parseTimestamp } from "../../github/prVelocity";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import { formatAge, formatSnapshotTime } from "../../storage/format";
@@ -1660,7 +1661,7 @@
                     {#each item.review_comments as rc (rc.id || `${rc.path}:${rc.line}:${rc.created_at}`)}
                       <div class="space-y-1 rounded-md bg-background/40 p-2">
                         <PullRequestByline author={authorName(rc.author) || "ghost"} at={rc.created_at} url={rc.url} what="comment">
-                          <span class="font-mono text-textPrimary [overflow-wrap:anywhere]">{rc.path}{rc.line ? `:${rc.line}` : ""}</span>
+                          <span class="font-mono text-textPrimary [overflow-wrap:anywhere]">{visiblePath(rc.path)}{rc.line ? `:${rc.line}` : ""}</span>
                         </PullRequestByline>
                         {#if rc.body.trim() || rc.body_truncated}
                           <PullRequestBody source={rc.body} truncated={rc.body_truncated} {repoPath} what="comment" />

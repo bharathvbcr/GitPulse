@@ -25,6 +25,7 @@
   } from "../../stores/composerDraftStore";
   import { authorName } from "../../github/prPresentation";
   import { hunkTail } from "../../github/reviewThread";
+  import { visiblePath } from "../../files/preview/archiveModel";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
@@ -69,10 +70,12 @@
   );
   const location = $derived.by(() => {
     const line = thread.line ?? thread.original_line;
-    if (line === null) return thread.path;
+    // Shown only; the path's value is what GitHub is asked about.
+    const path = visiblePath(thread.path);
+    if (line === null) return path;
     return thread.line !== null && thread.start_line !== null && thread.start_line < line
-      ? `${thread.path}:${thread.start_line}-${line}`
-      : `${thread.path}:${line}`;
+      ? `${path}:${thread.start_line}-${line}`
+      : `${path}:${line}`;
   });
 
   async function submitReply() {

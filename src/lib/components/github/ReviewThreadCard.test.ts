@@ -27,4 +27,12 @@ describe("ReviewThreadCard", () => {
   it("says so when a thread's comments did not come", () => {
     expect(html({ comments: [] })).toContain("The comments in this thread");
   });
+
+  it("spells out characters that would reorder or hide a file's path", () => {
+    const shown = render(ReviewThreadCard, {
+      props: { thread: { ...thread, path: "src/\u202Egnp.exe\u0007" }, showLocation: true },
+    }).body;
+    expect(shown).toContain("src/\\u202egnp.exe\\u0007:1");
+    expect(shown).not.toContain("\u202E");
+  });
 });
