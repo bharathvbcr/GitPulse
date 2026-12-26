@@ -51,6 +51,10 @@ fn classed_git_children(dirs: &[std::path::PathBuf]) -> Vec<(Vec<String>, Admiss
 /// A background catch-up must not spend the reactive budget the interface
 /// reads from: the app asks for it on every tab switch, and a pass over a large
 /// family starts dozens of children.
+///
+/// The pass must finish for every child to have been started, and how long that
+/// takes is not what is tested: the deadline is far past the app's five seconds,
+/// which a loaded Mac spends on two children in the background band.
 #[test]
 fn a_catch_up_pass_starts_its_git_children_in_the_background_class() {
     let _serial = serial();
@@ -62,9 +66,8 @@ fn a_catch_up_pass_starts_its_git_children_in_the_background_class() {
 
     // The class is what is checked here, so the pass gets longer than the
     // app's five seconds: on a loaded host it was cut short before it finished.
-    let out = with_empty_transcripts(|| {
-        catch_up_through(&eager_gate(), &anchor, std::time::Duration::from_secs(60))
-    });
+    let deadline = crate::test_support::coverage_relaxed(std::time::Duration::from_secs(60));
+    let out = with_empty_transcripts(|| catch_up_through(&eager_gate(), &anchor, deadline));
     assert!(out.error.is_empty(), "{out:?}");
 
     let children = classed_git_children(&dirs);
@@ -110,6 +113,30 @@ fn slow_git_dir(millis: u64) -> tempfile::TempDir {
     dir
 }
 
+/// The app's deadline for a pass, scaled to the host's load, and `percent` of it
+/// in milliseconds. A test about how a pass divides its deadline states what a
+/// git process costs as a share of it, so the proportions are the same on a
+/// loaded host.
+#[cfg(unix)]
+fn pass_deadline_and_share(percent: u32) -> (std::time::Duration, u64) {
+    let deadline = crate::test_support::coverage_relaxed(CATCH_UP_DEADLINE);
+    let share = (deadline * percent / 100).as_millis();
+    (deadline, u64::try_from(share).expect("a short delay"))
+}
+
+/// Runs `f` with git found on `path`, its children kept out of the macOS
+/// background band. They are still admitted as Background. In the band a child
+/// runs only when nothing else wants a core, so beside a parallel suite one git
+/// can take seconds, or over a minute: the delay would be the neighbours' and
+/// not the shim's, which is the one these tests set. The band has tests of its
+/// own (`qos_band_tests`).
+#[cfg(unix)]
+fn with_paced_git<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    let f = || crate::procguard::with_band_hook(|| Ok(()), f);
+    crate::engine::git_cli::with_test_git_path(path, f)
+}
+
 /// A gate that answers nothing from the last pass, so passes run back to back.
 fn eager_gate() -> flight::Gate {
     flight::Gate::new(flight::Intervals {
@@ -145,8 +172,9 @@ fn passes_over_a_slow_git_and_twenty_worktrees_add_up_to_a_completed_catch_up() 
     let anchor = plain(main.path());
     let corpus = one_transcript_corpus(&anchor);
 
-    let budget = CATCH_UP_DEADLINE * 4;
-    let shim = slow_git_dir(150 * 4);
+    // 150 ms of the app's five seconds.
+    let (deadline, delay) = pass_deadline_and_share(3);
+    let shim = slow_git_dir(delay);
     let path = std::env::join_paths(
         std::iter::once(shim.path().to_path_buf())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -156,9 +184,9 @@ fn passes_over_a_slow_git_and_twenty_worktrees_add_up_to_a_completed_catch_up() 
     let gate = eager_gate();
     let mut passes = Vec::new();
     test_transcript_root::with(corpus.path(), || {
-        crate::engine::git_cli::with_test_git_path(&path, || {
+        with_paced_git(&path, || {
             for _ in 0..6 {
-                let out = catch_up_through(&gate, &anchor, budget);
+                let out = catch_up_through(&gate, &anchor, deadline);
                 let done = !out.truncated && out.error.is_empty();
                 if passes.is_empty() {
                     assert!(

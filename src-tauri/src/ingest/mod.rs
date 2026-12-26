@@ -2002,12 +2002,17 @@ pub fn catch_up_coalesced(repo_path: &str) -> CatchUp {
     catch_up_through(flight::gate(), repo_path, CATCH_UP_DEADLINE)
 }
 
-/// [`catch_up_coalesced`] through `gate` with a budget of `wait`, so a test can
-/// run passes back to back without waiting out the process-wide gate's
-/// intervals, and give them a budget that a loaded host does not use up.
-fn catch_up_through(gate: &flight::Gate, repo_path: &str, wait: std::time::Duration) -> CatchUp {
+/// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
+/// without waiting out the process-wide gate's intervals, and within
+/// `deadline`, so a test can scale it to the host. The app's is
+/// [`CATCH_UP_DEADLINE`].
+fn catch_up_through(
+    gate: &flight::Gate,
+    repo_path: &str,
+    deadline: std::time::Duration,
+) -> CatchUp {
     let repo = repo_path.to_string();
-    gate.run(repo_path, wait, move |budget, progress| {
+    gate.run(repo_path, deadline, move |budget, progress| {
         progress.enter(Phase::Resolving);
         match ledger::bindings::repository_address(&repo) {
             Ok(address) => catch_up_with(&address.anchor, &address.worktree, budget, progress),

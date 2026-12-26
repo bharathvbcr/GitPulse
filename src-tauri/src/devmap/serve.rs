@@ -1753,7 +1753,7 @@ mod tests {
         // devmap from the environment runs this binary too, for a build.
         let script = format!(
             r#"#!/bin/sh
-case " $* " in *" mcp "*) printf '%s\n' "$$" >> "{log}" ;; esac
+case " $* " in *" mcp "*) pwd -P >> "{log}" ;; esac
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -1779,9 +1779,13 @@ done
         let _bind =
             crate::test_support::env::bind_env(&serial).set("WAYLODE_DEVMAP_BIN", &mock_str);
 
+        // The binding is process-wide, so a landing in another test can start
+        // this server too, in its own repository: only the starts in this one
+        // are counted.
+        let own_repo = std::fs::canonicalize(&repo).expect("canonical repo");
         let read_spawns = || -> usize {
             std::fs::read_to_string(&spawn_log)
-                .map(|s| s.lines().count())
+                .map(|s| s.lines().filter(|cwd| Path::new(cwd) == own_repo).count())
                 .unwrap_or(0)
         };
 

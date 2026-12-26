@@ -315,6 +315,8 @@ where
     let test_git_path = crate::engine::git_cli::current_test_git_path();
     #[cfg(test)]
     let test_transcript = super::test_transcript_root::get();
+    #[cfg(all(test, target_os = "macos"))]
+    let test_band_hook = crate::procguard::current_band_hook();
     // The worker catches its own panic and turns it into the pass's reported
     // error, so waiters are always woken; the supervisor adds the Diagnostics
     // record for anything that escapes that.
@@ -331,6 +333,11 @@ where
                 crate::engine::process::with_background_processes(|| {
                     work(&budget, &flight.progress)
                 })
+            };
+            #[cfg(target_os = "macos")]
+            let run_git = || match test_band_hook {
+                Some(hook) => crate::procguard::with_band_hook(hook, run_git),
+                None => run_git(),
             };
             let run_with_git = || match test_git_path.as_deref() {
                 Some(path) => crate::engine::git_cli::with_test_git_path(path, run_git),

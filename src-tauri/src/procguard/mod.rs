@@ -1260,6 +1260,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The calling thread's [`with_band_hook`] override, for helpers that hop
+/// threads and carry it across.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn current_band_hook() -> Option<BandHook> {
+    BAND_HOOK_OVERRIDE.get()
+}
+
 /// Runs `body` with every background spawn on this thread using `hook` in the
 /// child instead of the real band, so a test can make the band fail without
 /// depending on the OS refusing it.

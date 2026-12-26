@@ -1568,6 +1568,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_commit_signed_via_host_broker_without_ssh_auth_sock() {
+        // The scratch folder is named by the environment, which other tests set.
+        let _serial = crate::test_support::env::env_serial();
         use crate::test_support::git_in;
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1855,6 +1857,8 @@ with open(buf_path + ".sig", "wb") as f:
     #[cfg(unix)]
     #[test]
     fn sign_with_ssh_keygen_uses_0700_temp_dir_cleans_up_and_rejects_symlinked_sig() {
+        // The scratch folder is named by the environment, which other tests set.
+        let _serial = crate::test_support::env::env_serial();
         use std::os::unix::fs::PermissionsExt as _;
 
         // 1. Direct verification of HostSigningTempDir 0o700 mode and drop cleanup.
