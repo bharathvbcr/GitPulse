@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@ import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { agentProvider, type AgentProvider } from "./hostedAgent";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
@@ -61,9 +62,9 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(sessionId: string, prompt?: string, provider: AgentProvider = "claude"): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -108,6 +109,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** The saved launcher a `shell` launch runs instead of the login shell. */
+  customLauncher?: CustomLauncherRef;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
   attachTerminal?: TerminalSpawned;
   complete(error?: string): void;
@@ -201,22 +204,25 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
       // for every launcher, which is what makes "new shell" fit this channel.
       agentPromptArgs(launcher, prompt);
+      if (options?.customLauncher && launcher !== "shell") {
+        throw new Error("A custom launcher takes the place of a shell, not of another launcher.");
+      }
       if (options?.resume) {
         if (options.resume.fork) {
           if (launcher !== "claude" || !isSessionId(options.resume.sessionId)) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          !agentProvider(launcher)
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,
@@ -249,6 +255,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
       );

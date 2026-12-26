@@ -7,6 +7,9 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import MessageSquare from "@lucide/svelte/icons/message-square";
+  import MaviHunks from "./mavi/MaviHunks.svelte";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { isDecisionExpired, summarizeDecision } from "../workbench/decisionPresentation";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
   let { run, refreshToken = 0, active = true }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
@@ -19,6 +22,13 @@
   // Set once a "Load more" page has landed, so a head refresh keeps that cursor.
   let pagedBeyond = false;
   let disposed = false;
+  let nowMs = $state(Date.now());
+  // A boolean, so the clock's own write does not restart the clock.
+  const awaiting = $derived(active && rows.some((item) => item.state === "pending" && item.actionable && !isDecisionExpired(item, nowMs)));
+  $effect(() => {
+    if (!awaiting) return;
+    return createAdaptiveTimer(() => { nowMs = Date.now(); }, 1000);
+  });
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -49,7 +59,7 @@
       const kept = new Set(rows.map((item) => item.id));
       questions = Object.fromEntries(Object.entries({ ...questions, ...sets }).filter(([id]) => kept.has(id)));
       if (more) pagedBeyond = true;
-      total = page.total; error = "";
+      total = page.total; error = ""; nowMs = Date.now();
       if (more || !pagedBeyond) cursor = page.next_cursor;
     } catch (cause) { if (!disposed) error = failure("load", "agent requests", cause); }
     finally { if (!disposed) loading = false; }
@@ -86,17 +96,29 @@
   {#if !rows.length && loading}<Skeleton variant="text" count={3} />
   {:else if !rows.length && !error}<EmptyState compact icon={MessageSquare} title="No agent requests" hint="Terminal handoffs ask in the provider’s terminal." />{/if}
   {#each rows as item (item.id)}
+    {@const summary = summarizeDecision(item)}
+    {@const expired = isDecisionExpired(item, nowMs)}
     <article>
       <strong>{item.kind === "permission" ? "Permission request" : "Question"} · {labels[item.state]}</strong>
       <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
       <p>{item.cwd}</p>
+      {#if summary}
+        <div class="summary">
+          <p class="headline">{summary.headline}</p>
+          {#if summary.subject}<pre>{summary.subject}</pre>{/if}
+          {#if summary.hunks.length}<div class="changes"><MaviHunks hunks={summary.hunks} numbered={false} maxLines={200} /></div>{/if}
+          {#if summary.cwd}<p>Runs in {summary.cwd}</p>{/if}
+          {#if summary.why}<p>The agent says: {summary.why}</p>{/if}
+          {#if summary.unshown.length}<p class="unshown">Not summarized: {summary.unshown.join(", ")}. Read the full request below.</p>{/if}
+        </div>
+      {/if}
       <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>
       <details><summary>Request identity</summary><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
       <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
       {#if item.reason}<p>{item.reason}</p>{/if}
       {#if item.decision}<p>Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : item.answer}</p>{/if}
       {#if item.state === "pending" && item.actionable}
-        <fieldset disabled={busy || !!pending || !active || Date.now() >= item.expires_at * 1000}>
+        <fieldset disabled={busy || !!pending || !active || expired}>
           {#if item.kind === "question"}
             {#if questions[item.id]?.length}
               {#each questions[item.id] as question (question.id)}
@@ -112,6 +134,7 @@
           {:else}<button class="gp-btn" type="button" onclick={() => decide(item, "allow_once")}>Allow once</button>{/if}
           <button class="gp-btn" type="button" onclick={() => decide(item, "deny")}>Deny request</button>
         </fieldset>
+        {#if expired}<p role="status">This request expired. Return to the provider for a current request.</p>{/if}
       {:else if item.state === "pending"}<p>This request expired or its target changed. Return to the provider for a current request.</p>{/if}
     </article>
   {/each}
@@ -125,6 +148,11 @@
   h4{margin:0}
   p{margin:0;color:rgb(var(--c-text-muted));line-height:1.5;overflow-wrap:anywhere}
   article{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:var(--gp-r-md);background:var(--mac-fill-bg,rgb(var(--c-bg)))}
+  .summary{display:flex;flex-direction:column;gap:6px}
+  .headline{color:rgb(var(--c-text));font-weight:500}
+  .summary pre{margin:0;padding:8px 10px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);max-height:14rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
+  .unshown{color:rgb(var(--c-warn))}
+  .changes{max-height:14rem;overflow:auto}
   .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
   fieldset{padding:0;border:0}
   fieldset button{margin:4px 6px 4px 0}

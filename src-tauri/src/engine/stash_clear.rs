@@ -26,7 +26,6 @@ use crate::ipc_error::CommandError;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::PoisonError;
 
 /// Where the backups are.
 pub(crate) const BACKUPS: &str = "refs/gitpulse/stash-backup/";
@@ -90,9 +89,9 @@ pub fn clear_with<V>(
     let repo = validate_repo(repo_path)?;
     // Canonical lock order: per-worktree lock before common-directory lock.
     let worktree_lock = worktree_mutation_lock(&repo);
-    let _worktree_guard = worktree_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _worktree_guard = worktree_lock.lock()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     refuse_symbolic_list(&repo)?;
     let stack = list_in(&repo)?;
@@ -339,9 +338,9 @@ pub fn bring_back_with<V>(
         return Err("This is not a backup of the stash list".into());
     }
     let worktree_lock = worktree_mutation_lock(&repo);
-    let _worktree_guard = worktree_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _worktree_guard = worktree_lock.lock()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     refuse_symbolic_list(&repo)?;
     let saved = read_backup(&repo, reference)?;

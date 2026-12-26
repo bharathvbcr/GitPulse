@@ -15,7 +15,14 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **New thread**: choose where the agent runs (this repository, or an SSH host
   and a directory on it), what it may do (the same permission modes as agent
   terminals, least authority first; **Ask first** is the default), and the
-  first message.
+  first message. The agent pill chooses who runs the thread: Claude Code,
+  **Codex** (`codex app-server`), or a custom launcher set to ACP in
+  Settings. A Codex or ACP thread runs only in a local worktree and takes
+  text only (no attachments), and its mode is fixed when it starts. An ACP
+  launcher is not held to a Mavi mode: it asks through its own permission
+  requests, and resuming it starts a new agent rather than continuing the
+  conversation. A resumed Codex thread continues its conversation, with the
+  earlier turns shown only as this page kept them.
 - **The conversation**: your messages are boxed; the agent's prose is not.
   Runs of tool calls collapse into one row that says what they did
   ("Read 3 files · Edited 2 files · Ran 1 command"). Failed or denied calls
@@ -43,6 +50,11 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   with queued messages, which come back as that draft. **Stop** (or Esc from an empty composer) interrupts the
   turn; **End agent** in the header ends the agent's process (asking first
   while a turn runs), and the conversation can be resumed.
+- **The `/` menu**: after Mavi's own commands, a message that starts with `/`
+  offers the ones Claude Code runs itself: the skills and commands under the
+  repository's `.claude` folder, and what the running agent said it has. They
+  are only read and listed; picking one types its name, and nothing runs until
+  you send. For a thread on an SSH host the list is what its agent named.
 - **Threads & spawned child terminal tabs**: Threads can be renamed in place (the pencil, or a double-click on the
   title). Local threads pass `threadKey` on start, setting `WAYLODE_ORCHESTRATE_CALLER` (and legacy `GITPULSE_ORCHESTRATE_CALLER`) to `ext-mavi-<uuid>` so `waylode-mcp` and `waylode-hook` keep stable ownership across resumed turns and render live spawned terminal tabs as cards inside the thread (`MaviChildTabs.svelte`, `mavi-child-state` events including `needs_input`, `cleared`, `done`, and `ended`). Removing/forgetting a thread asks first, says that its agent ends, gives the
   conversation id that still resumes it in a terminal, and invokes `cmd_mavi_close_thread_children({ threadKey })` to stop unprotected child terminals owned by that thread while skipping and counting protected tabs.
@@ -51,7 +63,11 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **Resume**: quitting Waylode ends every agent. A thread keeps the
   conversation id, and **Resume** continues the conversation with
   `--resume`, and shows the earlier turns read from Claude Code's transcript (see
-  below).
+  below). A stopped thread shows those turns, read-only, before you resume it.
+- **Find in the conversation**: the magnifier in the thread's header, or ⌘F
+  (Ctrl+F elsewhere) while the pane is in use. Enter and Shift+Enter step
+  through the matching rows; Esc closes it. It searches the loaded timeline:
+  a match inside a collapsed row marks that row.
 
 ## The live changes view
 
@@ -99,6 +115,8 @@ Mavi view is ever opened.
 | Toasts | A thread that starts waiting for an answer, or fails, says so with **Open**, unless it is on screen in a focused window. Only changes seen while Waylode runs are announced (a reload is quiet), a finished turn is not announced, and the same request is not repeated within a minute. |
 | Command palette | **New Mavi thread**, **Ask about the open file in Mavi** (starts a thread with `@path`), and **Open Mavi thread: …** for up to 12 threads, most urgent first. |
 | Settings → Agents | A new thread starts with Claude Code's default permission mode and model from Settings. Bypass still needs its acknowledgement in the form. |
+| New thread, agent menu | A Claude Code thread can start with a reasoning effort, the levels a terminal agent offers. It keeps that effort when it is resumed or an ssh host reconnects. Unset, Claude Code uses its own default: the effort saved in Settings for terminal agents is not applied. |
+| Thread composer, model menu | Changes a running Claude Code thread's model from its next request on, without restarting it; the timeline says so. The thread keeps the model when it is resumed or an ssh host reconnects. A refusal is shown and leaves the model as it was. Codex and ACP threads keep the model they started with. |
 | Worktrees | **Run in a new worktree** creates a sibling `<repo>.wt-<slug>` on a `mavi/<slug>` branch, the same way the dock's isolated-agent preset does. It is ticked for you when this repository already has a live thread, which the host would refuse. The form warns when an agent terminal already works in the checkout, since its edits would show as Other changes. |
 | Explorer | Live pulse shows which thread is editing the repository (see above). |
 | Quit | Threads in the middle of a turn are listed in the same "Quit while agents are running?" question as terminal agents, whatever the terminal backend keeps running, because Mavi agents always end with the app. |
@@ -174,6 +192,17 @@ turns read "Earlier turn".
   locally. If the host cannot be read, the thread says why and starts at the
   resume.
 
+**Reading a stopped thread.** Opening a thread whose agent is not running, or
+sharing or summarizing one, reads the same transcript with the same bounds and
+redaction (`cmd_mavi_history`) and starts no agent. A thread on an SSH host is
+read over ssh, so opening it connects to that host. When there is nothing to
+show, the thread says why (saved for another directory, not saved, or not
+readable; the last is tried again the next time the thread is opened).
+
+A transcript shared into another thread, or given to the work summary, is cut
+at 24,000 characters. A longer one keeps its first message and its newest
+turns, and says that earlier turns were left out.
+
 ## How it works
 
 ```
@@ -200,7 +229,7 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   (`cmd_mavi_events`) and then follows live.
 - **Slimming and redaction.** Before a line reaches the page or the ring, the
   host drops what the page never reads (the 35 KB tool catalogue `init`
-  repeats every turn, an edit's whole `originalFile`, a Read's duplicate
+  repeats every turn, but for the names of its commands and skills, an edit's whole `originalFile`, a Read's duplicate
   content), cuts tool output at 32 KiB, and redacts credential shapes with the
   same detector the commit leak scan uses.
 - **Status without replay.** The host keeps a summary per thread (phase,
@@ -212,6 +241,18 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
 - **Permission mode** is expanded only by the shared policy table
   (`apply_permission_mode`), so **Bypass** needs the same acknowledgement as an
   agent terminal and the default is **Ask first**.
+- **The command gate.** A Claude Code thread on this computer is started with
+  Waylode's command gate, as an agent terminal is, in every permission mode and
+  whether or not the Waylode plugin is on. If the app cannot find the
+  `waylode-hook` binary the thread starts without it and the log says so. SSH
+  threads have no gate, which is why they refuse the unattended modes. Codex
+  and ACP threads run no hook, so Waylode judges each permission request of a
+  local one itself (`mavi/approval_gate.rs`), with the hooks' own code: a
+  command, or every file an edit names. A refusal is sent as the denial, with
+  the reason in the thread. Anything else is shown on the request and left to
+  the person, and Allow waits until the check is done. A check that could not
+  run, and a request that names no command or file, say so. Only what the agent
+  asks about is judged: in a mode where it does not ask, nothing is.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
   received, so what was shown is what runs. There is no "allow for the session":
@@ -243,7 +284,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
 
 The system `ssh` binary, so your `~/.ssh/config` (aliases, users, ports, jump
 hosts, `ControlMaster`), agent and `known_hosts` apply. No daemon, port or token:
-the agent's stdio *is* the transport.
+the agent's stdio *is* the transport. The host field suggests the concrete hosts
+in that config and in the files it `Include`s.
 
 - `BatchMode=yes`: ssh never prompts. A host that needs a password says so
   instead of hanging.
@@ -257,6 +299,16 @@ the agent's stdio *is* the transport.
 - **Check connection** returns a typed answer: ready, sign-in failed, host key
   unknown or changed, unreachable, no such directory, Claude Code missing, not a
   Git repository, or timed out.
+
+**Attachments on an SSH host.** Images go inline, as they do locally. Any other
+file, and an image too large to go inline, is copied over ssh to a directory
+`mktemp` makes on the host for that thread, readable by your account only, and
+the agent is told the path it has there. A file may be 20 MiB and one message
+copies at most 50 MiB. A folder, a larger file or one that cannot be read is not
+copied: the agent is told its name and that it is not there, and the message
+shows why. If the copy itself fails, the message is not sent. The directory is
+removed when the thread ends (not when Waylode quits first, or the host cannot
+be reached), so a resumed thread needs its files attached again.
 
 **Other changes on an SSH host.** A remote thread is fingerprinted over ssh at
 each turn boundary: one read runs the same `git status` the local fingerprint
@@ -288,9 +340,9 @@ CI runs no sshd.
 
 ## Not yet
 
-Choosing Codex or an ACP agent for a thread (the backends exist, but the new-thread
-form does not offer them), restoring files to a turn from the conversation,
-and a remote daemon that keeps the agent alive across disconnects.
+Codex or ACP threads on an SSH host, with attachments, or chosen from the
+`&` menu; restoring files to a turn from the conversation, and a remote daemon
+that keeps the agent alive across disconnects.
 
 ## Design sources
 

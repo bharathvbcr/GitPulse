@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
+import { shownContentIds, stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
 import { buildFileRail } from "./fileRail";
+import { buildOutline } from "./outline";
+import { parseUnifiedDiff } from "./wordDiff";
 
 function createMemoryStorage() {
   const map = new Map<string, string>();
@@ -53,6 +55,88 @@ describe("viewedFilesStore", () => {
 
     viewedFilesStore.setViewed(scopeA, "src/a.ts", false);
     expect([...viewedFilesStore.getSet(scopeA)]).toEqual(["src/b.ts"]);
+  });
+
+  const scope = "/repo/a\u0000\u0000\u00000";
+  const shows = (path: string, id: string) => new Map([[path, id]]);
+
+  it("unviews a file once its content changes, and says so after a reload", () => {
+    viewedFilesStore.setViewed(scope, "src/a.ts", true, "1111111");
+    viewedFilesStore.setViewed(scope, "src/b.ts", true, "2222222");
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "1111111"));
+    // Git may print the same id with more digits.
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "11111119ab"));
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/a.ts", "src/b.ts"]);
+
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "3333333"));
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
+    viewedFilesStore.reloadForTest();
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
+
+    // Back to what was viewed: nothing new to read.
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "1111111"));
+    expect(viewedFilesStore.getSet(scope).has("src/a.ts")).toBe(true);
+
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "3333333"));
+    viewedFilesStore.setViewed(scope, "src/a.ts", true, "3333333");
+    expect(viewedFilesStore.getSet(scope).has("src/a.ts")).toBe(true);
+  });
+
+  it("keeps marks stored before they had an id, and holds them to the content next shown", () => {
+    localStorage.setItem("waylode.diff.viewed-files.v1", JSON.stringify({ [scope]: ["src/a.ts", "", 7, [], ["src/b.ts", 3]] }));
+    viewedFilesStore.reloadForTest();
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/a.ts", "src/b.ts"]);
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "1111111"));
+    expect(viewedFilesStore.getSet(scope).has("src/a.ts")).toBe(true);
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "3333333"));
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
+  });
+
+  it("publishes nothing when no mark moved", () => {
+    viewedFilesStore.setViewed(scope, "src/a.ts", true, "1111111");
+    let published = 0;
+    const stop = viewedFilesStore.subscribe(() => (published += 1));
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "1111111"));
+    viewedFilesStore.reconcile(scope, new Map());
+    viewedFilesStore.reconcile("other", shows("src/a.ts", "9999999"));
+    stop();
+    expect(published).toBe(1);
+  });
+});
+
+describe("shownContentIds", () => {
+  const ids = (text: string) => {
+    const lines = parseUnifiedDiff(text);
+    return shownContentIds(lines, buildOutline(lines));
+  };
+
+  it("reads each file's new side, and never a line of the body", () => {
+    const found = ids(
+      [
+        "diff --git a/a.ts b/a.ts",
+        "index 1111111..2222222 100644",
+        "--- a/a.ts",
+        "+++ b/a.ts",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+        "diff --git a/run.sh b/run.sh",
+        "old mode 100644",
+        "new mode 100755",
+        "diff --git a/logo.png b/logo.png",
+        "index 3333333..4444444 100644",
+        "Binary files a/logo.png and b/logo.png differ",
+      ].join("\n"),
+    );
+    expect([...found]).toEqual([["a.ts", "2222222"], ["logo.png", "4444444"]]);
+  });
+
+  it("tells one untracked file's content from another's", () => {
+    const untracked = (body: string) =>
+      ids(["diff --git a/n.ts b/n.ts", "new file mode 100644", "--- /dev/null", "+++ b/n.ts", "@@ -0,0 +1 @@", `+${body}`].join("\n")).get("n.ts");
+    expect(untracked("one")).toMatch(/^text:/);
+    expect(untracked("one")).toBe(untracked("one"));
+    expect(untracked("one")).not.toBe(untracked("two"));
   });
 });
 

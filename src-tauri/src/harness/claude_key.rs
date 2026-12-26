@@ -162,6 +162,13 @@ pub(crate) fn is_key_owner() -> bool {
     KEY_OWNER.load(Ordering::SeqCst) != OWNER_NONE
 }
 
+/// Whether this process is the desktop app, the one program the app's own
+/// Keychain items open to without a prompt.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_desktop_app() -> bool {
+    key_owner_capability() == OWNER_DESKTOP
+}
+
 fn key_owner_capability() -> u8 {
     KEY_OWNER.load(Ordering::SeqCst)
 }

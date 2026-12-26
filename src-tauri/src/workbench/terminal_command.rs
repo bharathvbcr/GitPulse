@@ -978,10 +978,15 @@ pub(crate) fn apply_isolation_posture(
                     merge_settings_value_into_args(&mut updated, key, value)?;
                 }
             } else if !strategy.extra_args.is_empty() {
-                let insert_at = updated
-                    .iter()
-                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
-                    .unwrap_or(0);
+                // In front of Codex's `resume` subcommand, never behind it.
+                let insert_at = if provider.map(str::trim) == Some("codex") {
+                    0
+                } else {
+                    updated
+                        .iter()
+                        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                        .unwrap_or(0)
+                };
                 for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
                     updated.insert(insert_at + offset, flag);
                 }
@@ -1120,8 +1125,9 @@ pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 /// The single Rust owner of resume CLI arguments beside [`policy`].
 ///
 /// Maps `(provider, session_id, checkout)` into the provider's documented
-/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`, or
-/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`]).
+/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`,
+/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`], or the
+/// `codex resume <uuid>` subcommand, which the launch and policy flags precede).
 /// Refuses unsupported providers and malformed ids instead of letting callers
 /// construct raw resume flags.
 pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<String>, String> {
@@ -1152,6 +1158,14 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -4368,7 +4382,12 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", &SID.to_ascii_uppercase(), repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
+        assert!(super::resume("codex", super::AGY_CONTINUE_SENTINEL, repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
@@ -4398,6 +4417,26 @@ mod hook_launch_tests {
         let resume_at = argv.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(argv[resume_at + 1], SID);
         assert_eq!(argv[resume_at + 2..], ["--", "continue task"]);
+
+        // Codex resumes with a subcommand: its own flags come first.
+        let argv = super::interactive_args(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &LaunchOptions::default(),
+            repo,
+            Some(SID),
+            None,
+            false,
+            Some(vec!["--".into(), "continue task".into()]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(argv.starts_with(&["--sandbox".to_owned(), "workspace-write".to_owned()]));
+        assert_eq!(
+            argv[argv.len() - 4..],
+            ["resume", SID, "--", "continue task"]
+        );
 
         // Raw session/resume flags in caller args are refused across providers.
         for bad in [
@@ -4736,6 +4775,29 @@ mod hook_launch_tests {
             vec!["--sandbox".to_owned(), "workspace-write".to_owned()]
         );
         assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
+
+        // A resumed conversation's sandbox flags precede the subcommand too.
+        let sid = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
+        let resumed = ["resume", sid, "--", "continue task"].map(str::to_owned);
+        let (codex_args, _) = super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &policy,
+            Some(resumed.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_args.unwrap(),
+            [
+                "--sandbox",
+                "workspace-write",
+                "resume",
+                sid,
+                "--",
+                "continue task"
+            ]
+        );
 
         for provider in ["claude", "codex"] {
             assert_eq!(

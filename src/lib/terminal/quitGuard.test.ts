@@ -51,6 +51,15 @@ describe("what quitting would end", () => {
     expect(risks).toEqual([{ label: "Shell (claude)", repoPath: "/repos/app" }]);
   });
 
+  it("counts a saved launcher shown again from Sessions, and not the login shell beside it", async () => {
+    const records = [
+      record({ key: "s1", sessionId: "term-1", launcher: "shell" }),
+      record({ key: "s2", sessionId: "term-2", launcher: "shell" }),
+    ];
+    const rows = [{ ...listing("term-1", null), shell: "/opt/bin/aider" }, { ...listing("term-2", null), shell: "/bin/zsh" }];
+    expect(await quitRisks(records, { invoke: host(rows) })).toEqual([{ label: "Shell", repoPath: "/repos/app" }]);
+  });
+
   it("reports a shell whose foreground came back unreadable instead of counting it as clear", async () => {
     const onError = vi.fn();
     const records = [record({ key: "s1", label: "Shell", sessionId: "term-1", launcher: "shell" })];

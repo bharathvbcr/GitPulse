@@ -138,6 +138,28 @@
         "minimum": 1,
         "type": "integer"
       },
+      "kind": {
+        "description": "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
+        "enum": [
+          "exact",
+          "structural",
+          "near"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Leave out groups whose smallest member has fewer syntax nodes than this",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -3481,7 +3503,7 @@
         "type": "array"
       },
       "remote": {
-        "description": "Optional Git remote name to fetch PR refs from (default: origin) (at most 4096 characters)",
+        "description": "Optional Git remote name to fetch PR refs from (default: the remote pull requests are read from) (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -3633,7 +3655,7 @@
         "type": "boolean"
       },
       "mode": {
-        "description": "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository",
+        "description": "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository but the shells a person opened",
         "enum": [
           "single",
           "idle_repo_sessions"
@@ -3808,11 +3830,35 @@
         "minLength": 1,
         "type": "string"
       },
+      "runs_cursor": {
+        "description": "runs_next_cursor from a previous page (at most 180 characters)",
+        "maxLength": 180,
+        "minLength": 1,
+        "type": "string"
+      },
+      "runs_limit": {
+        "description": "Maximum board runs to return, newest first (default 20, max 200)",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
+      },
       "task_id": {
         "description": "Optional task id to filter evidence, gaps, and runs (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "tasks_cursor": {
+        "description": "tasks_next_cursor from a previous page (at most 180 characters)",
+        "maxLength": 180,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tasks_limit": {
+        "description": "Maximum board tasks to return (default 50, max 200)",
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
       }
     },
     "required": [

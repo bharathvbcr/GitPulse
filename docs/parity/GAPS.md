@@ -122,10 +122,11 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Spec:** show tracked patterns, add one from a file's menu, and list, take and release locks, with an override that needs confirmation.
 - **Done when:** a test against a local LFS server covers track, lock, a refused push by another user, and unlock.
 
-### G4. Interactive rebase cannot stop at a commit
+### G4. Interactive rebase could not stop at a commit
 
-- **Evidence:** the dialog reorders, squashes, fixes up, rewords and drops. It has no `edit` step.
-- **Done when:** a rebase stops at the chosen commit, the app shows it as paused, and continue and abort both work after an app restart.
+- **Status:** closed (2026-12-25), re-applying pull request #1930. The dialog has an `edit` step, and a rebase that meets a conflict stays paused.
+- **How:** Git's own `git rebase -i` runs the plan, so what is left of it is in the repository: continue and abort work after an app restart, and in a terminal.
+- **Left out on purpose:** `exec` steps. Waylode does not run a command that a rebase carries.
 
 ## Commit graph
 

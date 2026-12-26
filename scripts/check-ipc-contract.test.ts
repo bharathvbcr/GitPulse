@@ -472,7 +472,30 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
     // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
-    expect(found.size).toBe(552);
+    // 553 with cmd_add_to_gitignore (one rule for the checkout's .gitignore).
+    // 555 with cmd_discard_selective_patch and cmd_undo_selective_discard.
+    // 556 with cmd_open_popout_window.
+    // 557 with cmd_mavi_history (a stopped Mavi thread's saved transcript, read
+    // without starting an agent).
+    // 558 with cmd_github_pr_page (one page of open, closed or merged pull requests).
+    // 559 with cmd_github_pr_timeline, a pull request's conversation.
+    // 561 with cmd_github_pr_files and cmd_github_pr_file_diff (a pull request diff
+    // too large to load whole, read file by file).
+    // 562 with cmd_github_pr_threads, the review threads on its diff.
+    // 566 with cmd_runner_quarantine_list, _review, _accept and _reject (work brought
+    // back from a runner).
+    // 567 with cmd_github_set_default_remote (which GitHub repository a fork checkout uses).
+    // 568 with cmd_cancel_clone (stops a running clone).
+    // 571 with cmd_init_repo, cmd_default_clone_dir and cmd_preview_clone_destination.
+    // 572 with cmd_bisect_start.
+    // 573 with cmd_commit_template.
+    // 574 with cmd_mavi_set_model (a running thread's model).
+    // 577 with cmd_integration_token_status, _save and _delete (forge and tracker
+    // tokens in the OS credential store).
+    // 578 with cmd_mavi_list_commands.
+    expect(found.size).toBe(578);
+    expect(found.has("cmd_init_repo")).toBe(true);
+    expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -528,6 +551,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
+    expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

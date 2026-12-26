@@ -15,6 +15,7 @@
     type CustomLauncherMode,
     type CustomLauncherProfile,
   } from "../../settings/platformOps";
+  import { terminalLaunchers } from "../../terminal/customLaunchers";
   import { formatError } from "../../ui/formatError";
 
   let { active = false }: { active?: boolean } = $props();
@@ -39,6 +40,7 @@
     error = null;
     try {
       profiles = await listCustomLaunchers();
+      terminalLaunchers.publish(profiles);
       loaded = true;
     } catch (err) {
       error = formatError(err);
@@ -102,6 +104,7 @@
     notice = null;
     try {
       profiles = await saveCustomLaunchers(profiles);
+      terminalLaunchers.publish(profiles);
       notice = `Saved ${profiles.length} custom launcher profile(s) to tools.json.`;
     } catch (err) {
       error = formatError(err);

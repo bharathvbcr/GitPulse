@@ -177,6 +177,19 @@ describe("writeWindowState", () => {
   });
 });
 
+describe("a popout's window state", () => {
+  it("keeps its restore size when maximized, not the main window's", () => {
+    const main = rect({ x: 50, y: 60, width: 1400, height: 900 });
+    const popout = rect({ x: 240, y: 140, width: 960, height: 620 });
+    const storage = fakeStorage(JSON.stringify(main));
+    expect(readWindowState(storage, "terminal")).toBeNull();
+    writeWindowState(storage, popout, "terminal");
+    writeWindowState(storage, rect({ x: 0, y: 0, width: 3840, height: 2160, maximized: true }), "terminal");
+    expect(readWindowState(storage, "terminal")).toEqual({ ...popout, maximized: true });
+    expect(readWindowState(storage)).toEqual(main);
+  });
+});
+
 describe("stampFullscreen", () => {
   const root = () => {
     const attrs = new Set<string>();

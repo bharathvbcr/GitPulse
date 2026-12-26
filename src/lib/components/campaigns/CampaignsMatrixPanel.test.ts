@@ -507,6 +507,15 @@ describe("CampaignsMatrixPanel", () => {
     expect(outcome.warning).toContain("Branch could not be deleted.");
   });
 
+  it("carries an affected-only pass into the table, with or without a comparison", () => {
+    expect(source).toContain("{@const ciChip = candidateCiChip(c)}");
+    expect(source).toContain("data-tone={ciChip.tone}");
+    const rows = source.slice(source.indexOf("function displayRows("));
+    expect(rows.slice(0, rows.indexOf("\n  }"))).toContain("ci_narrowed: c.ci_narrowed,");
+    const applied = source.slice(source.indexOf("function applyMatrixToRaces("));
+    expect(applied.slice(0, applied.indexOf("\n  }"))).toContain("ci_narrowed: row.ci_narrowed,");
+  });
+
   it("renders a constrained gp-select provider picker with only claude and codex options", () => {
     const { body } = render(CampaignsMatrixPanel, {
       props: { active: false, initialTab: "races" },

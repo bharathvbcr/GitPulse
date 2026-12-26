@@ -18,8 +18,7 @@
 //! cannot tear each other down.
 
 use super::{
-    bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
-    GitHubRepoRef,
+    bounded_error, gh_repo_flags, gh_unavailable_reason, probe_gh_cli, remote_choice, GitHubRepoRef,
 };
 use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
@@ -217,7 +216,20 @@ pub fn open_pull_request_worktree(
         gate,
     )
     .map_err(step_error)?;
-    let named = pick_named_github_remote(&remote_text).ok_or_else(|| {
+    let choice = if remote_choice::has_a_choice(&remote_text) {
+        let recorded = judged(
+            &repo,
+            &repo_key,
+            &GateArgv::plain_args(&remote_choice::CHOICE_ARGS),
+            gate,
+            remote_choice::read_choice,
+        )
+        .map_err(step_error)?;
+        remote_choice::RemoteChoice::parse(&recorded)
+    } else {
+        remote_choice::RemoteChoice::default()
+    };
+    let named = remote_choice::pick(&remote_text, &choice).ok_or_else(|| {
         refused(
             PrWorktreeRefusalCode::FetchFailed,
             "No GitHub remote configured",

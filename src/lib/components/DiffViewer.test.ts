@@ -78,9 +78,10 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
     // Every staging control reads the one flag; none re-derives it from truncation alone.
     expect(source).not.toContain("disabled={truncatedSource}");
-    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(4); // two hunk buttons, two selection buttons
+    expect(source.split("disabled={stagingBlocked}").length - 1).toBe(7); // four hunk buttons, three selection buttons
     // The functions refuse too, so no path but the buttons can send a -w patch.
     expect(source).toContain("if (stagingBlocked || !$repoStore.selectedFilePath) return;");
+    expect(source).toContain("if (stagingBlocked || !discardableId || !patch) return;");
     expect(source).toContain("if (whitespaceView || !lineSelectable(index)) return;");
   });
 
@@ -126,6 +127,14 @@ describe("DiffViewer source contracts", () => {
       expect(start).toBeGreaterThan(-1);
       expect(source.slice(start, end), `the effect around ${marker} reads $repoStore`).not.toContain("$repoStore");
     }
+  });
+
+  it("holds a Viewed mark to the content it was made on", () => {
+    expect(source).toContain("setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path))");
+    expect(source).toContain("viewedFilesStore.reconcile(scope, ids)");
+    // Half-read, or left from a commit when Code selected a file, the rows are
+    // another selection's and would unview working-tree files.
+    expect(source).toMatch(/currentCommitId === null && !pending && outline\.files\.every\(\(f\) => f\.path === currentFilePath\)\s*\? shownContentIds\(lines, outline\)/);
   });
 
   it("supports Viewed file toggle checkboxes and non-overlapping hunk context expansion", () => {

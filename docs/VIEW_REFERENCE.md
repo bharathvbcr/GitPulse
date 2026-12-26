@@ -107,7 +107,7 @@ sections once; their content now lives with the subject it acts on — see
 ### 1.2 Remote & Local CI
 
 - **Two Columns, Not One Ragged Grid**: Pull requests and issues take the wide column because they are what a reader acts on; workflows, the runs they produce, and releases sit together in a CI rail. The five listings used to share one grid whose rows are as tall as their tallest cell, so twenty pull requests left a screen of white space beside a three-line releases card — and Workflows sat a row away from its own runs.
-- **PR Management**: List repository PRs with one-click checkout, and a **New pull request** action that opens GitHub's compare form for the current branch onto the default branch.
+- **PR Management**: List open, closed or merged PRs fifty at a time (**Load 50 more** fetches the next page), open any PR by typing its number (`#74`) in the filter box, check one out with one click, and start one with a **New pull request** action that opens GitHub's compare form for the current branch onto the default branch.
 - **The Queue's Counts Are The Way Into It**: `All / Awaiting review / Failing / Drafts` chips carry their own counts and filter the list, plus a search across number, title and both refs. Chip and list share one predicate. "Failing" means a red verdict only — a run still going and a repository whose checks never start are neither passing nor failing, and neither is folded into the other.
 - **Issue List**: Open issues the context already fetched, with `issues_error` shown as a failure rather than an empty list, each carrying when it was last updated, and searchable by number, title, author or label.
 - **Actions Dispatch**: View workflow runs and manually trigger `workflow_dispatch` events. Runs carry their age and can be narrowed to the checked-out branch; a run whose timestamp `gh` did not supply carries no age label rather than one dated to the epoch.
@@ -288,7 +288,7 @@ Needs you, Working, Failed, Ready for review, Done, Idle, Not running), the
 conversation (tool runs collapsed by verb, permission requests answered in
 place against the change they propose, a queue while a turn runs), and a
 Changes column showing what a turn or the whole thread changed, including
-paths changed outside the agent's edit tools. ⌥⌘4 on macOS, Ctrl+Shift+4
+paths changed outside the agent's edit tools. ⌘F finds in the conversation. ⌥⌘4 on macOS, Ctrl+Shift+4
 elsewhere. Full write-up: [Mavi](MAVI.md).
 
 ## 2. Code (`code`)
@@ -407,7 +407,8 @@ the commit you had just selected.
 - **Branch & Tag Ref Badges**: Visual indicators for local heads, tracking remotes, and release tags. The sidebar tag list names a failed or capped read rather than presenting a partial set as the whole history.
 - **Commit Search**: ⌘F (and native Search Commits) focuses the commit filter in History's section bar, which filters all three sections from one walk. From any other view it switches to History first; in Code, ⌘F still searches the open file — whether the Blame gutter toggle is active or not, because Blame annotates that same file's lines.
 - **Filters That Keep The Graph Connected**: Every filter term — `author:`, `sha:`, `type:` or a `fix:`-style prefix, free text, and `path:` — is applied by the backend before lanes are solved. A commit the filter drops hands its lineage to its children, the way `git log --parents -- path` rewrites parents, so the survivors stay connected to their nearest kept ancestors, a survivor with no kept ancestors becomes a root of the filtered view, and the straight main-branch rail stays straight, anchored on the first surviving commit of the default branch's chain. A fading stub therefore always means one thing: the parent is past the loaded window, and the tooltip says so.
-- **Cherry-pick & Revert**: Context-menu actions on a commit row replay or invert that commit onto the current branch, parking in Work → Overview, with the conflict editor first, if a conflict results.
+- **Cherry-pick & Revert**: Context-menu actions on a commit row replay or invert that commit onto the current branch, parking in Work → Overview, with the conflict editor first, if a conflict results. For a merge commit they ask which parent it is replayed against.
+- **Bisect**: **Start bisect from here…** on a commit row takes that commit as one without the problem, asks which later commit has it (`HEAD` unless you say otherwise), and checks out a commit to test. The banner that follows marks each one good, bad or skipped, and ends the bisect.
 
 ### 3.2 Diff
 
@@ -425,7 +426,7 @@ the commit you had just selected.
 - **A Frame That Survives Empty**: The rail, the toolbars and the file stepper stay put through an empty diff, an image diff and a pending fetch. Each of those used to replace the entire pane, so a clean merge or a `.png` left no way to reach the next file.
 - **Precision Word Wrap & Normal-Flow Reflow**: Toggleable word-wrapping that gracefully disables row virtualization (`virtualize={false}`) up to `WRAP_MAX_LINES`, allowing long lines to reflow naturally without clipping or row overlap.
 - **Intra-Line Word Highlighting**: Pinpoints exact character and token changes within modified lines.
-- **Selective Patch Staging**: Stage or unstage individual hunks or selected line ranges, from either layout. Only the action that applies to this side of the index is offered, and a selection is cleared when the diff text changes underneath it — indices into a replaced patch would stage lines nobody picked.
+- **Selective Patch Staging**: Stage or unstage individual hunks or selected line ranges, from either layout. Only the action that applies to this side of the index is offered, and a selection is cleared when the diff text changes underneath it — indices into a replaced patch would stage lines nobody picked. In a changed file that is not new or deleted, unstaged hunks and lines can also be discarded, with **Undo** for 30 seconds; both refuse once the file is no longer as it was.
 - **Honest Map**: The minimap projects the list actually on screen (unified lines or split rows), marks each file boundary, shows the viewport band, and centres what you click instead of scrolling past it.
 - **Diff Symbol Groups**: Unified-diff hunks can be grouped under the declared symbols in that file, providing semantic organization for changes across complex files.
 - **Symbol-Level Collision Notes**: Overlapping file paths in collision scans leverage DevMap symbol spans to identify whether active worktrees touch the exact same symbol or merely share a file. Missing or stale indexes degrade safely to file-level notices.
@@ -506,6 +507,7 @@ rather than presenting a floor as a total.
   - **JaCoCo XML** (`jacoco.xml`)
   - **Clover XML** (`clover.xml`)
 - **Per-File Line Coverage**: Displays hit counts, uncovered branches, and line gutter markers.
+- **Changed Files**: Marks each tracked file with uncommitted edits as covered, partial, stale (edited after its report was written) or unmeasured. Untracked files are not checked. See [COVERAGE.md](COVERAGE.md#changed-lines).
 - **Toolchain Installation & Detection**: Automatically detects missing coverage generators (`cargo-llvm-cov`, `pytest-cov`, `vitest`, `nyc`, etc.) and provides 1-click install suggestions. Separately, Settings → Agents (and Code → Map / MANVI when missing) can install or update the `devmap` and `manvi` CLIs from a sibling checkout.
 - **DevCouncil component inventory**: Settings → Agents probes every component the setup wizard can install — `devmap`, `manvi`, `dcstore`, `dcverify`, `dcgrep`, and the Go host — by running each one rather than stat-ing a path. `dcstore` is not optional in practice: `manvi serve --workbench-db` resolves it from `PATH`, so the profile workbench and managed runs fail without it. Three components expose no version flag, so presence and version are reported as separate facts. `devmap doctor`'"'"'s installation warnings (binary skew, duplicate MCP registrations, stale `devmap mcp` processes, a mismatched plugin bundle) are shown beside the inventory; without a trusted repository to probe in, the panel says health was not checked instead of showing an empty list.
 - **Agent-host integration, previewed**: Settings → Agents runs `devmap integrate <host> --dry-run` for Claude Code, Cursor and Codex, and renders exactly which guides, editor rules, MCP entries, skills and hook files would change. Applying is a separate click. Repository writes and home-directory writes are counted separately — the command cannot do one without the other, and agreeing to add guides to a project is not agreeing to edit `~/.claude.json`. A guide the kernel reports as `not_ours` is yours: it is surfaced as protected and left alone.

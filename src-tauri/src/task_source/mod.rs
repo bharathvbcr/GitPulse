@@ -8,7 +8,7 @@
 //! Security & boundary invariants (Waylode Primary):
 //! - Zero sign-in or Labs paywall gating (`requires_sign_in: false`).
 //! - All external text is sanitized (control/bidi/tag chars stripped +
-//!   `dc_redact::redact_secrets`) and URLs pass SSRF validation (`https://` only).
+//!   `ledger::redact::vendor_text`) and URLs pass SSRF validation (`https://` only).
 
 pub mod github;
 pub mod jira;
@@ -262,7 +262,8 @@ pub fn sanitize_external_text(raw: &str, allow_newlines: bool, max_chars: usize)
         }
         cleaned.push(ch);
     }
-    let redacted = dc_redact::redact_secrets(cleaned.trim());
+    // A title or description is prose, where `token: ` names no value.
+    let redacted = crate::ledger::redact::vendor_text(cleaned.trim());
     redacted
         .chars()
         .take(max_chars)
@@ -428,6 +429,16 @@ mod tests {
         assert!(!clean.contains('\u{2066}'));
         assert!(!clean.contains('\u{E0041}'));
         assert!(!clean.contains(token));
+    }
+
+    #[test]
+    fn a_title_that_only_names_a_credential_is_kept() {
+        for title in [
+            "Password: add a show toggle",
+            "Refresh token: handle expiry",
+        ] {
+            assert_eq!(sanitize_title(title), title);
+        }
     }
 
     #[test]

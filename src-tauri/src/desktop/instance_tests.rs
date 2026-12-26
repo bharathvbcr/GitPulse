@@ -135,6 +135,12 @@ fn requests_are_bounded_before_anything_acts_on_them() {
             conversation_id: "ec33ebf9-0cba-4100-8142-c61503f6c587".into(),
             artifact_dir: Some("/Users/dev/.gemini/antigravity/brain/ec33ebf9".into()),
         },
+        Request::AgentSessionMeta {
+            terminal_id: "term-123-1".into(),
+            agent: "codex".into(),
+            conversation_id: "ec33ebf9-0cba-4100-8142-c61503f6c587".into(),
+            artifact_dir: None,
+        },
         Request::AgentTouchedFile {
             terminal_id: "term-123-1".into(),
             repo: "/Users/dev/repo".into(),

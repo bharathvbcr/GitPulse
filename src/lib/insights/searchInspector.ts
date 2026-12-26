@@ -13,6 +13,12 @@ export interface TranscriptFtsHit {
   score: number;
 }
 
+export interface TranscriptFtsSearchResponse {
+  hits: TranscriptFtsHit[];
+  /** Ledger rows newer than those searched are not indexed yet; searching again indexes more. */
+  backfill_pending: boolean;
+}
+
 export interface McpCallRecord {
   seq: number;
   timestamp: string;
@@ -43,8 +49,8 @@ export function searchTranscriptFts(
   repoPath: string,
   query: string,
   limit = 25,
-): Promise<TranscriptFtsHit[]> {
-  return invoke<TranscriptFtsHit[]>("cmd_transcript_fts_search", {
+): Promise<TranscriptFtsSearchResponse> {
+  return invoke<TranscriptFtsSearchResponse>("cmd_transcript_fts_search", {
     repoPath,
     query,
     limit,

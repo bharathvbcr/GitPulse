@@ -9,9 +9,13 @@ import {
   filterPullRequests,
   filterReleases,
   issueSearchText,
+  mergePullRequestPages,
+  parseDirectPrNumber,
+  refreshFirstPage,
   PR_FACETS,
   PR_SORT_LABELS,
   PR_SORT_ORDERS,
+  PR_STATES,
   prFacetCounts,
   prInFacet,
   prIsFailing,
@@ -162,6 +166,58 @@ describe("sortPullRequestsByRisk", () => {
     expect(sorted.map((p) => p.number)).toEqual([3, 5, 4, 1, 2]);
     // Input array is not mutated.
     expect(rows.map((p) => p.number)).toEqual([1, 2, 3, 4, 5]);
+  });
+});
+
+describe("parseDirectPrNumber", () => {
+  it("accepts positive integers with or without a leading hash", () => {
+    expect(parseDirectPrNumber("74")).toBe(74);
+    expect(parseDirectPrNumber("#74")).toBe(74);
+    expect(parseDirectPrNumber("  #123  ")).toBe(123);
+  });
+
+  it("rejects zero, negative, non-numeric, and unsafe integer inputs", () => {
+    for (const raw of ["", "   ", "0", "#0", "-5", "#-5", "74a", "1.5", "##74", "99999999999999999999"]) {
+      expect(parseDirectPrNumber(raw), raw).toBeNull();
+    }
+  });
+});
+
+describe("mergePullRequestPages", () => {
+  it("appends incoming pull requests and deduplicates by number in order", () => {
+    const page1 = [pr(81), pr(80), pr(79)];
+    const page2 = [pr(79, { title: "duplicate" }), pr(78), pr(77)];
+    const merged = mergePullRequestPages(page1, page2);
+    expect(merged.map((p) => p.number)).toEqual([81, 80, 79, 78, 77]);
+    expect(merged[2].title).toBe("pull 79");
+    expect(PR_STATES).toEqual(["open", "closed", "merged"]);
+  });
+});
+
+describe("refreshFirstPage", () => {
+  const at = (number: number, day: number) =>
+    pr(number, { created_at: `2026-01-${String(day).padStart(2, "0")}T00:00:00Z` });
+  const loaded = [at(9, 9), at(8, 8), at(7, 7), at(6, 6), at(5, 5)];
+
+  it("drops a row the fresh page no longer has and keeps the pages after it", () => {
+    // 8 was merged, so 6 moved up onto the first page.
+    const next = refreshFirstPage(loaded, [at(9, 9), at(7, 7), at(6, 6)]);
+    expect(next.map((p) => p.number)).toEqual([9, 7, 6, 5]);
+  });
+
+  it("keeps a row a new pull request pushed off the first page", () => {
+    const next = refreshFirstPage(loaded, [at(10, 10), at(9, 9), at(8, 8)]);
+    expect(next.map((p) => p.number)).toEqual([10, 9, 8, 7, 6, 5]);
+  });
+
+  it("takes the fresh copy of a row both have", () => {
+    const next = refreshFirstPage(loaded, [pr(9, { created_at: "2026-01-09T00:00:00Z", title: "renamed" })]);
+    expect(next[0].title).toBe("renamed");
+  });
+
+  it("keeps rows whose creation time is unknown", () => {
+    const next = refreshFirstPage([pr(3, { created_at: "" })], [at(9, 9)]);
+    expect(next.map((p) => p.number)).toEqual([9, 3]);
   });
 });
 

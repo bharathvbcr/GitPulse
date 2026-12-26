@@ -117,7 +117,7 @@ it also joins what it adds to that workspace — its label names the workspace, 
 does the confirmation. It offers the repositories already open in Waylode, the
 registered ones that workspace has not joined yet, and a folder picker.
 
-A saved task's sheet has two panes. **Task** is the whole task in two columns:
+A saved task's sheet has three panes. **Task** is the whole task in two columns:
 on the left, repository links, title, description and acceptance criteria, with
 the model's suggestions under the field each one would replace; on the right,
 status, priority, type, severity, due date, owner, labels, home workspace,
@@ -129,8 +129,13 @@ on another. On a narrow window the two columns become one, in that order.
 
 **Agent** hands the saved revision to a coding agent and lists that task's runs;
 it stays separate because launching something that will act on the work is a
-different decision from writing it. A new task has only the first pane and no
-tab strip.
+different decision from writing it.
+
+**History** lists the task's saved revisions, newest first, and what each one
+changed, field by field (`TaskHistoryPane.svelte`, `taskRevisionDiff.ts`). It
+only reads, and the store does not record who made a save.
+
+A new task has only the first pane and no tab strip.
 
 The board header is organized into two rows (`PageHeader.svelte`, `TaskBoard.svelte`):
 a **title row** (search and syntax help, **Inbox** / **Archive** / **Refresh**, and

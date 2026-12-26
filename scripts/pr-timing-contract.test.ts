@@ -50,6 +50,16 @@ describe("pull-request timing contract", () => {
     expect(requested).not.toMatch(/created_at|review_decision/);
   });
 
+  it("asks GraphQL for the same timing fields, in GitHub's own spelling", () => {
+    // The panel's rows come from this query, one page at a time. As with gh, a
+    // field the schema does not know fails the WHOLE listing.
+    const query = block(rust, "fn pr_list_graphql_query");
+    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid"]) {
+      expect(query).toContain(field);
+    }
+    expect(query).not.toMatch(/created_at|review_decision/);
+  });
+
   it("keeps 'not reviewed' distinct from 'reviewed instantly' on both sides", () => {
     expect(rust).toContain("fn earliest_review");
     const velocity = readFileSync(

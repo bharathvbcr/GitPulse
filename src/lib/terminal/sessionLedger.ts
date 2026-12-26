@@ -22,6 +22,7 @@ import { isPermissionMode, type PermissionMode } from "./agentDefaults";
 import { askConfirm } from "../stores/modalStore";
 import { repoStoreFocus, type RepoFocusActions } from "./sessionFocus";
 import { launcherLabel } from "./tabs";
+import { agentProvider } from "./hostedAgent";
 import { enqueueTaskTerminal, type TaskTerminalRequest } from "./taskLaunches";
 
 /** Lifecycle end state of a recorded terminal tab row. */
@@ -386,13 +387,13 @@ export async function reopenSessionLedgerOffer(
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
-  if (latest.launcher !== "claude" && latest.launcher !== "agy") {
+  const provider = agentProvider(latest.launcher);
+  if (!provider) {
     const error = latest.reason ?? "not restorable";
     const updated = recordOfferError(latest.row_id, error) ?? { ...latest, last_error: error };
     return { reopened: false, offer: updated, error };
   }
 
-  const provider: "claude" | "agy" = latest.launcher;
   const mode: PermissionMode | null = isPermissionMode(latest.mode) ? latest.mode : null;
   const repo = deps.repo ?? repoStoreFocus;
   const enqueue = deps.enqueue ?? enqueueTaskTerminal;

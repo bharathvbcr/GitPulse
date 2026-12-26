@@ -22,8 +22,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_ref_dirty_nodes, compute_worktree_dirty_nodes_readonly,
-    map_candidate_scope_to_csr_nodes, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_ref_dirty_nodes, compute_worktree_dirty_nodes_with, map_candidate_scope_to_csr_nodes,
+    open_worktree_or_anchor_csr, AnchorIndex, DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::{MergeCandidate, UNRELATED_HISTORIES};
@@ -66,6 +66,10 @@ pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
 const STALE_LANE_TEMP_AGE: Duration = Duration::from_secs(60);
+/// Least time between two sweeps of one lanes directory for abandoned temporary files.
+const STALE_LANE_TEMP_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// Its modification time is when that directory was last swept, by any process.
+const TEMP_SWEEP_STAMP_FILE: &str = ".last-temp-sweep";
 const RADAR_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const RADAR_OVERLAY_BUDGET: Duration = Duration::from_secs(10);
 const RADAR_ODB_BUDGET: Duration = Duration::from_secs(15);
@@ -798,6 +802,8 @@ pub struct SemanticLaneConflict {
     /// `"same_csr_node"` or `"caller_callee_1hop"`
     pub relation: String,
     pub direct_dirty_node_overlap: usize,
+    /// Calls from code one lane edits to code the other edits, leaving out a called function
+    /// whose declaration is known to be unchanged.
     pub caller_callee_linked_nodes: usize,
 }
 
@@ -1090,6 +1096,8 @@ struct OverlayScan {
     truncated: bool,
     errors: Vec<RadarScanError>,
     overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    /// [`DirtyNodeScan::signature_changed_nodes`] by the path in `overlays`.
+    signature_changed: HashMap<String, RoaringBitmap>,
 }
 
 #[cfg(test)]
@@ -1129,6 +1137,8 @@ fn scan_worktree_overlays_within(
                 out.scanned += 1;
                 out.truncated |= found.truncated;
                 if !found.dirty_nodes.is_empty() {
+                    out.signature_changed
+                        .insert(wt.path.clone(), found.signature_changed_nodes);
                     out.overlays
                         .push((wt.path.clone(), wt.branch.clone(), found.dirty_nodes));
                 }
@@ -1505,11 +1515,26 @@ fn is_pid_dead(pid: u32) -> bool {
     }
 }
 
+/// Removes the temporary files dead or stuck writers left in `lanes_dir`, at most once per
+/// [`STALE_LANE_TEMP_SWEEP_EVERY`] across processes; in between it costs one `stat`. It needs no
+/// lock: it touches only a dead process's file or one no live write takes that long to rename.
 fn sweep_stale_lane_temps(lanes_dir: &Path) {
+    let now = SystemTime::now();
+    let stamp = lanes_dir.join(TEMP_SWEEP_STAMP_FILE);
+    // A stamp from the future (a clock that moved back) counts as due.
+    let swept_recently = fs::symlink_metadata(&stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| now.duration_since(at).ok())
+        .is_some_and(|age| age < STALE_LANE_TEMP_SWEEP_EVERY);
+    if swept_recently {
+        return;
+    }
     let Ok(entries) = fs::read_dir(lanes_dir) else {
         return;
     };
-    let now = SystemTime::now();
+    // Best effort: without a stamp the next caller sweeps again.
+    let _ = write_ephemeral_atomic(&stamp, b"");
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -4663,7 +4688,9 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
     }
 }
 
-/// Upserts a peer record in `<git-common-dir>/gitpulse/lanes/peers.json` under `.bus.lock`.
+/// Upserts a peer record in `<git-common-dir>/gitpulse/lanes/peers.json` under `.bus.lock`, or
+/// takes no lock when the stored record is unchanged and younger than
+/// [`PEER_HEARTBEAT_WRITE_MIN_MS`].
 ///
 /// This applies no ownership check. It is the path of the hook, the app and managed sessions,
 /// where the caller is the session itself or the person, and also of `mcp/a2a.rs`, which passes
@@ -4721,6 +4748,15 @@ fn sanitize_workspace_paths(paths: &[String]) -> Result<Vec<String>, CommandErro
         }
     }
     Ok(out)
+}
+
+/// What an upsert does to the stored records.
+enum PeerChange {
+    /// The stored record already says this, and recently enough: nothing to write.
+    Unchanged(PeerRecord),
+    /// The record at this index becomes this one.
+    Replace(usize, PeerRecord),
+    Insert(PeerRecord),
 }
 
 fn upsert_peer_checked(
@@ -4864,11 +4900,9 @@ fn upsert_peer_checked(
         .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let outcome = with_bus_lock(&lanes_dir, true, || {
-        let peers_path = lanes_dir.join(PEERS_FILE);
-        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
-        let now = now_epoch_ms();
-
+    // What this update does to `peers`, without changing them. Decided once without the lock,
+    // to find the heartbeat that has nothing to write, and again under it for a real write.
+    let decide = |peers: &[PeerRecord], now: u64| -> Result<PeerChange, PeerWriteError> {
         let matches_update = |p: &PeerRecord| {
             p.peer_id == derived_peer_id
                 || (provider_sid.is_some() && p.provider_session_id == provider_sid)
@@ -4877,13 +4911,11 @@ fn upsert_peer_checked(
                     && p.terminal_session_id == term_sid
                     && providers_match(&p.provider, &provider))
         };
-        let existing_idx = state.peers.iter().position(matches_update);
 
         if let Some(w) = writer {
             // Every record the update matches by any key is checked, not just the one that is
             // merged: a role record that sorts first must not shield a bound one.
-            let matched: Vec<&PeerRecord> =
-                state.peers.iter().filter(|p| matches_update(p)).collect();
+            let matched: Vec<&PeerRecord> = peers.iter().filter(|p| matches_update(p)).collect();
             let binds = PeerBinding {
                 session: provider_sid.is_some(),
                 terminal: term_sid.is_some(),
@@ -4897,101 +4929,139 @@ fn upsert_peer_checked(
                 binds,
                 update.auto_wake,
             ) {
-                return Ok(Err(refusal));
+                return Err(refusal);
             }
         }
 
-        let record = if let Some(idx) = existing_idx {
-            let prev = &state.peers[idx];
-            let merged_peer_id = if update.peer_id.is_some() || provider_sid.is_some() {
-                derived_peer_id.clone()
-            } else {
-                prev.peer_id.clone()
-            };
-            let merged_wt = if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
-                prev.worktree_path.clone()
-            } else {
-                worktree_clean
-            };
-            let next = PeerRecord {
-                peer_id: merged_peer_id,
+        let Some(idx) = peers.iter().position(matches_update) else {
+            return Ok(PeerChange::Insert(PeerRecord {
+                peer_id: derived_peer_id.clone(),
                 provider: provider.clone(),
-                surface: if update.surface.trim().is_empty() {
-                    prev.surface.clone()
-                } else {
-                    surface
-                },
-                provider_session_id: provider_sid.or_else(|| prev.provider_session_id.clone()),
-                terminal_session_id: term_sid.or_else(|| prev.terminal_session_id.clone()),
-                run_id: run_id.or_else(|| prev.run_id.clone()),
-                worktree_path: merged_wt,
-                branch: branch.or_else(|| prev.branch.clone()),
-                role: role.or_else(|| prev.role.clone()),
-                turn_state: if update.turn_state.is_some() {
-                    turn_state
-                } else {
-                    prev.turn_state.clone()
-                },
-                auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
-                pid: update.pid.or(prev.pid),
-                proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
-                proc_identity: merged_proc_identity(prev, &update),
-                transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
-                skills: prev.skills.clone(),
-                status_note: prev.status_note.clone(),
-                updated_at_ms: now,
-                capabilities: rich.capabilities.or_else(|| prev.capabilities.clone()),
-                model: model.or_else(|| prev.model.clone()),
-                availability: availability.or_else(|| prev.availability.clone()),
-                current_task_id: current_task_id.or_else(|| prev.current_task_id.clone()),
-                current_task_summary: current_task_summary
-                    .or_else(|| prev.current_task_summary.clone()),
-                workspace_paths: workspace_paths.unwrap_or_else(|| prev.workspace_paths.clone()),
-                artifact_dir: artifact_dir.or_else(|| prev.artifact_dir.clone()),
-            };
-            let mut next_cmp = next.clone();
-            next_cmp.updated_at_ms = prev.updated_at_ms;
-            if &next_cmp == prev
-                && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
-            {
-                return Ok(Ok(prev.clone()));
-            }
-            state.peers[idx] = next.clone();
-            next
-        } else {
-            if state.peers.len() >= MAX_PEER_RECORDS {
-                state.peers.sort_by_key(|p| p.updated_at_ms);
-                state.peers.remove(0);
-            }
-            let next = PeerRecord {
-                peer_id: derived_peer_id,
-                provider,
-                surface,
-                provider_session_id: provider_sid,
-                terminal_session_id: term_sid,
-                run_id,
-                worktree_path: worktree_clean,
-                branch,
-                role,
-                turn_state,
+                surface: surface.clone(),
+                provider_session_id: provider_sid.clone(),
+                terminal_session_id: term_sid.clone(),
+                run_id: run_id.clone(),
+                worktree_path: worktree_clean.clone(),
+                branch: branch.clone(),
+                role: role.clone(),
+                turn_state: turn_state.clone(),
                 auto_wake: update.auto_wake.unwrap_or(false),
                 pid: update.pid,
                 proc_start_ns: update.proc_start_ns,
                 proc_identity: update.proc_identity.clone(),
-                transcript_path,
+                transcript_path: transcript_path.clone(),
                 skills: Vec::new(),
                 status_note: None,
                 updated_at_ms: now,
-                capabilities: rich.capabilities,
-                model,
-                availability,
-                current_task_id,
-                current_task_summary,
-                workspace_paths: workspace_paths.unwrap_or_default(),
-                artifact_dir,
-            };
-            state.peers.push(next.clone());
-            next
+                capabilities: rich.capabilities.clone(),
+                model: model.clone(),
+                availability: availability.clone(),
+                current_task_id: current_task_id.clone(),
+                current_task_summary: current_task_summary.clone(),
+                workspace_paths: workspace_paths.clone().unwrap_or_default(),
+                artifact_dir: artifact_dir.clone(),
+            }));
+        };
+
+        let prev = &peers[idx];
+        let next = PeerRecord {
+            peer_id: if update.peer_id.is_some() || provider_sid.is_some() {
+                derived_peer_id.clone()
+            } else {
+                prev.peer_id.clone()
+            },
+            provider: provider.clone(),
+            surface: if update.surface.trim().is_empty() {
+                prev.surface.clone()
+            } else {
+                surface.clone()
+            },
+            provider_session_id: provider_sid
+                .clone()
+                .or_else(|| prev.provider_session_id.clone()),
+            terminal_session_id: term_sid
+                .clone()
+                .or_else(|| prev.terminal_session_id.clone()),
+            run_id: run_id.clone().or_else(|| prev.run_id.clone()),
+            worktree_path: if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
+                prev.worktree_path.clone()
+            } else {
+                worktree_clean.clone()
+            },
+            branch: branch.clone().or_else(|| prev.branch.clone()),
+            role: role.clone().or_else(|| prev.role.clone()),
+            turn_state: if update.turn_state.is_some() {
+                turn_state.clone()
+            } else {
+                prev.turn_state.clone()
+            },
+            auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
+            pid: update.pid.or(prev.pid),
+            proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
+            proc_identity: merged_proc_identity(prev, &update),
+            transcript_path: transcript_path
+                .clone()
+                .or_else(|| prev.transcript_path.clone()),
+            skills: prev.skills.clone(),
+            status_note: prev.status_note.clone(),
+            updated_at_ms: now,
+            capabilities: rich
+                .capabilities
+                .clone()
+                .or_else(|| prev.capabilities.clone()),
+            model: model.clone().or_else(|| prev.model.clone()),
+            availability: availability.clone().or_else(|| prev.availability.clone()),
+            current_task_id: current_task_id
+                .clone()
+                .or_else(|| prev.current_task_id.clone()),
+            current_task_summary: current_task_summary
+                .clone()
+                .or_else(|| prev.current_task_summary.clone()),
+            workspace_paths: workspace_paths
+                .clone()
+                .unwrap_or_else(|| prev.workspace_paths.clone()),
+            artifact_dir: artifact_dir.clone().or_else(|| prev.artifact_dir.clone()),
+        };
+        let mut next_cmp = next.clone();
+        next_cmp.updated_at_ms = prev.updated_at_ms;
+        if &next_cmp == prev && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
+        {
+            return Ok(PeerChange::Unchanged(next_cmp));
+        }
+        Ok(PeerChange::Replace(idx, next))
+    };
+
+    // Hooks heartbeat on every tool call, almost always with nothing to write, so that case is
+    // answered without queueing on `.bus.lock`. Writers replace peers.json by rename, so the
+    // read is never torn. Anything else, an unreadable file or a refusal included, is settled
+    // under the lock below.
+    let peers_path = lanes_dir.join(PEERS_FILE);
+    ensure_private_lanes_dir(&lanes_dir, true)?;
+    if let Ok(state) = read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024) {
+        if let Ok(PeerChange::Unchanged(record)) = decide(&state.peers, now_epoch_ms()) {
+            sweep_stale_lane_temps(&lanes_dir);
+            return Ok(record);
+        }
+    }
+
+    with_bus_lock(&lanes_dir, true, || {
+        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
+        let now = now_epoch_ms();
+        let record = match decide(&state.peers, now) {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(PeerChange::Unchanged(record)) => return Ok(Ok(record)),
+            Ok(PeerChange::Replace(idx, next)) => {
+                state.peers[idx] = next.clone();
+                next
+            }
+            Ok(PeerChange::Insert(next)) => {
+                if state.peers.len() >= MAX_PEER_RECORDS {
+                    state.peers.sort_by_key(|p| p.updated_at_ms);
+                    state.peers.remove(0);
+                }
+                state.peers.push(next.clone());
+                next
+            }
         };
 
         prune_dead_peers(&mut state.peers, &record.peer_id, now, &peer_provably_dead);
@@ -5002,8 +5072,7 @@ fn upsert_peer_checked(
             CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
         })?;
         Ok(Ok(record))
-    })?;
-    outcome
+    })?
 }
 
 /// Most capability tokens a peer may advertise.
@@ -7494,10 +7563,19 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
     out
 }
 
+/// Pairs of lanes that edit the same graph node, or where one edits a caller of what the other
+/// edits. A body-only edit does not affect a function's callers, so the called side counts only
+/// when it is in `signature_changed`, or when its lane has no entry there.
 fn compute_semantic_conflicts(
     overlays: &[(String, Option<String>, RoaringBitmap)],
+    signature_changed: &HashMap<String, RoaringBitmap>,
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
+    let affects_callers = |worktree: &str, node: u32| {
+        signature_changed
+            .get(worktree)
+            .is_none_or(|nodes| nodes.contains(node))
+    };
     let mut conflicts = Vec::new();
     for i in 0..overlays.len() {
         for j in (i + 1)..overlays.len() {
@@ -7517,14 +7595,14 @@ fn compute_semantic_conflicts(
                     direct_overlap += 1;
                 }
                 for &target in csr.outgoing_edges(u) {
-                    if target != u && bits_b.contains(target) {
+                    if target != u && bits_b.contains(target) && affects_callers(wt_b, target) {
                         linked_1hop += 1;
                     }
                 }
             }
             for &v in &vec_b {
                 for &target in csr.outgoing_edges(v) {
-                    if target != v && bits_a.contains(target) {
+                    if target != v && bits_a.contains(target) && affects_callers(wt_a, target) {
                         linked_1hop += 1;
                     }
                 }
@@ -8149,14 +8227,16 @@ fn scan_parallel_agent_radar_internal(
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
     let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
 
+    let anchor_index = AnchorIndex::open(&anchor_path);
     let OverlayScan {
         scanned: mut worktrees_scanned,
         unscanned: mut worktrees_unscanned,
         truncated: overlays_truncated,
         errors: overlay_errors,
         mut overlays,
+        mut signature_changed,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
+        compute_worktree_dirty_nodes_with(&wt.path, anchor_index.as_ref().ok())
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
@@ -8173,11 +8253,16 @@ fn scan_parallel_agent_radar_internal(
                 });
                 break;
             }
-            match compute_ref_dirty_nodes(&anchor_path, &peer.head) {
+            let scanned = match &anchor_index {
+                Ok(index) => compute_ref_dirty_nodes(&anchor_path, &peer.head, index),
+                Err(err) => Err(err.clone()),
+            };
+            match scanned {
                 Ok(found) => {
                     worktrees_scanned += 1;
                     truncated |= found.truncated;
                     if !found.dirty_nodes.is_empty() {
+                        signature_changed.insert(peer.path.clone(), found.signature_changed_nodes);
                         overlays.push((peer.path.clone(), peer.branch.clone(), found.dirty_nodes));
                     }
                 }
@@ -8193,7 +8278,7 @@ fn scan_parallel_agent_radar_internal(
     }
 
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr)
+        Some((csr, _)) => compute_semantic_conflicts(&overlays, &signature_changed, csr)
             .into_iter()
             // Match `radar_odb_conflicts_with_peer_refs`: compare local vs local
             // and local vs peer, never peer vs peer.
@@ -10355,6 +10440,7 @@ fn select_best_independent_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codeintel::worktree_overlay::CSR_LOOKUPS_BUILT;
     use crate::codeintel::{provision_worktree_devmap_zero_copy, sync_worktree_overlay};
     use crate::engine::worktree::list_worktrees;
     use crate::procguard::LockedSpawn;
@@ -10701,6 +10787,136 @@ mod tests {
     }
 
     #[test]
+    fn a_body_only_edit_to_a_called_function_is_not_a_semantic_conflict() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let caller = wt_parent.path().join("body-caller");
+        let callee = wt_parent.path().join("body-callee");
+        for (wt, branch) in [(&caller, "body/caller"), (&callee, "body/callee")] {
+            git(
+                anchor,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(wt);
+        }
+        fs::write(
+            caller.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(); probe_callee(); }\n",
+        )
+        .unwrap();
+        let links = |callee_src: &str| {
+            fs::write(callee.join("src/callee.rs"), callee_src).unwrap();
+            let radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+            assert!(radar.csr_graph_available, "{radar:?}");
+            radar
+                .semantic_conflicts
+                .iter()
+                .map(|c| c.caller_callee_linked_nodes)
+                .sum::<usize>()
+        };
+
+        assert_eq!(links("pub fn probe_callee() { let _ = 1; }\n"), 0);
+        for changed in [
+            "pub fn probe_callee(x: u8) { let _ = x; }\n",
+            "fn probe_callee() {}\n",
+            "// moved down\n\npub fn probe_callee() -> u8 {\n    1\n}\n",
+            "pub fn renamed() {}\n",
+        ] {
+            assert!(links(changed) >= 1, "missed {changed:?}");
+        }
+
+        // A committed body-only edit reads the same as an uncommitted one.
+        fs::write(
+            callee.join("src/callee.rs"),
+            "pub fn probe_callee() { let _ = 2; }\n",
+        )
+        .unwrap();
+        git(
+            &callee,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "body",
+            ],
+        );
+        assert_eq!(links("pub fn probe_callee() { let _ = 3; }\n"), 0);
+    }
+
+    #[test]
+    fn a_radar_scan_builds_the_anchor_lookup_once_and_only_for_a_change() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let lanes: Vec<PathBuf> = (0..3)
+            .map(|n| {
+                let wt = wt_parent.path().join(format!("shared-{n}"));
+                let branch = format!("shared/{n}");
+                git(
+                    anchor,
+                    &["worktree", "add", "-b", &branch, wt.to_str().unwrap()],
+                );
+                crate::test_support::trust_repo(&wt);
+                wt
+            })
+            .collect();
+        let scan = || {
+            CSR_LOOKUPS_BUILT.with(|built| built.set(0));
+            let radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+            assert_eq!(radar.worktrees_scanned, 4, "{radar:?}");
+            assert!(radar.csr_graph_available, "{radar:?}");
+            let conflicts = radar.semantic_conflicts.len();
+            (CSR_LOOKUPS_BUILT.with(std::cell::Cell::get), conflicts)
+        };
+        assert_eq!(scan(), (0, 0), "every worktree is clean");
+
+        fs::write(
+            lanes[0].join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(1); }\n",
+        )
+        .unwrap();
+        for lane in &lanes[1..] {
+            fs::write(
+                lane.join("src/callee.rs"),
+                "pub fn probe_callee(x: u8) {}\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(scan(), (1, 3), "one lookup serves three changed lanes");
+    }
+
+    #[test]
+    fn a_lane_with_unknown_declarations_still_conflicts_with_its_callers() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let (csr, _) = open_worktree_or_anchor_csr(anchor_dir.path()).expect("graph");
+        let (caller, callee) = (0..csr.node_count() as u32)
+            .find_map(|node| Some((node, *csr.outgoing_edges(node).first()?)))
+            .expect("one call edge");
+        let only = |node: u32| {
+            let mut nodes = RoaringBitmap::new();
+            nodes.insert(node);
+            nodes
+        };
+        let overlays = [
+            ("/a".to_string(), None, only(caller)),
+            ("/b".to_string(), None, only(callee)),
+        ];
+        let mut signature_changed = HashMap::new();
+        let count = |changed: &HashMap<String, RoaringBitmap>| {
+            compute_semantic_conflicts(&overlays, changed, &csr).len()
+        };
+        assert_eq!(count(&signature_changed), 1, "unknown must be flagged");
+        signature_changed.insert("/b".to_string(), RoaringBitmap::new());
+        assert_eq!(count(&signature_changed), 0, "body-only edit was flagged");
+        signature_changed.insert("/b".to_string(), only(callee));
+        assert_eq!(count(&signature_changed), 1, "changed declaration missed");
+    }
+
+    #[test]
     fn radar_is_strictly_read_only_and_detects_live_1hop_csr_without_writing_overlays() {
         // 1. Plain repository that has never initialized `.devmap`: `scan_parallel_agent_radar`
         //    must NEVER touch `.git/info/exclude` or create `.devmap`!
@@ -10759,7 +10975,7 @@ mod tests {
         crate::test_support::trust_repo(&wt_b);
         provision_worktree_devmap_zero_copy(anchor, &wt_a).unwrap();
         // Leave `wt_b` completely unprovisioned (no `.devmap` directory at all) to also
-        // exercise `fallback_anchor` resolution in `compute_worktree_dirty_nodes_readonly`.
+        // exercise `anchor` resolution in `compute_worktree_dirty_nodes_with`.
 
         fs::write(
             wt_a.join("src/caller.rs"),
@@ -11007,8 +11223,8 @@ mod tests {
             listed.iter().filter(|w| w.name == "scan-seam").collect();
         let tally = scan_worktree_overlays(&scan_seam, |_| {
             Ok(DirtyNodeScan {
-                dirty_nodes: RoaringBitmap::new(),
                 truncated: true,
+                ..DirtyNodeScan::default()
             })
         });
         assert_eq!(tally.scanned, 1);
@@ -13301,6 +13517,21 @@ mod tests {
             .set_modified(old_time)
             .unwrap();
 
+        // The first upsert swept this directory, so the next sweep is not due for a while.
+        let stamp = lanes_dir.join(TEMP_SWEEP_STAMP_FILE);
+        assert!(stamp.exists(), "a sweep must leave its stamp");
+        with_bus_lock(&lanes_dir, true, || Ok(())).unwrap();
+        assert!(
+            dead_tmp.exists() && live_old_tmp.exists(),
+            "a second sweep ran before one was due"
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
         // Identical heartbeat within <30s: sweeps dead/old temps AND performs 0 disk rewrites.
         let second = upsert_peer(
             anchor,
@@ -13318,11 +13549,11 @@ mod tests {
 
         assert!(
             !dead_tmp.exists(),
-            "dead-PID temp file must be swept under .bus.lock"
+            "dead-PID temp file must be swept once a sweep is due"
         );
         assert!(
             !live_old_tmp.exists(),
-            "mtime > 60s temp file must be swept under .bus.lock"
+            "mtime > 60s temp file must be swept once a sweep is due"
         );
         assert!(
             live_fresh_tmp.exists(),
@@ -13362,6 +13593,73 @@ mod tests {
             let changed_ino = fs::metadata(&peers_path).unwrap().ino();
             assert_ne!(changed_ino, initial_ino);
         }
+    }
+
+    #[test]
+    fn an_unchanged_heartbeat_does_not_wait_for_the_bus_lock() {
+        let anchor_dir = crate::test_support::git_repo();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let beat = || PeerUpsert {
+            provider: "claude".into(),
+            surface: "external_cli".into(),
+            provider_session_id: Some("22222222-3333-4444-8555-666666666666".into()),
+            branch: Some("main".into()),
+            turn_state: Some("working".into()),
+            ..Default::default()
+        };
+        let first = upsert_peer(anchor, beat()).unwrap();
+
+        // Another process holds the bus; an upsert that queued would time out.
+        let held = open_lock_file(&lanes_dir.join(BUS_LOCK_FILE), true).unwrap();
+        held.try_lock().unwrap();
+        let second = upsert_peer(anchor, beat()).expect("a heartbeat with nothing to write");
+        held.unlock().unwrap();
+        assert_eq!(second, first);
+
+        // The shortcut is still behind the ownership check.
+        let refused = upsert_peer_as(
+            anchor,
+            PeerUpsert {
+                peer_id: Some(first.peer_id.clone()),
+                ..beat()
+            },
+            PeerWriter::Session {
+                provider_session_id: "33333333-3333-4444-8555-666666666666".into(),
+            },
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(PeerWriteError::SessionMismatch | PeerWriteError::OwnedByAnotherSession { .. })
+            ),
+            "another session passed the warm check"
+        );
+
+        // A changed or an aged record is written.
+        let idle = upsert_peer(
+            anchor,
+            PeerUpsert {
+                turn_state: Some("idle".into()),
+                ..beat()
+            },
+        )
+        .unwrap();
+        assert_eq!(idle.turn_state, "idle");
+        let peers_path = lanes_dir.join(PEERS_FILE);
+        let mut state: PeersState = read_json_bounded(&peers_path, 1 << 20).unwrap();
+        let aged = now_epoch_ms() - PEER_HEARTBEAT_WRITE_MIN_MS - 1;
+        state.peers[0].updated_at_ms = aged;
+        fs::write(&peers_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let renewed = upsert_peer(
+            anchor,
+            PeerUpsert {
+                turn_state: Some("idle".into()),
+                ..beat()
+            },
+        )
+        .unwrap();
+        assert!(renewed.updated_at_ms > aged);
     }
 
     #[test]

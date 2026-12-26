@@ -154,7 +154,6 @@ export function describeTool(tool: ToolItem, root: string | null): string {
   }
 }
 
-/** Items → rows. Thinking with no visible text folds into its neighbours' flow as its own small row. */
 function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
   for (let i = tools.length - 1; i >= 0; i--) {
     const tool = tools[i]!;
@@ -163,6 +162,77 @@ function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
   return null;
 }
 
+type ItemRow = Extract<Row, { kind: "item" }>;
+type ToolsRow = Extract<Row, { kind: "tools" }>;
+
+/** What a tools row's text and marks are made from; the reducer replaces `input` whole, never in place. */
+type ToolFacts = Pick<ToolItem, "name" | "input" | "status" | "background">;
+
+/**
+ * Rows already built, by the item each starts with. A long thread is rowed
+ * again for every new call or result, and handing back the same row object
+ * lets the page skip each row nothing touched. A row is reused only after
+ * everything it was made from is read again and found the same, so a late
+ * result in an old turn still replaces its row.
+ */
+const itemRows = new WeakMap<TimelineItem, ItemRow>();
+const toolRows = new WeakMap<ToolItem, { row: ToolsRow; root: string | null; facts: readonly ToolFacts[] }>();
+
+function itemRow(item: ItemRow["item"]): ItemRow {
+  let row = itemRows.get(item);
+  if (!row) {
+    row = { kind: "item", key: item.id, item };
+    itemRows.set(item, row);
+  }
+  return row;
+}
+
+function toolsRow(key: string, tools: readonly ToolItem[], root: string | null): ToolsRow {
+  const kept = toolRows.get(tools[0]!);
+  if (
+    kept &&
+    kept.root === root &&
+    kept.row.key === key &&
+    kept.facts.length === tools.length &&
+    tools.every((tool, i) => {
+      const was = kept.facts[i]!;
+      return (
+        kept.row.tools[i] === tool &&
+        was.status === tool.status &&
+        was.background === tool.background &&
+        was.input === tool.input &&
+        was.name === tool.name
+      );
+    })
+  ) {
+    return kept.row;
+  }
+  const edited: string[] = [];
+  for (const tool of tools) {
+    const path = toolPath(tool);
+    if (path && isEditTool(tool.name)) {
+      const short = shortPath(path, root);
+      if (!edited.includes(short)) edited.push(short);
+    }
+  }
+  const row: ToolsRow = {
+    kind: "tools",
+    key,
+    tools,
+    summary: summarize(tools),
+    failed: tools.filter((t) => t.status === "error" || t.status === "denied").length,
+    running: lastRunning(tools),
+    editedFiles: edited,
+  };
+  toolRows.set(tools[0]!, {
+    row,
+    root,
+    facts: tools.map(({ name, input, status, background }) => ({ name, input, status, background })),
+  });
+  return row;
+}
+
+/** Items → rows. Thinking with no visible text folds into its neighbours' flow as its own small row. */
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
   const rows: Row[] = [];
   let group: ToolItem[] = [];
@@ -173,24 +243,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   let nth = 0;
   const close = () => {
     if (!group.length) return;
-    const tools = group;
-    const edited: string[] = [];
-    for (const tool of tools) {
-      const path = toolPath(tool);
-      if (path && isEditTool(tool.name)) {
-        const short = shortPath(path, root);
-        if (!edited.includes(short)) edited.push(short);
-      }
-    }
-    rows.push({
-      kind: "tools",
-      key: `g:${anchor}:${nth++}`,
-      tools,
-      summary: summarize(tools),
-      failed: tools.filter((t) => t.status === "error" || t.status === "denied").length,
-      running: lastRunning(tools),
-      editedFiles: edited,
-    });
+    rows.push(toolsRow(`g:${anchor}:${nth++}`, group, root));
     group = [];
   };
   for (const item of items) {
@@ -213,12 +266,14 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
       group.push(item);
       continue;
     }
-    if (item.kind === "thinking" && !item.text.trim() && !item.streaming) {
+    // `streaming` first: a thought still arriving is a row whatever it says, so
+    // its deltas need not rebuild the rows.
+    if (item.kind === "thinking" && !item.streaming && !item.text.trim()) {
       // A finished thought with nothing to show: keep the group together.
       continue;
     }
     close();
-    rows.push({ kind: "item", key: item.id, item: item as Exclude<TimelineItem, ToolItem> });
+    rows.push(itemRow(item));
     anchor = item.id;
     nth = 0;
   }

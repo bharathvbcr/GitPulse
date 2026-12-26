@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { clearOpenDocumentsForTests, holdDocument, loadDocument } from "../files/openDocuments";
 import TerminalFilePane from "./TerminalFilePane.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -46,6 +47,15 @@ describe("TerminalFilePane contracts", () => {
     expect(mediaSource).toContain("repoPathOverride: effectiveRepoPath");
     expect(mediaSource).toContain("revealTarget,");
     expect(mediaSource).toContain("onSendSelectionToAgent,");
+  });
+
+  it("says why when the shown file can no longer be read, rather than going blank", async () => {
+    holdDocument("/repo", "gone.ts", "terminal-file:file-gone");
+    // No backend answers here, so the read fails as a deleted file's would.
+    expect((await loadDocument("/repo", "gone.ts")).status).toBe("failed");
+    const { body } = render(TerminalFilePane, { props: { tabId: "file-gone", repoPath: "/repo", filePath: "gone.ts" } });
+    clearOpenDocumentsForTests();
+    expect(body).toContain("Couldn't read this file.");
   });
 
   it("renders empty prompt when opened without a file path and exposes explorer toggle", () => {

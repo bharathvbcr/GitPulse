@@ -8,13 +8,16 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod credentials;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::validate_repo;
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    bounded_pr_page_size, is_github_host, outcome, remote_choice, ssh_alias, validate_gh_body,
+    GitHubContext, IssueInfo, PrState, PullRequestInfo, PullRequestPage, WorkflowRunInfo,
+    PR_PAGE_DEFAULT_SIZE,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -195,15 +198,31 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// One paginated slice of pull requests / merge requests returned by a
+/// non-GitHub [`ForgeProvider`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgePullRequestPage {
+    pub items: Vec<ForgePullRequest>,
+    pub has_next_page: bool,
+    pub next_cursor: Option<String>,
+    pub total_count: Option<u64>,
+}
+
+/// One page of a listing, and whether the forge holds more than the page.
+pub type ForgeListing<T> = Result<(Vec<T>, bool), CommandError>;
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError>;
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
+        state: PrState,
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> Result<ForgePullRequestPage, CommandError>;
+    fn list_pipelines(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgePipelineRun>;
+    fn list_issues(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgeIssue>;
     fn post_note(
         &self,
         repo: &ForgeRepoRef,
@@ -217,11 +236,14 @@ pub trait ForgeProvider: Send + Sync {
 /// the repository, so a name that merely starts with `gitlab.` proves nothing.
 pub(crate) fn is_trusted_gitlab_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+    // The suffix means nothing on text that is not a host name:
+    // `evil.example/x.gitlab.com` would send the request to evil.example.
+    is_valid_forge_host(&h)
+        && (h == "gitlab.com"
+            || h.ends_with(".gitlab.com")
+            || self_hosted_gitlab_hosts
+                .iter()
+                .any(|configured| configured.trim().eq_ignore_ascii_case(&h)))
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -244,8 +266,17 @@ pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> O
 }
 
 /// Parses and classifies a Git remote URL (SSH scp-style, `ssh://`, `git://`, `https://`, `http://`)
-/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely.
+/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely, and follows
+/// an SSH host alias to the host it names in the person's own ssh configuration.
 pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeRepoRef> {
+    classify_remote_url_with(url, self_hosted_gitlab_hosts, &ssh_alias::resolve_ssh_host)
+}
+
+fn classify_remote_url_with(
+    url: &str,
+    self_hosted_gitlab_hosts: &[String],
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<ForgeRepoRef> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -290,6 +321,19 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
             }
         }
     }
+
+    let classified = |candidate: &str| {
+        is_valid_forge_host(candidate)
+            && classify_forge_host(candidate, self_hosted_gitlab_hosts).is_some()
+    };
+    let aliased = if ssh_alias::is_ssh_remote_url(trimmed) && !ssh_alias::is_hosted_forge(host) {
+        // A host already recognized as written keeps its name unless the alias
+        // says it is a hosted service itself (`Host gitlab.com-work`).
+        resolve(host).filter(|to| ssh_alias::is_hosted_forge(to) || !classified(host))
+    } else {
+        None
+    };
+    let host = aliased.as_deref().unwrap_or(host);
 
     if !is_valid_forge_host(host) {
         return None;
@@ -384,10 +428,39 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
+}
+
+/// [`discover_forge_remote`] with the name of the git remote it was read from.
+pub(crate) fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let (remote_v, choice) = remote_choice::read(&repo)?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    let picked = pick_forge_remote(&remote_v, &extra_hosts);
+    // On GitHub, the choice every GitHub feature follows decides which remote.
+    // It never moves a checkout off the GitLab or Bitbucket remote it is on.
+    match picked {
+        Some(named) if named.repo.kind == ForgeKind::GitHub => {
+            let chosen = remote_choice::pick(&remote_v, &choice)
+                .filter(|chosen| chosen.name != named.remote_name);
+            Ok(Some(match chosen {
+                Some(chosen) => NamedForgeRemote {
+                    remote_name: chosen.name,
+                    repo: ForgeRepoRef {
+                        kind: ForgeKind::GitHub,
+                        full_path: chosen.github.slug(),
+                        host: chosen.github.host.to_ascii_lowercase(),
+                        owner: chosen.github.owner,
+                        name: chosen.github.name,
+                    },
+                },
+                None => named,
+            }))
+        }
+        picked => Ok(picked),
+    }
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -405,6 +478,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 html_url: repo.html_url(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_end_cursor: None,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
@@ -417,33 +492,50 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 releases_error: None,
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
+                remotes: Vec::new(),
             };
         }
     };
+    forge_context(provider.as_ref(), repo)
+}
 
+/// The three listings of one forge repository as one context. A listing cut at
+/// its first page says so, never passing for all there is.
+fn forge_context(provider: &dyn ForgeProvider, repo: &ForgeRepoRef) -> GitHubContext {
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
-        Err(err) => {
-            let msg = err.into_message();
-            warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
-        }
-    };
-    let (issues, issues_error) = match provider.list_issues(repo) {
-        Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
+    let (pull_requests, prs_truncated, prs_end_cursor, prs_total_count, prs_error) =
+        match provider.list_pull_requests(repo, PrState::Open, None, PR_PAGE_DEFAULT_SIZE) {
+            Ok(page) => (
+                page.items.into_iter().map(PullRequestInfo::from).collect(),
+                page.has_next_page,
+                page.next_cursor,
+                page.total_count,
+                None,
+            ),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), false, None, None, Some(msg))
+            }
+        };
+    let (issues, issues_truncated, issues_error) = match provider.list_issues(repo) {
+        Ok((list, more)) => (list.into_iter().map(IssueInfo::from).collect(), more, None),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} issues: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
-        Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
+    let (workflow_runs, runs_truncated, runs_error) = match provider.list_pipelines(repo) {
+        Ok((runs, more)) => (
+            runs.into_iter().map(WorkflowRunInfo::from).collect(),
+            more,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
 
@@ -462,20 +554,49 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
+        prs_end_cursor,
+        prs_total_count,
         prs_error,
         issues,
-        issues_truncated: false,
+        issues_truncated,
         issues_error,
         workflow_runs,
         runs_error,
-        runs_truncated: false,
+        runs_truncated,
         releases: Vec::new(),
         releases_truncated: false,
         releases_error: None,
         error: top_error,
         warnings,
+        remotes: Vec::new(),
     }
+}
+
+/// Fetches a single paginated slice of pull requests for a GitLab or Bitbucket
+/// repository, normalizing the response into [`PullRequestPage`].
+pub fn load_non_github_pr_page(
+    repo: &ForgeRepoRef,
+    state: PrState,
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<PullRequestPage, CommandError> {
+    let provider: Box<dyn ForgeProvider> = match repo.kind {
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+        ForgeKind::GitHub => {
+            return Err(CommandError::from("Use GitHub provider for GitHub remotes"))
+        }
+    };
+    let page =
+        provider.list_pull_requests(repo, state, cursor, bounded_pr_page_size(Some(page_size)))?;
+    Ok(PullRequestPage {
+        pull_requests: page.items.into_iter().map(PullRequestInfo::from).collect(),
+        has_next_page: page.has_next_page,
+        end_cursor: page.next_cursor,
+        total_count: page.total_count,
+        state,
+    })
 }
 
 /// Validates an API base URL against SSRF, requiring `https://`, no embedded credentials,
@@ -592,7 +713,7 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfec0
 }
 
-fn is_valid_forge_host(host: &str) -> bool {
+pub(crate) fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')
@@ -604,6 +725,79 @@ fn is_valid_forge_host(host: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+/// A host a person may type for a forge API: a plain host name, with a port when
+/// the server is not on 443.
+fn is_valid_forge_authority(authority: &str) -> bool {
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            is_valid_forge_host(host)
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        }
+        None => is_valid_forge_host(authority),
+    }
+}
+
+/// The rules a note meets before it leaves the machine: the same size, control
+/// character and bidi limits as a GitHub comment, and no credential in it.
+pub(crate) fn validate_forge_note_body(body: &str) -> Result<(), CommandError> {
+    if body.trim().is_empty() {
+        return Err(CommandError::from("The note is empty"));
+    }
+    validate_gh_body("Note", body)?;
+    if dc_redact::contains_secret(body) {
+        return Err(CommandError::from(
+            "The note looks like it contains a password or token, so it was not posted. Remove it and post again.",
+        ));
+    }
+    Ok(())
+}
+
+/// The line the policy gate judges for a note. Waylode posts it over HTTPS
+/// itself; the line names the same write the way a forge CLI would, with the
+/// host and project the request goes to.
+pub(crate) fn forge_post_note_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "The pull or merge request number must be greater than zero",
+        ));
+    }
+    // The endpoint builders own the host and path rules; ask them, so a target
+    // the gate saw is one the request can go to.
+    let (program, noun, verb, project) = match repo.kind {
+        ForgeKind::GitLab => {
+            gitlab::GitLabProvider::project_endpoint(repo, "merge_requests")?;
+            ("glab", "mr", "note", repo.full_path.clone())
+        }
+        ForgeKind::Bitbucket => {
+            bitbucket::BitbucketProvider::repo_endpoint(repo, "pullrequests")?;
+            let project = format!("{}/{}", repo.owner, repo.name);
+            ("bitbucket", "pr", "comment", project)
+        }
+        ForgeKind::GitHub => {
+            return Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            ))
+        }
+    };
+    let host = match repo.kind {
+        // Every Bitbucket request goes to the one API host, whatever was typed.
+        ForgeKind::Bitbucket => "bitbucket.org",
+        _ => repo.host.as_str(),
+    };
+    Ok(vec![
+        program.to_string(),
+        noun.to_string(),
+        verb.to_string(),
+        pr_number.to_string(),
+        "--repo".to_string(),
+        format!("{host}/{project}"),
+    ])
 }
 
 fn is_valid_forge_segment(seg: &str) -> bool {
@@ -644,7 +838,11 @@ pub(crate) fn lookup_forge_token(
             return Some(Zeroizing::new(secret.trim().to_string()));
         }
     }
+    env_token(env_vars)
+}
 
+/// The first of `env_vars` that holds a usable token.
+fn env_token(env_vars: &[&str]) -> Option<Zeroizing<String>> {
     for var in env_vars {
         if let Ok(val) = std::env::var(var) {
             if let Ok(clean) = validate_forge_token(&val) {
@@ -661,6 +859,10 @@ pub(crate) fn lookup_forge_token(
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    /// Pagination header `X-Next-Page` (GitLab REST v4), empty strings normalized to `None`.
+    pub next_page: Option<String>,
+    /// Pagination header `X-Total` (GitLab REST v4), when present and numeric.
+    pub total_count: Option<u64>,
 }
 
 pub(crate) fn forge_http_request(
@@ -696,6 +898,18 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let next_page = resp
+            .headers()
+            .get("x-next-page")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        let total_count = resp
+            .headers()
+            .get("x-total")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -709,7 +923,12 @@ pub(crate) fn forge_http_request(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            next_page,
+            total_count,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -797,6 +1016,182 @@ mod tests {
         assert_eq!(bb.host, "bitbucket.org");
         assert_eq!(bb.slug(), "acme/web");
         assert!(!bb.html_url().contains("secret"));
+    }
+
+    fn repo_ref(kind: ForgeKind, host: &str, full_path: &str) -> ForgeRepoRef {
+        let (owner, name) = full_path.rsplit_once('/').unwrap_or((full_path, full_path));
+        ForgeRepoRef {
+            kind,
+            host: host.to_string(),
+            owner: owner.to_string(),
+            name: name.to_string(),
+            full_path: full_path.to_string(),
+        }
+    }
+
+    /// A forge that always answers with one issue and one pipeline, and says
+    /// whether it holds more of each.
+    struct OnePage {
+        more_issues: bool,
+        more_pipelines: bool,
+    }
+
+    impl ForgeProvider for OnePage {
+        fn kind(&self) -> ForgeKind {
+            ForgeKind::GitLab
+        }
+        fn list_pull_requests(
+            &self,
+            _repo: &ForgeRepoRef,
+            _state: PrState,
+            _cursor: Option<&str>,
+            _page_size: usize,
+        ) -> Result<ForgePullRequestPage, CommandError> {
+            Err("no answer".into())
+        }
+        fn list_pipelines(&self, _repo: &ForgeRepoRef) -> ForgeListing<ForgePipelineRun> {
+            let body = br#"[{"id":1,"status":"success","ref":"main","sha":"abc","web_url":"","created_at":"","updated_at":""}]"#;
+            Ok((gitlab::parse_gitlab_pipelines(body)?, self.more_pipelines))
+        }
+        fn list_issues(&self, _repo: &ForgeRepoRef) -> ForgeListing<ForgeIssue> {
+            let body = br#"[{"iid":1,"title":"t","state":"opened","web_url":"","labels":[],"updated_at":""}]"#;
+            Ok((gitlab::parse_gitlab_issues(body)?, self.more_issues))
+        }
+        fn post_note(
+            &self,
+            _repo: &ForgeRepoRef,
+            _pr_number: u64,
+            _body: &str,
+        ) -> Result<ForgeNoteReceipt, CommandError> {
+            Err("read only".into())
+        }
+    }
+
+    /// Regression: both flags were a constant `false`, so a first page of 30
+    /// issues or 20 pipelines read as every one there was.
+    #[test]
+    fn a_cut_issue_or_pipeline_listing_is_reported_as_cut() {
+        let repo = repo_ref(ForgeKind::GitLab, "gitlab.com", "group/app");
+        for (more_issues, more_pipelines) in [(true, false), (false, true), (false, false)] {
+            let provider = OnePage {
+                more_issues,
+                more_pipelines,
+            };
+            let context = forge_context(&provider, &repo);
+            assert_eq!(context.issues.len(), 1);
+            assert_eq!(context.workflow_runs.len(), 1);
+            assert_eq!(context.issues_truncated, more_issues);
+            assert_eq!(context.runs_truncated, more_pipelines);
+        }
+    }
+
+    /// The gate judges the host and project the request goes to, and a target
+    /// that would send it elsewhere never reaches the gate.
+    #[test]
+    fn a_note_is_judged_by_the_target_it_goes_to() {
+        let gitlab = repo_ref(
+            ForgeKind::GitLab,
+            "gitlab.corp.example:8443",
+            "acme/core/app",
+        );
+        assert_eq!(
+            forge_post_note_argv(&gitlab, 42).unwrap(),
+            [
+                "glab",
+                "mr",
+                "note",
+                "42",
+                "--repo",
+                "gitlab.corp.example:8443/acme/core/app"
+            ]
+        );
+        assert!(forge_post_note_argv(&gitlab, 0).is_err());
+        // The request goes to api.bitbucket.org whatever host was typed.
+        let bitbucket = repo_ref(ForgeKind::Bitbucket, "example.com", "acme/app");
+        assert_eq!(
+            forge_post_note_argv(&bitbucket, 7).unwrap(),
+            [
+                "bitbucket",
+                "pr",
+                "comment",
+                "7",
+                "--repo",
+                "bitbucket.org/acme/app"
+            ]
+        );
+        let github = repo_ref(ForgeKind::GitHub, "github.com", "acme/app");
+        assert!(forge_post_note_argv(&github, 42).is_err());
+        for host in [
+            "evil.example/x.gitlab.com",
+            "user@gitlab.com",
+            "gitlab.com:0",
+            "gitlab.com:+443",
+            "gitlab.com?x=",
+            "-gitlab.com",
+            "",
+        ] {
+            let bad = repo_ref(ForgeKind::GitLab, host, "acme/app");
+            assert!(forge_post_note_argv(&bad, 42).is_err(), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_note_with_unsafe_text_is_refused_before_it_is_posted() {
+        assert!(validate_forge_note_body("LGTM!\n\tReady to merge.").is_ok());
+        assert!(validate_forge_note_body("the `token = parse(input)` line is fine").is_ok());
+        for body in ["", " \n ", "nul\0", "bell\u{7}", "sneaky\u{202E}text"] {
+            assert!(validate_forge_note_body(body).is_err(), "{body:?}");
+        }
+        assert!(validate_forge_note_body(&"a".repeat(64 * 1024 + 1)).is_err());
+        let fake = concat!("ghp", "_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let refused = validate_forge_note_body(&format!("use {fake} here"));
+        assert!(refused.is_err(), "a token must not be posted");
+    }
+
+    #[test]
+    fn an_ssh_host_alias_is_classified_by_the_host_it_names() {
+        let resolve = |host: &str| match host {
+            "github_work" => Some("github.com".to_string()),
+            "gitlab.com-work" | "gl" => Some("gitlab.com".to_string()),
+            "bb" => Some("bitbucket.org".to_string()),
+            "gitlab.acme.org" => Some("gitlab.other.example".to_string()),
+            _ => None,
+        };
+        let classify = |url: &str| {
+            classify_remote_url_with(url, &[], &resolve).map(|repo| (repo.kind, repo.html_url()))
+        };
+        for (url, kind, web) in [
+            (
+                "git@github_work:acme/x.git",
+                ForgeKind::GitHub,
+                "https://github.com/acme/x",
+            ),
+            (
+                "git@gitlab.com-work:acme/team/x.git",
+                ForgeKind::GitLab,
+                "https://gitlab.com/acme/team/x",
+            ),
+            (
+                "ssh://git@gl:22/acme/x",
+                ForgeKind::GitLab,
+                "https://gitlab.com/acme/x",
+            ),
+            (
+                "git@bb:acme/x.git",
+                ForgeKind::Bitbucket,
+                "https://bitbucket.org/acme/x",
+            ),
+            // Recognized as written, and the alias does not name a hosted service.
+            (
+                "git@gitlab.acme.org:acme/x.git",
+                ForgeKind::GitLab,
+                "https://gitlab.acme.org/acme/x",
+            ),
+        ] {
+            assert_eq!(classify(url), Some((kind, web.to_string())), "{url}");
+        }
+        assert_eq!(classify("https://gl/acme/x.git"), None);
+        assert_eq!(classify("git@unknown:acme/x.git"), None);
     }
 
     #[test]

@@ -405,6 +405,14 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
                     .filter(|member| matches!(member, Value::Array(items) if has_row_ids(items)))
                     .count();
                 for (key, item) in members {
+                    // Of several pages in one object each cursor carries the name of
+                    // its list. Those are opaque, so none of them can follow a cut.
+                    if matches!(item, Value::Array(items) if items.len() >= state.min_len)
+                        && members.contains_key(&format!("{key}_next_cursor"))
+                    {
+                        state.left_alone = true;
+                        continue;
+                    }
                     if let (Value::Array(items), Some(cursor)) = (item, cursor) {
                         if items.len() >= state.min_len
                             && !(state.floor >= 1
@@ -480,8 +488,11 @@ fn cut_list(
     if keep == before {
         return removed_bytes;
     }
+    // In a code-map envelope the counts are of `items`. A list cut beside it, such
+    // as `dead_clusters`, is named in the marker and must not restate them.
+    let counted = key == "items" || !parent.get("items").is_some_and(Value::is_array);
     for count in ["shown", "returned"] {
-        if parent.get(count).is_some_and(Value::is_number) {
+        if counted && parent.get(count).is_some_and(Value::is_number) {
             parent.insert(count.into(), json!(keep));
         }
     }
@@ -611,6 +622,26 @@ mod tests {
         assert_eq!(cut["arrays"][0]["total"], 100);
         assert!(cut["original_bytes"].as_u64().unwrap() > 100_000);
         assert!(compact_len(&structured) <= 40_000 - escaped_len(&fitted.text));
+    }
+
+    #[test]
+    fn cutting_a_list_beside_items_leaves_the_count_of_items() {
+        let payload = json!({
+            "items": rows(3, 100),
+            "shown": 3,
+            "total": 3,
+            "truncated": false,
+            "dead_clusters": rows(100, 1000),
+        });
+        let structured = fit(true, payload, 40_000).unwrap().structured.unwrap();
+        assert!(structured["dead_clusters"].as_array().unwrap().len() < 100);
+        assert_eq!(structured["items"].as_array().unwrap().len(), 3);
+        assert_eq!(structured["shown"], 3, "three items are still shown");
+        assert_eq!(structured["truncated"], true);
+        assert_eq!(
+            structured[TRUNCATION_KEY]["arrays"][0]["pointer"],
+            "/dead_clusters"
+        );
     }
 
     #[test]
@@ -933,6 +964,24 @@ mod tests {
             "next_cursor": "opaque", "tasks": rows(3, 100), "other": rows(60, 2000),
         });
         assert!(fit(true, one_object, 30_000).is_err());
+    }
+
+    #[test]
+    fn a_page_with_a_cursor_of_its_own_name_is_not_cut() {
+        let board = json!({
+            "tasks": rows(3, 100), "tasks_truncated": false, "tasks_next_cursor": null,
+            "runs": rows(40, 2000), "runs_truncated": true, "runs_next_cursor": "opaque",
+        });
+        let message = match fit(true, json!({ "board": board }), 20_000) {
+            Ok(_) => panic!("the cursor would skip the rows that were cut"),
+            Err(message) => message,
+        };
+        assert!(message.contains("smaller `limit`"), "{message}");
+        // A list beside it is still cut, and both pages stay whole.
+        let payload = json!({ "board": board, "evidence": rows(60, 2000) });
+        let structured = fit(true, payload, 150_000).unwrap().structured.unwrap();
+        assert_eq!(structured["board"], board);
+        assert!(structured["evidence"].as_array().unwrap().len() < 60);
     }
 
     #[test]

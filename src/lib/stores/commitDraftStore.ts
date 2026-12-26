@@ -18,6 +18,7 @@
  * hibernation and reloads via a bounded deferred write flushed on page hide.
  */
 import { writable, type Readable } from "svelte/store";
+import { writtenDraft } from "../commit/commitTemplate";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 
 export const STORAGE_KEY_COMMIT_DRAFTS = "gitpulse.commit-drafts.v1";
@@ -46,14 +47,18 @@ export interface CommitDraftStore extends Readable<string> {
   setActiveTab(tabId: string | null): void;
   /**
    * Hands `fromId`'s draft to `toId`, which is taking its place. The draft
-   * leaves `fromId` either way; a draft `toId` already holds is kept.
+   * leaves `fromId` either way; a draft written in `toId` is kept, while a
+   * commit template nobody edited there gives way.
    */
   move(fromId: string, toId: string): void;
   /** Forgets the drafts of every tab not in `openIds`. */
   retain(openIds: Iterable<string>): void;
   /** Flushes any pending persisted write immediately (no-op when unpersisted). */
   flush(): void;
-  /** Gives the tab `tabId` a draft that was read before its folder moved. */
+  /**
+   * Gives the tab `tabId` a draft that was read before its folder moved. A
+   * draft written there since is kept; an unedited commit template is not one.
+   */
   keep(tabId: string, text: string): void;
   /** Whether any tab currently holds a non-empty commit message draft. */
   hasDrafts(): boolean;
@@ -122,6 +127,8 @@ export function createCommitDraftStore(options: CommitDraftStoreOptions = {}): C
     flushOnPageHide(() => writer.flush());
   }
   const schedulePersist = () => writer?.schedule();
+  // The composer may have put the template in a tab's box before its draft is handed over.
+  const hasWritten = (tabId: string) => writtenDraft(drafts.get(tabId) ?? "") !== "";
 
   return {
     subscribe: active.subscribe,
@@ -145,7 +152,7 @@ export function createCommitDraftStore(options: CommitDraftStoreOptions = {}): C
       const carried = drafts.get(fromId);
       const changed = carried !== undefined;
       drafts.delete(fromId);
-      if (carried !== undefined && !drafts.has(toId)) drafts.set(toId, carried);
+      if (carried !== undefined && !hasWritten(toId)) drafts.set(toId, carried);
       if (changed) schedulePersist();
       sync();
     },
@@ -165,7 +172,7 @@ export function createCommitDraftStore(options: CommitDraftStoreOptions = {}): C
       writer?.flush();
     },
     keep(tabId, text) {
-      if (text === "" || drafts.has(tabId)) return;
+      if (text === "" || hasWritten(tabId)) return;
       drafts.set(tabId, text);
       schedulePersist();
       sync();

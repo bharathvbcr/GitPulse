@@ -109,6 +109,10 @@ pub async fn cmd_get_file_diff(
 /// with the read's own end is not a failure. The answer says whether a live
 /// read was signalled, which no caller needs to act on.
 ///
+/// Also stops a Manvi action by the `run_id` it was started with
+/// (`cmd_manvi_run_action`); there the caller does read the answer, and asks
+/// again while its run has neither registered nor ended.
+///
 /// Reads nothing and writes nothing in the repository, so it is not guarded.
 #[tauri::command(async)]
 pub fn cmd_cancel_read(request_id: String) -> bool {
@@ -309,14 +313,23 @@ pub async fn cmd_verify_tag_signature(
     off_thread(move || verify_tag_signature(&repo_path, &tag_name)).await
 }
 
+/// File text at `commit_id`, or without one from the working tree, or from the
+/// index when `from_index` is set.
 #[tauri::command(async)]
 pub async fn cmd_get_file_content(
     repo_path: String,
     file_path: String,
     commit_id: Option<String>,
+    from_index: Option<bool>,
 ) -> Result<String, IpcError> {
-    off_thread(move || GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref()))
-        .await
+    off_thread(move || {
+        if commit_id.is_none() && from_index == Some(true) {
+            GitReader::get_staged_file_content(&repo_path, &file_path)
+        } else {
+            GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref())
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]

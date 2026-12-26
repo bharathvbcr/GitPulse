@@ -17,10 +17,12 @@
   import { openLinkFromNote } from "../files/openNoteFile";
   import type { NoteFileHost } from "../files/pendingAnchor";
   import {
+    enableTaskCheckboxes,
     findFragmentTarget,
     handleMarkdownClick,
     handleMarkdownKeydown,
     prepareRenderedMarkdown,
+    type MarkdownCheckboxToggleEvent,
     type MarkdownNote,
   } from "../files/markdownLinks";
 
@@ -29,6 +31,7 @@
     note = null,
     class: className = "",
     onOpenFile = undefined,
+    onToggleCheckbox = undefined,
   }: {
     html: string;
     /** Where the note lives; `null` for text that is not a file. */
@@ -40,6 +43,8 @@
      * on the Code page.
      */
     onOpenFile?: NoteFileHost;
+    /** Opt-in handler for interactive GFM task checkboxes; omitted keeps checkboxes read-only. */
+    onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
   } = $props();
 
   let container: HTMLDivElement | undefined = $state();
@@ -90,8 +95,15 @@
       openFile: (path, fragment, at) => void openFile(path, fragment, at),
       copy: copyText,
       report: (message) => (notice = message),
+      onToggleCheckbox,
     });
   }
+
+  $effect(() => {
+    // The boxes are inserted disabled; these are the ones in this document.
+    void prepared;
+    if (container && onToggleCheckbox) return enableTaskCheckboxes(container);
+  });
 
   $effect(() => {
     const el = container;

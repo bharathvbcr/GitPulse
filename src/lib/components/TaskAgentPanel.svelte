@@ -79,6 +79,7 @@
   import { readEventLoopDelay } from "../runtime/loadCadence";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
+  import { MAVI_HINT } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
@@ -125,7 +126,15 @@
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
   let preparePending = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  /** Mavi is being opened with this task. */
+  let toMavi = $state(false);
+  let form = $state<{ launch: () => Promise<void>; sendToMavi: () => Promise<boolean> }>();
+  async function sendToMavi() {
+    if (disabled || dirty || launching || preparePending || toMavi) return;
+    toMavi = true;
+    try { await form?.sendToMavi(); }
+    finally { toMavi = false; }
+  }
 
   let detail = $state<TaskRun | null>(null);
   /**
@@ -802,9 +811,10 @@
       onPending={(next) => { preparePending = next; }}
     />
     <div class="launch-row">
-      <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
+      <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok || toMavi}>
         {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
       </button>
+      <button class="gp-btn" data-variant="secondary" data-size="md" type="button" data-testid="task-agent-mavi" title={dirty ? "Save this task first: Mavi gets its saved revision." : MAVI_HINT} onclick={() => void sendToMavi()} disabled={disabled || dirty || launching || preparePending || toMavi}>{toMavi ? "Opening Mavi…" : "Send to Mavi"}</button>
       {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>
     <p class="meta">The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes. Its process ending never does.</p>

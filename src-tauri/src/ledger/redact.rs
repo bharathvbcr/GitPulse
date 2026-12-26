@@ -447,7 +447,7 @@ impl VendorRewrite {
             .out
             .get_or_insert_with(|| String::with_capacity(text.len()));
         out.push_str(&text[self.copied..from]);
-        out.push_str(&dc_redact::redact_secrets(segment));
+        out.push_str(&vendor_text(segment));
         self.copied = to;
     }
 }
@@ -889,6 +889,58 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// the disk.
 pub fn text(value: &str) -> String {
     redact_value_at_depth(value, 0)
+}
+
+/// What [`full_report`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionReport {
+    /// Exactly [`full_text`] of the input.
+    pub text: String,
+    /// Replacements made: dc-redact's own count, and one more when the
+    /// contextual rules then changed the text.
+    pub spans: usize,
+}
+
+/// Redacts output on its way to a screen, a report or a prompt: process
+/// stderr, error messages, logs. This is the one to use for such text.
+///
+/// [`text`] asks dc-redact about one word at a time, so on its own it lets
+/// through what only a whole line shows: `Bearer <token>` with no header name,
+/// a value behind a name it does not list. dc-redact on its own lets through
+/// what only the context shows: a short bearer token in an `Authorization`
+/// header, `Cookie`, `--password x`. So both are run, and dc-redact first: the
+/// contextual rules can rewrite the start of `name = "value"` in a way that
+/// dc-redact no longer reads as a credential.
+///
+/// The contextual rules also mask ordinary code (`token = parse(x)`) and
+/// prose, so a diff or the agent timeline takes [`vendor_text`] instead.
+pub fn full_text(value: &str) -> String {
+    full_report(value).text
+}
+
+/// [`full_text`], and how many replacements it made.
+pub fn full_report(value: &str) -> RedactionReport {
+    let vendor = vendor_report(value);
+    let redacted = text(&vendor.text);
+    let spans = vendor.spans + usize::from(redacted != vendor.text);
+    RedactionReport {
+        text: redacted,
+        spans,
+    }
+}
+
+/// Redacts only what dc-redact is sure of, for text a person reads as code or
+/// prose: a diff, the agent timeline, a task's title. Leaves `token = foo`
+/// as it is.
+#[allow(clippy::disallowed_methods)]
+pub fn vendor_text(value: &str) -> String {
+    dc_redact::redact_secrets(value)
+}
+
+/// [`vendor_text`], with dc-redact's account of what it replaced.
+#[allow(clippy::disallowed_methods)]
+pub fn vendor_report(value: &str) -> dc_redact::RedactionReport {
+    dc_redact::redact_secrets_report(value)
 }
 
 /// Where a secret is in a text, for a caller that must keep the bytes around it
@@ -1367,7 +1419,7 @@ fn token_spans(value: &str, mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
         if !may_be_token(segment) || !dc_redact::contains_secret(segment) {
             continue;
         }
-        if let Some(changed) = changed_range(segment, &dc_redact::redact_secrets(segment)) {
+        if let Some(changed) = changed_range(segment, &vendor_text(segment)) {
             spans.push(SecretSpan {
                 secret: word.start + changed.start..word.start + changed.end,
                 whole: word,
@@ -1790,6 +1842,7 @@ mod reference {
             .into_owned()
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn redact_vendor_tokens(value: &str) -> String {
         // dc-redact defines a token boundary as whitespace, quote, or comma, but
         // its public helper returns only the first distinct value for one vendor
@@ -3043,7 +3096,7 @@ mod equivalence_tests {
                     continue;
                 }
                 if !dc_redact::contains_secret(segment) {
-                    prop_assert_eq!(dc_redact::redact_secrets(segment), segment);
+                    prop_assert_eq!(vendor_text(segment), segment);
                     prop_assert!(dc_redact::find_secret(segment).is_none());
                 }
             }
@@ -3716,6 +3769,85 @@ mod span_tests {
         #[test]
         fn nothing_text_would_remove_is_left_by_the_spans(value in super::gate_tests::adversarial_text()) {
             check(&value);
+        }
+    }
+}
+
+/// [`full_text`] and [`vendor_text`]: what each caller of the seam relies on.
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const OPAQUE: &str = "a7Hk29LmQp3ZxW8vRt5N";
+
+    /// Each shape is missed by one of the two stages alone.
+    #[test]
+    fn full_text_removes_what_either_stage_alone_lets_through() {
+        for (line, secret) in [
+            ("Authorization: Bearer shorttok".to_string(), "shorttok"),
+            ("Cookie: sid=abc".to_string(), "sid=abc"),
+            ("curl --password hunter2 host".to_string(), "hunter2"),
+            (format!("rejected: Bearer {OPAQUE} expired"), OPAQUE),
+            (format!("Token {OPAQUE}"), OPAQUE),
+            (format!("api_token = \"{OPAQUE}\""), OPAQUE),
+            (format!("{{\"signing_key\":\"{OPAQUE}\"}}"), OPAQUE),
+        ] {
+            let report = full_report(&line);
+            assert!(!report.text.contains(secret), "{line} gave {}", report.text);
+            assert!(report.spans >= 1, "{line}");
+            assert_eq!(report.text, full_text(&line));
+        }
+        let clean = full_report("fatal: could not read from remote repository");
+        assert_eq!(clean.text, "fatal: could not read from remote repository");
+        assert_eq!(clean.spans, 0);
+    }
+
+    #[test]
+    fn a_private_key_body_is_removed_by_both() {
+        for line_break in ["\n", "\\n"] {
+            let key = [
+                concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
+                "MIIE_DUMMY_KEY_LINE_1",
+                "MIIE_DUMMY_KEY_LINE_2",
+                concat!("-----END RSA ", "PRIVATE KEY-----"),
+            ]
+            .join(line_break);
+            let json = serde_json::json!({ "log": key }).to_string();
+            for value in [key.clone(), format!("key dump: {key} done"), json] {
+                for out in [full_text(&value), vendor_text(&value)] {
+                    assert!(!out.contains("DUMMY_KEY_LINE"), "{value} gave {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vendor_text_leaves_code_readable_and_still_removes_tokens() {
+        for code in [
+            "+    let token = parse(input);",
+            "-  password: string;",
+            "+const secret = config.secret;",
+        ] {
+            assert_eq!(vendor_text(code), code);
+        }
+        let jwe = concat!(
+            "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+            "DUMMY_CIPHER.DUMMY_TAG123"
+        );
+        let out = vendor_text(&format!("+const T = \"{jwe}\";"));
+        for part in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(!out.contains(part));
+        }
+    }
+
+    proptest! {
+        /// The count is what callers report as "something was removed".
+        #[test]
+        fn full_text_is_both_stages_in_order(value in super::gate_tests::adversarial_text()) {
+            let report = full_report(&value);
+            prop_assert_eq!(&report.text, &text(&vendor_text(&value)));
+            prop_assert_eq!(report.spans > 0, report.text != value);
         }
     }
 }

@@ -9,6 +9,7 @@ import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
 import { preloadMountForTests } from "./LazyMount.svelte";
 import { loadAgentCommitMenu } from "./lazyLoaders";
+import { functionBody } from "../stores/sourceScan";
 
 beforeAll(() => preloadMountForTests(loadAgentCommitMenu));
 
@@ -76,7 +77,7 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend, skip-hooks, and session attribution choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext)");
+    expect(source).toContain("repoStore.commit(message, isAmending, shown, skipHooks, sessionContext, null, options)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -85,14 +86,29 @@ describe("CommitComposer", () => {
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, true)");
-    // Every other call leaves the override at its default, false.
+    expect(branch).toContain("handleCommit(lastAttemptQuick, shown)");
+    // Every other call leaves the override at its default, null.
     const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*true\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
+    const overriding = calls.filter((call) => /,\s*shown\)$/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, shown)"]);
+    // And it hands back what this refusal showed, not a bare "yes".
+    expect(source).toContain("shown: shownFindings(outcome.cause),");
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)");
+    expect(source).toContain("repoStore.quickCommit(message, shown, skipHooks, sessionContext, options)");
+  });
+
+  it("starts no second commit while one runs in this repository, by button or by keyboard", () => {
+    expect(source).toMatch(/commitRunning = \$derived\(\s*isCommitting \|\|[^;]*\$mutationActivity\[\$currentRepoPath\]\?\.includes\("commit"\)/);
+    const disabled = source.slice(source.indexOf("let commitDisabled"), source.indexOf("let commitTitle"));
+    expect(disabled).toContain("commitRunning ||");
+    const handler = functionBody(source, "handleCommit");
+    expect(handler.indexOf("if (commitRunning) return;")).toBeGreaterThan(-1);
+    expect(handler.indexOf("if (commitRunning) return;")).toBeLessThan(handler.indexOf("isCommitting = true;"));
+    // The shortcut must not flip "include unstaged" on for a commit it does not start.
+    const keys = functionBody(source, "onMessageKeydown");
+    expect(keys.indexOf("if (commitRunning) return;")).toBeGreaterThan(-1);
+    expect(keys.indexOf("if (commitRunning) return;")).toBeLessThan(keys.indexOf("includeUnstaged = true;"));
   });
 
   it("renders the commit session attribution picker and forwards selection changes to repoStore", () => {
@@ -102,7 +118,7 @@ describe("CommitComposer", () => {
     expect(body).toContain("Unattributed");
     expect(source).toContain("repoStore.setSelectedCommitSession");
     expect(source).toContain("resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath)");
-    expect(source).toContain("repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)");
+    expect(source).toContain("repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts, options)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
@@ -325,6 +341,53 @@ describe("CommitComposer", () => {
     );
     const errorBranchEnd = finishCommitBlock.indexOf("return;");
     expect(finishCommitBlock.indexOf("skipHooks = false;")).toBeGreaterThan(errorBranchEnd);
+  });
+
+  it("offers sign-off and a signing choice that both start as Git is configured", () => {
+    const { body } = render(CommitComposer);
+    const signOff = body.match(/<input[^>]*aria-label="Add a Signed-off-by trailer \(--signoff\)"[^>]*>/)?.[0];
+    expect(signOff).toBeDefined();
+    expect(signOff).not.toContain(" checked");
+    expect(body).toContain('aria-label="Commit signing"');
+    expect(body).toMatch(/<option value="git" selected[^>]*>Signing: Git default/);
+
+    // Neither follows the person into another repository, and only the
+    // per-commit choice ends with the commit.
+    const scope = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("async function generateMessage()"),
+    );
+    expect(scope).toContain("signOff = false;");
+    expect(scope).toContain('signing = "git";');
+    const finish = functionBody(source, "finishCommit");
+    expect(finish).toContain('signing = "git";');
+    expect(finish).not.toContain("signOff");
+  });
+
+  it("starts a new message from commit.template without tracking the draft", () => {
+    const effect = source.slice(
+      source.indexOf("const template = commitTemplate;"),
+      source.indexOf("async function generateMessage()"),
+    );
+    // The draft is read inside untrack: tracked, clearing the box would refill it.
+    expect(effect.indexOf("untrack(() => {")).toBeGreaterThan(-1);
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("commitMessage"));
+    expect(effect).toContain("templateDraft(template, commitMessage, startsNewMessage)");
+    expect(source).toContain("if (tabScope.isCurrent(epoch)) commitTemplate = text;");
+    const scope = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("repoStore.commitTemplate(repo)"),
+    );
+    expect(scope).toContain("commitTemplate = null;");
+    expect(functionBody(source, "finishCommit")).toContain('commitDraft.set(commitTemplate ?? "");');
+  });
+
+  it("doesn't commit a template nobody edited, by button or by keyboard", () => {
+    const disabled = source.slice(source.indexOf("let commitDisabled"), source.indexOf("let commitTitle"));
+    expect(disabled).toContain("uneditedTemplate ||");
+    const handler = functionBody(source, "handleCommit");
+    expect(handler.indexOf("if (uneditedTemplate) return;")).toBeGreaterThan(-1);
+    expect(handler.indexOf("if (uneditedTemplate) return;")).toBeLessThan(handler.indexOf("isCommitting = true;"));
   });
 
   it("renders a Co-authors picker trigger backed by recent repository authors and validated custom input", () => {

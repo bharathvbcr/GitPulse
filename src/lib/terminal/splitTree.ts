@@ -11,7 +11,7 @@
  * normalized `[0, 1]` pane boxes and interactive sash descriptors.
  */
 import { MAX_VISIBLE_SESSIONS } from "./attendance";
-import { cleanTabName, type TabKind } from "./tabs";
+import { cleanTabName, type CustomLauncherRef, type TabKind } from "./tabs";
 import { storableAddress } from "../browser/browserSession";
 
 export type SplitDirection = "row" | "col";
@@ -538,10 +538,21 @@ function zoomApplies(root: SplitNode | null, activeId: string | null, zoomedPane
   return (root?.kind === "branch" && hasPane(root, zoomedPaneId)) || (!root && zoomedPaneId === activeId);
 }
 
+/**
+ * The boxes and sashes of every shown pane, as fractions of the pane canvas.
+ *
+ * `viewportHeight` is the height the dock gives the pane area. With it, a
+ * split down gives each side at least the pixels its panes need and shares the
+ * rest by its ratio; the stored ratio is untouched and applies again in full
+ * once the area is tall enough. Without it (0, not measured yet) boxes follow
+ * the ratios alone.
+ */
 export function computeSplitLayout(
   root: SplitNode | null,
   activeId: string | null,
   zoomedPaneId: string | null = null,
+  viewportHeight = 0,
+  minPanePx: number = MIN_PANE_HEIGHT_PX,
 ): {
   panes: Record<string, NormalizedBox>;
   sashes: SashDescriptor[];
@@ -560,12 +571,23 @@ export function computeSplitLayout(
     return { panes, sashes };
   }
 
+  const canvasHeight = viewportHeight > 0 ? Math.max(viewportHeight, stackedMinimum(root, minPanePx)) : 0;
+  /** Side `a`'s share of a branch: its ratio, held to what each side of a split down needs. */
+  const shareOf = (node: SplitBranch, box: NormalizedBox): number => {
+    const r = clampSplitRatio(node.ratio);
+    if (node.direction === "row" || canvasHeight === 0) return r;
+    const height = box.height * canvasHeight;
+    const least = stackedMinimum(node.a, minPanePx) / height;
+    const most = 1 - stackedMinimum(node.b, minPanePx) / height;
+    return Math.min(most, Math.max(least, r));
+  };
+
   const walk = (node: SplitNode, box: NormalizedBox) => {
     if (node.kind === "leaf") {
       panes[node.paneId] = box;
       return;
     }
-    const r = clampSplitRatio(node.ratio);
+    const r = shareOf(node, box);
     if (node.direction === "row") {
       const splitX = box.left + box.width * r;
       sashes.push({
@@ -604,15 +626,15 @@ export function computeSplitLayout(
 export const MIN_PANE_HEIGHT_PX = 200;
 
 /**
- * The height the pane area must be for every visible pane of
- * `computeSplitLayout` to get at least `minPanePx`.
+ * The height the pane area must be for `computeSplitLayout` to be able to
+ * give every visible pane at least `minPanePx`.
  *
  * Pane boxes are fractions of the pane area, so on their own they can only
  * shrink with it: a short dock would squeeze each pane of a split down to a
  * grid of no rows. Laying the panes out on a canvas at least this tall lets
  * the pane area scroll instead. A split right needs its taller side; a split
- * down needs each side's minimum at its own share of the height, which an
- * uneven ratio makes larger than the sum.
+ * down needs the sum of its sides. The ratios do not count: the layout holds
+ * each side to its minimum, so dragging a sash never makes the canvas taller.
  */
 export function minimumSplitHeight(
   root: SplitNode | null,
@@ -621,27 +643,28 @@ export function minimumSplitHeight(
   minPanePx: number = MIN_PANE_HEIGHT_PX,
 ): number {
   if (zoomApplies(root, activeId, zoomedPaneId) || !root || root.kind === "leaf") return minPanePx;
-  const need = (node: SplitNode): number => {
-    if (node.kind === "leaf") return minPanePx;
-    const a = need(node.a);
-    const b = need(node.b);
-    if (node.direction === "row") return Math.max(a, b);
-    const r = clampSplitRatio(node.ratio);
-    return Math.max(a / r, b / (1 - r));
-  };
-  return need(root);
+  return stackedMinimum(root, minPanePx);
+}
+
+function stackedMinimum(node: SplitNode, minPanePx: number): number {
+  if (node.kind === "leaf") return minPanePx;
+  const a = stackedMinimum(node.a, minPanePx);
+  const b = stackedMinimum(node.b, minPanePx);
+  return node.direction === "row" ? Math.max(a, b) : a + b;
 }
 
 /**
- * Spatial neighbor lookup (`⌘⌥←/→/↑/↓`) across arbitrary 2D split geometry.
+ * Spatial neighbor lookup (`⌘⌥←/→/↑/↓`) across arbitrary 2D split geometry,
+ * over the boxes shown in a pane area `viewportHeight` tall.
  */
 export function adjacentPane(
   root: SplitNode | null,
   fromPaneId: string,
   dir: "left" | "right" | "up" | "down",
+  viewportHeight = 0,
 ): string | null {
   if (!root || root.kind !== "branch" || !hasPane(root, fromPaneId)) return null;
-  const { panes } = computeSplitLayout(root, fromPaneId, null);
+  const { panes } = computeSplitLayout(root, fromPaneId, null, viewportHeight);
   const from = panes[fromPaneId];
   if (!from) return null;
 
@@ -687,6 +710,8 @@ export interface PersistedSplitLeafMeta {
   readonly launcher: TabKind;
   readonly slotIndex: number;
   readonly backendSessionId?: string;
+  /** The saved launcher a `shell` tab runs (`TerminalTab.customLauncher`). */
+  readonly customLauncher?: CustomLauncherRef;
   readonly parentSessionId?: string;
   readonly filePath?: string;
   readonly revealLine?: number | null;
@@ -1877,6 +1902,14 @@ function parseRawSplitNode(value: unknown, depth: number): SplitNode | null {
   return null;
 }
 
+/** A saved launcher read back from storage, or null when it is not one. */
+export function parseCustomLauncher(value: unknown): CustomLauncherRef | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, label } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !id || id.length > 64) return null;
+  return { id, label: (typeof label === "string" && cleanTabName(label, 120)) || id };
+}
+
 export function parsePersistedLeaves(rawLeaves: unknown): Record<string, PersistedSplitLeafMeta> {
   const leavesRaw =
     rawLeaves && typeof rawLeaves === "object" && !Array.isArray(rawLeaves)
@@ -1901,11 +1934,13 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
             content: rawSnippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS),
           }
         : undefined;
+    const customLauncher = meta.launcher === "shell" ? parseCustomLauncher(meta.customLauncher) : null;
     const storedUrl = typeof meta.url === "string" && meta.url ? storableAddress(meta.url) : null;
     leaves[id] = {
       launcher: meta.launcher as TabKind,
       slotIndex: typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
       ...(typeof meta.backendSessionId === "string" && meta.backendSessionId ? { backendSessionId: meta.backendSessionId } : {}),
+      ...(customLauncher ? { customLauncher } : {}),
       ...(typeof meta.parentSessionId === "string" && meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
       ...(typeof meta.filePath === "string" && meta.filePath ? { filePath: meta.filePath } : {}),
       ...(typeof meta.revealLine === "number" ? { revealLine: meta.revealLine } : {}),

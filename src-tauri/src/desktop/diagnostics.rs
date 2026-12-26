@@ -494,7 +494,7 @@ fn scrub_json_value(val: &mut Value, ctx: &RedactionContext, tally: &mut ScrubTa
 }
 
 /// Scrubs a single text string through home-path/username stripping, HTTP auth /
-/// URL-credential / query-token regexes, and `dc_redact::redact_secrets_report`.
+/// URL-credential / query-token regexes, and `ledger::redact::vendor_report`.
 pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, usize, Vec<String>) {
     static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
@@ -616,7 +616,7 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     }
 
     // 5. Canonical dc-redact pass over every line.
-    let dc_report = dc_redact::redact_secrets_report(&text);
+    let dc_report = crate::ledger::redact::vendor_report(&text);
     redactions += dc_report.spans;
     for kind in dc_report.kinds {
         kinds.push(kind.to_owned());

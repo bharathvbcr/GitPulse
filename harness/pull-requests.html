@@ -24,29 +24,171 @@
 
       const HEAD = "c".repeat(40);
       const LONG_BODY = "word ".repeat(40);
+      let pr10Body = "## Verification\n- [ ] Run unit tests\n- [x] Verify CSP";
       const detail = number => ({
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
         url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
-        body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
+        body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : "Adds repository search.",
+        body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
       });
+      const renderMockMarkdown = (text) => {
+        const lines = String(text ?? "").split(/\r?\n/);
+        const out = [];
+        let inList = false;
+        const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        for (const line of lines) {
+          const task = /^\s*-\s+\[([ xX])\]\s*(.*)$/.exec(line);
+          if (task) {
+            if (!inList) { out.push("<ul>"); inList = true; }
+            const checked = task[1].toLowerCase() === "x" ? ' checked=""' : "";
+            out.push(`<li><input disabled="" type="checkbox"${checked}> ${esc(task[2])}</li>`);
+            continue;
+          }
+          if (inList) { out.push("</ul>"); inList = false; }
+          if (line.startsWith("## ")) out.push(`<h2>${esc(line.slice(3))}</h2>`);
+          else if (line.trim()) out.push(`<p>${esc(line)}</p>`);
+        }
+        if (inList) out.push("</ul>");
+        return { html: out.join("\n"), headings: [], frontmatter: [], omittedBytes: 0 };
+      };
+      const timelinePage1 = [
+        {
+          id: "IC_1", kind: "issue_comment", author: "ada",
+          body: "Initial walkthrough notes with **Markdown**.\n- [ ] Read-only task in comment",
+          body_truncated: false, created_at: "2026-12-14T10:00:00Z",
+          url: "https://github.com/acme/gitpulse/pull/7#issuecomment-1",
+          state: "", review_comments: [], review_comments_truncated: false,
+        },
+        {
+          id: "PRR_1", kind: "review", author: "grace",
+          body: "Looks clean overall, one inline question.",
+          body_truncated: false, created_at: "2026-12-14T11:00:00Z",
+          url: "https://github.com/acme/gitpulse/pull/7#pullrequestreview-1",
+          state: "CHANGES_REQUESTED",
+          review_comments: [
+            {
+              id: "PRRC_1", author: "grace", body: "Please check cursor validation here.",
+              body_truncated: false, path: "src-tauri/src/github/mod.rs", line: 3120,
+              created_at: "2026-12-14T10:59:00Z",
+              url: "https://github.com/acme/gitpulse/pull/7#discussion_r1",
+            },
+          ],
+          review_comments_truncated: false,
+        },
+      ];
+      const timelinePage2 = [
+        {
+          id: "IC_2", kind: "issue_comment", author: "linus",
+          body: "Second page reply confirming pagination works.",
+          body_truncated: false, created_at: "2026-12-14T12:00:00Z",
+          url: "https://github.com/acme/gitpulse/pull/7#issuecomment-2",
+          state: "", review_comments: [], review_comments_truncated: false,
+        },
+      ];
+      /** #7's review threads; thread actions edit them, as GitHub would. */
+      const reviewThreads = [
+        {
+          id: "PRRT_1", path: "src/search.ts", line: 2, original_line: 2, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: false, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T1", author: "grace", body: "Bound this query.", body_truncated: false,
+            path: "src/search.ts", line: 2, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r2",
+          }],
+        },
+        {
+          id: "PRRT_2", path: "src/search.ts", line: null, original_line: 40, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: true, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T2", author: "linus", body: "This moved.", body_truncated: false,
+            path: "src/search.ts", line: 40, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r3",
+          }],
+        },
+      ];
+      let threadReads = 0;
+      /** Comments sent from here; they follow the last page. */
+      const posted = [];
       const sent = [];
+      let timelineCalls = 0;
       let views = 0;
       /** The next action gh refuses, with gh's own words. */
       let refuseNext = null;
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
       let failView10 = true;
+      /** While set, a sent action answers only once this resolves. */
+      let holdAction = null;
+      const fileEntry = (filename, patch) => ({ filename, previous_filename: null, status: "modified", additions: 1, deletions: 0, patch });
+      const filePatch = (path, text) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +7 @@\n+${text}\n`;
+      /** Files whose diff was asked for on its own. */
+      const fileDiffs = [];
+      /** The second page of files fails once. */
+      let failFilesPage2 = true;
       mockIPC((cmd, args) => {
         switch (cmd) {
+          case "cmd_markdown_render":
+            return renderMockMarkdown(args.text);
           case "cmd_github_pr_view":
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_timeline":
+            timelineCalls += 1;
+            if (args.after === "cursor-page-2") {
+              return { number: args.number, items: [...posted], total_count: 3 + posted.length, has_next_page: false, end_cursor: null };
+            }
+            if (args.after === "cursor-page-1") {
+              return { number: args.number, items: timelinePage2, total_count: timelinePage1.length + timelinePage2.length, has_next_page: false, end_cursor: "cursor-page-2" };
+            }
+            return { number: args.number, items: [...timelinePage1], total_count: timelinePage1.length + timelinePage2.length, has_next_page: true, end_cursor: "cursor-page-1" };
+          case "cmd_github_pr_diff":
+            // #9 is too large: its diff comes back cut, and #10's is refused whole.
+            if (args.number === 10) throw new Error("HTTP 406: Sorry, the diff exceeded the maximum number of files (300).");
+            if (args.number === 9) return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024 };
+            return {
+              number: args.number, truncated: false, total_bytes: 120,
+              patch: "diff --git a/src/search.ts b/src/search.ts\n--- a/src/search.ts\n+++ b/src/search.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+const b = query();\n",
+            };
+          case "cmd_github_pr_files":
+            if (args.page === 2 && failFilesPage2) { failFilesPage2 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
+            return args.page === 2
+              ? { number: args.number, page: 2, has_more: false, files: [fileEntry("src/last.ts", "@@ -0,0 +7 @@\n+last file")] }
+              : { number: args.number, page: 1, has_more: true, files: [
+                  fileEntry("src/first.ts", "@@ -0,0 +7 @@\n+first file"),
+                  fileEntry("src/second.ts", "@@ -0,0 +7 @@\n+second file"),
+                  fileEntry("src/huge.ts", null),
+                ] };
+          case "cmd_github_pr_file_diff":
+            fileDiffs.push(args.filePath);
+            return { number: args.number, file_path: args.filePath, patch: filePatch(args.filePath, "huge file"), truncated: false, total_bytes: 90, found: true };
+          case "cmd_github_pr_threads":
+            threadReads += 1;
+            return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
+            if (args.action.kind === "comment") {
+              posted.push({
+                id: `IC_NEW_${sent.length}`, kind: "issue_comment", author: "reviewer",
+                body: args.action.body, body_truncated: false, created_at: "2026-12-14T13:00:00Z",
+                url: `https://github.com/acme/gitpulse/pull/${args.action.number}#issuecomment-new`,
+                state: "", review_comments: [], review_comments_truncated: false,
+              });
+            }
+            if (args.action.kind === "reply_thread") {
+              const thread = reviewThreads.find(t => t.id === args.action.thread_id);
+              thread.comments.push({ ...thread.comments[0], id: `PRRC_NEW_${sent.length}`, author: "reviewer", body: args.action.body });
+            }
+            if (args.action.kind === "resolve_thread") {
+              reviewThreads.find(t => t.id === args.action.thread_id).is_resolved = args.action.resolved;
+            }
+            if (args.action.kind === "toggle_checklist_item" && args.action.number === 10) {
+              pr10Body = pr10Body.replace("- [ ] Run unit tests", "- [x] Run unit tests");
+            }
+            if (holdAction) return holdAction.then(() => ({ policy: null, output: `done ${args.action.kind}` }));
             return { policy: null, output: `done ${args.action.kind}` };
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
@@ -132,11 +274,12 @@
         }
       }, { shouldMockEvents: true });
 
-      const { mount, tick } = await import("svelte");
+      const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");
       const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
       const { createChecks } = await import("./checks.ts");
       const Host = (await import("./PullRequestHost.svelte")).default;
+      const Detail = (await import("../src/lib/components/github/PullRequestDetail.svelte")).default;
       let changed = 0;
       /** What each action reported to the list that reloads, in order. */
       const changedMessages = [];
@@ -281,6 +424,152 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- conversation tab: lazy paginated timeline & standalone comment ---
+          check("conversation timeline is lazy-loaded only when the tab is opened", () => timelineCalls === 0);
+          open.querySelector('[data-testid="pr-tab-conversation"]').click();
+          await until(() => open.querySelector('[data-testid="pr-timeline-list"]')?.textContent.includes("Initial walkthrough notes"));
+          check("conversation renders issue comments, reviews, and inline review comments", () =>
+            open.textContent.includes("changes requested") &&
+            open.textContent.includes("src-tauri/src/github/mod.rs:3120") &&
+            open.textContent.includes("Please check cursor validation here."));
+          check("checkboxes inside timeline comments stay read-only and disabled", () => {
+            const commentBox = open.querySelector('[data-testid="pr-timeline-list"] input[type="checkbox"]');
+            return !!commentBox && commentBox.disabled === true && !commentBox.hasAttribute("data-task-index");
+          });
+          open.querySelector('[data-testid="pr-timeline-load-more"]').click();
+          await until(() => open.textContent.includes("Second page reply confirming pagination works."));
+          check("Load more appends the next GraphQL page", () =>
+            open.textContent.includes("Second page reply confirming pagination works.") &&
+            !open.querySelector('[data-testid="pr-timeline-load-more"]'));
+
+          await set(open.querySelector('textarea[aria-label="Discussion comment for #7"]'), "Following up from Waylode");
+          open.querySelector('[data-testid="pr-post-comment-btn"]').click();
+          await until(() => !!prompt());
+          check("standalone comment asks for confirmation with its text", () =>
+            prompt().options.title === "Post Pull Request Comment" &&
+            prompt().options.message.includes("Following up from Waylode"));
+          completePrompt(true);
+          await until(() => open.textContent.includes("Following up from Waylode"));
+          check("confirmed standalone comment sends kind=comment and refreshes timeline", () =>
+            sent.some(a => a.kind === "comment" && a.number === 7 && a.body === "Following up from Waylode"));
+          check("and the pages already loaded stay", () =>
+            open.textContent.includes("Initial walkthrough notes") && open.textContent.includes("Second page reply") &&
+            open.textContent.includes("Showing 4 of 4 entries"));
+
+          // --- review threads on the diff: read, reply, resolve ----------------
+          check("review threads are read only when the Files tab is opened", () => threadReads === 0);
+          [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
+          const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
+          await until(() => !!card("PRRT_1") && !!card("PRRT_2"));
+          check("a thread sits under its line, and an outdated one is listed above the files", () =>
+            !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
+            open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
+            card("PRRT_2").textContent.includes("src/search.ts:40"));
+          check("and the header counts the unresolved ones", () =>
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "2 unresolved threads");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-open"]').click();
+          await tick();
+          await set(card("PRRT_1").querySelector("textarea"), "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          check("a reply is quoted before it is sent", () =>
+            prompt().options.message.includes("Bounded now") && !sent.some(a => a.kind === "reply_thread"));
+          completePrompt(false); await wait(); await tick();
+          check("a cancelled reply sends nothing and keeps its text", () =>
+            !sent.some(a => a.kind === "reply_thread") && card("PRRT_1").querySelector("textarea").value === "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
+          check("a confirmed reply goes to its thread and is shown there", () => {
+            const reply = sent.find(a => a.kind === "reply_thread");
+            return reply.number === 7 && reply.thread_id === "PRRT_1" && reply.body === "Bounded now" && card("PRRT_1").textContent.includes("Bounded now");
+          });
+          card("PRRT_1").querySelector('[data-testid="review-thread-resolve"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("Resolved"));
+          check("a resolved thread folds up and leaves the count", () =>
+            sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
+            card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
+
+          // --- a row closed while its comment is on the way ---------------------
+          const openRow = async () => {
+            const row = mount(Detail, {
+              target: document.querySelector("#app"),
+              props: { repoPath: "/fixture/GitPulse", number: 11, slug: "acme/gitpulse", onChanged: message => changedMessages.push(message) },
+            });
+            await until(() => pane(11)?.querySelector('[data-testid="pr-tab-conversation"]'));
+            pane(11).querySelector('[data-testid="pr-tab-conversation"]').click();
+            await until(() => pane(11).querySelector('textarea[aria-label="Discussion comment for #11"]'));
+            return row;
+          };
+          const commentBox11 = () => pane(11).querySelector('textarea[aria-label="Discussion comment for #11"]');
+          let release;
+          holdAction = new Promise(resolve => { release = resolve; });
+          let row = await openRow();
+          await set(commentBox11(), "Sent once");
+          pane(11).querySelector('[data-testid="pr-post-comment-btn"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.some(a => a.kind === "comment" && a.number === 11));
+          await unmount(row);
+          const beforeRelease = changedMessages.length;
+          holdAction = null;
+          release();
+          await until(() => changedMessages.length > beforeRelease);
+          row = await openRow();
+          check("a comment posted after its row closed is not offered again", () => commentBox11().value === "");
+          await unmount(row);
+
+          // --- interactive checklist toggle in PR description (#10) ------------
+          await until(() => pane(10).querySelector('[data-testid="pr-description-body"] input[type="checkbox"][data-task-index="0"]'));
+          const firstTask = pane(10).querySelector('[data-testid="pr-description-body"] input[type="checkbox"][data-task-index="0"]');
+          check("PR description task checkbox is interactive when not truncated", () => !firstTask.disabled);
+          firstTask.click();
+          await until(() => !!prompt());
+          check("toggling a checklist item confirms the exact task before sending", () =>
+            prompt().options.title === "Update Pull Request Checklist" &&
+            prompt().options.message.includes("Run unit tests"));
+          completePrompt(true);
+          await until(() => sent.some(a => a.kind === "toggle_checklist_item" && a.number === 10));
+          check("checklist toggle sends the item and the body it was shown in", () => {
+            const toggle = sent.find(a => a.kind === "toggle_checklist_item" && a.number === 10);
+            return toggle.item_index === 0 && toggle.expected_checked === false && toggle.expected_body.includes("- [ ] Run unit tests");
+          });
+
+          // --- a diff too large to load whole is read file by file (#9) ---------
+          const fileRow = (root, path) => [...root.querySelectorAll("button[aria-expanded]")].find(node => node.textContent.includes(path));
+          const filesTab = root => [...root.querySelectorAll('[role="tab"]')].find(node => node.textContent.trim().startsWith("Files"));
+          filesTab(pane(9)).click();
+          await until(() => !!pane(9).querySelector('[data-testid="pr-files-listed"]'));
+          check("a cut diff lists its files, the ones past the cut included", () =>
+            pane(9).textContent.includes("first file") && pane(9).textContent.includes("second file") && !!fileRow(pane(9), "src/huge.ts"));
+          check("a file GitHub left out offers its diff instead of reading it", () =>
+            fileDiffs.length === 0 && !!button(pane(9), "Load diff"));
+          fileRow(pane(9), "src/first.ts").click();
+          // A short list starts open, so close the file and open it again.
+          fileRow(pane(9), "src/huge.ts").click();
+          await tick();
+          fileRow(pane(9), "src/huge.ts").click();
+          await until(() => pane(9).textContent.includes("huge file"));
+          check("opening a file GitHub left out loads that file once", () => fileDiffs.join() === "src/huge.ts");
+          check("and leaves the other files as the reader had them", () =>
+            fileRow(pane(9), "src/first.ts").getAttribute("aria-expanded") === "false" && pane(9).textContent.includes("second file"));
+          check("a loaded file takes review comments on its own lines", () =>
+            !!pane(9).querySelector('button[aria-label="Comment on src/huge.ts:7"]'));
+          pane(9).querySelector('[data-testid="pr-files-load-more"]').click();
+          await until(() => !!button(pane(9), "Try again"));
+          check("a page that fails keeps the files already listed", () => pane(9).textContent.includes("huge file"));
+          button(pane(9), "Try again").click();
+          await until(() => !!fileRow(pane(9), "src/last.ts"));
+          check("the next page adds its files, and the last one ends the list", () =>
+            pane(9).textContent.includes("huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
+          filesTab(pane(10)).click();
+          await until(() => !!pane(10).querySelector('[data-testid="pr-files-listed"]'));
+          check("a diff GitHub refuses whole is listed the same way", () => pane(10).textContent.includes("first file"));
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();

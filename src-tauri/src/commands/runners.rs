@@ -4,7 +4,7 @@
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;
-use crate::runner::bundle::SnapshotReview;
+use crate::runner::bundle::{RunnerQuarantineAccepted, RunnerQuarantineEntry, SnapshotReview};
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
@@ -332,6 +332,65 @@ pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview,
     off_thread(move || {
         RunnerService::global()
             .bring_back(&session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// The work brought back into a repository that waits for a review.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_list(
+    repo_path: String,
+) -> Result<Vec<RunnerQuarantineEntry>, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_list(&repo_path)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// The files, patch and possible secrets of one piece of brought-back work.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_review(
+    repo_path: String,
+    id: String,
+) -> Result<SnapshotReview, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_review(&repo_path, &id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Puts a local branch at brought-back work, after a system dialog and the write gate.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_accept(
+    repo_path: String,
+    id: String,
+    branch: String,
+) -> Result<Guarded<RunnerQuarantineAccepted>, IpcError> {
+    off_thread(move || {
+        let (verdict, output) = RunnerService::global()
+            .quarantine_accept(&repo_path, &id, &branch, &mut |argv| {
+                guard_argv(&repo_path, argv).map_err(CommandError::from)
+            })
+            .map_err(CommandError::from)?;
+        Ok(Guarded {
+            policy: verdict.unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
+/// Deletes brought-back work from quarantine, after a system dialog.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_reject(repo_path: String, id: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_reject(&repo_path, &id)
             .map_err(CommandError::from)
     })
     .await

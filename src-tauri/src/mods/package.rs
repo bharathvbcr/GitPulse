@@ -181,38 +181,22 @@ impl Drop for StageDir {
     }
 }
 
-/// Reads a regular UTF-8 file without following symlinks and without allocating
-/// more than `max_bytes + 1` bytes. Rejects symlinks, FIFOs, device nodes, and
-/// directories before calling `open`, so special files cannot block the thread.
-fn read_bounded_regular_file(
-    path: &Path,
-    max_bytes: usize,
-    missing_error: Option<&str>,
-) -> Result<String, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(missing_error
-                .map(str::to_string)
-                .unwrap_or_else(|| e.to_string()));
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+/// Opens a mod's file and says how long it is. Rejects symlinks, FIFOs, device
+/// nodes, and directories before calling `open`, so special files cannot block
+/// the thread.
+pub(super) fn open_regular_file(path: &Path) -> std::io::Result<(fs::File, u64)> {
+    let meta = fs::symlink_metadata(path)?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
-        return Err("Symlinks are disallowed inside installed mods".into());
+        return Err(std::io::Error::other(
+            "Symlinks are disallowed inside installed mods",
+        ));
     }
     if !file_type.is_file() {
-        return Err(format!(
-            "Mod manifest must be a regular file: '{}'",
+        return Err(std::io::Error::other(format!(
+            "Mod files must be regular files: '{}'",
             path.display()
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "Manifest exceeds {max_bytes} byte maximum ({} bytes)",
-            meta.len()
-        ));
+        )));
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
@@ -221,7 +205,30 @@ fn read_bounded_regular_file(
         use std::os::unix::fs::OpenOptionsExt;
         open_opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = open_opts.open(path).map_err(|e| e.to_string())?;
+    Ok((open_opts.open(path)?, meta.len()))
+}
+
+/// Reads a regular UTF-8 file without following symlinks and without allocating
+/// more than `max_bytes + 1` bytes.
+pub(super) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    missing_error: Option<&str>,
+) -> Result<String, String> {
+    let (file, len) = match open_regular_file(path) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_error
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string()));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if len > max_bytes as u64 {
+        return Err(format!(
+            "Manifest exceeds {max_bytes} byte maximum ({len} bytes)"
+        ));
+    }
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)

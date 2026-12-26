@@ -527,7 +527,7 @@ describe("the two header rows", () => {
   it("orders the host-wide chips Manvi then Diagnostics, last, so the badge sits at the corner", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
     expect(row.indexOf("load={loadHarnessBadge}")).toBeGreaterThan(-1);
-    expect(row.indexOf("load={loadHarnessBadge}")).toBeLessThan(row.indexOf('aria-label="Open Diagnostics"'));
+    expect(row.indexOf("load={loadHarnessBadge}")).toBeLessThan(row.indexOf('badgedIconLabel("Open Diagnostics"'));
   });
 
   it("keeps only the compact Manvi chip in the title bar, and only where the status bar is not showing it", () => {
@@ -669,6 +669,59 @@ describe("agent settings deep-links", () => {
   });
 });
 
+describe("detached popout windows are not the main window", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { script } = scriptAndTemplate(source);
+  const mainSource = readFileSync(join(here, "main.ts"), "utf8");
+
+  it("leaves the quit request, the exit guard, the native menu and main-ready to main", () => {
+    // The quit request reaches every window; a popout that answered it would
+    // settle a quit the main window never saw.
+    expect(script).toMatch(
+      /const exitListenReady = isPopoutMode\s*\?\s*Promise\.resolve\(\)\s*:\s*listen<void>\("gitpulse-exit-requested"/,
+    );
+    const menuSync = script.indexOf("createMenuSync(");
+    expect(menuSync).toBeGreaterThan(-1);
+    expect(script.slice(script.lastIndexOf("if (", menuSync), menuSync)).toContain(
+      "if (isTauri() && !isPopoutMode)",
+    );
+    const mainReady = script.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    expect(mainReady).toBeGreaterThan(-1);
+    expect(script.slice(script.lastIndexOf("if (isTauri()", mainReady), mainReady)).toContain(
+      "if (isTauri() && !isPopoutMode)",
+    );
+    expect(script).toContain("takePendingOpen: isPopoutMode ? async () => null : takePendingOpen");
+  });
+
+  it("does not hear browse, kickoff or child-spawn requests in a popout", () => {
+    expect(mainSource).toContain("parsePopoutQuery(window.location.search) !== null");
+    const gate = mainSource.indexOf("if (isTauri() && !stage1Bench && !isPopoutMode)");
+    expect(gate).toBeGreaterThan(-1);
+    for (const install of ["installBrowseRequests()", "installAgentKickoffRequests()", "installChildSpawnListener()"]) {
+      expect(mainSource.indexOf(install), install).toBeGreaterThan(gate);
+    }
+  });
+
+  it("grants a popout none of the main-only lifecycle and menu commands", () => {
+    const popout = JSON.parse(
+      readFileSync(join(here, "..", "src-tauri", "capabilities", "popout.json"), "utf8"),
+    ) as { permissions: string[] };
+    for (const permission of [
+      "allow-cmd-exit-app",
+      "allow-cmd-exit-request-answer",
+      "allow-cmd-set-exit-guard-ready",
+      "allow-cmd-main-hibernate",
+      "allow-cmd-main-ready",
+      "allow-cmd-webview-idle-hint",
+      "allow-cmd-set-menu-state",
+      "allow-cmd-set-recent-menu",
+      "allow-cmd-take-pending-open",
+    ]) {
+      expect(popout.permissions, permission).not.toContain(permission);
+    }
+  });
+});
+
 describe("startup chunk warming", () => {
   it("warms the Code and History views with the shared loaders, through the same idle schedule", () => {
     // The loader identities LazyView mounts with, so the warmed import is the one it reuses.
@@ -680,5 +733,34 @@ describe("startup chunk warming", () => {
     // Both startup paths (cold and waking from hibernation) warm the same set.
     expect(source.match(/warmStartupChunks\(\);/g)).toHaveLength(2);
     expect(source).not.toMatch(/\bwarmLazyChunks\(\);/);
+  });
+});
+
+describe("files changed on disk", () => {
+  it("reach the open documents from watcher events and from the status poll", () => {
+    const { script } = scriptAndTemplate(source);
+    const at = script.indexOf("const fileDerivedTargets = {");
+    expect(at).toBeGreaterThan(-1);
+    const targets = script.slice(at, script.indexOf("};", at));
+    expect(targets).toMatch(/openDocuments: \(repo: string, touched: RepoChange \| null\) =>\s+void refreshHeldDocuments\(repo, touched\)/);
+    expect(script.match(/\.\.\.fileDerivedTargets/g)).toHaveLength(2);
+  });
+
+  it("tell the repository store what changed, so an edit costs a status read", () => {
+    const { script } = scriptAndTemplate(source);
+    expect(script).toContain("repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),");
+  });
+});
+
+describe("coverage report writes", () => {
+  it("reach the coverage metric only, and only for an approved repository", () => {
+    const { script } = scriptAndTemplate(source);
+    const at = script.indexOf('listen<CoverageArtifactsChangedPayload>("coverage-artifacts-changed"');
+    expect(at).toBeGreaterThan(-1);
+    const handler = script.slice(at, script.indexOf(").then(", at));
+    expect(handler).toContain("tab.trustRequired === true");
+    expect(handler).toContain("if (!blocked) handleCoverageArtifactsChanged(path)");
+    expect(handler).not.toContain("handleRepoChanged");
+    expect(script).toMatch(/coverageArtifactsListenReady,\n/);
   });
 });

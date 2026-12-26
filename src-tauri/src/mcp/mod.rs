@@ -95,6 +95,7 @@ mod worktree_seed_tests;
 
 use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
+use devmap_query::contract::with_repository_output;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -797,6 +798,18 @@ tool_args! {
     struct TaskViewArgs {
         repo_path: String = repo_spec(),
         task_id: Option<String> = path_spec("Optional task id to filter evidence, gaps, and runs"),
+        tasks_limit: Option<u64> = Spec::int(
+            "Maximum board tasks to return (default 50, max 200)",
+            1,
+            200,
+        ),
+        tasks_cursor: Option<String> = Spec::chars("tasks_next_cursor from a previous page", 1, 180),
+        runs_limit: Option<u64> = Spec::int(
+            "Maximum board runs to return, newest first (default 20, max 200)",
+            1,
+            200,
+        ),
+        runs_cursor: Option<String> = Spec::chars("runs_next_cursor from a previous page", 1, 180),
     }
 }
 
@@ -1184,7 +1197,7 @@ tool_args! {
             1024,
         ),
         resume_conversation_id: Option<String> = Spec::bytes(
-            "Optional native conversation UUID to resume an existing agent session ('claude' or 'agy')",
+            "Optional native conversation UUID to resume an existing agent session ('claude', 'agy' or 'codex')",
             1,
             64,
         ),
@@ -2286,7 +2299,7 @@ tool_args! {
             128,
         ),
         mode: Option<String> = Spec::one_of(
-            "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository",
+            "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository but the shells a person opened",
             TEARDOWN_MODES,
         ),
         force_busy: Option<bool> = Spec::flag(
@@ -2896,7 +2909,7 @@ tool_args! {
     struct PrSyncArgs {
         repo_path: String = repo_spec(),
         remote: Option<String> = path_spec(
-            "Optional Git remote name to fetch PR refs from (default: origin)",
+            "Optional Git remote name to fetch PR refs from (default: the remote pull requests are read from)",
         ),
         pr_numbers: Option<Vec<String>> = Spec::bytes_array(
             "Optional subset of pull request numbers as decimal strings to fetch",
@@ -3185,6 +3198,10 @@ fn codeintel_output() -> Value {
             "total": { "type": "integer" },
             "shown": { "type": "integer" },
             "truncated": { "type": "boolean" },
+            "note": { "type": ["string", "null"] },
+            "dead_clusters": { "type": ["array", "null"], "description": "Dead symbols only: groups of symbols that reference only each other. Empty: the scan found none; absent: it did not run (`dead_clusters_incomplete` says why)." },
+            "excluded": { "type": ["object", "null"], "description": "Dead symbols only: uncalled symbols not listed, counted by language and reason. A short list is not a clean one while these are high." },
+            "unresolved_namesakes": { "type": ["object", "null"], "description": "Impact only: call sites that name the target and could not be bound to it. Candidates to check before calling it unused, not callers." },
             "overlay_note": { "type": ["string", "null"], "description": "Present when uncommitted-overlay symbols were included by a fallback scan, or the overlay or live change list was unreadable, failed or capped: the answer is then not a plain index read. Not an early stop (that is `walk_incomplete`)." }
         },
         "required": ["available", "source_freshness", "items", "total", "shown", "truncated"]
@@ -3877,7 +3894,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_task_view",
             "Task view",
-            "Read reconciled task state across BOTH the per-repo dc-store (.devcouncil/state.sqlite leases, evidence, gaps, verification runs) AND the profile Waylode board (workbench.sqlite tasks and recent managed runs under `board`). Never acquires a lease. An evidence row's `data_json` and a gap's `evidence_json` over 16 KiB are cut without changing what kind of JSON they hold: the row's `data_json_truncated` (`{kept, total, bytes}`) says so, and is null when whole.",
+            "Read reconciled task state across BOTH the per-repo dc-store (.devcouncil/state.sqlite leases, evidence, gaps, verification runs) AND the profile Waylode board (workbench.sqlite tasks and recent managed runs under `board`). Never acquires a lease. An evidence row's `data_json` and a gap's `evidence_json` over 16 KiB are cut without changing what kind of JSON they hold: the row's `data_json_truncated` (`{kept, total, bytes}`) says so, and is null when whole. The board's tasks and its runs (newest first) come a page at a time: while `tasks_truncated` or `runs_truncated` is true, pass `tasks_next_cursor` as `tasks_cursor` or `runs_next_cursor` as `runs_cursor` for the next page.",
             TaskViewArgs::properties(),
             &TaskViewArgs::required(),
             json!({
@@ -3892,11 +3909,19 @@ fn build_tools() -> Vec<Value> {
                             "available": { "type": "boolean" },
                             "profile_path": { "type": "string" },
                             "tasks": { "type": "array" },
+                            "tasks_truncated": { "type": "boolean" },
+                            "tasks_next_cursor": { "type": ["string", "null"] },
                             "runs": { "type": "array" },
-                            "total": { "type": "integer", "minimum": 0 },
+                            "runs_truncated": { "type": "boolean" },
+                            "runs_next_cursor": { "type": ["string", "null"] },
+                            "runs_total": { "type": "integer", "minimum": 0 },
+                            "total": { "type": "integer", "minimum": 0, "description": "Tasks on the board, all pages" },
                             "error": { "type": "string" }
                         },
-                        "required": ["available", "profile_path", "tasks", "runs", "total", "error"]
+                        "required": [
+                            "available", "profile_path", "tasks", "tasks_truncated", "tasks_next_cursor",
+                            "runs", "runs_truncated", "runs_next_cursor", "runs_total", "total", "error"
+                        ]
                     }
                 }
             }),
@@ -5498,7 +5523,7 @@ fn build_tools() -> Vec<Value> {
         open_world(destructive_tool(
             "waylode_session_teardown",
             "Wrap up idle/kickoff terminal sessions, managed runs, and peer registrations",
-            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close a repo-scoped terminal session (terminal_session_id) or all idle non-caller terminal sessions (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim",
+            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close a repo-scoped terminal session (terminal_session_id) or all idle non-caller terminal sessions but the shells a person opened (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim",
             SessionTeardownArgs::properties(),
             &SessionTeardownArgs::required(),
             json!({
@@ -5641,10 +5666,12 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "default_branch": { "type": "string" },
                     "total_branches": { "type": "integer", "minimum": 0 },
-                    "truncated": { "type": "boolean" },
+                    "truncated": { "type": "boolean", "description": "Some branches could not be placed, or the list was cut to fit" },
+                    "unresolved_branches": { "type": "integer", "minimum": 0, "description": "Branches listed without a parent because the history walk did not get to one, not because they have none" },
+                    "walk_incomplete": { "type": "boolean" },
                     "nodes": { "type": "array" }
                 },
-                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
+                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "unresolved_branches", "walk_incomplete", "nodes"]
             }),
         ),
         tool(
@@ -5736,7 +5763,7 @@ fn build_tools() -> Vec<Value> {
             "Search symbols across indexed code files via in-process devmap",
             SearchArgs::properties(),
             &SearchArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_impact",
@@ -5744,7 +5771,7 @@ fn build_tools() -> Vec<Value> {
             "Compute downstream blast radius / affected callers for a symbol or file",
             CodeintelImpactArgs::properties(),
             &CodeintelImpactArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_dependencies",
@@ -5752,7 +5779,7 @@ fn build_tools() -> Vec<Value> {
             "What a file depends on — the mirror of impact. Answers outgoing edges from the devmap code graph",
             CodeintelDependenciesArgs::properties(),
             &CodeintelDependenciesArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_trace",
@@ -5760,7 +5787,7 @@ fn build_tools() -> Vec<Value> {
             "Shortest edge path between two symbols in the devmap code graph",
             CodeintelTraceArgs::properties(),
             &CodeintelTraceArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_dead_symbols",
@@ -5768,7 +5795,7 @@ fn build_tools() -> Vec<Value> {
             "Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_suspects",
@@ -5779,7 +5806,7 @@ fn build_tools() -> Vec<Value> {
             // [`crate::codeintel::CodeintelSuspectsPayload`]: the ranked list
             // and what was examined, kept together because `scope` is what
             // tells an empty list that is a finding from one that was cut short.
-            json!({
+            with_repository_output(json!({
                 "type": "object",
                 "properties": {
                     "response": codeintel_output(),
@@ -5797,7 +5824,7 @@ fn build_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["response", "scope"]
-            }),
+            })),
         ),
         tool(
             "waylode_codeintel_blast",
@@ -5805,7 +5832,7 @@ fn build_tools() -> Vec<Value> {
             "Compute bounded forward blast radius over the devmap code graph for working-tree changes or a specified revision range, preserving unattributed ranges, affected tests, and completeness guarantees",
             CodeintelBlastArgs::properties(),
             &CodeintelBlastArgs::required(),
-            json!({
+            with_repository_output(json!({
                 "type": "object",
                 "properties": {
                     "response": codeintel_output(),
@@ -5824,7 +5851,7 @@ fn build_tools() -> Vec<Value> {
                     "response", "change", "complete", "seeds", "unattributed",
                     "impacted", "files", "modules", "affected_tests", "owners", "scope"
                 ]
-            }),
+            })),
         ),
         tool(
             "waylode_provenance",
@@ -8546,61 +8573,71 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_search" => {
             let a: SearchArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::search(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.query,
-                a.budget
-            )))
+                json!(crate::codeintel::search(&a.repo_path, &a.query, a.budget)),
+            ))
         }
         "waylode_codeintel_impact" => {
             let a: CodeintelImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.target,
-                a.budget
-            )))
+                json!(crate::codeintel::impact(&a.repo_path, &a.target, a.budget)),
+            ))
         }
         "waylode_codeintel_dependencies" => {
             let a: CodeintelDependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.file_path,
-                a.budget
-            )))
+                json!(crate::codeintel::dependencies(
+                    &a.repo_path,
+                    &a.file_path,
+                    a.budget
+                )),
+            ))
         }
         "waylode_codeintel_trace" => {
             let a: CodeintelTraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget
-            )))
+                json!(crate::codeintel::trace_between(
+                    &a.repo_path,
+                    &a.from,
+                    &a.to,
+                    a.budget
+                )),
+            ))
         }
         "waylode_codeintel_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                a.budget
-            )))
+                json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget)),
+            ))
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::suspects(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.symptom,
-                &a.since,
-                a.depth
-            )))
+                json!(crate::codeintel::suspects(
+                    &a.repo_path,
+                    &a.symptom,
+                    &a.since,
+                    a.depth
+                )),
+            ))
         }
         "waylode_codeintel_blast" => {
             let a: CodeintelBlastArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::blast::blast_report(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                a.since.as_deref(),
-                a.at.as_deref(),
-                a.depth
-            )))
+                json!(crate::codeintel::blast::blast_report(
+                    &a.repo_path,
+                    a.since.as_deref(),
+                    a.at.as_deref(),
+                    a.depth
+                )),
+            ))
         }
         "waylode_provenance" => {
             let a: ProvenanceArgs = parse(name, arguments)?;
@@ -8865,6 +8902,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?
                 .ok_or_else(|| "No GitHub remote configured".to_string())?;
             let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
+                .map_err(CommandError::into_message)?
+                .map(|branch| crate::github::pull_request_head(&a.repo_path, &remote, &branch))
+                .transpose()
                 .map_err(CommandError::into_message)?;
             let draft = a.draft.unwrap_or(false);
             let override_preflight = a.override_preflight.unwrap_or(false);
@@ -9303,127 +9343,121 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
             }
         }
     }
-    out["board"] = read_reconciled_board_view(&a.repo_path, a.task_id.as_deref());
+    out["board"] = read_reconciled_board_view(&a);
     Ok(out)
 }
 
-fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
+/// One page of a board list, as the task view reports it.
+#[derive(Default)]
+struct BoardPage {
+    rows: Vec<Value>,
+    total: u64,
+    has_more: bool,
+    next_cursor: Value,
+}
+
+impl BoardPage {
+    /// The page a board listing answered, its rows under `key`.
+    fn read(page: &Value, key: &str) -> Self {
+        let rows = page[key].as_array().cloned().unwrap_or_default();
+        Self {
+            total: page
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or(rows.len() as u64),
+            has_more: page["has_more"].as_bool().unwrap_or(false),
+            next_cursor: page["next_cursor"].clone(),
+            rows,
+        }
+    }
+}
+
+fn read_reconciled_board_view(a: &TaskViewArgs) -> Value {
     let profile_path = task_profile_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let view = |available: bool, tasks: BoardPage, runs: BoardPage, error: String| {
+        json!({
+            "available": available,
+            "profile_path": profile_path,
+            "tasks": tasks.rows,
+            "tasks_truncated": tasks.has_more,
+            "tasks_next_cursor": tasks.next_cursor,
+            "runs": runs.rows,
+            "runs_truncated": runs.has_more,
+            "runs_next_cursor": runs.next_cursor,
+            "runs_total": runs.total,
+            "total": tasks.total,
+            "error": error
+        })
+    };
     let store = match open_task_profile_readonly() {
         Ok(Some(store)) => store,
         Ok(None) => {
-            return json!({
-                "available": false,
-                "profile_path": profile_path,
-                "tasks": [],
-                "runs": [],
-                "total": 0,
-                "error": ""
-            });
+            return view(
+                false,
+                BoardPage::default(),
+                BoardPage::default(),
+                String::new(),
+            )
         }
-        Err(err) => {
-            return json!({
-                "available": false,
-                "profile_path": profile_path,
-                "tasks": [],
-                "runs": [],
-                "total": 0,
-                "error": err
-            });
-        }
+        Err(err) => return view(false, BoardPage::default(), BoardPage::default(), err),
     };
 
-    let (tasks, total, mut error) = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tid) => match intake::get_task(&store, repo_path, tid) {
-            Ok(val) => {
-                let task = val.get("task").cloned().unwrap_or(val);
-                (vec![task], 1usize, String::new())
+    let mut error = String::new();
+    let task_id = a
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tasks = match task_id {
+        Some(tid) => match intake::get_task(&store, &a.repo_path, tid) {
+            Ok(val) => BoardPage {
+                rows: vec![val["task"].clone()],
+                total: 1,
+                ..BoardPage::default()
+            },
+            Err(err) if err.code == "not_found" => BoardPage::default(),
+            Err(err) => {
+                error = workbench_message(err);
+                BoardPage::default()
             }
-            Err(err) if err.code == "not_found" => (Vec::new(), 0usize, String::new()),
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
         },
-        None => match intake::list_tasks(
-            &store,
-            repo_path,
-            None,
-            false,
-            50,
-            None,
-            intake::TaskFilter::default(),
-        ) {
-            Ok(val) => {
-                let items = val
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let total = val
-                    .get("total")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(items.len());
-                (items, total, String::new())
-            }
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
-        },
-    };
-
-    let mut matched_task_ids: std::collections::HashSet<String> = tasks
-        .iter()
-        .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        matched_task_ids.insert(tid.to_string());
-    }
-    let repo_common = crate::harness::steward::canonical_common_dir(repo_path);
-    let runs: Vec<Value> =
-        match store.workbench_request("runs.list", &json!({ "limit": 50 }).to_string()) {
-            Ok(raw) => serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|run| {
-                    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-                        let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        return run_tid == tid || matched_task_ids.contains(run_tid);
-                    }
-                    if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
-                        if matched_task_ids.contains(run_tid) {
-                            return true;
-                        }
-                    }
-                    if let (Some(ref want), Some(cwd)) = (
-                        &repo_common,
-                        run.get("cwd")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        return crate::harness::steward::canonical_common_dir(cwd).as_ref()
-                            == Some(want);
-                    }
-                    false
-                })
-                .take(20)
-                .collect(),
-            Err(e) => {
-                if error.is_empty() {
-                    error = format!("runs.list failed: {e}");
+        None => {
+            match intake::list_tasks(
+                &store,
+                &a.repo_path,
+                None,
+                false,
+                a.tasks_limit.unwrap_or(50),
+                a.tasks_cursor.as_deref(),
+                intake::TaskFilter::default(),
+            ) {
+                Ok(val) => BoardPage::read(&val, "tasks"),
+                Err(err) => {
+                    error = workbench_message(err);
+                    BoardPage::default()
                 }
-                Vec::new()
             }
-        };
+        }
+    };
+    let runs = match intake::list_runs(
+        &store,
+        &a.repo_path,
+        task_id,
+        a.runs_limit.unwrap_or(20),
+        a.runs_cursor.as_deref(),
+    ) {
+        Ok(page) => BoardPage::read(&page, "items"),
+        Err(err) => {
+            if error.is_empty() {
+                error = format!("runs.list failed: {}", workbench_message(err));
+            }
+            BoardPage::default()
+        }
+    };
 
-    json!({
-        "available": true,
-        "profile_path": profile_path,
-        "tasks": tasks,
-        "runs": runs,
-        "total": total,
-        "error": error
-    })
+    view(true, tasks, runs, error)
 }
 
 fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
@@ -10599,79 +10633,64 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     }
 }
 
-/// How many commits a stack is read from here.
+/// How many commits a stack is first read from here. What forks off further down is
+/// left to the repair pass.
 const STACK_COMMITS: usize = 500;
 
 /// The branch stack as this server reads it.
-struct StackRead {
-    nodes: Vec<crate::stack::StackedBranchNode>,
-    default_branch: String,
-    total_branches: usize,
-    /// There may be more commits than were read, and stacks further down.
-    cut_short: bool,
-}
-
-fn stack_for(repo_path: &str, repo: &std::path::Path) -> Result<StackRead, String> {
+fn stack_for(
+    repo_path: &str,
+    repo: &std::path::Path,
+    budget: crate::stack::StackWalkBudget,
+) -> Result<crate::stack::StackHierarchyPayload, String> {
     let branches =
         crate::engine::GitReader::list_branches(repo_path).map_err(CommandError::into_message)?;
-    let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
-    let default_branch = locals
-        .iter()
-        .find(|b| b.is_default)
-        .or_else(|| locals.iter().find(|b| b.is_current))
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| "main".to_string());
-
-    let mut branch_tips = std::collections::HashMap::new();
-    for b in &locals {
-        branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
-    }
-    // A repository without a branch has no history to read. Any other failure is one:
-    // "no commits" would read as "nothing is stacked".
-    let raw_commits = if locals.is_empty() {
-        Vec::new()
-    } else {
-        crate::engine::GitReader::read_commit_history(repo_path, STACK_COMMITS, None)
-            .map_err(CommandError::into_message)?
-    };
-    let cut_short = raw_commits.len() >= STACK_COMMITS;
-    let mut commit_parents = std::collections::HashMap::new();
-    for c in raw_commits {
-        commit_parents.insert(c.id, c.parent_ids);
-    }
-
     let mut persisted_meta = crate::engine::git_reader::config_snapshot(repo)
         .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
         .map_err(CommandError::into_message)?;
     persisted_meta.extend(
         crate::engine::GitWriter::read_stack_metadata(repo).map_err(CommandError::into_message)?,
     );
-
-    let nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
-        &branch_tips,
-        &commit_parents,
-        &default_branch,
-        &persisted_meta,
-    );
-    Ok(StackRead {
-        nodes,
-        default_branch,
-        total_branches: locals.len(),
-        cut_short,
-    })
+    // A repository without a branch has no history to read. Any other failure is one:
+    // "no commits" would read as "nothing is stacked".
+    if branches.iter().all(|b| b.is_remote) {
+        let default_branch = "main".to_string();
+        return Ok(crate::stack::StackHierarchyPayload {
+            nodes: Vec::new(),
+            breadcrumb: crate::stack::StackTreeEngine::get_ancestry_breadcrumbs(
+                &[],
+                &default_branch,
+            ),
+            default_branch,
+            unresolved_branches: 0,
+            walk_incomplete: false,
+        });
+    }
+    crate::stack::repaired_hierarchy(repo_path, &branches, &persisted_meta, STACK_COMMITS, budget)
+        .map_err(CommandError::into_message)
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    stack_info_within(a, crate::stack::StackWalkBudget::PRODUCTION)
+}
+
+fn stack_info_within(
+    a: StackInfoArgs,
+    budget: crate::stack::StackWalkBudget,
+) -> Result<Value, String> {
     // Owner decision (2026-11-30): a stack read answers for an inert
     // repository. Everything below is a Git read (`list_branches`, the commit
-    // history, the config list: each admits `require_git_safe`) or the bounded
-    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
-    // non-regular file and creates nothing. `waylode_stack_restack` reads
-    // too, but was not part of that decision and still needs the approval.
+    // history, the config list, the first-parent pass: each admits
+    // `require_git_safe`) or the bounded plain read of
+    // `<common>/gitpulse/stacks.json`, which refuses a symlink or non-regular
+    // file and creates nothing. `waylode_stack_restack` reads too, but was not
+    // part of that decision and still needs the approval.
     let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
         .map_err(CommandError::into_message)?;
-    let stack = stack_for(&a.repo_path, &repo)?;
+    let stack = stack_for(&a.repo_path, &repo, budget)?;
     let mut nodes = stack.nodes;
+    // Every local branch is a node, before a filter leaves some out.
+    let total_branches = nodes.len();
 
     if let Some(filter_branch) = a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -10705,8 +10724,10 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         "ok": true,
         "repo_path": a.repo_path,
         "default_branch": stack.default_branch,
-        "total_branches": stack.total_branches,
-        "truncated": false,
+        "total_branches": total_branches,
+        "truncated": stack.unresolved_branches > 0,
+        "unresolved_branches": stack.unresolved_branches,
+        "walk_incomplete": stack.walk_incomplete,
         "nodes": nodes,
     }))
 }
@@ -10722,16 +10743,13 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
-    let read = stack_for(&a.repo_path, &repo)?;
-    let breadcrumb =
-        crate::stack::StackTreeEngine::get_ancestry_breadcrumbs(&read.nodes, &a.branch);
-    let stack = crate::stack::StackHierarchyPayload {
-        nodes: read.nodes,
-        default_branch: read.default_branch,
-        breadcrumb,
-        unresolved_branches: 0,
-        walk_incomplete: read.cut_short,
-    };
+    let mut stack = stack_for(
+        &a.repo_path,
+        &repo,
+        crate::stack::StackWalkBudget::PRODUCTION,
+    )?;
+    stack.breadcrumb =
+        crate::stack::StackTreeEngine::get_ancestry_breadcrumbs(&stack.nodes, &a.branch);
     // What the person's dialog plans too, with everything stacked above.
     let plans = crate::engine::stack_restack::plan_with_above(
         &repo,
@@ -13168,10 +13186,6 @@ mod tests {
             "no list in any payload this test reaches",
         ),
         (
-            "waylode_codeintel_impact",
-            "the one-generation fixture has no callers",
-        ),
-        (
             "waylode_codeintel_dependencies",
             "the one-generation fixture has no edges",
         ),
@@ -13187,7 +13201,6 @@ mod tests {
             "devmap_dependencies",
             "the one-generation fixture has no edges",
         ),
-        ("devmap_impact", "the one-generation fixture has no callers"),
         ("devmap_trace", "the one-generation fixture has no path"),
         (
             "devmap_dead_symbols",
@@ -18771,7 +18784,7 @@ mod tests {
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
             ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -18942,7 +18955,7 @@ mod tests {
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
                 ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -21675,6 +21688,193 @@ mod deferral_retry_tests {
             .as_array()
             .expect("board tasks array");
         assert_eq!(tasks.len(), 1);
+        assert_eq!(view["board"]["tasks_truncated"], false, "{view}");
+        assert_eq!(view["board"]["runs_truncated"], false, "{view}");
+        assert_eq!(view["board"]["runs_total"], 0, "{view}");
+    }
+
+    /// The board's tasks and runs are each a page that says whether more follows,
+    /// and every row is on exactly one page. Newer runs of another repository take
+    /// no place on it.
+    #[test]
+    fn task_view_pages_the_board_and_counts_only_this_repositorys_runs() {
+        let profile = tempfile::tempdir().expect("profile dir");
+        let db_path = profile.path().join("workbench.sqlite");
+        PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(db_path.clone()));
+        let (mine, other) = (
+            crate::test_support::git_repo(),
+            crate::test_support::git_repo(),
+        );
+        let add = |dir: &tempfile::TempDir, key: String| -> String {
+            let added = handle_tool_call(
+                "waylode_add_task",
+                &json!({
+                    "repo_path": dir.path().to_str().unwrap(),
+                    "task_id": key,
+                    "title": key,
+                    "status": "ready",
+                }),
+            )
+            .expect("add_task");
+            added["item_id"].as_str().expect("item_id").to_string()
+        };
+        let tasks: Vec<String> = ["alpha", "bravo", "charlie", "delta", "echo"]
+            .map(|key| add(&mine, key.to_string()))
+            .to_vec();
+        let others = add(&other, "foxtrot".to_string());
+
+        let store = dc_store::Store::open(&db_path).expect("open workbench store");
+        let ask = |method: &str, input: Value| -> Value {
+            let raw = store
+                .workbench_request(method, &input.to_string())
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+            serde_json::from_str(&raw).unwrap()
+        };
+        let prepare = |dir: &tempfile::TempDir, task: &str, run: String| {
+            let item = ask("items.get", json!({ "id": task }))["item"].clone();
+            let repository = ask(
+                "repositories.get",
+                json!({ "id": item["primary_repository_id"] }),
+            )["item"]
+                .clone();
+            let root = dir.path().canonicalize().unwrap();
+            let git = root.join(".git");
+            ask(
+                "runs.prepare",
+                json!({
+                    "id": run, "request_id": format!("prepare-{run}"), "expected_revision": 0,
+                    "task_id": task, "source_revision": item["revision"],
+                    "repository_id": repository["id"], "repository_revision": repository["revision"],
+                    "provider": "claude", "permission_mode": "ask",
+                    "cwd": root, "git_dir": git, "git_common_dir": git,
+                    "skip_checkout_occupancy": true, "max_active_runs": 64,
+                }),
+            );
+        };
+        // Four on the first task, one on the second, then the other repository's.
+        for n in 0..5 {
+            prepare(&mine, &tasks[n / 4], format!("mine-{n}"));
+        }
+        for n in 0..5 {
+            prepare(&other, &others, format!("other-{n}"));
+        }
+        drop(store);
+
+        let repo = mine.path().to_str().unwrap();
+        let page = |list: &str, task: Option<&str>, cursor: &Value| -> Value {
+            let mut args = json!({ "repo_path": repo, format!("{list}_limit"): 2 });
+            if let Some(task) = task {
+                args["task_id"] = json!(task);
+            }
+            if !cursor.is_null() {
+                args[format!("{list}_cursor")] = cursor.clone();
+            }
+            handle_tool_call("waylode_task_view", &args).expect("task_view")["board"].clone()
+        };
+        let walk = |list: &str, id: &str, task: Option<&str>, total: &str| {
+            let mut seen: Vec<String> = Vec::new();
+            let mut cursor = Value::Null;
+            for pages in 1.. {
+                assert!(pages < 10, "{list}: the cursor does not advance");
+                let board = page(list, task, &cursor);
+                assert_eq!(board["error"], "", "{board}");
+                let rows = board[list].as_array().unwrap();
+                seen.extend(rows.iter().map(|row| row[id].as_str().unwrap().to_string()));
+                cursor = board[format!("{list}_next_cursor")].clone();
+                let more = board[format!("{list}_truncated")].as_bool().unwrap();
+                assert_eq!(more, !cursor.is_null(), "{board}");
+                if !more {
+                    assert_eq!(board[total], json!(seen.len()), "{board}");
+                    break;
+                }
+            }
+            seen.sort();
+            seen
+        };
+        let mut all_tasks = tasks.clone();
+        all_tasks.sort();
+        assert_eq!(walk("tasks", "item_id", None, "total"), all_tasks);
+        let runs = |range: std::ops::Range<usize>| -> Vec<String> {
+            range.map(|n| format!("mine-{n}")).collect()
+        };
+        assert_eq!(walk("runs", "id", None, "runs_total"), runs(0..5));
+        // One task's runs, by the key it was filed with and by its board id.
+        for task in ["alpha", tasks[0].as_str()] {
+            assert_eq!(walk("runs", "id", Some(task), "runs_total"), runs(0..4));
+        }
+        // A task the board does not have, or has for another repository only.
+        for task in ["missing", others.as_str()] {
+            let board = page("runs", Some(task), &Value::Null);
+            assert_eq!(board["error"], "", "{board}");
+            assert_eq!(board["runs"], json!([]), "{board}");
+        }
+        let refused = page("runs", None, &json!("not a cursor"));
+        PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert!(
+            refused["error"].as_str().unwrap().contains("runs.list"),
+            "{refused}"
+        );
+    }
+
+    /// A branch that forked further down than the first read goes is still placed,
+    /// and one the walk did not finish is counted instead of listed as a root.
+    #[test]
+    fn stack_info_places_a_deep_branch_and_counts_what_it_could_not_place() {
+        use crate::procguard::LockedSpawn as _;
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let dir = crate::test_support::git_repo();
+        let depth = STACK_COMMITS + 20;
+        let mut stream = String::new();
+        for n in 1..=depth {
+            let branch = if n <= 5 { "main" } else { "deep" };
+            let time = 1_700_000_000 + n;
+            write!(
+                stream,
+                "commit refs/heads/{branch}\nmark :{n}\ncommitter t <t@t> {time} +0000\ndata 1\nx\n"
+            )
+            .unwrap();
+            if n > 1 {
+                writeln!(stream, "from :{}", n - 1).unwrap();
+            }
+        }
+        let mut import = crate::test_support::pinned_git_command();
+        let mut child = import
+            .args(["fast-import", "--quiet"])
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn_locked()
+            .expect("spawn fast-import");
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stream.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+
+        let repo = dir.path().to_str().unwrap();
+        let args = || parse("waylode_stack_info", &json!({ "repo_path": repo })).unwrap();
+        let parent_of_deep = |answer: &Value| {
+            let nodes = answer["nodes"].as_array().unwrap();
+            let deep = nodes.iter().find(|node| node["branch_name"] == "deep");
+            deep.expect("every branch is listed")["parent_branch_name"].clone()
+        };
+
+        let whole = handle_stack_info(args()).unwrap();
+        assert_eq!(parent_of_deep(&whole), "main", "{whole}");
+        assert_eq!(whole["total_branches"], 2);
+        assert_eq!(whole["truncated"], false);
+        assert_eq!(whole["unresolved_branches"], 0);
+        assert_eq!(whole["walk_incomplete"], false);
+
+        let budget = crate::stack::StackWalkBudget {
+            max_commits: 2,
+            ..crate::stack::StackWalkBudget::PRODUCTION
+        };
+        let cut = stack_info_within(args(), budget).unwrap();
+        assert_eq!(parent_of_deep(&cut), Value::Null, "{cut}");
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["unresolved_branches"], 1);
+        assert_eq!(cut["walk_incomplete"], true);
     }
 
     #[test]
@@ -23139,6 +23339,49 @@ done
             add.is_some() && add < commit,
             "git add must be judged before git commit ({add:?}, {commit:?}):\n{log}"
         );
+    }
+
+    /// A standalone `waylode-mcp` has no governor of its own, so it must answer
+    /// with the verdict the app published, not with "clear" and full workers.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn handle_host_load_hydrates_severe_published_verdict_without_app_governor() {
+        use crate::sysload::{
+            Binding, Clock, PublishedVerdict, Reading, Snapshot, SnapshotWriter, Tier,
+            WriterIdentity,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_HOME_ENV, temp.path())
+            .set(
+                crate::path_layout::WAYLODE_STATE_DIR_ENV,
+                temp.path().join("state"),
+            );
+        let dir = crate::path_layout::state_dir().expect("state dir");
+        assert!(dir.starts_with(temp.path()), "{}", dir.display());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut snapshot = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
+        snapshot.verdict = Reading::Value(PublishedVerdict {
+            tier: Tier::Severe,
+            binding: Some(Binding::MemoryPressure),
+            admit: false,
+            shed_background: true,
+            shed_reactive: true,
+        });
+        SnapshotWriter::elect(&dir)
+            .unwrap()
+            .expect("the election is free in a fresh directory")
+            .publish(&snapshot)
+            .unwrap();
+
+        let payload = handle_host_load(HostLoadArgs { repo_path: None }).expect("host load");
+        assert_eq!(payload["tier"], "severe", "{payload}");
+        assert_eq!(payload["binding"], "memory_pressure", "{payload}");
+        assert_eq!(payload["defer_background"], true, "{payload}");
+        assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
+        assert_eq!(payload["sensor_state"], "fresh", "{payload}");
     }
 }
 

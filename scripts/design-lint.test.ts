@@ -139,6 +139,40 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
     expect(lintSource("src/lib/ui/copy/vocabulary.ts", 'export const n = "border-red-500/60!";\n').filter((v) => v.rule === 3)).toHaveLength(1);
   });
 
+  it("rule 3 flags text-white paired with solid semantic fills and hover/focus:text-white, while allowing dark swatches and bg-black overlays", () => {
+    const semanticFills = [
+      '<a class="bg-accent text-white">Skip</a>',
+      '<span class="bg-danger text-white">3</span>',
+      '<span class="bg-ok text-white">OK</span>',
+      '<span class="bg-warn text-white">Warn</span>',
+      '<span class="bg-info text-white">Info</span>',
+      '<span class="bg-unknown text-white">Unknown</span>',
+      '<span class="text-white {flag.tone === \'rose\' ? \'bg-danger\' : \'bg-warn\'}">!</span>',
+    ];
+    for (const sample of semanticFills) {
+      const found = lintSource("src/lib/x.svelte", sample).filter((v) => v.rule === 3);
+      expect(found, sample).toHaveLength(1);
+      expect(found[0].message).toContain("text-white");
+    }
+
+    const interactive = lintSource(
+      "src/lib/x.svelte",
+      '<button class="text-xs underline hover:text-white focus:text-white">Retry</button>',
+    ).filter((v) => v.rule === 3);
+    expect(interactive.map((v) => v.message.split(": ")[0])).toEqual(["hover:text-white", "focus:text-white"]);
+
+    const allowed = [
+      '<span class="inline-flex h-5 w-5 rounded-full text-micro font-semibold text-white ring-1 ring-background">AB</span>',
+      '<span class="rounded-sm bg-black/60 px-1 text-micro text-white">Video</span>',
+      '<span class="bg-warn/15 text-white">translucent tint</span>',
+      '<span class="bg-danger text-onDanger">3</span>',
+      '<button class="text-xs underline hover:text-textPrimary focus:text-textPrimary">Retry</button>',
+    ];
+    for (const sample of allowed) {
+      expect(lintSource("src/lib/x.svelte", sample).filter((v) => v.rule === 3), sample).toEqual([]);
+    }
+  });
+
   it("TypeScript files run no rule but 1, 3, 9, 10 and 14 (strings only)", () => {
     const ts = lintSource("src/lib/x.ts", 'export const c = "text-[10px] border-t z-50 rounded-3xl text-amber-400 uppercase tracking-wide";\n');
     expect([...new Set(ts.map((v) => v.rule))]).toEqual([1, 3]);

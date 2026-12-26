@@ -532,6 +532,10 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // short dock scrolls instead of crushing a split's grids to no rows; a
     // split pane's own min-height is never zeroed again.
     expect(source).toContain("minimumSplitHeight(splitRoot, activeId, zoomedPaneId)");
+    // The boxes are held to that minimum at the area's real height, so an uneven sash never makes the canvas taller.
+    expect(source).toContain("computeSplitLayout(splitRoot, activeId, zoomedPaneId, paneAreaHeight)");
+    expect(source).toContain("if (height > 0) paneAreaHeight = height;");
+    expect(source).toContain("adjacentPane(splitRoot, activeId, dir, paneAreaHeight)");
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
     expect(source).not.toContain('.terminal-pane { min-height: 0; }');
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
@@ -848,6 +852,44 @@ describe("TerminalPanel reload restore wiring", () => {
   it("mounts a restored background tab's session only when it is first shown", () => {
     expect(source).toContain("{:else if !deferredTabs.has(tab.id)}");
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
+  });
+  it("a split leaf's session is claimed only once it is known to be this dock's, by repository or saved checkout", () => {
+    const hydrate = source.slice(
+      source.indexOf("stripRestorePending || hydratedSplitForRepo === key"),
+      source.indexOf("let lastPersistedSplitKey"),
+    );
+    const peek = hydrate.indexOf("const candidate = peekAdoptedSession(meta.backendSessionId);");
+    const reclaim = hydrate.indexOf("const reclaimed = ownedHere ? reclaimAdoptedSession(meta.backendSessionId) : null;");
+    expect(peek).toBeGreaterThan(-1);
+    expect(reclaim).toBeGreaterThan(peek);
+    // Claiming drops the Sessions record, so no other reclaim may run ahead of the check.
+    expect(hydrate.split("reclaimAdoptedSession(").length - 1).toBe(1);
+    expect(hydrate).toContain("sameRepo(candidate.repoPath, meta.checkout, pathOpts)");
+    expect(hydrate).toContain("checkout: meta.checkout,");
+    // A leaf whose session is gone never borrows another tab of its launcher, restore or not.
+    expect(hydrate).toContain("if (meta.backendSessionId) continue;");
+    expect(hydrate).not.toContain("if (restoredIdMap && meta.backendSessionId) continue;");
+  });
+  it("with nothing restored, a saved session's leaf keeps its tab number only for the tab holding that session", () => {
+    const hydrate = source.slice(
+      source.indexOf("stripRestorePending || hydratedSplitForRepo === key"),
+      source.indexOf("let lastPersistedSplitKey"),
+    );
+    expect(hydrate).toContain("const backendId = backendSessionIdByTabId[tab.id] || tab.attachSessionId;");
+    expect(hydrate).toContain("if (leafKeepsTab(parsed.leaves[tab.id], backendId)) paneIdMap.set(tab.id, tab.id);");
+    expect(hydrate).not.toContain("paneIdMap.set(id, id)");
+  });
+  it("never puts a saved checkout on a tab that was not opened for it", () => {
+    // openAttachedChildTab and openFileTab take the checkout; a paired tab's shell must not start in it.
+    const apply = source.slice(source.indexOf("function applyPersistedLeafMeta("), source.indexOf("let hydratedSplitForRepo"));
+    expect(apply).not.toContain("checkout");
+  });
+  it("gives a dock that restores only file tabs, or no tab at all, a fresh shell", () => {
+    // File tabs restored alone do not leave the dock without a terminal.
+    expect(source).toContain('next.tabs.every((tab) => tab.launcher === "file")');
+    expect(source).toContain("mergeRestoredTabs(next, freshShell ?? tabState, freshShell?.activeId ?? fallbackShellId, MAX_STRIP_TABS);");
+    // A plan that opened no tab (every slot taken) still falls back to a fresh shell.
+    expect(source).toContain("if (built && built.state.tabs.length > 0) {");
   });
   it("warms through the ledger, only into a laid-out panes area, and lays the pane out until the session starts", () => {
     const at = source.indexOf("const prewarm = createPrewarmLedger(undefined, pageWarmCount);");

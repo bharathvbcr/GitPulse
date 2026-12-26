@@ -1112,10 +1112,7 @@
         </thead>
         {#snippet repoRow(row: FleetRow, index: number)}
             <tr
-              class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
-              'recent'
-                ? 'opacity-60'
-                : ''}"
+              class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60"
               data-testid="fleet-row"
               data-presence={row.presence}
               data-severity={row.severity}
@@ -1137,7 +1134,7 @@
                   <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"></span>
                   <span class="min-w-0">
                     <span class="flex items-center gap-1.5">
-                      <span class="font-medium text-textPrimary truncate">{row.label}</span>
+                      <span class="font-medium {row.presence === 'recent' ? 'text-textMuted' : 'text-textPrimary'} truncate">{row.label}</span>
                       {#if row.presence === "recent"}
                         <span class="gp-chip" data-kind="count" data-tone="neutral">not open</span>
                       {/if}

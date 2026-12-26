@@ -205,7 +205,7 @@ describe("terminal pill", () => {
     expect(menu).toContain('id="terminal-pill-results"');
     expect(menu).toContain('data-testid="terminal-pill-launch"');
     expect(menu).toContain('data-testid="terminal-pill-empty"');
-    expect(menu).toContain("newTerminal(launch.repoPath, launch.launcher)");
+    expect(menu).toContain("newTerminal(launch.repoPath, launch.launcher, launch.customLauncher)");
     expect(menuSource).toContain("searchTerminalPill(");
     expect(menuSource).toContain("pillSearchActions(");
     expect(handler("isMenuPinnedByInteraction", source)).toContain("[data-terminal-pill-menu]");
