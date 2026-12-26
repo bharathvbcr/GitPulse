@@ -390,7 +390,8 @@ fn upload_name(name: &str) -> String {
         .collect();
     let safe = safe.trim_start_matches(['.', '-']);
     // The end is kept: it holds the extension.
-    let safe = &safe[safe.len().saturating_sub(100)..];
+    let from = safe.char_indices().rev().nth(99).map_or(0, |(at, _)| at);
+    let safe = &safe[from..];
     if safe.is_empty() {
         "attachment".into()
     } else {
