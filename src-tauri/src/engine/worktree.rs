@@ -3940,7 +3940,36 @@ mod diff_stamp {
         evictions: u64,
     }
 
+    #[cfg(all(test, unix))]
+    thread_local! {
+        static OWN_TABLE: std::cell::Cell<Option<&'static Mutex<TableState>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Puts the calling thread back on the shared table when dropped.
+    #[cfg(all(test, unix))]
+    pub(super) struct OwnTableGuard(());
+
+    #[cfg(all(test, unix))]
+    impl Drop for OwnTableGuard {
+        fn drop(&mut self) {
+            OWN_TABLE.set(None);
+        }
+    }
+
+    /// Gives the calling thread an empty table of its own until the guard is
+    /// dropped, as `gix_pool::own_pool_for_test` does for the pool.
+    #[cfg(all(test, unix))]
+    pub(super) fn own_table_for_test() -> OwnTableGuard {
+        OWN_TABLE.set(Some(Box::leak(Box::default())));
+        OwnTableGuard(())
+    }
+
     fn table() -> &'static Mutex<TableState> {
+        #[cfg(all(test, unix))]
+        if let Some(own) = OWN_TABLE.get() {
+            return own;
+        }
         static TABLE: OnceLock<Mutex<TableState>> = OnceLock::new();
         TABLE.get_or_init(|| Mutex::new(TableState::default()))
     }
@@ -24746,7 +24775,42 @@ mod scan_once_adversarial_tests {
     #[cfg(unix)]
     #[test]
     fn seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp() {
+        // Both caches and their counters are process-wide: repositories opened by
+        // tests beside this one would fill the pool and be counted here.
+        const CHILD: &str = "GITPULSE_TEST_WORKTREE_SWEEP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("engine::worktree::scan_once_adversarial_tests::seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let clock = ManualClock::install();
+        // The counters below are about this sweep only: the other tests of the
+        // process fill the shared pool and table while this one sets up.
+        let _own_pool = crate::engine::gix_pool::own_pool_for_test();
+        let _own_table = diff_stamp::own_table_for_test();
         crate::engine::gix_pool::reset_for_tests();
         diff_stamp::reset_for_tests();
 
@@ -24793,6 +24857,10 @@ mod scan_once_adversarial_tests {
 
         let status: Arc<str> = Arc::from(" M f.txt\0");
         let pass = ScanPass::now();
+
+        // Both caches stamp the user's git config files, which are found through
+        // the environment, so no other test may move `HOME` between the sweeps.
+        let _env = env_serial();
 
         // Sweep 1: warm both caches.
         for wt in &worktrees {

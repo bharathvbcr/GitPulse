@@ -1602,7 +1602,7 @@ fn a_profile_reached_through_a_symlink_is_the_same_profile() {
 fn a_dead_owners_socket_is_replaced() {
     let dir = profile();
     let socket = dir.path().join(SOCKET_FILE);
-    drop(crate::procguard::with_inheritance_lock(|| UnixListener::bind(&socket)).unwrap());
+    crate::test_support::dead_socket(&socket);
     assert!(socket.exists(), "fixture: stale socket file");
     let owner = primary(dir.path());
     let received = recorder(&owner);

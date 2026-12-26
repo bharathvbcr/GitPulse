@@ -416,7 +416,7 @@ Exec options:
   --command <cmd>             Shell command to execute (or pass as positional arg)
   --child <session-id>        Reuse an existing owned 'shell' session (default: spawn fresh shell)
   --cwd <dir>                 Subdirectory inside the repository when spawning a fresh shell
-  --timeout-ms <1..25000>     Wait ceiling in milliseconds (default: 10000)
+  --timeout-ms <1..25000>     Wait ceiling for the command in milliseconds (default: 10000); a new shell gets up to 15 s more to show its prompt
   --pattern <substring>       Wake early as soon as output contains substring
   --keep-open | --ephemeral   Keep shell open after running (default: keep open)
   --split | --no-split        Split pane when spawning a fresh shell

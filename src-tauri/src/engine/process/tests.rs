@@ -4824,8 +4824,10 @@ fn a_rerun_never_outlasts_the_joiners_total_budget() {
 }
 
 /// Joiners of a leader that timed out all ask again. They ask once, as one
-/// flight: a hung git must not meet a stampede of children where it used
-/// to meet one.
+/// flight: a slow git must not meet a stampede of children where it used
+/// to meet one. The retry is given time to answer: when it runs out of time
+/// as well, a joiner that started a little later still has some left and is
+/// right to ask once more.
 #[cfg(unix)]
 #[test]
 fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
@@ -4838,7 +4840,7 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
         // them had time left, and those would rightly start a third child.
         let script = format!(
             "echo $$ >> '{}/pids'; [ $(wc -l < pids) -gt 1 ] || exec sleep 30; \
-             sleep 0.3; echo answered",
+             sleep 0.3; echo $$",
             rig.cwd.display()
         );
         let leader = rig.read(&script, Duration::from_secs(1));
@@ -4851,11 +4853,11 @@ fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
         assert!(is_timed_out(
             leader.join().unwrap().0.expect_err("leader").message()
         ));
-        for joiner in joiners {
-            let (joined, _) = joiner.join().unwrap();
-            let run = joined.expect("the retry answers every joiner");
-            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "answered");
-        }
+        let answers: std::collections::BTreeSet<_> = joiners
+            .into_iter()
+            .map(|joiner| joiner.join().unwrap().0.expect("the retry answers").stdout)
+            .collect();
+        assert_eq!(answers.len(), 1, "round {round}: one child answers all");
         let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
         assert_eq!(
             started.lines().count(),

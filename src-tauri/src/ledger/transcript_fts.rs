@@ -24,7 +24,6 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Default maximum search hits returned when caller omits `limit`.
@@ -43,12 +42,27 @@ pub const PASSIVE_CHECKPOINT_BATCH_INTERVAL: usize = 16;
 /// Cumulative indexed documents between automatic non-blocking `PASSIVE` WAL checkpoints.
 pub const PASSIVE_CHECKPOINT_DOC_THRESHOLD: usize = 256;
 
-static FTS_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_DDL_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_PASSIVE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
-static FTS_TRUNCATE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Per thread, because only tests and benchmarks read it: each counts the
+    /// work of its own calls, which run on its thread, and not that of the
+    /// tests running beside it.
+    static FTS_METRICS: std::cell::Cell<FtsMetrics> = const {
+        std::cell::Cell::new(FtsMetrics {
+            opens: 0,
+            ddl_runs: 0,
+            passive_checkpoints: 0,
+            truncate_checkpoints: 0,
+        })
+    };
+}
 
-/// Snapshot of process-wide FTS5 open, DDL, and checkpoint counters for tests
+fn count_fts(bump: impl FnOnce(&mut FtsMetrics)) {
+    let mut metrics = FTS_METRICS.get();
+    bump(&mut metrics);
+    FTS_METRICS.set(metrics);
+}
+
+/// Snapshot of this thread's FTS5 open, DDL, and checkpoint counters for tests
 /// and benchmarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -61,12 +75,7 @@ pub struct FtsMetrics {
 
 #[doc(hidden)]
 pub fn fts_metrics_snapshot() -> FtsMetrics {
-    FtsMetrics {
-        opens: FTS_OPEN_COUNT.load(Ordering::Relaxed),
-        ddl_runs: FTS_DDL_COUNT.load(Ordering::Relaxed),
-        passive_checkpoints: FTS_PASSIVE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
-        truncate_checkpoints: FTS_TRUNCATE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
-    }
+    FTS_METRICS.get()
 }
 
 const FTS_ROWID_BACKFILL_KEY: &str = "fts_doc_rowids_backfilled_v1";
@@ -219,7 +228,7 @@ impl TranscriptFtsStore {
         }
         let mut conn =
             Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
-        FTS_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.opens += 1);
         crate::engine::sqlite_wal::enter_wal(&conn, crate::engine::sqlite_wal::LEDGER_WAL_PATIENCE)
             .map_err(|e| format!("wal pragma {}: {e}", db_path.display()))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -227,7 +236,7 @@ impl TranscriptFtsStore {
         conn.execute_batch(FTS_SCHEMA)
             .map_err(|e| format!("init FTS5 schema: {e}"))?;
         backfill_doc_rowids_if_needed(&mut conn)?;
-        FTS_DDL_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.ddl_runs += 1);
         Ok(Self {
             conn,
             batches_since_checkpoint: 0,
@@ -401,7 +410,7 @@ impl TranscriptFtsStore {
 
     /// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)`.
     pub fn checkpoint_wal_passive(&self) -> bool {
-        FTS_PASSIVE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.passive_checkpoints += 1);
         self.conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                 row.get::<_, i64>(0)
@@ -412,7 +421,7 @@ impl TranscriptFtsStore {
     /// Runs `PRAGMA shrink_memory` and a bounded `PRAGMA wal_checkpoint(TRUNCATE)`
     /// (falling back to `PASSIVE` if readers block), keeping `-wal` files small.
     pub fn checkpoint_wal_truncated(&self) -> bool {
-        FTS_TRUNCATE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
+        count_fts(|metrics| metrics.truncate_checkpoints += 1);
         trim_sqlite_connection(&self.conn)
     }
 
@@ -974,6 +983,45 @@ pub fn search_readonly_if_exists(
 mod tests {
     use super::*;
 
+    /// Whether this is the process `test` has to itself, where its body runs.
+    /// Elsewhere it runs `test` in such a process, fails if that fails, and
+    /// answers `false`. For the tests that compare [`FtsMetrics`]: they are
+    /// counted per thread, but an idle trim in a test beside them can take the
+    /// shared stores and do this test's checkpoint on its own thread.
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "GITPULSE_TEST_FTS_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        use crate::procguard::LockedSpawn;
+        use std::process::Stdio;
+        let (mut command, _harness) = crate::test_support::isolated_libtest_command(&format!(
+            "ledger::transcript_fts::tests::{test}"
+        ));
+        command
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            // The child keeps the environment it starts with, so no other
+            // test's override may be in place at that moment.
+            let _env = crate::test_support::env::env_serial();
+            command
+                .spawn_locked()
+                .expect("start the test's own process")
+        };
+        let run = child.wait_with_output().expect("wait for the test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // `--exact` with a name that matches nothing also exits 0.
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
     #[test]
     fn fts5_answers_natural_language_file_provenance_query_with_bm25_and_snippets() {
         let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
@@ -1134,6 +1182,9 @@ mod tests {
 
     #[test]
     fn search_repo_provenance_reuses_cached_store_without_rerunning_ddl_and_matches_fresh_parity() {
+        if !in_own_process("search_repo_provenance_reuses_cached_store_without_rerunning_ddl_and_matches_fresh_parity") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap();
         let repo_str = repo.to_string_lossy().into_owned();
@@ -1189,7 +1240,11 @@ mod tests {
 
         // Idle trim runs bounded TRUNCATE checkpointing on cached FTS stores.
         let before_trim = fts_metrics_snapshot();
-        assert!(trim_idle() >= 1);
+        // It skips a registry another test holds at that moment.
+        assert!(crate::test_support::wait_until(
+            std::time::Duration::from_secs(10),
+            || trim_idle() >= 1
+        ));
         assert!(
             fts_metrics_snapshot().truncate_checkpoints > before_trim.truncate_checkpoints,
             "idle trim must run bounded TRUNCATE checkpoint on cached FTS store"
@@ -1212,6 +1267,11 @@ mod tests {
 
     #[test]
     fn index_docs_uses_periodic_passive_checkpoints_instead_of_per_batch_truncate() {
+        if !in_own_process(
+            "index_docs_uses_periodic_passive_checkpoints_instead_of_per_batch_truncate",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(".devcouncil").join("transcript_fts.sqlite");
         let mut store = TranscriptFtsStore::open(&db_path).expect("open WAL FTS5");

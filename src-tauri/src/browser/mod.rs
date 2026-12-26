@@ -2152,6 +2152,7 @@ mod tests {
         let url = format!("http://localhost:{port}/app");
         assert_eq!(unreachable_event("t1", &url), None);
         drop(listener);
+        crate::test_support::wait_refused(([127, 0, 0, 1], port).into());
         assert_eq!(
             unreachable_event("t1", &url),
             Some(PaneEvent {

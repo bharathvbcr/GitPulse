@@ -11590,6 +11590,11 @@ mod tests {
         assert_eq!(r_stale.record.turn_state, "exited");
 
         drop(live_lock_file);
+        // A child another test has just forked keeps the lock until its exec.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !is_antigravity_presence_locked(&homes, conv_live)
+        ));
         let reconciled_after_exit = list_reconciled_peers_with(
             anchor,
             &homes,

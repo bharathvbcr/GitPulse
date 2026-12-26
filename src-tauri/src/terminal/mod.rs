@@ -3235,8 +3235,21 @@ pub(crate) fn bounded_pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// The default shell, and the home of the agent shells, that this thread's
+    /// calls start. Not the process environment: every test that starts a shell
+    /// at the same time would run this one's start-up file.
+    static START_UP_AS: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Determines the default shell for interactive sessions.
 fn default_shell() -> String {
+    #[cfg(all(test, unix))]
+    if let Some((shell, _)) = START_UP_AS.with_borrow(Clone::clone) {
+        return shell;
+    }
     let (key, fallback) = if cfg!(windows) {
         ("COMSPEC", "powershell.exe")
     } else if cfg!(target_os = "macos") {
@@ -6580,6 +6593,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // program means the user's own shell, and only that starts as a login
     // shell.
     let is_default_shell = requested.is_none();
+    // The host starts the shell on a thread of its own, where `START_UP_AS` is
+    // not set, so a test's shell travels in the request like its home does.
+    #[cfg(all(test, unix))]
+    let requested = requested.or_else(|| env.as_ref()?.get("SHELL").cloned());
     let shell = requested.unwrap_or_else(default_shell);
     let inner_pty = build_pty_command(
         &shell,

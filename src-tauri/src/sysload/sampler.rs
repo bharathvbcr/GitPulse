@@ -3350,6 +3350,37 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately() {
+        // The wake signal is process-wide: each one sent by a test beside this
+        // one would end the hibernated sleep and add a tick to those counted.
+        const CHILD: &str = "GITPULSE_TEST_SAMPLER_NAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("sysload::sampler::tests::real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let hibernated = Arc::new(AtomicBool::new(false));
         let active_work = Arc::new(AtomicBool::new(false));
@@ -3386,6 +3417,7 @@ mod tests {
         options.hibernated = Box::new(move || hib_read.load(Ordering::Acquire));
         let active_read = active_work.clone();
         options.active_work = Box::new(move |_| active_read.load(Ordering::Acquire));
+        options.awake_active = Box::new(|| false);
         options.begin_activity = Box::new(counting_begin(&begun, &live));
         options.sensor_factory = Some(Box::new(|_| {
             Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
@@ -3428,6 +3460,17 @@ mod tests {
         // Enter hibernation while idle: App Nap activity token must be released
         // and the sampler enters the stretched 6 s sleep, publishing its real
         // cadence_ms in the snapshot.
+        //
+        // The wake signal is process-wide and tests running beside this one
+        // send it too, each good for one tick. Counted from before this test's
+        // own signal, so with no other sender the allowance is one tick.
+        let signals = || {
+            *wake_signal()
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let signals_before = signals();
         hibernated.store(true, Ordering::Release);
         notify_wake();
         wait_for("activity release on hibernation", &|| {
@@ -3440,9 +3483,10 @@ mod tests {
         let ticks_at_hibernate = sampler.status().unwrap().tick.ticks;
         std::thread::sleep(Duration::from_millis(400));
         let ticks_while_hibernated = sampler.status().unwrap().tick.ticks;
+        let signalled = signals() - signals_before;
         assert!(
-            ticks_while_hibernated <= ticks_at_hibernate + 1,
-            "hibernated sampler kept ticking fast: {ticks_at_hibernate} -> {ticks_while_hibernated}"
+            ticks_while_hibernated <= ticks_at_hibernate + signalled,
+            "hibernated sampler kept ticking fast: {ticks_at_hibernate} -> {ticks_while_hibernated} for {signalled} signals"
         );
 
         // Wake from hibernation: must wake immediately (well before 6 s) and
