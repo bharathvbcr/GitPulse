@@ -4790,39 +4790,51 @@ fn a_rerun_never_outlasts_the_joiners_total_budget() {
 #[test]
 fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
     // Whether the unfixed code stampedes depends on how fast the first
-    // rerun reaches the gate, so ask over several rounds.
-    for round in 0..4 {
-        let mut rig = JoinerRig::with_slots(16);
-        // Only the leader's child hangs. The joiners' budgets end at different
-        // moments, so a retry that hung as well would time out while some of
-        // them had time left, and those would rightly start a third child.
-        let script = format!(
-            "echo $$ >> '{pids}'; [ $(wc -l < '{pids}') -gt 1 ] || exec sleep 30; \
-             sleep 0.3; echo answered",
-            pids = rig.cwd.join("pids").display()
-        );
-        let leader = rig.read(&script, Duration::from_secs(1));
-        rig.wait_for_flight();
-        let joiners: Vec<_> = (0..12)
-            .map(|_| rig.read(&script, Duration::from_secs(30)))
-            .collect();
-        rig.wait_for_joins(12);
-        rig.release();
-        assert!(is_timed_out(
-            leader.join().unwrap().0.expect_err("leader").message()
-        ));
-        for joiner in joiners {
-            let (joined, _) = joiner.join().unwrap();
-            let run = joined.expect("the retry answers every joiner");
-            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "answered");
+    // rerun reaches the gate, so ask over several rounds. Each has its own
+    // gate and directory, and they run together because a round lasts as
+    // long as its leader's budget.
+    thread::scope(|rounds| {
+        for round in 0..4 {
+            rounds.spawn(move || one_round_of_joiners_after_a_timeout(round));
         }
-        let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
-        assert_eq!(
-            started.lines().count(),
-            2,
-            "round {round}: the leader's child and one shared retry: {started}"
-        );
+    });
+}
+
+#[cfg(unix)]
+fn one_round_of_joiners_after_a_timeout(round: usize) {
+    let mut rig = JoinerRig::with_slots(16);
+    // Only the leader's child hangs. The joiners' budgets end at different
+    // moments, so a retry that hung as well would time out while some of
+    // them had time left, and those would rightly start a third child.
+    let script = format!(
+        "echo $$ >> '{pids}'; [ $(wc -l < '{pids}') -gt 1 ] || exec sleep 60; \
+         sleep 0.3; echo answered",
+        pids = rig.cwd.join("pids").display()
+    );
+    // The leader's budget runs while it queues, so it outlasts the two waits
+    // below (5 s each): a leader that timed out in the queue would leave the
+    // joiners' retry to be the child that hangs.
+    let leader = rig.read(&script, Duration::from_secs(12));
+    rig.wait_for_flight();
+    let joiners: Vec<_> = (0..12)
+        .map(|_| rig.read(&script, Duration::from_secs(45)))
+        .collect();
+    rig.wait_for_joins(12);
+    rig.release();
+    assert!(is_timed_out(
+        leader.join().unwrap().0.expect_err("leader").message()
+    ));
+    for joiner in joiners {
+        let (joined, _) = joiner.join().unwrap();
+        let run = joined.expect("the retry answers every joiner");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "answered");
     }
+    let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
+    assert_eq!(
+        started.lines().count(),
+        2,
+        "round {round}: the leader's child and one shared retry: {started}"
+    );
 }
 
 /// `coalesced` counts reads answered without a child of their own. A
