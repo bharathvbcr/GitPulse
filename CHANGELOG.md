@@ -514,9 +514,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
-- **The privacy notice names everything that uses the network by default.** It left
-  out CI watch, which asks GitHub for the workflow results of a task's branch.
-  `PRIVACY.md` and `TELEMETRY.md` now list it with where to turn it off.
+- **The privacy notice names every known use of the network that is on by default.** It listed
+  two things and left out three: the pull requests, issues, workflow runs and releases
+  the Work view reads from GitHub; the dependency audit that starts when Health is
+  open; and CI watch. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  where to turn it off. The Work view's reads have no setting for that, and the notice
+  says so.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set

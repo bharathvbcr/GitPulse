@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { BACKGROUND_FEATURES } from "../src/lib/features/catalog";
+import { BACKGROUND_FEATURES, FEATURE_CATALOG, isPinned, sectionFeatureId } from "../src/lib/features/catalog";
 import { MAVI_PREF_DEFAULTS } from "../src/lib/mavi/prefs.svelte";
 import { DEFAULT_INTERFACE_PREFS } from "../src/lib/stores/interfaceStore";
 import { SETTINGS_CATALOG } from "../src/lib/ui/settingsCatalog";
@@ -14,6 +14,9 @@ import { SETTINGS_SECTIONS } from "../src/lib/ui/settingsSections";
  * who never chose it, so PRIVACY.md has to say so and name the way to turn it
  * off. Every on-by-default switch is listed below, as one or the other. A new
  * one fails here until a person says which it is.
+ *
+ * What uses the network as part of a view, with no switch of its own, is in
+ * `WITH_A_VIEW`, by hand: nothing here finds a new one.
  *
  * Covered: the app's preferences, Mavi's, the background features, and the
  * `Default` blocks of tools.json. Not covered: a default that is not a plain
@@ -37,8 +40,8 @@ function settingPath(id: string): string {
 }
 
 function featurePath(id: string): string {
-  const feature = BACKGROUND_FEATURES.find((entry) => entry.id === id);
-  if (!feature) throw new Error(`no background feature "${id}"`);
+  const feature = FEATURE_CATALOG.find((entry) => entry.id === id);
+  if (!feature) throw new Error(`no feature "${id}"`);
   return `Settings → Features → ${feature.label}`;
 }
 
@@ -48,6 +51,27 @@ const NETWORK: Readonly<Record<string, Networked>> = {
   "interface offerCrashReports": { row: "Crash Report (after a crash)", off: settingPath("crash-reports"), unasked: false },
   "feature bg:ci-watch": { row: "CI Watch", off: featurePath("bg:ci-watch"), unasked: true },
 };
+
+/**
+ * Started by opening a view: PRIVACY.md's row, the code that starts it, and the
+ * feature that turns the view off, or null where nothing can.
+ */
+const WITH_A_VIEW: readonly { row: string; telemetry: string; feature: string | null; file: string; starts: string }[] = [
+  {
+    row: "Work View GitHub Lists",
+    telemetry: "When a repository opens on the Work view",
+    feature: null,
+    file: "src/lib/work/load.ts",
+    starts: 'invokeFn<GitHubContext>("cmd_github_context", { repoPath })',
+  },
+  {
+    row: "Dependency Audit in Health",
+    telemetry: "When Health is open",
+    feature: sectionFeatureId("insights", "health"),
+    file: "src/lib/components/HealthPanel.svelte",
+    starts: "scheduleAutoScan({",
+  },
+];
 
 /** These send nothing off this machine. */
 const LOCAL: readonly string[] = [
@@ -141,11 +165,21 @@ function disclosureProblems(privacyPage: string, telemetryPage: string): string[
     if (!state.includes(off)) problems.push(`PRIVACY.md does not say that "${row}" is turned off in ${off}`);
     if (unasked && !telemetryPage.includes(off)) problems.push(`TELEMETRY.md does not name ${off}`);
   }
-  const known = new Set(Object.values(NETWORK).map(({ row }) => row));
-  for (const [row, state] of states) {
-    if (state.startsWith("**On**") && !known.has(row)) problems.push(`PRIVACY.md says "${row}" is on, and no preference here is`);
+  for (const { row, telemetry: words, feature } of WITH_A_VIEW) {
+    const state = states.get(row);
+    const off = feature === null ? "with no setting to turn it off" : featurePath(feature);
+    if (state === undefined) problems.push(`PRIVACY.md has no row "${row}"`);
+    else if (!state.startsWith("**On**") || !state.includes(off)) {
+      problems.push(`PRIVACY.md does not say that "${row}" is on, and "${off}"`);
+    }
+    if (!telemetryPage.includes(words)) problems.push(`TELEMETRY.md does not name "${row}"`);
+    if (feature !== null && !telemetryPage.includes(off)) problems.push(`TELEMETRY.md does not name ${off}`);
   }
-  const unasked = new Set(Object.values(NETWORK).filter((entry) => entry.unasked)).size;
+  const known = new Set([...Object.values(NETWORK), ...WITH_A_VIEW].map(({ row }) => row));
+  for (const [row, state] of states) {
+    if (state.startsWith("**On**") && !known.has(row)) problems.push(`PRIVACY.md says "${row}" is on, and nothing listed here is`);
+  }
+  const unasked = new Set([...Object.values(NETWORK).filter((entry) => entry.unasked), ...WITH_A_VIEW].map(({ row }) => row)).size;
   const word = ["None", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"][unasked];
   if (!privacyPage.includes(`${word} are on by default and can run without being asked`)) {
     problems.push(`PRIVACY.md does not say that ${unasked} run without being asked`);
@@ -163,7 +197,15 @@ describe("preferences that are on by default", () => {
     expect(disclosureProblems(privacy, telemetry)).toEqual([]);
   });
 
-  it.each([...new Set(Object.values(NETWORK).map(({ row }) => row))])("misses the row %s when it is taken out", (row) => {
+  it.each(WITH_A_VIEW)("still starts $row by itself", ({ file, starts }) => {
+    expect(read(file)).toContain(starts);
+  });
+
+  it("cannot be turned off with the Work view", () => {
+    expect(isPinned("view:work")).toBe(true);
+  });
+
+  it.each([...new Set([...Object.values(NETWORK), ...WITH_A_VIEW].map(({ row }) => row))])("misses the row %s when it is taken out", (row) => {
     const without = privacy.split("\n").filter((line) => !line.startsWith(`| **${row}** |`)).join("\n");
     expect(disclosureProblems(without, telemetry)).toEqual([`PRIVACY.md has no row "${row}"`]);
   });
