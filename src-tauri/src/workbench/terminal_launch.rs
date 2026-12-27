@@ -376,14 +376,16 @@ fn check_task_readiness(
     Ok(())
 }
 
-/// Runs the unified fail-closed launch preflight coordinator (deterministic
-/// scope inference + 3-layer collision radar + policy enforcement) before any
-/// worktree is provisioned or any attempt is committed to the store.
+/// Runs the shared [`crate::launch_guard::AgentLaunchGuard`] pipeline
+/// (host-load admission + fail-closed launch preflight coordinator + provider
+/// collision-guard preparation) and returns an opaque [`LaunchPermit`] before
+/// any worktree is provisioned or any attempt is committed to the store.
 fn check_launch_preflight(
     state: &WorkbenchState,
     input: &Preparation,
     repo_root: &str,
-) -> Result<(), WorkbenchError> {
+    pressure_site: crate::sysload::Site,
+) -> Result<crate::launch_guard::LaunchPermit, WorkbenchError> {
     // `checkout()` vetted this root moments ago, but the gate must not pass a
     // root it cannot judge as though it had judged it: a root that no longer
     // resolves, or resolves bare, refuses here, override or not.
@@ -401,9 +403,6 @@ fn check_launch_preflight(
             "A terminal task requires a working checkout; this repository is bare.",
         ));
     }
-    let trusted_repo =
-        crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&resolved.path))
-            .map_err(|e| unavailable(e.into_message()))?;
 
     let task_record = state
         .with_store(|store| {
@@ -421,34 +420,32 @@ fn check_launch_preflight(
         .as_ref()
         .and_then(|task| task["item"]["description"].as_str().map(str::to_owned));
 
-    let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&resolved.path);
-    let gate_req = crate::preflight_policy::LaunchGateRequest {
-        preflight: crate::engine::agent_bus::LaunchPreflightRequest {
-            repo_path: resolved.path.clone(),
-            checkout_path: Some(input.repo_path.clone()),
-            target_branch: None,
-            candidate_files: Vec::new(),
-            candidate_symbols: Vec::new(),
-            candidate_file_symbols: std::collections::BTreeMap::new(),
-            scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-            exclude_agent_id: None,
-            exclude_session_id: None,
+    crate::launch_guard::AgentLaunchGuard::admit(crate::launch_guard::LaunchGuardRequest {
+        repo_root: std::path::PathBuf::from(&resolved.path),
+        provider: input.provider.clone(),
+        site: pressure_site,
+        preflight: Some(crate::launch_guard::LaunchPreflightSpec {
+            checkout_path: Some(std::path::PathBuf::from(&input.repo_path)),
+            task_id: Some(input.task_id.clone()),
+            task_title: title,
+            task_description: description,
             exclude_run_id: Some(input.id.clone()),
             isolate_worktree: input.worktree,
-        },
-        task_id: Some(input.task_id.clone()),
-        task_title: title,
-        task_description: description,
-        extra_text: Vec::new(),
-        override_conflicts: input.override_conflicts,
-        override_reason: None,
-        caller: "workbench.prepare".to_string(),
-        target_label: input.task_id.clone(),
-    };
-    coordinator
-        .enforce_launch_gate(&trusted_repo, gate_req)
-        .map(|_| ())
-        .map_err(|refusal| WorkbenchError::new(&refusal.code, refusal.reason))
+            override_conflicts: input.override_conflicts,
+            caller: "workbench.prepare".to_string(),
+            target_label: input.task_id.clone(),
+            ..crate::launch_guard::LaunchPreflightSpec::default()
+        }),
+        collision_policy: crate::launch_guard::CollisionPolicy::Interactive,
+        chat_thread: false,
+        hook_override: None,
+    })
+    .map_err(|err| match err {
+        crate::launch_guard::LaunchGuardError::RepositoryTrustRequired(e) => {
+            unavailable(e.into_message())
+        }
+        other => WorkbenchError::new(other.raw_code(), other.message()),
+    })
 }
 
 fn prepare_kind(
@@ -504,7 +501,7 @@ fn prepare_kind(
     let _ = checkout(&input.repo_path)?;
     let checkout_info = crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
     let repo_root = native_path(&checkout_info.1)?;
-    check_launch_preflight(state, &input, &repo_root)?;
+    let _launch_permit = check_launch_preflight(state, &input, &repo_root, pressure_site)?;
     // Two retries can both find nothing above and both send; the store
     // commits one and refuses the other, whose host-read fields differ, as
     // an idempotency conflict. That loser's attempt is the winner's.
@@ -3426,16 +3423,26 @@ mod tests {
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let input = super::parse(&prepare(&plain).to_string()).unwrap();
-        let err = super::check_launch_preflight(&state, &input, plain.to_str().unwrap())
-            .expect_err("a directory that is not a repository must refuse");
+        let err = super::check_launch_preflight(
+            &state,
+            &input,
+            plain.to_str().unwrap(),
+            crate::sysload::Site::AgentSpawn,
+        )
+        .expect_err("a directory that is not a repository must refuse");
         assert_eq!(err.code, "preflight_error", "{}", err.message);
 
         let bare = dir.path().join("bare.git");
         git_global(&["init", "--bare", bare.to_str().unwrap()]).unwrap();
         crate::test_support::trust_repo(&bare);
         let input = super::parse(&prepare(&bare).to_string()).unwrap();
-        let err = super::check_launch_preflight(&state, &input, bare.to_str().unwrap())
-            .expect_err("a bare repository must refuse");
+        let err = super::check_launch_preflight(
+            &state,
+            &input,
+            bare.to_str().unwrap(),
+            crate::sysload::Site::AgentSpawn,
+        )
+        .expect_err("a bare repository must refuse");
         assert_eq!(err.code, "repository_unavailable", "{}", err.message);
     }
 

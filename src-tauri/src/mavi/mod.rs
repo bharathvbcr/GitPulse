@@ -366,6 +366,24 @@ pub struct StartRequest {
     /// the page cannot send it.
     #[serde(skip)]
     parent_key: Option<String>,
+    /// Collision guard policy enforced by `AgentLaunchGuard` (defaults to
+    /// `Interactive` for local chat, `UnattendedFailClosed` for Campaigns and
+    /// Best-of-N).
+    #[serde(skip)]
+    collision_policy: Option<crate::launch_guard::CollisionPolicy>,
+    /// Optional Best-of-N race id excluded from blocking sibling race lanes
+    /// during `LaunchCoordinator` preflight.
+    #[serde(skip)]
+    exclude_race_id: Option<String>,
+    /// Prompt or step text passed to `LaunchCoordinator` scope inference.
+    #[serde(skip)]
+    preflight_scope_text: Vec<String>,
+    /// Optional target label for preflight audit entries.
+    #[serde(skip)]
+    preflight_target_label: Option<String>,
+    /// Whether Stage 2 `LaunchCoordinator` preflight runs before spawn.
+    #[serde(skip)]
+    run_preflight: bool,
 }
 
 /// What a delegated thread starts with. Its mode has already been judged
@@ -412,6 +430,11 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            collision_policy: Some(crate::launch_guard::CollisionPolicy::UnattendedFailClosed),
+            exclude_race_id: None,
+            preflight_scope_text: Vec::new(),
+            preflight_target_label: None,
+            run_preflight: true,
         }
     }
 
@@ -444,16 +467,45 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            collision_policy: Some(crate::launch_guard::CollisionPolicy::UnattendedFailClosed),
+            exclude_race_id: None,
+            preflight_scope_text: Vec::new(),
+            preflight_target_label: None,
+            run_preflight: true,
         }
+    }
+
+    /// Attaches a Best-of-N race id so sibling race lanes do not block one
+    /// another during `LaunchCoordinator` preflight while external conflicts
+    /// still block.
+    pub(crate) fn with_race_id(mut self, race_id: impl Into<String>) -> Self {
+        self.exclude_race_id = Some(race_id.into());
+        self
+    }
+
+    /// Supplies prompt or task text for deterministic preflight scope inference.
+    pub(crate) fn with_preflight_scope_text(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.preflight_scope_text.push(text);
+        }
+        self
+    }
+
+    /// Sets the target label recorded by `LaunchCoordinator` preflight audits.
+    pub(crate) fn with_preflight_target(mut self, label: impl Into<String>) -> Self {
+        self.preflight_target_label = Some(label.into());
+        self
     }
 }
 
 impl StartRequest {
-    /// Not over ssh, where Waylode's hook does not exist. Not for one of many:
-    /// a race's candidates all change the same files on purpose, so the guard
-    /// would refuse every one but the first.
+    /// Every local Mavi thread (interactive chat, Campaigns, and Best-of-N)
+    /// receives the collision guard; remote SSH threads do not because
+    /// Waylode's local hook does not exist on the remote host.
+    #[cfg(test)]
     pub(crate) fn takes_collision_guard(&self) -> bool {
-        self.host.is_none() && !self.one_of_many
+        self.host.is_none()
     }
 }
 
@@ -481,6 +533,11 @@ impl StartRequest {
             worktree_edits: false,
             one_of_many: false,
             parent_key: Some(start.parent_key),
+            collision_policy: Some(crate::launch_guard::CollisionPolicy::Interactive),
+            exclude_race_id: None,
+            preflight_scope_text: Vec::new(),
+            preflight_target_label: None,
+            run_preflight: false,
         }
     }
 
@@ -772,6 +829,7 @@ fn with_command_gate(args: Vec<String>, hook: Option<&Path>) -> Result<Vec<Strin
 /// Adds the collision guard to a chat thread's arguments, where
 /// [`StartRequest::takes_collision_guard`]. Also returns what to say in the
 /// thread when it should have one and runs without.
+#[cfg(test)]
 fn with_collision_guard(
     request: &StartRequest,
     mut args: Vec<String>,
@@ -861,9 +919,18 @@ fn inherited_identity() -> impl Iterator<Item = &'static str> {
 }
 
 /// The command that runs a local agent: [`command_for`], with its builds taking
-/// the build leases a terminal agent's take.
-fn local_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+/// the build leases a terminal agent's take and carrying the [`LaunchPermit`]
+/// collision-guard environment and session-scoped `GIT_CONFIG_*` entries.
+///
+/// Requiring `&LaunchPermit` ensures no local Claude spawn can bypass
+/// `AgentLaunchGuard`.
+fn local_command(
+    program: &str,
+    path: Option<std::ffi::OsString>,
+    permit: &crate::launch_guard::LaunchPermit,
+) -> Command {
     let mut command = command_for(program, path);
+    permit.apply_to_std_command(&mut command);
     crate::sysload::lease::apply_agent_launch_env(&mut command);
     command
 }
@@ -979,15 +1046,20 @@ fn start_inner(
     let posture = policy.as_ref().map(|policy| policy.posture);
     // Marks every agent this thread starts on a host.
     let remote_owner = ssh::new_uuid()?;
+    let mut local_permit: Option<crate::launch_guard::LaunchPermit> = None;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
-            crate::repository_trust::require(&root)?;
             // Trust is judged on the canonical spelling; the agent and its
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = claude_command_args.clone() {
+            let provider = match request.backend {
+                MaviBackend::Claude => "claude",
+                MaviBackend::Codex => "codex",
+                MaviBackend::Acp => "acp",
+            };
+            let claude_hook_decision = if request.backend == MaviBackend::Claude {
                 let hook = claude_hook::for_launch("claude");
                 if let HookInjection::BinaryMissing(reason) = &hook {
                     notices.push(
@@ -996,10 +1068,57 @@ fn start_inner(
                     );
                     unchecked_commands = true;
                 }
-                let args = with_command_gate(args, hook.binary())?;
-                let (args, unguarded) =
-                    with_collision_guard(&request, args, &hook).map_err(CommandError::plain)?;
-                notices.extend(unguarded);
+                Some(hook)
+            } else {
+                None
+            };
+            let collision_policy = request
+                .collision_policy
+                .unwrap_or(crate::launch_guard::CollisionPolicy::Interactive);
+            let preflight = if request.run_preflight {
+                let caller = if request.exclude_race_id.is_some() {
+                    "mavi.best_of_n"
+                } else if request.one_of_many {
+                    "mavi.campaign"
+                } else {
+                    "mavi.start"
+                };
+                Some(crate::launch_guard::LaunchPreflightSpec {
+                    checkout_path: Some(root.clone()),
+                    extra_text: request.preflight_scope_text.clone(),
+                    exclude_race_id: request.exclude_race_id.clone(),
+                    isolate_worktree: false,
+                    caller: caller.to_owned(),
+                    target_label: request
+                        .preflight_target_label
+                        .clone()
+                        .unwrap_or_else(|| root_text.clone()),
+                    ..crate::launch_guard::LaunchPreflightSpec::default()
+                })
+            } else {
+                None
+            };
+            let permit = crate::launch_guard::AgentLaunchGuard::admit(
+                crate::launch_guard::LaunchGuardRequest {
+                    repo_root: root.clone(),
+                    provider: provider.to_owned(),
+                    site: crate::sysload::Site::AgentSpawn,
+                    preflight,
+                    collision_policy,
+                    chat_thread: request.backend == MaviBackend::Claude,
+                    hook_override: claude_hook_decision.clone(),
+                },
+            )
+            .map_err(crate::launch_guard::LaunchGuardError::into_command_error)?;
+            notices.extend(permit.notices().iter().cloned());
+            let cmd = if let Some(args) = claude_command_args.clone() {
+                let hook = claude_hook_decision
+                    .as_ref()
+                    .unwrap_or_else(|| permit.hook_injection());
+                let mut args = with_command_gate(args, hook.binary())?;
+                permit
+                    .merge_claude_collision_hooks(&mut args)
+                    .map_err(CommandError::plain)?;
                 let (isolated_args, isolation_spec) = session::apply_local_isolation(
                     "claude",
                     request.mode.trim(),
@@ -1016,7 +1135,7 @@ fn start_inner(
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
                 };
-                let mut command = local_command(&program, path);
+                let mut command = local_command(&program, path, &permit);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -1032,6 +1151,7 @@ fn start_inner(
             } else {
                 None
             };
+            local_permit = Some(permit);
             (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
@@ -1154,12 +1274,6 @@ fn start_inner(
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
-    // The same gate a terminal agent's PTY waits at, once the start is known to
-    // be allowed otherwise. An agent on an ssh host does not load this machine.
-    if let MaviTarget::Local { root } = &target {
-        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root)
-            .map_err(|refused| CommandError::plain(refused.message()))?;
-    }
     let id = format!(
         "mavi-{}-{}",
         session::now_ms(),
@@ -1252,6 +1366,9 @@ fn start_inner(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
+            let permit = local_permit
+                .as_ref()
+                .expect("local Codex launch must hold a LaunchPermit");
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             let (isolated_args, isolation_spec) = session::apply_local_isolation(
@@ -1282,8 +1399,18 @@ fn start_inner(
                     owner.into(),
                 ));
             }
-            let session =
-                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id, ties)?;
+            permit.apply_to_codex_config(&mut cfg);
+            let session = Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                permit,
+                emit,
+                resume_id,
+                ties,
+            )?;
             if let Some(reason) = isolation_spec.and_then(|spec| spec.effective().degraded_reason) {
                 session.notice(&reason);
             }
@@ -1306,6 +1433,9 @@ fn start_inner(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
+            let permit = local_permit
+                .as_ref()
+                .expect("local ACP launch must hold a LaunchPermit");
             let cwd = root.clone();
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
@@ -1320,6 +1450,7 @@ fn start_inner(
                     owner,
                 );
             }
+            permit.apply_to_env_btreemap(&mut cfg.env);
             session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
                 .map_err(CommandError::plain)?;
             // After isolation, which sets the list. A name set above stays.
@@ -1331,6 +1462,7 @@ fn start_inner(
                 mode,
                 model,
                 cfg,
+                permit,
                 cwd,
                 Some(request.guidance()),
                 emit,
@@ -1954,6 +2086,11 @@ mod tests {
             worktree_edits: false,
             one_of_many: false,
             parent_key: None,
+            collision_policy: None,
+            exclude_race_id: None,
+            preflight_scope_text: Vec::new(),
+            preflight_target_label: None,
+            run_preflight: false,
         }
     }
 
@@ -2011,13 +2148,18 @@ mod tests {
 
         let mut remote = request("edit", false);
         remote.host = Some("devbox".into());
+        let (args, notice) = guarded(&remote, &hook);
+        assert_eq!(settings(&args).as_deref(), Some(unguarded));
+        assert_eq!(notice, None);
+
+        // Local Campaign / Best-of-N (`one_of_many`) sessions also receive the
+        // collision guard so unattended runs fail closed on conflicting edits.
         let mut candidate = request("preapproved", false);
         candidate.one_of_many = true;
-        for other in [remote, candidate] {
-            let (args, notice) = guarded(&other, &hook);
-            assert_eq!(settings(&args).as_deref(), Some(unguarded));
-            assert_eq!(notice, None);
-        }
+        let (args, notice) = guarded(&candidate, &hook);
+        let passed = settings(&args).expect("local one_of_many has settings");
+        assert!(passed.contains("collision-guard"), "{passed}");
+        assert_eq!(notice, None);
 
         let missing = HookInjection::BinaryMissing("waylode-hook is not at /x".into());
         let (args, notice) = guarded(&request("edit", false), &missing);
@@ -2461,7 +2603,25 @@ mod tests {
     fn a_local_agents_builds_take_leases_and_a_remote_ones_do_not() {
         let serial = crate::test_support::env::env_serial();
         let (_home, _env, bin) = crate::test_support::lease_links(&serial);
-        let local = local_command("claude", Some("/usr/bin:/bin".into()));
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+        let _calm = crate::sysload::inject_governor(crate::sysload::GovernorInput::test_pressure(
+            crate::sysload::Level::Normal,
+        ));
+        let permit =
+            crate::launch_guard::AgentLaunchGuard::admit(crate::launch_guard::LaunchGuardRequest {
+                repo_root: repo,
+                provider: "claude".into(),
+                site: crate::sysload::Site::AgentSpawn,
+                preflight: None,
+                collision_policy: crate::launch_guard::CollisionPolicy::Interactive,
+                chat_thread: true,
+                hook_override: Some(HookInjection::NotApplicable),
+            })
+            .unwrap();
+        let local = local_command("claude", Some("/usr/bin:/bin".into()), &permit);
         assert_eq!(
             crate::test_support::command_path(&local).unwrap(),
             [bin.clone(), "/usr/bin".into(), "/bin".into()]
@@ -2964,5 +3124,148 @@ mod tests {
             .iter()
             .any(|line| line.contains("\"type\":\"mavi_user\"")));
         assert!(history.truncated && history.turns == 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mavi_start_and_resume_refuse_under_critical_host_pressure_leaving_running_session_intact() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        use crate::launch_guard::{refusal_code_from_command_error, HOST_PRESSURE_CODE};
+        use crate::sysload::{inject_governor, GovernorInput, Level};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let hook = root.join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
+        let agent = root.join("agent");
+        std::fs::write(&agent, "#!/bin/sh\nsleep 20\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config"))
+            .set("WAYLODE_HOOK_PATH", &hook);
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+
+        let native = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..IsolationPolicy::default()
+        };
+        let state = MaviState::default();
+
+        // Start one healthy session under Normal load.
+        let running_id = {
+            let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+            let mut start = request("edit", false);
+            start.repo_path = Some(repo.to_string_lossy().into_owned());
+            let summary = state
+                .start_with_options(
+                    start,
+                    Arc::new(|_, _| {}),
+                    Some(agent.to_string_lossy().into_owned()),
+                    Some(&native),
+                )
+                .expect("healthy start should succeed");
+            summary.id
+        };
+
+        // Under Critical pressure, both fresh start and resume must be refused with
+        // typed `host_pressure`, while the existing session stays alive.
+        {
+            let _critical = inject_governor(GovernorInput::test_pressure(Level::Critical));
+
+            let mut fresh = request("edit", false);
+            fresh.repo_path = Some(repo.to_string_lossy().into_owned());
+            let err = state
+                .start_with_options(
+                    fresh,
+                    Arc::new(|_, _| {}),
+                    Some(agent.to_string_lossy().into_owned()),
+                    Some(&native),
+                )
+                .expect_err("fresh start must be refused under critical pressure");
+            assert_eq!(
+                refusal_code_from_command_error(&err).as_deref(),
+                Some(HOST_PRESSURE_CODE),
+                "unexpected error: {err:?}"
+            );
+
+            let mut resume = request("edit", false);
+            resume.repo_path = Some(repo.to_string_lossy().into_owned());
+            resume.resume = Some("0d235a3d-03cf-44a9-ad04-effb59321456".to_string());
+            let err = state
+                .start_with_options(
+                    resume,
+                    Arc::new(|_, _| {}),
+                    Some(agent.to_string_lossy().into_owned()),
+                    Some(&native),
+                )
+                .expect_err("resume must be refused under critical pressure");
+            assert_eq!(
+                refusal_code_from_command_error(&err).as_deref(),
+                Some(HOST_PRESSURE_CODE),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Running session was not disturbed.
+        assert!(state.get(&running_id).is_ok());
+        state.stop_session(&running_id);
+    }
+
+    #[test]
+    fn unattended_codex_launch_permit_injects_unattended_env_and_core_hooks_path() {
+        use crate::hooks::COLLISION_GUARD_UNATTENDED_ENV;
+        use crate::launch_guard::{AgentLaunchGuard, CollisionPolicy, LaunchGuardRequest};
+        use crate::remote::codex_app_server::CodexLaunchConfig;
+        use crate::sysload::{inject_governor, GovernorInput, Level, Site};
+
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let hook = root.join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config"))
+            .set("WAYLODE_STATE_DIR", root.join("state"))
+            .set("WAYLODE_HOOK_PATH", &hook);
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+
+        // Verify Codex permit injects `WAYLODE_COLLISION_GUARD_UNATTENDED=1` and
+        // session-scoped `GIT_CONFIG_*` `core.hooksPath` without touching policy flags.
+        let permit = AgentLaunchGuard::admit(LaunchGuardRequest {
+            repo_root: repo.clone(),
+            provider: "codex".to_string(),
+            site: Site::AgentSpawn,
+            preflight: None,
+            collision_policy: CollisionPolicy::UnattendedFailClosed,
+            chat_thread: false,
+            hook_override: Some(HookInjection::Inject(hook.clone())),
+        })
+        .expect("permit should be minted for trusted repo");
+
+        let mut cfg = CodexLaunchConfig::default_for_repo(&repo);
+        permit.apply_to_codex_config(&mut cfg);
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == COLLISION_GUARD_UNATTENDED_ENV && v == "1"),
+            "CodexLaunchConfig must receive {COLLISION_GUARD_UNATTENDED_ENV}=1: {:?}",
+            cfg.env
+        );
+        assert!(
+            cfg.env.iter().any(|(_, v)| v == "core.hooksPath"),
+            "CodexLaunchConfig must receive session-scoped core.hooksPath: {:?}",
+            cfg.env
+        );
     }
 }

@@ -9189,6 +9189,35 @@ fn gix_may_ignore_other_files_than_git(wt_path: &Path) -> bool {
     })
 }
 
+/// Prefix for `LaunchPreflightRequest::exclude_run_id` when excluding sibling
+/// lanes belonging to the same Best-of-N race.
+pub const RACE_EXCLUSION_PREFIX: &str = "race:";
+
+/// Encodes a Best-of-N `race_id` into a `LaunchPreflightRequest::exclude_run_id`
+/// value so sibling lanes of the same race do not block one another while
+/// external claims and worktrees still block.
+pub fn race_exclusion_run_id(race_id: &str) -> String {
+    format!("{RACE_EXCLUSION_PREFIX}{}", race_id.trim())
+}
+
+fn excluded_race_id(req: &LaunchPreflightRequest) -> Option<&str> {
+    req.exclude_run_id
+        .as_deref()
+        .and_then(|rid| rid.strip_prefix(RACE_EXCLUSION_PREFIX))
+        .map(str::trim)
+        .filter(|rid| !rid.is_empty())
+}
+
+fn is_excluded_race_worktree(race_id: &str, worktree_path: &str, branch: Option<&str>) -> bool {
+    let branch_prefix = format!("race/{race_id}/");
+    if branch.is_some_and(|b| b.starts_with(&branch_prefix)) {
+        return true;
+    }
+    Path::new(worktree_path)
+        .components()
+        .any(|c| c.as_os_str() == race_id)
+}
+
 fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightRequest) -> bool {
     if let Some(ref agent) = req.exclude_agent_id {
         if !agent.is_empty()
@@ -9201,6 +9230,19 @@ fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightReques
         if !sid.is_empty()
             && (holder.session_id.as_deref() == Some(sid.as_str())
                 || holder.agent_id == format!("session:{sid}"))
+        {
+            return true;
+        }
+    }
+    if let Some(race_id) = excluded_race_id(req) {
+        let branch_prefix = format!("race/{race_id}/");
+        if holder.branch.starts_with(&branch_prefix)
+            || holder.agent_id == format!("race:{race_id}")
+            || holder.agent_id.starts_with(&format!("race:{race_id}:"))
+            || holder.agent_id.starts_with(&format!("run:race:{race_id}"))
+            || holder.worktree_path.as_deref().is_some_and(|wt| {
+                is_excluded_race_worktree(race_id, wt, Some(holder.branch.as_str()))
+            })
         {
             return true;
         }
@@ -9495,8 +9537,14 @@ fn judge_launch(
     }
 
     // Dirty worktree check (within remaining radar budget).
+    let excluded_race = excluded_race_id(req);
     let mut clean: HashMap<&str, bool> = HashMap::new();
     for wt in &non_bare {
+        if excluded_race
+            .is_some_and(|rid| is_excluded_race_worktree(rid, &wt.path, wt.branch.as_deref()))
+        {
+            continue;
+        }
         if Instant::now() >= deadline {
             report.truncated = true;
             report.scan_errors.push(RadarScanError {
@@ -9612,7 +9660,11 @@ fn judge_launch(
                         .clone()
                         .unwrap_or_else(|| "(candidate)".to_string());
                     for (wt, br, bits) in &overlays {
-                        if bits.is_empty() {
+                        if bits.is_empty()
+                            || excluded_race.is_some_and(|rid| {
+                                is_excluded_race_worktree(rid, wt, br.as_deref())
+                            })
+                        {
                             continue;
                         }
                         let mut direct_overlap = 0usize;
@@ -9686,6 +9738,12 @@ fn judge_launch(
     // Layer 3: Quarantined ODB 3-way merge conflicts & target branch divergence.
     let mut whole_history: Option<bool> = None;
     for odb in &report.odb_merge_conflicts {
+        if excluded_race.is_some_and(|rid| {
+            is_excluded_race_worktree(rid, &odb.worktree_a, odb.branch_a.as_deref())
+                || is_excluded_race_worktree(rid, &odb.worktree_b, odb.branch_b.as_deref())
+        }) {
+            continue;
+        }
         let touches_target = same_worktree_path(&odb.worktree_a, checkout_ref)
             || same_worktree_path(&odb.worktree_b, checkout_ref)
             || req.target_branch.as_deref().is_some_and(|tb| {

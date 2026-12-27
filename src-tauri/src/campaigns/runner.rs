@@ -154,6 +154,10 @@ pub struct CampaignAgentRun {
     pub reply: Result<String, String>,
     /// Why the agent, or something it started, may still be at work.
     pub still_running: Option<String>,
+    /// Typed launch refusal code (`"host_pressure"` for deferrable load
+    /// shedding, `"collision_blocked"` for preflight conflicts) when the step
+    /// was refused before spawning.
+    pub refusal_code: Option<String>,
 }
 
 /// Runs one agent turn. Tests inject their own.
@@ -1266,14 +1270,15 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
         limit: Duration,
         cancel: &AtomicBool,
     ) -> CampaignAgentRun {
-        let never_ran = |why: String| CampaignAgentRun {
+        let never_ran = |why: String, refusal_code: Option<String>| CampaignAgentRun {
             reply: Err(why),
             still_running: None,
+            refusal_code,
         };
         let backend = match req.launcher.as_str() {
             "claude" => crate::mavi::MaviBackend::Claude,
             "codex" => crate::mavi::MaviBackend::Codex,
-            other => return never_ran(format!("'{other}' cannot run campaign steps")),
+            other => return never_ran(format!("'{other}' cannot run campaign steps"), None),
         };
         let (ended_tx, ended_rx) = mpsc::channel();
         let collected = Mutex::new(ReplyCollector::default());
@@ -1307,10 +1312,15 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             None,
             &req.consent,
             req.role == NodeRole::Author,
-        );
+        )
+        .with_preflight_scope_text(req.prompt.clone())
+        .with_preflight_target(format!("{}/{}", req.campaign_id, req.node_id));
         let session = match self.mavi.start_with_options(start, emit, None, None) {
             Ok(summary) => summary.id,
-            Err(e) => return never_ran(e.into_message()),
+            Err(e) => {
+                let code = crate::launch_guard::refusal_code_from_command_error(&e);
+                return never_ran(e.into_message(), code);
+            }
         };
         // Before anything can stop it: only then is it known what it started.
         let watch = match self.mavi.end_watch(&session) {
@@ -1321,6 +1331,7 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
                 return CampaignAgentRun {
                     reply: Err(why.clone()),
                     still_running: Some(why),
+                    refusal_code: None,
                 };
             }
         };
@@ -1332,6 +1343,7 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
         CampaignAgentRun {
             reply,
             still_running: watch.wait(CLEANUP_WAIT).err(),
+            refusal_code: None,
         }
     }
 }
