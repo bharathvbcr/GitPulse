@@ -1639,12 +1639,13 @@
    * untouched; only a real key change re-arms the window.
    */
   const graphScheduler = createGraphFetchScheduler({
-    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns, graphOrder }) =>
+    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns, graphOrder, laneLayout }) =>
       void graphStore.loadGraph(path, query, revision, {
         refScope,
         refCap,
         collapseLinearRuns,
         graphOrder,
+        laneLayout,
       }),
     debounceMs: GRAPH_FETCH_DEBOUNCE_MS,
   });
@@ -1655,6 +1656,7 @@
   const graphRefCap = $derived($interfaceStore.graphRefCap);
   const graphCollapseLinearRuns = $derived($interfaceStore.graphCollapseLinearRuns);
   const graphOrder = $derived($interfaceStore.graphOrder);
+  const graphLaneLayout = $derived($interfaceStore.graphLaneLayout);
   $effect(() => {
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
@@ -1668,6 +1670,7 @@
       refCap: graphRefCap,
       collapseLinearRuns: graphCollapseLinearRuns,
       graphOrder,
+      laneLayout: graphLaneLayout,
     });
   });
 

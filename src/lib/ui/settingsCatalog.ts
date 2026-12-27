@@ -552,6 +552,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "commit order sort date topological main first head buried",
   },
   {
+    id: "graph-columns",
+    section: "graph",
+    label: "Branch columns",
+    keywords: "lane column placement layout compact current branch head beside main local remote",
+  },
+  {
     id: "ref-cap",
     section: "graph",
     label: "Branch & remote cap",
@@ -947,7 +953,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalRustEngine",
     "terminalScreenReader",
   ],
-  graph: ["graphWidthMode", "graphRefScope", "graphOrder", "showGraphAvatars", "showGithubAvatars"],
+  graph: ["graphWidthMode", "graphRefScope", "graphOrder", "graphLaneLayout", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
   updates: ["checkForUpdates", "includeBetaUpdates"],

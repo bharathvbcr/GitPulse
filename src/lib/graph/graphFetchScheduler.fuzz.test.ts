@@ -63,7 +63,7 @@ interface LoadRecord {
 
 /**
  * Drives one scheduler through a random op stream (re-presentations, path /
- * revision / ref-scope / commit-order / server-query / client-query edits, null-path resets,
+ * revision / ref-scope / commit-order / lane-layout / server-query / client-query edits, null-path resets,
  * explicit resets, random clock advances) and enforces the four scheduling contract
  * invariants after every step:
  *
@@ -73,7 +73,7 @@ interface LoadRecord {
  *    intervening reset or a different key being presented.
  * 3. RESET KILLS — reset()/null-path cancels every pending timer; none can
  *    fire afterwards.
- * 4. ARG INTEGRITY — every load's exact {path, query, revision, refScope, graphOrder} was
+ * 4. ARG INTEGRITY — every load's exact {path, query, revision, refScope, graphOrder, laneLayout} was
  *    presented since the last reset (nothing fabricated or mixed).
  */
 function fuzzIteration(seed: number): void {
@@ -104,6 +104,7 @@ function fuzzIteration(seed: number): void {
   // each scope, so a scope edit must re-arm exactly like a filter edit.
   const SCOPES = ["named", "all"] as const;
   const ORDERS = ["topo", "mainline_first", "date"] as const;
+  const LAYOUTS = ["compact", "head_beside_main"] as const;
 
   let presentedExact: GraphFetchRequest[] = [];
   let latestKey: string | null = null;
@@ -144,7 +145,8 @@ function fuzzIteration(seed: number): void {
         p.query === rec.req.query &&
         p.revision === rec.req.revision &&
         (p.refScope ?? "named") === rec.req.refScope &&
-        p.graphOrder === rec.req.graphOrder
+        p.graphOrder === rec.req.graphOrder &&
+        p.laneLayout === rec.req.laneLayout
     );
     if (!wasPresented) {
       fail(`ARG INTEGRITY violated: loaded ${JSON.stringify(rec.req)} was never presented`);
@@ -209,6 +211,7 @@ function fuzzIteration(seed: number): void {
       revision: req.revision,
       refScope: req.refScope,
       graphOrder: req.graphOrder,
+      laneLayout: req.laneLayout,
     });
     latestKey = key;
     latestTuple = {
@@ -217,6 +220,7 @@ function fuzzIteration(seed: number): void {
       revision: req.revision,
       refScope: req.refScope ?? "named",
       graphOrder: req.graphOrder,
+      laneLayout: req.laneLayout,
     };
     presentationsSinceFire.push(key);
     poison = false;
@@ -243,7 +247,8 @@ function fuzzIteration(seed: number): void {
       settled.query !== want.query ||
       settled.revision !== want.revision ||
       settled.refScope !== want.refScope ||
-      settled.graphOrder !== want.graphOrder
+      settled.graphOrder !== want.graphOrder ||
+      settled.laneLayout !== want.laneLayout
     ) {
       fail(
         `NO-LOSS violated: deadline passed for ${JSON.stringify(want)} but the settled load ` +
@@ -261,6 +266,7 @@ function fuzzIteration(seed: number): void {
     revision: null,
     refScope: SCOPES[0],
     graphOrder: ORDERS[0],
+    laneLayout: LAYOUTS[0],
   };
 
   for (let step = 0; step < OPS_PER_ITERATION; step += 1) {
@@ -288,8 +294,11 @@ function fuzzIteration(seed: number): void {
     } else if (roll < 0.92) {
       latest = { ...latest, query: pick(QUERIES) }; // filter edit
       doSync(latest);
-    } else if (roll < 0.96) {
+    } else if (roll < 0.95) {
       latest = { ...latest, graphOrder: pick(ORDERS) }; // "Commit order" changed
+      doSync(latest);
+    } else if (roll < 0.97) {
+      latest = { ...latest, laneLayout: pick(LAYOUTS) }; // "Branch columns" changed
       doSync(latest);
     } else {
       latest = { ...latest, refScope: pick(SCOPES) }; // "Refs drawn" toggled

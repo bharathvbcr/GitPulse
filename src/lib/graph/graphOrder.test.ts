@@ -3,7 +3,14 @@
 
 import { get } from "svelte/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_GRAPH_ORDER, graphOrderToArg, isGraphOrder } from "./graphOrder";
+import {
+  DEFAULT_GRAPH_LANE_LAYOUT,
+  DEFAULT_GRAPH_ORDER,
+  graphOrderToArg,
+  isGraphLaneLayout,
+  isGraphOrder,
+  laneLayoutToArg,
+} from "./graphOrder";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -15,22 +22,32 @@ describe("graph order", () => {
     expect(graphOrderToArg("mainline_first")).toBe("mainline_first");
     expect(graphOrderToArg("date")).toBe("date");
   });
+
+  it("does the same for the lane layouts", () => {
+    expect(isGraphLaneLayout("compact") && isGraphLaneLayout("head_beside_main")).toBe(true);
+    for (const other of ["wide", "COMPACT", "", null, 1]) expect(isGraphLaneLayout(other)).toBe(false);
+    expect(laneLayoutToArg(DEFAULT_GRAPH_LANE_LAYOUT)).toBeNull();
+    expect(laneLayoutToArg("head_beside_main")).toBe("head_beside_main");
+  });
 });
 
 it.each([
-  ["mainline_first", "mainline_first"],
-  ["date", "date"],
-  ["author_date", "topo"],
-  [undefined, "topo"],
-])("a commit order saved as %j is %j after a restart", async (saved, read) => {
+  ["graphOrder", "mainline_first", "mainline_first"],
+  ["graphOrder", "date", "date"],
+  ["graphOrder", "author_date", "topo"],
+  ["graphOrder", undefined, "topo"],
+  ["graphLaneLayout", "head_beside_main", "head_beside_main"],
+  ["graphLaneLayout", "wide", "compact"],
+  ["graphLaneLayout", undefined, "compact"],
+] as const)("%s saved as %j is %j after a restart", async (field, saved, read) => {
   const storage = {
     getItem: (key: string) =>
-      key === "gitpulse_interface_prefs" ? JSON.stringify({ graphOrder: saved }) : null,
+      key === "gitpulse_interface_prefs" ? JSON.stringify({ [field]: saved }) : null,
     setItem: () => undefined,
     removeItem: () => undefined,
   };
   vi.stubGlobal("window", { localStorage: storage, addEventListener: () => undefined });
   vi.resetModules();
   const { interfaceStore } = await import("../stores/interfaceStore");
-  expect(get(interfaceStore).graphOrder).toBe(read);
+  expect(get(interfaceStore)[field]).toBe(read);
 });

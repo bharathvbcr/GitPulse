@@ -371,6 +371,9 @@ impl SolvedGraph {
 
 /// The column the mainline is pinned to for the whole window.
 pub const MAINLINE_COLUMN: u32 = 0;
+/// The column HEAD's own commits are pinned to under a [`LanePolicy`] that names
+/// a HEAD off the mainline.
+pub const HEAD_COLUMN: u32 = 1;
 /// The palette slot the mainline always paints in, so `main` looks the
 /// same in every repository and on every reload.
 pub const MAINLINE_COLOR: u32 = 0;
@@ -399,6 +402,53 @@ pub const MAINLINE_COLOR: u32 = 0;
 pub struct MainlineHint {
     pub branch_tips: Vec<String>,
     pub fallback_tip: Option<String>,
+}
+
+/// Where the graph's branches are placed beside the mainline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneLayout {
+    /// As few columns and crossings as the solver can find, kept across reloads.
+    #[default]
+    Compact,
+    /// HEAD's own commits in [`HEAD_COLUMN`], then local branches, then the
+    /// rest: a [`LanePolicy`].
+    HeadBesideMain,
+}
+
+/// What kind of ref names a branch, best first: the order a [`LanePolicy`]
+/// hands out columns in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RefPriority {
+    Local,
+    Remote,
+    Tag,
+    Other,
+    /// No ref points at the branch: merged history.
+    #[default]
+    Unlabeled,
+}
+
+/// Placement by what a branch is rather than by what draws fewest crossings.
+///
+/// The default (empty) policy is no policy: the solver places branches as it
+/// does without one. A policy pins HEAD's first-parent chain, down to where it
+/// meets the mainline, to [`HEAD_COLUMN`] for the whole window (nothing is
+/// pinned when HEAD is unborn, outside the window or on the mainline), and
+/// gives every other branch the lowest column free for its whole life, taking
+/// them by [`RefPriority`], then newest first. Prior lanes are not consulted,
+/// so a page is laid out the same however it was reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct LanePolicy {
+    pub head_tip: Option<String>,
+    /// The best priority of the refs on each commit.
+    pub tip_priorities: BTreeMap<String, RefPriority>,
+}
+
+impl LanePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.head_tip.is_none() && self.tip_priorities.is_empty()
+    }
 }
 
 /// Prior column and palette color for a commit from a previous solve, used to
@@ -512,6 +562,7 @@ impl LaneHintLookup for FxHashMap<&str, LaneHint> {
 /// column: no repacking layer is needed or wanted.
 pub struct LaneSolver {
     palette_size: u32,
+    policy: LanePolicy,
 }
 
 /// Index of the mainline segment; it is always created first.
@@ -537,9 +588,9 @@ struct Segment {
     /// protrudes into the row below; pad the reservation so a later tip
     /// cannot be drawn under the stub.
     dangling_tail: bool,
-    /// The mainline: its column is reserved for the whole window, so no
-    /// other branch is ever drawn on it — above the mainline's tip, below
-    /// its root, or in any hole between its commits.
+    /// The mainline, or HEAD's chain under a [`LanePolicy`]: its column is
+    /// reserved for the whole window, so no other branch is ever drawn on it —
+    /// above its tip, below its root, or in any hole between its commits.
     pinned: bool,
     /// Segment that spawned this segment from a merge row (if any).
     spawn_from: Option<usize>,
@@ -551,6 +602,10 @@ struct Segment {
     /// Deterministic segment-local seed derived from the segment's first commit
     /// ID, used for stateless non-mainline coloring when the palette saturates.
     color_seed: u64,
+    /// Best ref priority and newest commit time of the segment's own commits.
+    /// Read, and kept up to date, only under a [`LanePolicy`].
+    priority: RefPriority,
+    newest: i64,
     column: u32,
     color: u32,
 }
@@ -568,6 +623,8 @@ impl Segment {
             close_into: None,
             hint: None,
             color_seed: 0,
+            priority: RefPriority::Unlabeled,
+            newest: i64::MIN,
             column: 0,
             color: 0,
         }
@@ -674,6 +731,99 @@ fn mainline_chain(
     first_parent_chain(commits, row_of, tip)
 }
 
+/// Rows of HEAD's first-parent chain above the mainline, tip first: what a
+/// [`LanePolicy`] pins to [`HEAD_COLUMN`]. Empty when HEAD is not named, not in
+/// the window or on the mainline. `on_mainline` answers by row.
+fn head_chain(
+    commits: &[RawCommitNode],
+    row_of: &FxHashMap<&str, usize>,
+    head_tip: Option<&str>,
+    on_mainline: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let Some(&head) = head_tip
+        .filter(|id| !id.is_empty())
+        .and_then(|id| row_of.get(id))
+    else {
+        return Vec::new();
+    };
+    let mut chain = first_parent_chain(commits, row_of, head);
+    if let Some(meets) = chain.iter().position(|&row| on_mainline(row)) {
+        chain.truncate(meets);
+    }
+    chain
+}
+
+/// The ids of HEAD's chain a [`LanePolicy`] pins for `commits`, tip first.
+///
+/// For the same caller as [`mainline_chain_ids`], and for the same reason: a
+/// filter that drops HEAD's tip moves the pin to the first commit it kept.
+pub fn head_chain_ids(
+    commits: &[RawCommitNode],
+    hint: &MainlineHint,
+    head_tip: Option<&str>,
+) -> Vec<String> {
+    if commits.is_empty() || head_tip.is_none() {
+        return Vec::new();
+    }
+    let mut row_of: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(commits.len(), Default::default());
+    for (i, commit) in commits.iter().enumerate() {
+        row_of.entry(commit.id.as_str()).or_insert(i);
+    }
+    let mut on_mainline = vec![false; commits.len()];
+    for row in mainline_chain(commits, &row_of, hint) {
+        on_mainline[row] = true;
+    }
+    head_chain(commits, &row_of, head_tip, |row| on_mainline[row])
+        .into_iter()
+        .map(|row| commits[row].id.clone())
+        .collect()
+}
+
+/// Places every segment for a [`LanePolicy`] and returns the graph's width.
+///
+/// Pinned segments come first and take the first columns, in creation order
+/// (the mainline, then HEAD). The others take the lowest column nothing holds
+/// at any point of their life, best priority first, newest first within one.
+fn place_by_priority(segments: &mut [Segment], window_end: usize) -> u32 {
+    // Per column, the `alloc_from -> alloc_until` spans it holds: disjoint, so
+    // only the last one starting at or above a segment's end can overlap it.
+    let mut columns: Vec<BTreeMap<usize, usize>> = Vec::new();
+    let mut loose: Vec<usize> = Vec::new();
+    for (idx, seg) in segments.iter_mut().enumerate() {
+        if seg.pinned {
+            seg.column = columns.len() as u32;
+            columns.push(BTreeMap::from([(
+                seg.alloc_from,
+                seg.alloc_until(window_end),
+            )]));
+        } else {
+            loose.push(idx);
+        }
+    }
+    loose.sort_unstable_by_key(|&idx| {
+        let seg = &segments[idx];
+        (seg.priority, Reverse(seg.newest), seg.alloc_from, idx)
+    });
+    for idx in loose {
+        let start = segments[idx].alloc_from;
+        let until = segments[idx].alloc_until(window_end);
+        let free = columns.iter().position(|spans| {
+            spans
+                .range(..=until)
+                .next_back()
+                .is_none_or(|(_, &held_until)| held_until < start)
+        });
+        let column = free.unwrap_or_else(|| {
+            columns.push(BTreeMap::new());
+            columns.len() - 1
+        });
+        columns[column].insert(start, until);
+        segments[idx].column = column as u32;
+    }
+    columns.len() as u32
+}
+
 /// The ids of the chain [`LaneSolver::solve_with_mainline`] pins for
 /// `commits` under `hint`, tip first (empty for an empty window).
 ///
@@ -699,7 +849,14 @@ impl LaneSolver {
     pub fn new(palette_size: u32) -> Self {
         Self {
             palette_size: if palette_size > 0 { palette_size } else { 12 },
+            policy: LanePolicy::default(),
         }
+    }
+
+    /// Places branches by `policy`; see [`LanePolicy`].
+    pub fn with_policy(mut self, policy: LanePolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Solves the visual DAG layout for a topologically sorted list of
@@ -842,6 +999,8 @@ impl LaneSolver {
         }
         let window_end = n - 1;
         const NONE_SEG: usize = usize::MAX;
+        let policy = (!self.policy.is_empty()).then_some(&self.policy);
+        let use_prior_lanes = policy.is_none() && !lane_hints.is_empty();
 
         // ---- Pass 0 & Pass 1 (scoped so `row_of` releases its borrow on `commits`).
         let mut segments: Vec<Segment> = Vec::new();
@@ -887,6 +1046,24 @@ impl LaneSolver {
                     pending[row] = MAINLINE_SEGMENT;
                 }
             }
+            if let Some(policy) = policy {
+                // HEAD's own commits are claimed the same way, second, so the
+                // mainline keeps every commit the two share.
+                let chain = head_chain(&commits, &row_of, policy.head_tip.as_deref(), |row| {
+                    pending[row] != NONE_SEG
+                });
+                if let Some(&tip) = chain.first() {
+                    let mut head =
+                        Segment::new(0, tip, tip).with_color_seed(commits[tip].id.as_str());
+                    head.pinned = true;
+                    segments.push(head);
+                    let head_segment = segments.len() - 1;
+                    for &row in &chain {
+                        pending[row] = head_segment;
+                        pending_count += 1;
+                    }
+                }
+            }
 
             // ---- Pass 1: build segments and flat connection specs. ------
             for (i, commit) in commits.iter().enumerate() {
@@ -901,9 +1078,14 @@ impl LaneSolver {
                 };
                 seg_of_row[i] = seg_id;
                 segments[seg_id].last_row = i;
-                if seg_id != MAINLINE_SEGMENT
-                    && segments[seg_id].hint.is_none()
-                    && !lane_hints.is_empty()
+                if let Some(policy) = policy {
+                    let seg = &mut segments[seg_id];
+                    seg.newest = seg.newest.max(commit.timestamp);
+                    if let Some(&priority) = policy.tip_priorities.get(commit.id.as_str()) {
+                        seg.priority = seg.priority.min(priority);
+                    }
+                }
+                if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() && use_prior_lanes
                 {
                     if let Some(prior) = lane_hints.get_hint(commit.id.as_str()) {
                         segments[seg_id].hint = Some(prior);
@@ -915,8 +1097,9 @@ impl LaneSolver {
                 // parent is dead (empty / ghost / malformed), the first unowned
                 // merged-in parent inherits the column instead, so a merge whose
                 // mainline left the window still draws compactly straight down.
-                // The mainline itself never inherits: its rail means "main's own
-                // first-parent history", so it ends with a stub instead.
+                // A pinned segment (the mainline, a pinned HEAD) never inherits: its
+                // rail means "this branch's own first-parent history", so it ends
+                // with a stub instead.
                 let mut continues_below = false;
 
                 for (k, parent_id) in commit.parent_ids.iter().enumerate() {
@@ -971,7 +1154,7 @@ impl LaneSolver {
                             segment: pending[parent_row],
                             target_row: parent_row,
                         });
-                    } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                    } else if !continues_below && !segments[seg_id].pinned {
                         // Dead first parent: this live merged-in parent continues
                         // the segment in place, straight down the same column.
                         pending[parent_row] = seg_id;
@@ -1035,8 +1218,12 @@ impl LaneSolver {
         // only from `free` (expanding `width` only when `free` is empty),
         // preserving optimal interval-graph peak width while minimizing
         // horizontal edge crossings.
+        //
+        // A `LanePolicy` places by priority instead: see `place_by_priority`.
         let mut width: u32 = 1;
-        {
+        if policy.is_some() {
+            width = place_by_priority(&mut segments, window_end);
+        } else {
             let seg_count = segments.len();
             let mut allocated = vec![false; seg_count];
             // Mainline is always pinned to MAINLINE_COLUMN for the whole window.
@@ -1305,7 +1492,7 @@ impl LaneSolver {
             let mainline_color = MAINLINE_COLOR % self.palette_size;
             let mut hinted_color_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); palette];
             let mut color_reserved = vec![false; segments.len()];
-            if !lane_hints.is_empty() {
+            if use_prior_lanes {
                 for (s, seg) in segments.iter_mut().enumerate().skip(1) {
                     let Some(prior) = seg.hint else {
                         continue;
@@ -1328,9 +1515,15 @@ impl LaneSolver {
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             let mut cursor: usize = MAINLINE_COLOR as usize;
             // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
+            // Allocation order is start order, so this IS the predecessor. A
+            // policy hands out columns in another order, so there the segments
+            // are taken by start, inner column first.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for s in 0..segments.len() {
+            let mut sweep: Vec<usize> = (0..segments.len()).collect();
+            if policy.is_some() {
+                sweep.sort_by_key(|&s| (segments[s].alloc_from, segments[s].column));
+            }
+            for s in sweep {
                 let start = segments[s].alloc_from;
                 let until = segments[s].alloc_until(window_end);
                 while let Some(&Reverse((exp_until, color))) = expiry.peek() {
@@ -1614,6 +1807,11 @@ impl LaneSolver {
         old_mainline_id: Option<&str>,
         frontier: Option<&SolverFrontier>,
     ) -> Option<PrefixSolveResult> {
+        // A policy places by priority over the whole window; a prefix alone
+        // cannot tell where its branches go.
+        if !self.policy.is_empty() {
+            return None;
+        }
         let k = prefix.len();
         let m = cached.len();
         if k == 0 || m == 0 || max_commits == 0 || k >= max_commits {

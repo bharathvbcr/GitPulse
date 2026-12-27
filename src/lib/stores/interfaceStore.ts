@@ -26,7 +26,12 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "../graph/refScope";
-import { isGraphOrder, type GraphOrder } from "../graph/graphOrder";
+import {
+  isGraphLaneLayout,
+  isGraphOrder,
+  type LaneLayout,
+  type GraphOrder,
+} from "../graph/graphOrder";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -211,6 +216,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   graphCollapseLinearRuns: LinearRunCollapseMode;
   /** The order the commit graph lists commits in: by branch, main first, or by date. */
   graphOrder: GraphOrder;
+  /** How the commit graph places branches: compact, or the current branch beside main. */
+  graphLaneLayout: LaneLayout;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -713,6 +720,7 @@ const DEFAULTS: InterfacePrefs = {
   graphRefCap: "auto",
   graphCollapseLinearRuns: "auto",
   graphOrder: "topo",
+  graphLaneLayout: "compact",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -973,6 +981,9 @@ function readPrefs(): InterfacePrefs {
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
       graphOrder: isGraphOrder(parsed.graphOrder) ? parsed.graphOrder : DEFAULTS.graphOrder,
+      graphLaneLayout: isGraphLaneLayout(parsed.graphLaneLayout)
+        ? parsed.graphLaneLayout
+        : DEFAULTS.graphLaneLayout,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1282,6 +1293,7 @@ function createInterfaceStore() {
     setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
       patch({ graphCollapseLinearRuns: mode }),
     setGraphOrder: (order: GraphOrder) => patch({ graphOrder: order }),
+    setGraphLaneLayout: (layout: LaneLayout) => patch({ graphLaneLayout: layout }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),

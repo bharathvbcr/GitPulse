@@ -18,7 +18,7 @@ pub use assemble::{
     assemble_commit_graph_solved, assemble_commit_graph_with_coarsening,
     assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
     decode_commit_graph_payload, encode_commit_graph_payload, encode_solved_commit_graph_payload,
-    resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
+    resolve_lane_policy, resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
     SolvedCommitGraphPayload, MAINLINE_NAME_FALLBACKS,
 };
 pub use binary::{
@@ -35,9 +35,10 @@ pub use collapse::{
     DEFAULT_COLLAPSE_THRESHOLD,
 };
 pub use lane_solver::{
-    mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneRowHint, LaneSolver,
-    MainlineHint, PrefixSolveResult, RawCommitNode, SolvedCommitRow, SolvedGraph, SolverFrontier,
-    VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
+    head_chain_ids, mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneLayout,
+    LanePolicy, LaneRowHint, LaneSolver, MainlineHint, PrefixSolveResult, RawCommitNode,
+    RefPriority, SolvedCommitRow, SolvedGraph, SolverFrontier, VisualCommitRow, HEAD_COLUMN,
+    MAINLINE_COLOR, MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
 };
 pub use order::{reorder_mainline_first, GraphOrder};
 pub use ref_scope::{

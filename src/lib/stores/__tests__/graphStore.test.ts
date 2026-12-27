@@ -682,6 +682,32 @@ describe("graph commit order", () => {
   });
 });
 
+describe("graph lane layout", () => {
+  it("is sent only when it is not the compact one, and a change drops the token", async () => {
+    const seen: unknown[][] = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        seen.push(["laneLayout" in (args ?? {}), args?.laneLayout, args?.knownToken]);
+        return { ...payload("a"), graph_token: `t${seen.length}` } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return { id: args?.commitId, changed_files: [] } as never;
+      throw new Error(cmd);
+    };
+    let layout: unknown = "compact";
+    const store = createGraphStore({ invoke, laneLayout: () => layout as never });
+    store.showRepo("/r/a");
+    for (const next of ["compact", "sideways", "head_beside_main", "head_beside_main"]) {
+      layout = next;
+      await store.loadGraph("/r/a");
+    }
+    expect(seen).toEqual([
+      [false, undefined, null],
+      [false, undefined, "t1"],
+      [true, "head_beside_main", null],
+      [true, "head_beside_main", "t3"],
+    ]);
+  });
+});
 
 describe("graph ref scope", () => {
   /**

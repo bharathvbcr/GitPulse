@@ -119,6 +119,17 @@ describe("graphRequestKey ref scope", () => {
   });
 });
 
+/** So does "Branch columns", on its own and beside the order. */
+it("gives each lane layout its own request identity, and the default none", () => {
+  const ask = (more: object) =>
+    graphRequestKey({ path: "/a", query: "", revision: null, ...more } as GraphFetchRequest);
+  const beside = { laneLayout: "head_beside_main" };
+  expect(ask({ laneLayout: "compact" })).toBe(ask({}));
+  expect(ask({ laneLayout: "sideways" })).toBe(ask({}));
+  const keys = [{}, beside, { graphOrder: "date" }, { graphOrder: "date", ...beside }].map(ask);
+  expect(new Set(keys).size).toBe(4);
+});
+
 /** "Commit order" also changes which graph is asked for; the default asks as before. */
 describe("graphRequestKey commit order", () => {
   const ask = (graphOrder?: unknown) =>
@@ -187,6 +198,17 @@ describe("createGraphFetchScheduler", () => {
       clock.advance(GRAPH_FETCH_DEBOUNCE_MS * 2);
     }
     expect(loads).toHaveLength(1);
+  });
+
+  it("refetches once when the branch columns change", () => {
+    const { clock, loads, scheduler } = harness();
+    scheduler.sync({ ...req("/repo"), laneLayout: "compact" });
+    clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
+    for (let i = 0; i < 3; i += 1) {
+      scheduler.sync({ ...req("/repo"), laneLayout: "head_beside_main" });
+      clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
+    }
+    expect(loads.map((load) => load.laneLayout)).toEqual(["compact", "head_beside_main"]);
   });
 
   it("refetches once when the commit order changes", () => {

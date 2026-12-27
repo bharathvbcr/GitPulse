@@ -95,7 +95,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
   { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "graph-order", "ref-cap", "linear-run-collapse"] },
+  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "graph-order", "graph-columns", "ref-cap", "linear-run-collapse"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },

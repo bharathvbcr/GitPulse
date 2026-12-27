@@ -10,7 +10,7 @@
 //! thread, because that override is thread-local.
 
 use super::*;
-use crate::graph::GraphOrder;
+use crate::graph::{GraphOrder, LaneLayout, HEAD_COLUMN, MAINLINE_COLUMN};
 use crate::ipc_error::CommandError;
 
 fn graph_token_repo() -> tempfile::TempDir {
@@ -860,7 +860,7 @@ fn long_side_branch_repo() -> tempfile::TempDir {
 }
 
 fn ordered(root: &str, max: usize, known: Option<&str>, order: GraphOrder) -> CommitGraphPayload {
-    super::commit_graph::commit_graph_page_arranged(root, max, None, known, Some(order))
+    super::commit_graph::commit_graph_page_arranged(root, max, None, known, Some(order), None)
         .expect("ordered load")
 }
 
@@ -986,13 +986,124 @@ fn main_first_leaves_a_single_branch_in_topological_order() {
         let repo = long_side_branch_repo();
         let root = repo.path().to_string_lossy().into_owned();
         let page = |order: Option<GraphOrder>| {
-            super::commit_graph::commit_graph_page_arranged(&root, 100, Some("side"), None, order)
-                .expect("branch load")
+            super::commit_graph::commit_graph_page_arranged(
+                &root,
+                100,
+                Some("side"),
+                None,
+                order,
+                None,
+            )
+            .expect("branch load")
         };
         let main_first = page(Some(GraphOrder::MainlineFirst));
         assert_eq!(main_first.rows, page(None).rows);
         assert!(!crate::engine::process::spawn_log::spawns_in(repo.path())
             .iter()
             .any(|argv| argv.iter().any(|a| a == "--date-order")));
+    });
+}
+
+/// `main`, a remote-tracking branch and the checked-out `work`, which forks
+/// below `main`'s tip and is older than both.
+fn head_on_a_branch_repo() -> tempfile::TempDir {
+    let repo = crate::test_support::git_repo();
+    let dir = repo.path();
+    let git = |args: &[&str]| crate::test_support::git_in(dir, args);
+    let commit = |message: &str, epoch: i64| {
+        crate::test_support::commit_at(dir, message, epoch, "test@example.com");
+    };
+    commit("root", 1_700_000_000);
+    git(&["checkout", "-q", "-b", "work"]);
+    commit("work 1", 1_700_000_100);
+    commit("work 2", 1_700_000_200);
+    git(&["checkout", "-q", "-b", "theirs", "main"]);
+    commit("theirs", 1_700_000_400);
+    git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+    git(&["checkout", "-q", "main"]);
+    git(&["branch", "-q", "-D", "theirs"]);
+    commit("main tip", 1_700_000_300);
+    git(&["checkout", "-q", "work"]);
+    repo
+}
+
+fn laid_out(root: &str, known: Option<&str>, layout: Option<LaneLayout>) -> CommitGraphPayload {
+    super::commit_graph::commit_graph_page_arranged(root, 100, None, known, None, layout)
+        .expect("laid out load")
+}
+
+fn lane_of(payload: &CommitGraphPayload, summary: &str) -> u32 {
+    payload
+        .rows
+        .iter()
+        .find(|r| r.summary == summary)
+        .unwrap_or_else(|| panic!("{summary} is not drawn"))
+        .lane
+}
+
+/// The checked-out branch takes the second column, and a switch of branch is a
+/// new layout even though every commit and every ref stays where it was.
+#[test]
+fn head_beside_main_follows_a_branch_switch_on_a_held_page() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let layout = Some(LaneLayout::HeadBesideMain);
+
+        let work = laid_out(&root, None, layout);
+        assert_eq!(lane_of(&work, "main tip"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&work, "work 2"), HEAD_COLUMN);
+        assert_eq!(lane_of(&work, "work 1"), HEAD_COLUMN);
+        assert_eq!(lane_of(&work, "theirs"), HEAD_COLUMN + 1);
+        let held = work.graph_token.clone().expect("token");
+        assert!(laid_out(&root, Some(&held), layout).unchanged);
+
+        crate::test_support::git_in(
+            repo.path(),
+            &["checkout", "-q", "--detach", "origin/theirs"],
+        );
+        let theirs = laid_out(&root, Some(&held), layout);
+        assert!(!theirs.unchanged && !theirs.window_unchanged);
+        assert_eq!(lane_of(&theirs, "theirs"), HEAD_COLUMN);
+        assert_eq!(lane_of(&theirs, "work 2"), HEAD_COLUMN + 1);
+        assert_eq!(theirs.rows, laid_out(&root, None, layout).rows);
+    });
+}
+
+/// A branch that only gains a local name moves inwards, so that too is drawn
+/// again rather than answered refs-only.
+#[test]
+fn head_beside_main_is_drawn_again_when_a_ref_changes_what_a_branch_is() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let layout = Some(LaneLayout::HeadBesideMain);
+        let held = laid_out(&root, None, layout).graph_token.expect("token");
+        let compact = page(&root, 100, None).unwrap().graph_token.expect("token");
+        crate::test_support::git_in(repo.path(), &["branch", "mine", "origin/theirs"]);
+
+        assert!(!laid_out(&root, Some(&held), layout).window_unchanged);
+        assert!(
+            page(&root, 100, Some(&compact)).unwrap().window_unchanged,
+            "the compact layout still answers a new label with the refs alone"
+        );
+    });
+}
+
+/// The layout is part of the view, and asking for the compact one by name is
+/// asking for nothing.
+#[test]
+fn a_token_for_one_layout_does_not_answer_for_another() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let unasked = page(&root, 100, None).unwrap();
+        let compact = laid_out(&root, None, Some(LaneLayout::Compact));
+        assert_eq!(compact.rows, unasked.rows);
+        let token = unasked.graph_token.expect("token");
+        assert!(laid_out(&root, Some(&token), Some(LaneLayout::Compact)).unchanged);
+        let other = laid_out(&root, Some(&token), Some(LaneLayout::HeadBesideMain));
+        assert!(!other.unchanged && !other.window_unchanged);
+        assert_eq!(other.rows.len(), unasked.rows.len());
     });
 }

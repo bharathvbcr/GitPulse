@@ -6,9 +6,9 @@
 use super::*;
 use crate::graph::{
     assemble_commit_graph_full_solved_with_row_hints, encode_commit_graph_slice,
-    global_graph_cache, next_session_handle, reorder_mainline_first, CommitGraphSlice, GraphOrder,
-    LaneSolver, MainlineHint, SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph,
-    SolvedGraphSession,
+    global_graph_cache, next_session_handle, reorder_mainline_first, resolve_lane_policy,
+    CommitGraphSlice, GraphOrder, LaneLayout, LanePolicy, LaneSolver, MainlineHint, SessionKey,
+    SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -90,7 +90,9 @@ pub fn commit_graph_slice(
 /// wire alongside `handle`, `total_rows`, and `max_lane`.
 ///
 /// `graph_order` is the order commits are listed in; `None` is the topological
-/// one. A value this build does not know is refused, as for `ref_scope`.
+/// one. `lane_layout` is how branches are placed in columns; `None` is the
+/// compact layout. A value this build does not know is refused, as for
+/// `ref_scope`.
 // The IPC arguments are flat, as for the other wide commands (cmd_add_worktree,
 // cmd_terminal_spawn): request_id (read cancellation), known_token (graph
 // token), and viewport_rows (server-side viewport windowing) joined the command.
@@ -113,6 +115,7 @@ pub async fn cmd_get_commit_graph(
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
     graph_order: Option<GraphOrder>,
+    lane_layout: Option<LaneLayout>,
 ) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -138,6 +141,7 @@ pub async fn cmd_get_commit_graph(
             expanded_runs,
             viewport_rows,
             graph_order,
+            lane_layout,
         )?;
         Ok(payload.encode_binary())
     })
@@ -225,13 +229,14 @@ pub(super) fn view_key(
         &crate::graph::RefScopeBounds::auto(),
         &crate::graph::LinearRunCollapseOptions::auto(),
         GraphOrder::default(),
+        LaneLayout::default(),
     )
 }
 
 /// The hash of the full page request arguments, including coarsening mode,
 /// expanded spans, bounded ref-scope settings, linear-run collapse/expansion
-/// options, and the commit order, so `graph_token` caching stays exact across
-/// all toggles.
+/// options, the commit order and the lane layout, so `graph_token` caching stays
+/// exact across all toggles.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn view_key_with_options(
     repo_path: &str,
@@ -243,6 +248,7 @@ pub(super) fn view_key_with_options(
     bounds: &crate::graph::RefScopeBounds,
     collapse: &crate::graph::LinearRunCollapseOptions,
     graph_order: GraphOrder,
+    lane_layout: LaneLayout,
 ) -> u64 {
     let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
     canonical_spans.sort_unstable();
@@ -259,6 +265,7 @@ pub(super) fn view_key_with_options(
         collapse.enabled,
         &collapse.expanded_runs,
         graph_order,
+        lane_layout,
     ))
 }
 
@@ -660,11 +667,13 @@ pub(super) fn commit_graph_page_full(
         expanded_runs,
         viewport_rows,
         None,
+        None,
     )
     .map(CommitGraphWirePayload::into_payload)
 }
 
-/// The first page in a chosen commit order, on the calling thread.
+/// The first page in a chosen commit order and lane layout, on the calling
+/// thread.
 #[cfg(test)]
 pub(super) fn commit_graph_page_arranged(
     repo_path: &str,
@@ -672,6 +681,7 @@ pub(super) fn commit_graph_page_arranged(
     revision: Option<&str>,
     known_token: Option<&str>,
     graph_order: Option<GraphOrder>,
+    lane_layout: Option<LaneLayout>,
 ) -> Result<CommitGraphPayload, CommandError> {
     commit_graph_page_full_wire(
         repo_path.to_string(),
@@ -689,6 +699,7 @@ pub(super) fn commit_graph_page_arranged(
         None,
         None,
         graph_order,
+        lane_layout,
     )
     .map(CommitGraphWirePayload::into_payload)
 }
@@ -730,6 +741,7 @@ fn commit_graph_page_full_wire(
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
     graph_order: Option<GraphOrder>,
+    lane_layout: Option<LaneLayout>,
 ) -> Result<CommitGraphWirePayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -800,6 +812,7 @@ fn commit_graph_page_full_wire(
             order => order,
         };
         walk_filter.order = graph_order;
+        let lane_layout = lane_layout.unwrap_or_default();
         let issued = issue_seconds();
         let stamp_before = if tokenable {
             graph_stamp(&repo_path, ref_scope)
@@ -816,6 +829,7 @@ fn commit_graph_page_full_wire(
             &bounds,
             &collapse_opts,
             graph_order,
+            lane_layout,
         );
         let mut cached_session = if tokenable && filter.is_empty() {
             known_token
@@ -839,8 +853,9 @@ fn commit_graph_page_full_wire(
             None
         };
         // Splicing puts the new commits on top of the page held, which is only
-        // where the topological order would list them.
-        let spliceable_view = graph_order == GraphOrder::Topo;
+        // where the topological order would list them, and keeps its lanes, which
+        // a layout that follows HEAD and the refs may not.
+        let spliceable_view = graph_order == GraphOrder::Topo && lane_layout == LaneLayout::Compact;
         let can_try_splice = spliceable_view
             && cached_session.as_ref().is_some_and(|cached| {
                 rewrite_stamp_before.is_some()
@@ -1414,7 +1429,20 @@ fn commit_graph_page_full_wire(
         let may_coarsen = coarsen_options.should_activate(effective_rows);
         let may_collapse = collapse_opts.should_collapse(effective_rows);
         let is_coarsened_or_collapsed = may_coarsen || may_collapse;
-        let pinned_digest = is_coarsened_or_collapsed.then_some(current_pinned_digest);
+        let lane_policy = match lane_layout {
+            LaneLayout::Compact => LanePolicy::default(),
+            LaneLayout::HeadBesideMain => resolve_lane_policy(&refs, head_id.as_deref()),
+        };
+        // Under a lane policy the same rows are drawn differently once HEAD or a
+        // ref moves, so what the policy reads is part of the window too.
+        let pinned_digest = match (is_coarsened_or_collapsed, lane_layout) {
+            (coarse, LaneLayout::HeadBesideMain) => Some(hash_of((
+                coarse.then_some(current_pinned_digest),
+                &lane_policy,
+            ))),
+            (true, LaneLayout::Compact) => Some(current_pinned_digest),
+            (false, LaneLayout::Compact) => None,
+        };
         let window = filter.is_empty().then(|| {
             window_key_with_digest(
                 &raw_commits,
@@ -1494,6 +1522,7 @@ fn commit_graph_page_full_wire(
                 &prior_rows,
                 &coarsen_options,
                 &collapse_opts,
+                lane_policy,
             );
         // Drop reference to prior session before inserting the replacement.
         drop(cached_session);

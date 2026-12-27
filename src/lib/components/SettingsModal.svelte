@@ -130,7 +130,7 @@
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
   import { parseGraphRefCap, type GraphRefCap, type LinearRunCollapseMode, type RefScope } from "../graph/refScope";
-  import type { GraphOrder } from "../graph/graphOrder";
+  import type { GraphOrder, LaneLayout } from "../graph/graphOrder";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -1136,6 +1136,15 @@
     { value: "date", label: "By date", title: "List the newest commits first, whichever branch they are on" },
   ];
 
+  const GRAPH_LANE_OPTIONS: readonly { value: LaneLayout; label: string; title: string }[] = [
+    { value: "compact", label: "Compact", title: "Use as few columns as possible" },
+    {
+      value: "head_beside_main",
+      label: "Current branch beside main",
+      title: "Draw the branch you have checked out in the second column",
+    },
+  ];
+
   const REF_CAP_OPTIONS: readonly { value: `${GraphRefCap}`; label: string; title: string }[] = [
     {
       value: "auto",
@@ -1860,7 +1869,7 @@
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "graph-order", "ref-cap", "linear-run-collapse"])}>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "graph-order", "graph-columns", "ref-cap", "linear-run-collapse"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
@@ -1899,6 +1908,20 @@
                       By branch keeps each branch's commits together. Main first shows your
                       current branch and main near the top even when an unmerged branch is
                       long. By date follows commit dates and can draw more crossings.
+                    </p>
+                  </div>
+                  <div data-setting="graph-columns" hidden={!shown("graph-columns")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Branch columns</div>
+                    <SettingSegment
+                      ariaLabel="Branch columns"
+                      options={GRAPH_LANE_OPTIONS}
+                      value={$interfaceStore.graphLaneLayout}
+                      onselect={(layout) => interfaceStore.setGraphLaneLayout(layout)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      Current branch beside main keeps the branch you have checked out in the
+                      second column and puts your local branches before remote ones. Columns move
+                      when you switch branches, and the graph can be wider.
                     </p>
                   </div>
                   <div data-setting="ref-cap" hidden={!shown("ref-cap")}>

@@ -28,7 +28,16 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "../graph/refScope";
-import { DEFAULT_GRAPH_ORDER, graphOrderToArg, isGraphOrder, type GraphOrder } from "../graph/graphOrder";
+import {
+  DEFAULT_GRAPH_LANE_LAYOUT,
+  DEFAULT_GRAPH_ORDER,
+  graphOrderToArg,
+  isGraphLaneLayout,
+  isGraphOrder,
+  laneLayoutToArg,
+  type LaneLayout,
+  type GraphOrder,
+} from "../graph/graphOrder";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { COMPACT_BUDGETS } from "../resourceBudgets";
@@ -475,6 +484,7 @@ interface CachedGraph {
   refCap: GraphRefCap;
   collapseLinearRuns: LinearRunCollapseMode;
   graphOrder: GraphOrder;
+  laneLayout: LaneLayout;
   expandedRunsKey: string;
   pinnedRefsKey: string;
   maxCommits: number;
@@ -690,6 +700,7 @@ export function createGraphStore(
     refCap?: () => GraphRefCap;
     collapseLinearRuns?: () => LinearRunCollapseMode;
     graphOrder?: () => GraphOrder;
+    laneLayout?: () => LaneLayout;
     /** How many repositories keep their rows; see {@link GRAPH_CACHE_LIMIT}. */
     cacheLimit?: number;
   } = {}
@@ -712,6 +723,7 @@ export function createGraphStore(
   const readCollapseLinearRuns =
     deps.collapseLinearRuns ?? (() => get(interfaceStore).graphCollapseLinearRuns);
   const readGraphOrder = deps.graphOrder ?? (() => get(interfaceStore).graphOrder);
+  const readLaneLayout = deps.laneLayout ?? (() => get(interfaceStore).graphLaneLayout);
   const refScopeOf = (override?: RefScope): RefScope => {
     if (isRefScope(override)) return override;
     const stored = readRefScope();
@@ -731,6 +743,11 @@ export function createGraphStore(
     if (isGraphOrder(override)) return override;
     const stored = readGraphOrder();
     return isGraphOrder(stored) ? stored : DEFAULT_GRAPH_ORDER;
+  };
+  const laneLayoutOf = (override?: LaneLayout): LaneLayout => {
+    if (isGraphLaneLayout(override)) return override;
+    const stored = readLaneLayout();
+    return isGraphLaneLayout(stored) ? stored : DEFAULT_GRAPH_LANE_LAYOUT;
   };
   const expandedRunsByRepo = new Map<string, Set<string>>();
   const pinnedRefsByRepo = new Map<string, Set<string>>();
@@ -1150,6 +1167,7 @@ export function createGraphStore(
         refCap?: GraphRefCap;
         collapseLinearRuns?: LinearRunCollapseMode;
         graphOrder?: GraphOrder;
+        laneLayout?: LaneLayout;
         withoutToken?: boolean;
         coarsenMode?: CoarsenMode;
         expandedSpanIds?: string[];
@@ -1174,6 +1192,7 @@ export function createGraphStore(
       const refCap = refCapOf(opts.refCap);
       const collapseLinearRuns = collapseModeOf(opts.collapseLinearRuns);
       const graphOrder = graphOrderOf(opts.graphOrder);
+      const laneLayout = laneLayoutOf(opts.laneLayout);
       const expandedRunsList = Array.from(expandedRunsByRepo.get(repoPath) ?? []).sort();
       const pinnedRefsList = Array.from(pinnedRefsByRepo.get(repoPath) ?? []).sort();
       const expandedRunsKey = expandedRunsList.join(",");
@@ -1187,6 +1206,7 @@ export function createGraphStore(
           cached.refCap !== refCap ||
           cached.collapseLinearRuns !== collapseLinearRuns ||
           cached.graphOrder !== graphOrder ||
+          cached.laneLayout !== laneLayout ||
           cached.expandedRunsKey !== expandedRunsKey ||
           cached.pinnedRefsKey !== pinnedRefsKey ||
           cached.coarsenMode !== coarsenMode ||
@@ -1240,6 +1260,8 @@ export function createGraphStore(
       if (collapseArg !== null) invokeArgs.collapseLinearRuns = collapseArg;
       const orderArg = graphOrderToArg(graphOrder);
       if (orderArg !== null) invokeArgs.graphOrder = orderArg;
+      const laneArg = laneLayoutToArg(laneLayout);
+      if (laneArg !== null) invokeArgs.laneLayout = laneArg;
       if (expandedRunsList.length > 0) invokeArgs.expandedRuns = expandedRunsList;
       try {
         let pending: Promise<CommitGraphPayload | ArrayBuffer | Uint8Array>;
@@ -1323,6 +1345,7 @@ export function createGraphStore(
             previous.refCap === refCap &&
             previous.collapseLinearRuns === collapseLinearRuns &&
             previous.graphOrder === graphOrder &&
+            previous.laneLayout === laneLayout &&
             previous.expandedRunsKey === expandedRunsKey &&
             previous.pinnedRefsKey === pinnedRefsKey &&
             previous.maxCommits === max &&
@@ -1387,6 +1410,7 @@ export function createGraphStore(
             previous.refCap === refCap &&
             previous.collapseLinearRuns === collapseLinearRuns &&
             previous.graphOrder === graphOrder &&
+            previous.laneLayout === laneLayout &&
             previous.expandedRunsKey === expandedRunsKey &&
             previous.pinnedRefsKey === pinnedRefsKey &&
             previous.maxCommits === max &&
@@ -1412,6 +1436,7 @@ export function createGraphStore(
           previous.refCap === refCap &&
           previous.collapseLinearRuns === collapseLinearRuns &&
           previous.graphOrder === graphOrder &&
+          previous.laneLayout === laneLayout &&
           previous.expandedRunsKey === expandedRunsKey &&
           previous.pinnedRefsKey === pinnedRefsKey &&
           previous.maxCommits === max &&
@@ -1490,6 +1515,7 @@ export function createGraphStore(
           refCap,
           collapseLinearRuns,
           graphOrder,
+          laneLayout,
           expandedRunsKey,
           pinnedRefsKey,
           maxCommits: max,

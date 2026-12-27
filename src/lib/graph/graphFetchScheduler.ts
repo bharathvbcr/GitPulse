@@ -34,7 +34,14 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "./refScope";
-import { DEFAULT_GRAPH_ORDER, isGraphOrder, type GraphOrder } from "./graphOrder";
+import {
+  DEFAULT_GRAPH_LANE_LAYOUT,
+  DEFAULT_GRAPH_ORDER,
+  isGraphLaneLayout,
+  isGraphOrder,
+  type LaneLayout,
+  type GraphOrder,
+} from "./graphOrder";
 
 /** The scope a request without one asks for. */
 const DEFAULT_REF_SCOPE: RefScope = "named";
@@ -61,6 +68,8 @@ export interface GraphFetchRequest {
   collapseLinearRuns?: LinearRunCollapseMode;
   /** The order commits are listed in (`topo`, `mainline_first`, `date`). */
   graphOrder?: GraphOrder;
+  /** How branches are placed in columns (`compact`, `head_beside_main`). */
+  laneLayout?: LaneLayout;
 }
 
 export interface ScheduledLoad {
@@ -71,6 +80,7 @@ export interface ScheduledLoad {
   refCap?: GraphRefCap;
   collapseLinearRuns?: LinearRunCollapseMode;
   graphOrder?: GraphOrder;
+  laneLayout?: LaneLayout;
 }
 
 export type SetTimeoutFn = (fn: () => void, ms: number) => unknown;
@@ -118,7 +128,9 @@ export function graphRequestKey(req: GraphFetchRequest): string {
       : `${scope}:${refCap}:${collapse}`;
   const order = isGraphOrder(req.graphOrder) ? req.graphOrder : DEFAULT_GRAPH_ORDER;
   const orderPart = order === DEFAULT_GRAPH_ORDER ? "" : `:order=${order}`;
-  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scopePart}${orderPart}`;
+  const lanes = isGraphLaneLayout(req.laneLayout) ? req.laneLayout : DEFAULT_GRAPH_LANE_LAYOUT;
+  const lanesPart = lanes === DEFAULT_GRAPH_LANE_LAYOUT ? "" : `:lanes=${lanes}`;
+  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scopePart}${orderPart}${lanesPart}`;
   const query = normalizeGraphQuery(req.query);
   return query ? `${base}${KEY_SEP}${query}` : base;
 }
@@ -201,6 +213,13 @@ export function createGraphFetchScheduler(
           : {}),
         ...(req.graphOrder !== undefined
           ? { graphOrder: isGraphOrder(req.graphOrder) ? req.graphOrder : DEFAULT_GRAPH_ORDER }
+          : {}),
+        ...(req.laneLayout !== undefined
+          ? {
+              laneLayout: isGraphLaneLayout(req.laneLayout)
+                ? req.laneLayout
+                : DEFAULT_GRAPH_LANE_LAYOUT,
+            }
           : {}),
       };
       handle = setTimeoutFn(fire, debounceMs);
