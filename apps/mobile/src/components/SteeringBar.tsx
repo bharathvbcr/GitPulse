@@ -28,6 +28,9 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // The host has already said it cannot deliver this, so there is nothing to sign.
+  const unsupported = preview?.delivery_mode === "unsupported";
+
   const handlePreview = async () => {
     const trimmed = draft.trim();
     if (!trimmed) return;
@@ -122,7 +125,11 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
+            <Pressable
+              style={[styles.confirmBtn, unsupported && styles.disabled]}
+              onPress={handleConfirm}
+              disabled={busy || unsupported}
+            >
               <Text style={styles.btnText}>
                 {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
               </Text>

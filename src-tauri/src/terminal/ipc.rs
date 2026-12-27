@@ -154,3 +154,32 @@ where
     let state = state.clone();
     control.run(operation, move || body(&state)).await
 }
+
+/// Releases rendered output bytes so the PTY reader can continue.
+///
+/// With the terminal host (all Unix platforms) this is a round trip to that
+/// process, and a wait does not belong on an async-runtime worker. It goes to
+/// the acknowledgement pool: not the control pool, where slow commands (kill,
+/// context, attach, transcript) could fill the queue and refuse it, and never
+/// the session's input lane, which would hold the release of output behind a
+/// write waiting on a stuck child. On non-Unix in-process targets it runs
+/// inline under short locks with no I/O.
+pub async fn ack_async(
+    state: &TerminalSessions,
+    session_id: String,
+    bytes: usize,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let ack = state.ack.clone();
+        let state = state.clone();
+        ack.run("terminal_ack", move || {
+            super::acknowledge_output(&state, &session_id, bytes)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        super::acknowledge_output(state, &session_id, bytes)
+    }
+}

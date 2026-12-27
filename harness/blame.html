@@ -404,6 +404,19 @@
             document.querySelector("[data-blame-revision]").textContent.includes("src/old-name.ts"));
           check("a historical blame asks for no working-tree coverage", () => coverageCalls === coverageBefore);
           check("a root commit's lines offer no further step", () => parentButtons().length === 0);
+          const option = name => document.querySelector(`[data-blame-ignore-${name}]`);
+          check("blame looks past nothing until asked", () =>
+            lastBlame().ignoreWhitespace === false && lastBlame().ignoreRevs === false &&
+            option("whitespace").getAttribute("aria-pressed") === "false");
+          option("whitespace").click(); await until(() => lastBlame().ignoreWhitespace === true && rows().length === 2);
+          check("Ignore whitespace blames the same file and revision again", () =>
+            lastBlame().revision === oid("4") && lastBlame().filePath === "src/old-name.ts" &&
+            option("whitespace").getAttribute("aria-pressed") === "true");
+          option("revs").click(); option("whitespace").click();
+          await until(() => lastBlame().ignoreRevs === true && lastBlame().ignoreWhitespace === false && rows().length === 2);
+          check("two quick choices end on the last one", () =>
+            option("revs").getAttribute("aria-pressed") === "true" && option("whitespace").getAttribute("aria-pressed") === "false");
+          option("revs").click(); await until(() => lastBlame().ignoreRevs === false && rows().length === 2);
           const revisionsBefore = JSON.stringify(get(repoStore.contentRevisions));
           const callsBefore = blameCalls.length;
           await repoStore.refresh(); await tick(); await wait();

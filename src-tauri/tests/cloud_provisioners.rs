@@ -34,6 +34,7 @@ fn sample_req(alias: &str) -> ProvisionRequest {
         region: "local".into(),
         idle_destroy_after_s: 1800,
         estimated_hourly_cents: 5,
+        max_lifetime_s: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn setup_state_dir() -> (TempDir, PathBuf, String) {
                 monthly_cap_cents: 500,
                 current_spend_cents: 0,
                 hard_stop: Some(true),
+                period_ym: None,
             }),
         },
     )

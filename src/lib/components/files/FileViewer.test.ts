@@ -5,16 +5,19 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { functionBody } from "../../stores/sourceScan";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "../FileViewer.svelte"), "utf8");
+const group = readFileSync(join(here, "EditorGroup.svelte"), "utf8");
 const storeSource = readFileSync(join(here, "../../files/openDocuments.ts"), "utf8");
 
 describe("FileViewer", () => {
   it("imports and orchestrates the Explorer rail, MediaViewer, and LivePulseDashboard", () => {
     // The rail holds the file tree and content search (ExplorerRail.svelte).
     expect(source).toContain("<ExplorerRail");
-    expect(source).toContain("MediaViewer");
+    expect(source).toContain("<EditorGroup");
+    expect(group).toContain("<MediaViewer");
     expect(source).toContain("LivePulseDashboard");
   });
 
@@ -23,8 +26,18 @@ describe("FileViewer", () => {
     // this component, and a static import would pull the whole blame view and
     // its timeline into the Code chunk for a reader who never asks for it.
     expect(source).not.toMatch(/^\s*import\s+BlameViewer\b/m);
-    expect(source).toContain('const loadBlame = () => import("./BlameViewer.svelte");');
-    expect(source).toContain("<LazyView load={loadBlame}");
+    expect(group).not.toMatch(/^\s*import\s+BlameViewer\b/m);
+    expect(group).toContain('const loadBlame = () => import("../BlameViewer.svelte");');
+    expect(group).toContain("<LazyView load={loadBlame}");
+  });
+
+  it("fetches the diff pane only when a diff tab is opened or a diff is sent", () => {
+    for (const file of [source, group]) expect(file).not.toMatch(/^\s*import\s[^(]*EditorDiffPane\.svelte"/m);
+    // One loader object, or LazyMount would remount the pane on every render.
+    const moduleScript = group.slice(0, group.indexOf("</script>"));
+    expect(moduleScript).toContain('const loadDiffPane = () => import("./EditorDiffPane.svelte");');
+    expect(group).toContain("load={loadDiffPane}");
+    expect(source).toContain('await import("./files/EditorDiffPane.svelte")');
   });
 
   it("reads the open file through the open-file store, which guards every read", () => {
@@ -40,8 +53,8 @@ describe("FileViewer", () => {
   it("sends overwrite only from the banner's Overwrite, so no ordinary save can skip the encoder", () => {
     expect(source).toContain("saveDraft(path, draft.content, conflict.actual, true)");
     expect(storeSource).toContain("...(options.overwrite ? { overwrite: true } : {})");
-    expect(source).toContain("overwriteNote={overwriteNote(activeBlob)}");
-    expect(source).not.toMatch(/onSave=\{[^}]*true\)/);
+    expect(group).toContain("overwriteNote={overwriteNote(activeBlob)}");
+    for (const file of [source, group]) expect(file).not.toMatch(/onSave=\{[^}]*true\)/);
   });
 
   it("keeps editor tabs across view remounts with preview vs pin semantics", () => {
@@ -50,28 +63,30 @@ describe("FileViewer", () => {
     expect(source).toContain("openPinned");
     expect(source).toContain("activateEditorTab");
     expect(source).toContain("onPinFile");
-    expect(source).toContain("closeTab");
-    expect(source).toContain("closeAllTabs");
-    expect(source).toContain("closeOtherTabs");
-    expect(source).toContain("pathSegments");
+    expect(source).toContain("closeTabs(groupId, action, key)");
+    expect(group).toContain("pathSegments");
   });
 
   it("reads per-path drafts from the open-file store and keeps a repository's tabs while it owes one", () => {
-    expect(source).toContain("documentIn($openDocuments, activeRoot, activeTabPath)");
-    expect(source).toContain("let activeDraft = $derived(activeDoc?.draft ?? undefined)");
+    expect(group).toContain("documentIn($openDocuments, repoPath, activePath)");
+    expect(group).toContain("const activeDraft = $derived(activeDoc?.draft ?? undefined)");
     expect(source).toContain("canEvict: (_cached, repo) => draftPaths(repo).length === 0");
-    expect(source).toContain("draftContent={activeDraft?.content ?? null}");
-    expect(source).toContain("onDraftChange=");
+    expect(group).toContain("draftContent={activeDraft?.content ?? null}");
+    expect(group).toContain("onDraftChange=");
     // The tabs no longer carry drafts: there is one copy, and it is the store's.
     expect(source).not.toContain("drafts:");
-    expect(source).not.toContain("tabState.drafts");
+    expect(group).not.toMatch(/\$state[^;]*[dD]raft/);
   });
 
   it("claims its open tabs in the store on every change and on hydration, shown or not", () => {
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
-    expect(persist).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
+    expect(persist).toContain("claimOpenFiles(repo)");
     const hydrate = source.slice(source.indexOf("let cached = tabCache.get(repo)"), source.indexOf("const storeSelection"));
-    expect(hydrate).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
+    expect(hydrate).toContain("claimOpenFiles(repo)");
+    // Each group under its own name, the absent ones as holding nothing.
+    const claim = source.slice(source.indexOf("function claimOpenFiles"), source.indexOf("function persistTabs"));
+    expect(claim).toContain("for (const id of EDITOR_GROUP_IDS)");
+    expect(claim).toContain("claimDocuments(repo, editorGroupHolder(id), group ? filePathsOf(group) : [])");
   });
 
   it("leaves the app-close registry to the store, the one owner of editor drafts", () => {
@@ -85,38 +100,27 @@ describe("FileViewer", () => {
   it("asks before close operations only when they remove dirty drafts", () => {
     expect(source).toContain("await fileSaveQueue.whenIdle(saveKeys)");
     expect(source).toContain("dirtyEditorTabPaths(");
-    expect(source).toContain("hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, HOLDER))");
+    expect(source).toContain("hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, editorGroupHolder(groupId)))");
     expect(source).toContain("if (dirtyPaths.length === 0) return [];");
     expect(source).toContain("const confirmed = await askConfirm({");
-    expect(source).toContain("await closeTabsAfterConfirm([path])");
-    expect(source).toContain("await closeTabsAfterConfirm(pathsAtRequest)");
-    expect(source).toContain("await closeTabsAfterConfirm(pathsToClose)");
+    expect(source).toContain("await closeTabsAfterConfirm(groupId, keysAtRequest)");
+    // No other way for a tab to go.
+    expect(source.match(/closeInGroup\(/g)).toHaveLength(1);
   });
 
   it("applies delayed bulk closes only to the tabs captured by that request", () => {
-    const closeAll = source.slice(
-      source.indexOf("async function closeAllTabs"),
-      source.indexOf("async function closeOtherTabs"),
-    );
-    expect(closeAll).toContain("const pathsAtRequest = tabState.tabs.map");
-    expect(closeAll).toContain("await closeTabsAfterConfirm(pathsAtRequest)");
-    expect(closeAll).not.toContain("closeAllEditorTabs()");
+    const close = source.slice(source.indexOf("async function closeTabs("), source.indexOf("function reopenClosed"));
+    const captured = close.indexOf("const keysAtRequest = tabsToClose(");
+    expect(captured).toBeGreaterThan(-1);
+    expect(captured).toBeLessThan(close.indexOf("await closeTabsAfterConfirm(groupId, keysAtRequest)"));
 
     const closer = source.slice(
       source.indexOf("async function closeTabsAfterConfirm"),
       source.indexOf("function isCurrentViewer"),
     );
-    expect(closer).toContain("closeEditorTabs(tabState, paths)");
+    expect(closer).toContain("closeInGroup(editorGroups, groupId, keys)");
     // Drafts go only after the user said so, and only the ones this close removes.
-    expect(closer.indexOf("confirmDiscardDrafts(paths, true)")).toBeLessThan(closer.indexOf("discardDraft(repo, path)"));
-
-    const closeOthers = source.slice(
-      source.indexOf("async function closeOtherTabs"),
-      source.indexOf("function handleDraftChange"),
-    );
-    expect(closeOthers).toContain("const keepPath = tabState.active");
-    expect(closeOthers).toContain("closeTabsAfterConfirm(pathsToClose)");
-    expect(closeOthers).not.toContain("closeOtherEditorTabs(tabState");
+    expect(closer.indexOf("confirmDiscardDrafts(groupId, paths, true)")).toBeLessThan(closer.indexOf("discardDraft(repo, path)"));
   });
 
   it("clears a draft only after its write succeeds", () => {
@@ -158,7 +162,7 @@ describe("FileViewer", () => {
     expect(source).not.toContain("completeCachedEditorSave");
     expect(source).not.toContain("applyCompletedSaveToCurrentViewer");
     expect(source).not.toContain("completeEditorSave");
-    expect(source).toContain("const activeDoc = $derived(documentIn(");
+    expect(group).toContain("documentIn($openDocuments, repoPath, activePath)");
   });
 
   it("binds writes to the repository that owns the displayed editor", () => {
@@ -174,9 +178,10 @@ describe("FileViewer", () => {
   });
 
   it("shows dirty state and forwards explicit draft/discard ownership", () => {
-    expect(source).toContain("isTabDirty(tab.path)");
-    expect(source).toContain("Unsaved changes");
-    expect(source).toContain("onRequestDiscard=");
+    expect(group).toContain("isTabDirty(tab)");
+    expect(group).toContain("Unsaved changes");
+    expect(group).toContain("onRequestDiscard={() => actions.requestDiscard(activePath)}");
+    expect(source).toContain("requestDiscard: requestDiscardDraft,");
   });
 
   it("does not apply a pending discard decision after the repository changes", () => {
@@ -193,22 +198,21 @@ describe("FileViewer", () => {
 
   it("synchronizes the shared file selection after every tab-closing operation", () => {
     expect(source).toContain("function syncSelectedFilePath()");
-    expect(source).toContain("repoStore.selectFilePath(tabState.active)");
-    const closeTabBody = source.slice(
-      source.indexOf("async function closeTab"),
-      source.indexOf("async function closeAllTabs"),
-    );
-    const closeAllBody = source.slice(
-      source.indexOf("async function closeAllTabs"),
-      source.indexOf("async function closeOtherTabs"),
-    );
-    const closeOthersBody = source.slice(
-      source.indexOf("async function closeOtherTabs"),
-      source.indexOf("function handleDraftChange"),
-    );
-    expect(closeTabBody).toContain("syncSelectedFilePath()");
-    expect(closeAllBody).toContain("syncSelectedFilePath()");
-    expect(closeOthersBody).toContain("syncSelectedFilePath()");
+    expect(source).toContain("shownFilePath(activeEditorGroup(editorGroups))");
+    const close = source.slice(source.indexOf("async function closeTabs("), source.indexOf("function reopenClosed"));
+    expect(close.indexOf("syncSelectedFilePath()")).toBeGreaterThan(close.indexOf("await closeTabsAfterConfirm("));
+  });
+
+  // Delete, the middle button and the Close beside a tab are the group's: see EditorGroup.test.ts.
+  it("puts focus on the tab that is open after the focused one closed, or the Explorer toggle", () => {
+    expect(functionBody(source, "closeTabs")).toContain("await refocusAfterClose();");
+    const refocus = functionBody(source, "refocusAfterClose");
+    expect(refocus.indexOf("await tick()")).toBeGreaterThan(-1);
+    expect(refocus.indexOf("await tick()")).toBeLessThan(refocus.indexOf("focusShownTab()"));
+    // Focus the user has since put elsewhere stays.
+    expect(refocus).toMatch(/if \(focused && focused !== document\.body && [^\n]*\) return;/);
+    expect(refocus).toContain("if (!focusShownTab()) explorerToggleEl?.focus();");
+    expect(source).toContain("bind:this={explorerToggleEl}");
   });
 
   it("toggles explorer and dashboard from the keyboard without stealing Cmd+W", () => {
@@ -221,17 +225,39 @@ describe("FileViewer", () => {
 
   it("reads a file's history through one owner that keeps a failed read distinct from none", () => {
     const pulse = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
-    const menu = readFileSync(join(here, "FileHistoryMenu.svelte"), "utf8");
-    for (const surface of [pulse, menu]) {
-      expect(surface).toContain("loadFileHistory(invoke,");
-      expect(surface).not.toContain("query: `path:");
-    }
-    // Live pulse states a failed or unsupported read before it can say "no commits".
+    const panel = readFileSync(join(here, "FileHistoryPanel.svelte"), "utf8");
+    expect(pulse).toContain("loadFileHistory(invoke,");
+    // The panel reads through its session, which keeps the two apart (history/session.test.ts).
+    expect(group).toContain("getFileHistory(repo, at, options)");
+    for (const surface of [pulse, panel, group]) expect(surface).not.toContain("query: `path:");
+    expect(panel.indexOf('history.status === "error"')).toBeGreaterThan(-1);
+    expect(panel.indexOf('history.status === "error"')).toBeLessThan(panel.indexOf("No commits have changed this file yet."));
+    // Live pulse states a failed read before it can say "no commits".
     expect(pulse.indexOf("{:else if historyNote}")).toBeGreaterThan(-1);
     expect(pulse.indexOf("{:else if historyNote}")).toBeLessThan(pulse.indexOf("No prior commits recorded"));
-    // The open file's path bar carries the History menu beside Diff.
-    expect(source).toContain("<FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />");
-    expect(menu).toContain("repoStore.selectCommitFileDiff(commitId, path)");
+    // The open file's path bar carries the History control beside Diff.
+    const control = group.slice(group.indexOf("<FileHistoryMenu"), group.indexOf("/>", group.indexOf("<FileHistoryMenu")));
+    expect(control).toContain("repoPath={$currentRepoPath}");
+    expect(control).toContain("path={activePath}");
+    expect(panel).toContain("repoStore.selectCommitFileDiff(entry.commit_id, entry.path)");
+  });
+
+  it("fetches the History panel only when it is opened, and keeps the editor mounted under an old version", () => {
+    expect(group).not.toMatch(/^\s*import\s+FileHistoryPanel\b/m);
+    expect(group.slice(0, group.indexOf("</script>"))).toContain('const loadHistoryPanel = () => import("./FileHistoryPanel.svelte");');
+    // Hidden and inert, not removed: its draft and undo are the editor's own.
+    const host = group.slice(group.indexOf("bind:this={currentHost}"), group.indexOf("data-editor-current"));
+    expect(host).toContain("inert={showsVersion}");
+    expect(host).toContain("invisible absolute inset-0");
+    expect(group).not.toMatch(/\{#if !showsVersion/);
+  });
+
+  it("steps the active group's file history from the keyboard, by physical key and not while typing", () => {
+    const keys = source.slice(source.indexOf('e.code === "BracketLeft" || e.code === "BracketRight"'), source.indexOf("void openPathInPreferredEditor(activeTabPath);"));
+    expect(keys).toContain("isSurfaceShortcutEligible(fileViewRoot, e.target)");
+    expect(keys).toContain("groupViews[editorGroups.activeId]");
+    expect(keys).toContain('stepHistory(e.code === "BracketLeft" ? 1 : -1)');
+    expect(source).toContain("keepHistoryPanels(ids)");
   });
 
   it("ignores its pane shortcuts while covered (inert) or already handled", () => {
@@ -341,29 +367,31 @@ describe("FileViewer", () => {
     expect(page.indexOf("requestDiscardDraft(path)")).toBeLessThan(
       page.indexOf("await loadDocument(repo, path, { force: true, remount: true })"),
     );
-    expect(source).toContain("<EditorConflictBanner");
-    expect(source).toContain("onReload=");
-    expect(source).toContain("onOverwrite=");
-    expect(source).toContain("onSave={(newContent) => saveDraft(activeTabPath, newContent)}");
+    expect(group).toContain("<EditorConflictBanner");
+    expect(group).toContain("onReload={() => void actions.reloadFromDisk(activePath)}");
+    expect(group).toContain("onOverwrite={() => void actions.overwrite(activePath)}");
+    expect(source).toMatch(/reloadFromDisk,\s+overwrite: overwriteDraft,/);
+    expect(group).toContain("onSave={(newContent) => actions.save(activePath, newContent)}");
+    expect(source).toContain("save: (path, newContent) => saveDraft(path, newContent),");
   });
 
   it("marks a draft conflicted as soon as the reloaded blob's base differs", () => {
-    expect(source).toContain("documentConflict(activeDoc)");
+    expect(group).toContain("documentConflict(activeDoc)");
     expect(storeSource).toContain("diskBase != null && diskBase !== doc.draft.base");
   });
 
   it("surfaces clipboard failure when copying the active path", () => {
-    expect(source).toContain("if (!(await copyText(activeTabPath)))");
+    expect(source).toContain("if (!(await copyText(path)))");
     expect(source).toContain(`repoStore.setError("Couldn't copy path to clipboard")`);
   });
 
   it("renders LanguageLogo for open editor tabs", () => {
-    expect(source).toContain("LanguageLogo");
-    expect(source).toContain("filePath={tab.path}");
+    expect(group).toContain("LanguageLogo");
+    expect(group).toContain("filePath={tab.path}");
   });
 
   it("scrolls a long path instead of letting segments cover the path actions", () => {
-    const path = source.slice(source.indexOf("bind:this={pathStrip}"));
+    const path = group.slice(group.indexOf("bind:this={pathStrip}"));
     expect(path).toContain("gp-header-scroll");
     expect(path).toContain("min-w-max");
     expect(path).toContain('target={pathStrip} axis="x"');
@@ -408,12 +436,12 @@ describe("FileViewer", () => {
     expect(source).toContain("explorerBrowseFolder");
     expect(source).toContain("syncBrowseFolderWithRepo(repo)");
     expect(source).toContain("repoPath={activeRoot}");
-    expect(source).toContain("readOnly={isBrowseFolder}");
-    expect(source).toContain('data-testid="file-viewer-readonly-badge"');
+    expect(group).toContain("readOnly={isBrowseFolder}");
+    expect(group).toContain('data-testid="file-viewer-readonly-badge"');
     expect(source).toContain('throw new Error("Browsed folders are read-only")');
     expect(source).toContain("onOpenRepo={openOtherRepo}");
     expect(source).toContain("supportsBrowseFolder={true}");
-    expect(source).toContain('isBrowseFolder ? "clean" : classifyFileChange');
+    expect(group).toContain('isBrowseFolder ? "clean" : classifyFileChange');
     expect(source).toContain("if (browsingNow && prevRepo !== null)");
     // Browsed folders must not persist into repository localStorage editor tabs.
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));

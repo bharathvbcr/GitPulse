@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub const MOD_SCHEMA_ID: &str = "waylode-mod/1";
 pub const MAX_MOD_MANIFEST_BYTES: usize = 256 * 1024;
@@ -153,6 +154,38 @@ fn inspect_forbidden_content(val: &Value, path: &str, errors: &mut Vec<String>) 
     }
 }
 
+/// What is wrong with a slot's `node`, or `None` when the app can draw it. The
+/// kinds and the fields each needs are those `SlotContributionNode`
+/// (`src/lib/ui/slotRegistry.ts`) draws; a button names its action `actionId`.
+fn slot_node_error(node: &Value) -> Option<String> {
+    let Some(kind) = node.get("kind").and_then(Value::as_str) else {
+        return Some("node must be an object with a 'kind'".into());
+    };
+    let texts: &[&str] = match kind {
+        "text" | "badge" => &["text"],
+        "button" => &["label", "actionId"],
+        "progress" => &["label"],
+        "divider" | "spacer" => &[],
+        _ => return Some(format!("unknown node kind '{kind}'")),
+    };
+    if let Some(missing) = texts
+        .iter()
+        .find(|key| !node.get(**key).is_some_and(Value::is_string))
+    {
+        return Some(format!("a {kind} node needs '{missing}' as text"));
+    }
+    if kind == "progress" && !node.get("value").is_some_and(Value::is_number) {
+        return Some("a progress node needs 'value' as a number".into());
+    }
+    None
+}
+
+/// The first id that `ids` holds twice. The app keys what it draws by these.
+fn repeated_id<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    ids.find(|id| !seen.insert(*id))
+}
+
 pub fn validate_manifest_json(raw: &str) -> Result<ModManifest, Vec<String>> {
     if raw.len() > MAX_MOD_MANIFEST_BYTES {
         return Err(vec![format!(
@@ -213,6 +246,17 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     }
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
+    }
+    if let Some(id) = repeated_id(manifest.palette_commands.iter().map(|c| c.id.as_str())) {
+        errors.push(format!("Two palette commands share the id '{id}'"));
+    }
+    if let Some(id) = repeated_id(manifest.slots.iter().map(|s| s.id.as_str())) {
+        errors.push(format!("Two slot contributions share the id '{id}'"));
+    }
+    for slot in &manifest.slots {
+        if let Some(error) = slot_node_error(&slot.node) {
+            errors.push(format!("Slot contribution '{}': {error}", slot.id));
+        }
     }
 
     if errors.is_empty() {
@@ -299,6 +343,79 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    fn with_slots(slots: Value) -> Result<ModManifest, Vec<String>> {
+        validate_manifest_value(&serde_json::json!({
+            "schema": MOD_SCHEMA_ID, "id": "bar", "name": "Bar", "version": "1.0.0",
+            "slots": slots
+        }))
+    }
+
+    #[test]
+    fn a_slot_node_the_app_cannot_draw_is_refused_and_named() {
+        for (node, expected) in [
+            (Value::Null, "'kind'"),
+            (serde_json::json!("text"), "'kind'"),
+            (serde_json::json!({ "text": "hi" }), "'kind'"),
+            (serde_json::json!({ "kind": "video" }), "'video'"),
+            (serde_json::json!({ "kind": "text" }), "'text'"),
+            (serde_json::json!({ "kind": "badge", "text": 3 }), "'text'"),
+            (
+                serde_json::json!({ "kind": "button", "label": "Go" }),
+                "'actionId'",
+            ),
+            (
+                serde_json::json!({ "kind": "progress", "label": "x", "value": "9" }),
+                "'value'",
+            ),
+        ] {
+            let shown = node.to_string();
+            let errors = with_slots(serde_json::json!([
+                { "id": "mine", "slot": "sidebar:footer", "node": node }
+            ]))
+            .unwrap_err()
+            .join("; ");
+            assert!(
+                errors.contains("'mine'") && errors.contains(expected),
+                "{shown}: {errors}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_slot_node_the_app_draws_is_accepted_as_written() {
+        let nodes = [
+            serde_json::json!({ "kind": "text", "text": "hi", "tone": "ok" }),
+            serde_json::json!({ "kind": "badge", "text": "3", "title": "three" }),
+            serde_json::json!({ "kind": "button", "label": "Go", "actionId": "view.code" }),
+            serde_json::json!({ "kind": "divider" }),
+            serde_json::json!({ "kind": "progress", "label": "x", "value": 9, "max": 10 }),
+            serde_json::json!({ "kind": "spacer" }),
+        ];
+        let slots: Vec<Value> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| serde_json::json!({ "id": format!("s{i}"), "slot": "statusbar:left", "node": node }))
+            .collect();
+        let parsed = with_slots(Value::Array(slots)).unwrap();
+        let kept: Vec<&Value> = parsed.slots.iter().map(|s| &s.node).collect();
+        assert_eq!(kept, nodes.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn two_contributions_with_one_id_are_refused() {
+        let slot = serde_json::json!({ "id": "twin", "slot": "statusbar:left", "node": { "kind": "divider" } });
+        let errors = with_slots(serde_json::json!([slot, slot])).unwrap_err();
+        assert!(errors.join("; ").contains("'twin'"), "{errors:?}");
+
+        let command = serde_json::json!({ "id": "go", "label": "Go", "action_id": "view.code" });
+        let errors = validate_manifest_value(&serde_json::json!({
+            "schema": MOD_SCHEMA_ID, "id": "bar", "name": "Bar", "version": "1.0.0",
+            "palette_commands": [command, command]
+        }))
+        .unwrap_err();
+        assert!(errors.join("; ").contains("'go'"), "{errors:?}");
     }
 
     #[test]

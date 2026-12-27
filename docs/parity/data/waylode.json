@@ -612,7 +612,7 @@
     },
     "git.interactive_rebase": {
       "status": "yes",
-      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit.",
+      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits, and can stop at one to amend it; a conflict leaves the rebase paused, to continue or abort. Both stops are on main, not in a published release.",
       "sources": [
         "rebase",
         "app",
@@ -668,7 +668,7 @@
       ]
     },
     "git.submodules_lfs": {
-      "status": "yes",
+      "status": "partial",
       "note": "Submodules can be updated, synced and deinitialised; LFS covers previewing objects and pulling them, with no controls for tracking patterns or locks.",
       "sources": [
         "repopanel",
@@ -802,7 +802,7 @@
       ]
     },
     "agents.collision": {
-      "status": "yes",
+      "status": "partial",
       "note": "The Work view lists files changed in more than one worktree, and Claude Code sessions with the hook installed are asked before such an edit; other agents get no prompt.",
       "sources": [
         "work",
@@ -839,7 +839,7 @@
       "unreleased": true
     },
     "agents.load": {
-      "status": "yes",
+      "status": "partial",
       "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
       "sources": [
         "gov",
@@ -980,7 +980,7 @@
       ]
     },
     "terminal.persist": {
-      "status": "yes",
+      "status": "partial",
       "note": "Shells and terminal agents keep running in a separate host process after the app quits, on macOS and Linux code paths; on Windows they end with the app.",
       "sources": [
         "ptyd",
@@ -998,7 +998,7 @@
       ]
     },
     "code.graph": {
-      "status": "yes",
+      "status": "partial",
       "note": "Shows callers and the effect of a change to people and to agents; the index must first be built by the separately installed devmap tool.",
       "sources": [
         "blast",
@@ -1103,7 +1103,7 @@
       ]
     },
     "platform.macos": {
-      "status": "yes",
+      "status": "partial",
       "note": "The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release.",
       "sources": [
         "readme",
@@ -1138,8 +1138,8 @@
       "unreleased": true
     },
     "platform.import": {
-      "status": "partial",
-      "note": "Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported.",
+      "status": "yes",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"

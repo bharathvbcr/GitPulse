@@ -453,11 +453,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(compiled.js).toBeDefined();
     });
 
-    it("6.2: FleetView.svelte imports VirtualList and wires fleetRowHeight with threshold > 30 and fixed table layout", () => {
+    it("6.2: FleetView.svelte windows its own table past 30 rows, from fleetRowHeight and with fixed columns", () => {
       const source = readFileSync(join(SRC_COMPONENTS, "FleetView.svelte"), "utf8");
 
-      // Verify VirtualList import
-      expect(source).toMatch(/import\s+VirtualList\s+from\s+["']\.\/VirtualList\.svelte["']/);
+      // One table: a list of its own per row lost the columns
+      expect(source).not.toContain("<VirtualList");
+      expect(source).toContain("computeWindow(top, viewportHeight, total, fleetRowHeight, 10)");
 
       // Verify fleet row height derivation (36 compact / 44 spacious)
       expect(source).toContain("fleetRowHeight");
@@ -469,7 +470,8 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("visibleRows.length > 30");
 
       // Verify HTML table layout preservation
-      expect(source).toContain('table class="w-full text-[11px] border-collapse table-fixed"');
+      expect(source).toContain("class:table-fixed={windowed}");
+      expect(source).toContain("<colgroup>");
 
       // Verify AST compiles cleanly
       const compiled = compile(source, { filename: "FleetView.svelte" });

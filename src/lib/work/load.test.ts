@@ -765,3 +765,21 @@ it("isolates a failed or malformed embedded collisions facet without degrading w
   expect(projection.rows.length).toBeGreaterThan(0);
   expect(onCollisions).toHaveBeenCalledWith(null, expect.stringContaining("invalid response"));
 });
+
+it("passes on why an overlap scan failed even when it carries partial results", async () => {
+  // Without the reason the view shows the zero it was handed, which reads as "no overlaps".
+  const scan = { ...OK_COLLISIONS, ok: false, error: "", scanned_worktrees: 0, overlapping_files: 0 };
+  for (const [facet, reason] of [
+    [{ ok: false, value: scan, error: "collision scan exceeded deadline" }, "collision scan exceeded deadline"],
+    [{ ok: true, value: { ...scan, error: "one worktree unreadable" }, error: null }, "one worktree unreadable"],
+    [{ ok: true, value: scan, error: null }, "collision check failed"],
+  ] as const) {
+    const onCollisions = vi.fn();
+    const invoke = fakeInvoke({
+      cmd_work_snapshot: makeSnapshot({ collisions: facet as never }),
+      cmd_github_context: OK_GITHUB,
+    });
+    await loadWork("/repo", { invoke: invoke as never, onCollisions });
+    expect(onCollisions).toHaveBeenCalledWith(expect.objectContaining({ scanned_worktrees: 0 }), reason);
+  }
+});

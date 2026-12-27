@@ -12,13 +12,15 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, autosquashRebasePlan, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, autosquashRebasePlan, type PlannerAction, type RebaseStep } from "../rebase/planner";
   import Checkbox from "./Checkbox.svelte";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { toastStore } from "../stores/toastStore";
   import GitMerge from "@lucide/svelte/icons/git-merge";
   import Check from "@lucide/svelte/icons/check";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
@@ -36,7 +38,7 @@
 
   interface EditableRebaseItem {
     id: string;
-    action: "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+    action: PlannerAction;
     summary: string;
   }
 
@@ -243,6 +245,11 @@
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
         return;
       }
+      // A conflict or an edit stop is explained by the operation banner; what
+      // git said about any other stop is shown nowhere else.
+      if (result.output?.status === "paused" && result.output.detail) {
+        toastStore.warning(`The rebase stopped. ${result.output.detail}`);
+      }
       onClose?.();
     } catch (err: unknown) {
       const reported = reportPanelError("rebase", err);
@@ -294,7 +301,7 @@
     aria-labelledby="rebase-modal-title"
     tabindex="-1"
     onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onkeydown={(e) => isDialogEscape(e) && requestClose()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
     class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
@@ -445,6 +452,7 @@
               <option value="Squash">squash</option>
               <option value="Fixup">fixup</option>
               <option value="Reword">reword</option>
+              <option value="Edit">edit</option>
               <option value="Drop">drop</option>
             </select>
             <input

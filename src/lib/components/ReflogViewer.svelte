@@ -601,7 +601,7 @@
             onchange={(next) => {
               confirmDirty = next;
             }}
-            label="Confirm dirty working tree overwrite if checked-out HEAD moves"
+            label="Allow this undo to discard my uncommitted changes. They can't be restored."
           />
         </div>
       {/if}

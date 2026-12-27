@@ -261,6 +261,7 @@
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
   import { shortHash } from "../format";
+  import type { ProvenanceFreshness } from "../provenance/types";
   import type { CompareFiles } from "../diff/compareTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
@@ -289,7 +290,8 @@
   import Send from "@lucide/svelte/icons/send";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import WrapText from "@lucide/svelte/icons/wrap-text";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutOrReport } from "../windowing/popout";
+  import { popoutSelectionFrom } from "../windowing/popoutSelection";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -327,6 +329,7 @@
     type LfsObjectPreview,
     type RepoTaskProgressEvent,
   } from "../repos/lfs";
+  import { stashTitle } from "../repos/stash";
   import {
     isSvgFile,
     svgBlobToPreviewResult,
@@ -335,7 +338,9 @@
   import {
     buildFilePatchForHunk,
     buildFilePatchFromLines,
+    discardableWorktreeId,
     shownIndexId,
+    type FilePatch,
   } from "../diff/patchBuilder";
   import {
     buildSplitRows,
@@ -387,6 +392,7 @@
     resolveSymbolDefinition,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
+  import { isOriginSelection, symbolNavigationStore, type SymbolJumpOrigin } from "../stores/symbolNavigationStore";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -406,8 +412,10 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
-  import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import { composeMaviThread, continueMaviThread } from "../mavi/navigate";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
+  import { contextLines, contextSourceFor } from "../diff/contextSource";
+  import { shownContentIds, stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -423,7 +431,11 @@
   import { askConfirm } from "../stores/modalStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
+  import { runFileDiscard } from "../files/discardFlow";
   import { observeResize } from "../dom/observeResize";
+
+  /** `detached`: shown in its own window, which may not open another. */
+  let { detached = false }: { detached?: boolean } = $props();
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -614,6 +626,27 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  /** The ends of the merge-base range on screen, or null. */
+  const rangeFrom = $derived($repoStore.selectionKind === "range" ? $repoStore.selectedRangeFrom : null);
+  const rangeTo = $derived($repoStore.selectionKind === "range" ? $repoStore.selectedRangeTo : null);
+  const rangeLabel = $derived(rangeFrom && rangeTo ? `${rangeFrom}...${rangeTo}` : null);
+  /** The stash entry on screen, by object id. */
+  const stashOid = $derived($repoStore.selectionKind === "stash" ? $repoStore.selectedStash : null);
+  const stashEntries = $derived($repoStore.stashEntries);
+  const stashName = $derived.by(() => {
+    if (!stashOid) return null;
+    const entry = stashEntries.find((candidate) => candidate.oid === stashOid);
+    return entry ? stashTitle(entry) : stashOid.slice(0, 8);
+  });
+  /** What tells one selection without a commit from another: the range, or the stash entry. */
+  const pairLabel = $derived(rangeLabel ?? (stashOid ? `stash ${stashOid}` : null));
+  /**
+   * False for a stash, and for a range that ends somewhere else than the checkout: the code
+   * map's lines are not its lines.
+   */
+  const endsAtHead = $derived(
+    stashOid === null && (rangeTo === null || rangeTo === $repoStore.currentBranch || rangeTo === $currentHeadTip),
+  );
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -715,7 +748,9 @@
   let expandingHunkKey = $state<string | null>(null);
 
   $effect(() => {
+    // Two versions of a file can have the same diff text and other context.
     void allLines;
+    void viewSelectionKey;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
@@ -770,6 +805,8 @@
     outlineTitle(
       outline,
       $repoStore.selectedFilePath ||
+        rangeLabel ||
+        (stashName ? `stash ${stashName}` : null) ||
         (compareBase && $repoStore.selectedCommitId
           ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
           : $repoStore.selectedCommitId
@@ -1030,7 +1067,7 @@
 
   $effect(() => {
     const repo = $currentRepoPath;
-    const section = singleSection;
+    const section = endsAtHead ? singleSection : null;
     const commitId = currentCommitId;
     // A working-tree diff is labelled from HEAD, so a moved HEAD re-asks; a
     // commit's labels are pinned to that commit. A new index generation can
@@ -1134,19 +1171,37 @@
       repoStatuses.some((s) => s.path === currentFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  /** Set only where part of this file's unstaged changes can be discarded. */
+  let discardableId = $derived(isWorkingTreeFile && !isStaged ? discardableWorktreeId(lines) : null);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? pairLabel ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
 
   function setFileViewed(path: string, viewed: boolean): void {
-    viewedFilesStore.setViewed(viewedScopeKey, path, viewed);
+    viewedFilesStore.setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path));
   }
 
+  // Uncommitted changes move under their marks, and so does a range when a
+  // branch it names gains commits; a commit's never do. A
+  // diff still being read is the previous selection's, so it is not compared,
+  // nor is one that Code left behind when it selected another file.
+  const viewedContentIds = $derived.by(() =>
+    (selectionKind === "range" && !pending) ||
+    selectionKind === "file" && currentCommitId === null && !pending && outline.files.every((f) => f.path === currentFilePath)
+      ? shownContentIds(lines, outline)
+      : new Map<string, string>(),
+  );
+  $effect(() => {
+    const ids = viewedContentIds;
+    const scope = viewedScopeKey;
+    untrack(() => viewedFilesStore.reconcile(scope, ids));
+  });
+
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? pairLabel ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1315,16 +1370,23 @@
     ).length;
   }
 
-  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+  /** The thread this checkout's uncommitted changes were last opened from, if any. */
+  const originThread = $derived(
+    selectionKind === "file" && currentCommitId === null ? maviSummary.diffThread($currentRepoPath) : null,
+  );
+
+  async function sendReviewComments(target: "terminal" | "mavi", thread: { key: string; title: string } | null = null): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
       const outcome = await sendReviewQueue(
         reviewComments,
-        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel },
+        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel, thread: thread?.title },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
+          sendToMavi: (text, onSent) => {
+            if (!thread || !continueMaviThread(thread.key, text, { onSent })) composeMaviThread(text, { onSent });
+          },
         },
       );
       if (outcome) toastStore[outcome.kind](outcome.message);
@@ -1371,23 +1433,28 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean($currentRepoPath && !truncatedSource),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
     const repoPath = $currentRepoPath;
-    if (!repoPath) return;
+    const source = contextSourceFor(shownDiff());
+    if (!repoPath || !source) return;
+    const diffAtRequest = allLines;
+    const selectionAtRequest = viewSelectionKey;
     expandingHunkKey = meta.key;
     try {
       if (!fileContextCache.has(meta.filePath)) {
         const raw = await invoke<string>("cmd_get_file_content", {
           repoPath,
           filePath: meta.filePath,
-          commitId: currentCommitId || null,
+          commitId: source.commitId,
+          fromIndex: source.fromIndex,
         });
-        const split = raw.split(/\r?\n/);
-        if (split.length > 0 && split[split.length - 1] === "") split.pop();
+        // Another diff is on screen now: this text is not its context.
+        if (allLines !== diffAtRequest || viewSelectionKey !== selectionAtRequest) return;
+        const split = contextLines(raw, source, diffAtRequest);
         const nextCache = new Map(fileContextCache);
         nextCache.set(meta.filePath, split);
         fileContextCache = nextCache;
@@ -1526,9 +1593,65 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
+  /** The file list of the range or the stash entry on screen. */
+  let fetchedRange = $state<
+    | { key: string; files: CompareFiles; error: null }
+    | { key: string; files: null; error: string }
+    | null
+  >(null);
+  /** The range and whole diff the list was last asked for with. Plain, never $state. */
+  let rangeFetchedFor: string | null = null;
+  let rangeFetchedText: string | null = null;
+  let rangeGuard: AsyncGuard | null = null;
+  // Branch names repeat across repositories, unlike a comparison's commit ids.
+  const rangeKey = $derived(pairLabel ? `${$currentRepoPath ?? ""}\u0000${pairLabel}` : null);
+  /** The whole range's patch while it is what is shown; null under one file of it. */
+  const rangeWholeText = $derived(rangeKey !== null && currentFilePath === null ? $repoStore.selectedDiff : null);
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const key = rangeKey;
+    const from = rangeFrom;
+    const to = rangeTo;
+    const stash = stashOid;
+    const text = rangeWholeText;
+    void filesRetry;
+    if (!repo || !key) {
+      rangeFetchedFor = null;
+      return;
+    }
+    // A branch name can move: the same range read again with another patch has
+    // another file list. Opening one file of it changes neither.
+    if (rangeFetchedFor === key && (text === null || text === rangeFetchedText)) return;
+    rangeFetchedFor = key;
+    rangeFetchedText = text;
+    rangeGuard?.cancel();
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    void (async () => {
+      try {
+        const files = stash
+          ? await invoke<CompareFiles>("cmd_stash_files", { repoPath: repo, oid: stash })
+          : await invoke<CompareFiles>("cmd_get_range_files", { repoPath: repo, from, to });
+        if (guard.isLive()) fetchedRange = { key, files, error: null };
+      } catch (error) {
+        if (guard.isLive()) fetchedRange = { key, files: null, error: formatError(error) };
+      }
+    })();
+  });
+
+  $effect(() => () => rangeGuard?.cancel());
+
+  /** The file list the comparison, range or stash on screen was answered with, once it has landed. */
+  const pairRead = $derived(
+    rangeKey !== null ? (fetchedRange?.key === rangeKey ? fetchedRange : null) : compareRead,
+  );
+  /** True while the change on screen is between two revisions, not one commit's or the working tree's. */
+  const betweenTwo = $derived(compareKey !== null || rangeKey !== null);
+
   /** The files of the change on screen, from whichever source has them. */
   const commitFiles = $derived.by<CommitFileChange[] | null>(() => {
-    if (compareKey !== null) return compareRead?.files?.files ?? null;
+    if (betweenTwo) return pairRead?.files?.files ?? null;
     const commitId = $repoStore.selectedCommitId;
     if (!commitId) return null;
     if (details?.id === commitId) return details.changed_files;
@@ -1538,8 +1661,8 @@
 
   /** Why the file list of the change on screen is missing, when its read failed. */
   const filesError = $derived(
-    compareKey !== null
-      ? (compareRead?.error ?? null)
+    betweenTwo
+      ? (pairRead?.error ?? null)
       : fetchedFiles?.commitId === $repoStore.selectedCommitId
         ? (fetchedFiles?.error ?? null)
         : null,
@@ -1548,7 +1671,17 @@
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              rangeKey !== null
+                ? stashOid
+                  ? "the files of this stash"
+                  : "the files of this range"
+                : compareBase !== null
+                  ? "the files of the compared commits"
+                  : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1557,25 +1690,26 @@
   function retryCommitFiles(): void {
     fetchedFor = null;
     compareFetchedFor = null;
+    rangeFetchedFor = null;
     filesRetry += 1;
   }
 
   const rail = $derived(
     buildFileRail({
       // The store's own record of how the selection was made. Inferring it
-      // from which ids are set read a range selection (`filePath` holding
-      // `from...to`, no commit) as a worktree file, and offered the working
-      // tree's files beside a branch comparison.
+      // from which ids are set read a range selection (no commit) as a
+      // worktree file, and offered the working tree's files beside a branch
+      // comparison.
       selectionKind,
       // Only this change's own file list may be shown: a stale one from the
       // previously selected commit would offer files that are not in the diff
       // on screen.
       commitFiles,
       commitFilesTruncated:
-        compareKey !== null
-          ? compareRead?.files?.truncated === true
+        betweenTwo
+          ? pairRead?.files?.truncated === true
           : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+      commitFilesTotal: betweenTwo ? 0 : (details?.files_total_count ?? 0),
       statuses: repoStatuses,
     }),
   );
@@ -1598,9 +1732,8 @@
   const changeLabel = $derived.by(() => {
     const commitId = currentCommitId;
     if (!commitId) {
-      return selectionKind === "range" && currentFilePath
-        ? `Range ${currentFilePath}`
-        : "Uncommitted changes";
+      if (stashName) return `Stash: ${stashName}`;
+      return rangeLabel ? `Range ${rangeLabel}` : "Uncommitted changes";
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
     if (row) return commitLabel(row.summary);
@@ -1695,15 +1828,31 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function shownDiff() {
+    return popoutSelectionFrom($repoStore);
+  }
+
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    // Read before the lookup: the reader may scroll on while it runs.
+    const selection = shownDiff();
+    const origin: SymbolJumpOrigin | null = selection && {
+      repoPath: repo,
+      selection,
+      filePath: currentSection?.path ?? currentPath,
+      symbolName,
+      viewMode,
+      unifiedScroll,
+      splitScroll,
+    };
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
     if (!resolved) {
       toastStore.info(`No DevMap definition found for "${symbolName}".`);
       return;
     }
+    if (origin) symbolNavigationStore.leave(origin);
     requestReveal(resolved.filePath, resolved.line, 1);
     repoStore.selectFilePath(resolved.filePath);
     repoStore.setActiveTab("code");
@@ -1758,15 +1907,7 @@
   async function discardSelectedFile() {
     const path = $repoStore.selectedFilePath;
     if (!path || stagingBlocked) return;
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    await runFileDiscard({ store: repoStore, ask: askConfirm, say: toastStore.add, path });
   }
 
   function runDiffKeyAction(action: string): boolean {
@@ -2137,6 +2278,14 @@
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
       return;
     }
+    if (rail.source === "range" && rangeFrom && rangeTo) {
+      void repoStore.selectRangeFileDiff(rangeFrom, rangeTo, entry.path);
+      return;
+    }
+    if (rail.source === "stash" && stashOid) {
+      void repoStore.selectStashFileDiff(stashOid, entry.path);
+      return;
+    }
     if (rail.source === "commit" && commitId) {
       void repoStore.selectCommitFileDiff(commitId, entry.path);
       return;
@@ -2210,6 +2359,44 @@
     const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
     if (!outcome.ok) return;
     selectedLines = new Set();
+  }
+
+  /** How long the Undo of a discard is offered: longer than for work Git still names. */
+  const DISCARD_UNDO_MS = 30_000;
+
+  async function discardPatch(patch: FilePatch | null, what: string) {
+    if (stagingBlocked || !discardableId || !patch) return;
+    const target = repoStore.captureTarget();
+    const outcome = await repoStore.discardSelectivePatch(patch, discardableId, target);
+    if (!reportFailure(outcome, `Couldn't discard ${what}`)) return;
+    selectedLines = new Set();
+    const token = outcome.output;
+    if (!token) return;
+    const name = patch.new_path.split("/").pop() ?? patch.new_path;
+    toastStore.info(
+      `Discarded ${what} in ${name}`,
+      {
+        label: "Undo",
+        onClick: async () =>
+          reportFailure(await repoStore.undoSelectiveDiscard(token, target), "Couldn't undo the discard"),
+      },
+      DISCARD_UNDO_MS,
+    );
+  }
+
+  async function discardHunk(hunkIndex: number) {
+    const path = $repoStore.selectedFilePath;
+    if (path) await discardPatch(buildFilePatchForHunk(lines, path, hunkIndex), "1 hunk");
+  }
+
+  async function discardSelected() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || selectedLines.size === 0) return;
+    const count = selectedLines.size;
+    await discardPatch(
+      buildFilePatchFromLines(lines, path, selectedLines),
+      `${count} line${count === 1 ? "" : "s"}`,
+    );
   }
 
   /**
@@ -2397,7 +2584,7 @@
       $repoStore.selectedFilePath,
       $repoStore.selectedCommitId,
       $repoStore.selectedCommitParentIndex ?? 1,
-      compareBase ?? "",
+      compareBase ?? pairLabel ?? "",
       $repoStore.selectedIsStaged,
       $repoStore.selectedIgnoreWhitespace,
     ].join("\u0000"),
@@ -2428,6 +2615,26 @@
       selectedLines = new Set();
       isDragging = false;
       dragAnchor = null;
+    });
+  });
+
+  // A diff opened any other way than its Return control ends that way back.
+  onMount(() => symbolNavigationStore.forget());
+
+  // The return from a jump-to-definition: once the diff it left has landed, put
+  // the reader where they were. Declared after the reset above, which starts
+  // that diff at its top in the same flush. A return the reader has replaced
+  // with another diff is dropped rather than kept for a later visit.
+  const symbolRestore = symbolNavigationStore.restore;
+  $effect(() => {
+    if (!$symbolRestore || pending) return;
+    void viewSelectionKey;
+    untrack(() => {
+      const place = symbolNavigationStore.consumeRestore();
+      if (!place || !isOriginSelection(place, $currentRepoPath, shownDiff())) return;
+      viewMode = place.viewMode;
+      unifiedScroll = place.unifiedScroll;
+      splitScroll = place.splitScroll;
     });
   });
 
@@ -2539,6 +2746,10 @@
     parentOid: string | null;
     /** The old side's commit when a comparison is on screen; else the commit's parent. */
     baseId: string | null;
+    /** The older end of a range; its old side is where `commitId` left it, not the end itself. */
+    rangeFrom: string | null;
+    /** A stash entry keeps its untracked files in its third parent, not in itself. */
+    stash: boolean;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
@@ -2547,7 +2758,8 @@
   $effect(() => {
     const path = singleSection?.path ?? currentFilePath;
     const repo = $currentRepoPath;
-    const commitId = currentCommitId;
+    const commitId = currentCommitId ?? rangeTo ?? stashOid;
+    const from = rangeFrom;
     const parentIndex = activeParentIndex;
     const parentOid =
       commitId && details?.id === commitId ? (details.parent_ids[parentIndex - 1] ?? null) : null;
@@ -2556,7 +2768,7 @@
     const nonce = lfsPreviewNonce;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${parentIndex}\u0000${parentOid ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
+        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${parentIndex}\u0000${parentOid ?? ""}\u0000${baseId ?? from ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -2578,6 +2790,8 @@
       parentIndex,
       parentOid,
       baseId,
+      rangeFrom: from,
+      stash: stashOid !== null,
       oldLfsPointer: pointerDiff?.oldPointer ?? null,
       newLfsPointer: pointerDiff?.newPointer ?? null,
       isLfsPointerDiff: Boolean(pointerDiff),
@@ -2641,6 +2855,20 @@
     }
   }
 
+  /** Where `to` left `from`, the commit a range's old side is read at; null when git could not say. */
+  async function rangeStart(repo: string, from: string, to: string): Promise<string | null> {
+    try {
+      const row = await invoke<ProvenanceFreshness>("cmd_provenance_freshness", {
+        repoPath: repo,
+        commitSha: to,
+        baseBranch: from,
+      });
+      return row.merge_base;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Reads both sides, each in its own try so one failing does not discard the
    * other. A reader that lands after the selection moved on is dropped. Both
@@ -2655,14 +2883,24 @@
     parentIndex: number;
     parentOid: string | null;
     baseId: string | null;
+    rangeFrom: string | null;
+    /** A stash entry keeps its untracked files in its third parent, not in itself. */
+    stash: boolean;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
   }): Promise<void> {
     imageLoading = true;
     // A comparison's old side is its base; a commit's is its chosen merge
-    // parent (resolved OID or `commitId^N`); the working tree's is HEAD.
+    // parent (resolved OID or `commitId^N`); a range's is its merge base; the
+    // working tree's is HEAD.
+    const start =
+      request.rangeFrom && request.commitId && !request.isLfsPointerDiff
+        ? await rangeStart(request.repo, request.rangeFrom, request.commitId)
+        : null;
+    if (imageBlobKey !== request.key) return;
     const previousRev =
+      start ??
       request.baseId ??
       (request.commitId
         ? (request.parentOid ??
@@ -2675,13 +2913,21 @@
         pointer: request.newLfsPointer,
         isLfsDiff: request.isLfsPointerDiff,
       }),
-      readImageSide(request.repo, request.path, previousRev, {
-        pointer: request.oldLfsPointer,
-        isLfsDiff: request.isLfsPointerDiff,
-      }),
+      request.rangeFrom && !start && !request.isLfsPointerDiff
+        ? { blob: null, path: request.path, readError: "Couldn't tell which commit this range starts from." }
+        : readImageSide(request.repo, request.path, previousRev, {
+            pointer: request.oldLfsPointer,
+            isLfsDiff: request.isLfsPointerDiff,
+          }),
     ]);
     if (imageBlobKey !== request.key) return;
-    newImageSide = current;
+    if (request.stash && !current.blob && !request.isLfsPointerDiff) {
+      const untracked = await readImageSide(request.repo, request.path, `${request.commitId}^3`);
+      if (imageBlobKey !== request.key) return;
+      newImageSide = untracked.blob ? untracked : current;
+    } else {
+      newImageSide = current;
+    }
     oldImageSide = previous;
     imageLoading = false;
   }
@@ -2701,13 +2947,19 @@
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
+      selectedRangeFrom: from,
+      selectedRangeTo: to,
+      selectedStash: stash,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
     } = $repoStore;
-    if (selectionKind === "range" && path) {
-      const [from, to] = path.split("...");
-      if (from && to) void repoStore.selectRangeDiff(from, to);
+    if (selectionKind === "range" && from && to) {
+      if (path) void repoStore.selectRangeFileDiff(from, to, path);
+      else void repoStore.selectRangeDiff(from, to);
+    } else if (selectionKind === "stash" && stash) {
+      if (path) void repoStore.selectStashFileDiff(stash, path);
+      else void repoStore.selectStashDiff(stash);
     } else if (selectionKind === "compare" && base && commitId) {
       if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
       else void repoStore.selectCompareDiff(base, commitId);
@@ -2718,8 +2970,10 @@
 </script>
 
 <!-- Root-level: `svelte:window` may not sit inside a block, and the
-     shortcuts must work in every body branch. -->
-<svelte:window onkeydown={onWindowKeydown} />
+     shortcuts must work in every body branch. A staging drag ends with its
+     pointer capture: when the row it started on is scrolled out of the list,
+     no row hears the release, and the browser reports the loss up here. -->
+<svelte:window onkeydown={onWindowKeydown} onlostpointercapture={onLinePointerUp} />
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
   <!-- Identity: what is on screen, taken from the diff itself.
@@ -2826,6 +3080,18 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if !isStaged && !stagingBlocked}
+          <button
+            type="button"
+            onclick={() => void discardSelectedFile()}
+            class="gp-btn text-danger"
+            data-size="sm"
+            title="Discard every unstaged change to this file"
+          >
+            <Trash2 size={13} />
+            <span>Discard file</span>
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"
@@ -3139,17 +3405,22 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if !detached}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() =>
+              void openPopoutOrReport("diff", $currentRepoPath, toastStore.error, {
+                selection: popoutSelectionFrom($repoStore),
+              })}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -3257,7 +3528,7 @@
             consumer="diff-history"
             idPrefix="diff-history"
             width={railWidth}
-            selectedCommitId={currentCommitId}
+            selectedCommitId={currentCommitId ?? stashOid}
             {compareBase}
             onOpenCommit={pickHistoryCommit}
             onCompare={compareCommits}
@@ -3754,6 +4025,19 @@
               {/if}
             </span>
           </button>
+          {#if originThread}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={sendingReviewComments}
+              data-testid="diff-send-review-comments-thread"
+              title="Put these comments in the message box of “{originThread.title}”, the thread you last opened a change in this checkout from"
+              onclick={() => void sendReviewComments("mavi", originThread)}
+            >
+              Send to its thread
+            </button>
+          {/if}
           <button
             type="button"
             class="gp-btn"
@@ -3834,6 +4118,20 @@
               <span>Unstage selected ({selectedLines.size})</span>
             </button>
           {:else}
+            {#if discardableId}
+              <button
+                type="button"
+                onclick={() => void discardSelected()}
+                class="gp-btn text-danger"
+                data-size="sm"
+                data-testid="diff-discard-selected-btn"
+                disabled={stagingBlocked}
+                title={stagingBlockedReason ?? "Take the selected changes out of the file; you can undo it"}
+              >
+                <Trash2 size={12} />
+                <span>Discard selected ({selectedLines.size})</span>
+              </button>
+            {/if}
             <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
@@ -3853,13 +4151,16 @@
   <!-- `gp-diff-text` is what makes the code selectable and what
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
-       cannot be present on some rows and missing on others. -->
+       cannot be present on some rows and missing on others.
+       A changed word is marked by its underline and weight. Its fill is kept
+       to 8% because it lies over the row's own tint: more would drop the
+       syntax colours below 4.5:1 (themeContrast.test.ts measures it). -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
+            ? 'rounded-sm bg-danger/8 font-semibold underline decoration-danger decoration-2 underline-offset-2'
+            : 'rounded-sm bg-ok/8 font-semibold underline decoration-ok decoration-2 underline-offset-2'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
@@ -4006,11 +4307,25 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
+          {#if discardableId}
+            <button
+              type="button"
+              onclick={() => void discardHunk(index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
+              data-testid="diff-discard-hunk-btn"
+              class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Discard hunk
+            </button>
+          {/if}
           <button
             onclick={() => stageHunk(index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}
@@ -4217,11 +4532,25 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
+          {#if discardableId}
+            <button
+              type="button"
+              onclick={() => void discardHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
+              data-testid="diff-discard-hunk-btn"
+              class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Discard hunk
+            </button>
+          {/if}
           <button
             onclick={() => stageHunk(row.index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}

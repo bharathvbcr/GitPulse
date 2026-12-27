@@ -2255,10 +2255,10 @@ fn an_explicit_path_is_not_widened_by_fallback_dirs() {
         Some(home.path().as_os_str()),
         PathSource::Explicit,
     );
-    assert_eq!(
-        cmd.get_program(),
-        std::ffi::OsStr::new("gitpulse-fake-tool")
-    );
+    // A path where nothing is, still by the name: the system looks no further.
+    let program = Path::new(cmd.get_program());
+    assert_eq!(program.file_name(), Some("gitpulse-fake-tool".as_ref()));
+    assert!(program.is_absolute() && !program.exists(), "{program:?}");
     let child_path: Vec<Option<std::ffi::OsString>> = cmd
         .get_envs()
         .filter(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
@@ -2365,6 +2365,46 @@ fn spawn_resolution_finds_grok_in_its_install_dir() {
         Path::new(&resolved),
         &path,
         "resolution must reach ~/.grok/bin on a GUI-launch PATH"
+    );
+}
+
+/// Agent CLIs installed with `npm i -g` under a version manager are in none of
+/// the fixed directories. Only those that exist are listed, nvm newest first.
+#[cfg(unix)]
+#[test]
+fn spawn_resolution_finds_version_manager_directories_that_exist() {
+    let home = tempfile::TempDir::new().unwrap();
+    let nvm = home.path().join(".nvm/versions/node");
+    for dir in [
+        ".volta/bin",
+        ".bun/bin",
+        ".nvm/versions/node/v9.11.2/bin",
+        ".nvm/versions/node/v22.1.0/bin",
+        ".nvm/versions/node/not-a-version/bin",
+    ] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    let dirs = gui_launch_fallback_dirs(Some(home.path().as_os_str()));
+    for present in [".volta/bin", ".bun/bin"] {
+        assert!(dirs.contains(&home.path().join(present)), "{dirs:?}");
+    }
+    assert!(!dirs.contains(&home.path().join(".asdf/shims")), "{dirs:?}");
+    let nvm_dirs: Vec<_> = dirs.iter().filter(|dir| dir.starts_with(&nvm)).collect();
+    assert_eq!(
+        nvm_dirs,
+        [&nvm.join("v22.1.0/bin"), &nvm.join("v9.11.2/bin")]
+    );
+
+    let tool = nvm.join("v9.11.2/bin/waylode-nvm-probe");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(
+        resolve_spawn_program_with(
+            "waylode-nvm-probe",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(home.path().as_os_str()),
+        ),
+        tool.to_string_lossy()
     );
 }
 
@@ -4784,39 +4824,59 @@ fn a_rerun_never_outlasts_the_joiners_total_budget() {
 }
 
 /// Joiners of a leader that timed out all ask again. They ask once, as one
-/// flight: a hung git must not meet a stampede of children where it used
-/// to meet one.
+/// flight: a slow git must not meet a stampede of children where it used
+/// to meet one. The retry is given time to answer: when it runs out of time
+/// as well, a joiner that started a little later still has some left and is
+/// right to ask once more.
 #[cfg(unix)]
 #[test]
 fn a_leaders_timeout_sends_its_joiners_to_one_new_child() {
     // Whether the unfixed code stampedes depends on how fast the first
-    // rerun reaches the gate, so ask over several rounds.
-    for round in 0..4 {
-        let mut rig = JoinerRig::with_slots(16);
-        let script = format!("echo $$ >> '{}/pids'; sleep 2", rig.cwd.display());
-        let leader = rig.read(&script, Duration::from_millis(300));
-        rig.wait_for_flight();
-        let joiners: Vec<_> = (0..12)
-            .map(|_| rig.read(&script, Duration::from_millis(1000)))
-            .collect();
-        rig.wait_for_joins(12);
-        rig.release();
-        assert!(is_timed_out(
-            leader.join().unwrap().0.expect_err("leader").message()
-        ));
-        for joiner in joiners {
-            let (joined, _) = joiner.join().unwrap();
-            assert!(is_timed_out(
-                joined.expect_err("every rerun hung").message()
-            ));
+    // rerun reaches the gate, so ask over several rounds. Each has its own
+    // gate and directory, and they run together because a round lasts as
+    // long as its leader's budget.
+    thread::scope(|rounds| {
+        for round in 0..4 {
+            rounds.spawn(move || one_round_of_joiners_after_a_timeout(round));
         }
-        let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
-        assert_eq!(
-            started.lines().count(),
-            2,
-            "round {round}: the leader's child and one shared retry: {started}"
-        );
+    });
+}
+
+#[cfg(unix)]
+fn one_round_of_joiners_after_a_timeout(round: usize) {
+    let mut rig = JoinerRig::with_slots(16);
+    // Only the leader's child hangs. The joiners' budgets end at different
+    // moments, so a retry that hung as well would time out while some of
+    // them had time left, and those would rightly start a third child.
+    let script = format!(
+        "echo $$ >> '{pids}'; [ $(wc -l < '{pids}') -gt 1 ] || exec sleep 60; \
+         sleep 0.3; echo answered",
+        pids = rig.cwd.join("pids").display()
+    );
+    // The leader's budget runs while it queues, so it outlasts the two waits
+    // below (5 s each): a leader that timed out in the queue would leave the
+    // joiners' retry to be the child that hangs.
+    let leader = rig.read(&script, Duration::from_secs(12));
+    rig.wait_for_flight();
+    let joiners: Vec<_> = (0..12)
+        .map(|_| rig.read(&script, Duration::from_secs(45)))
+        .collect();
+    rig.wait_for_joins(12);
+    rig.release();
+    assert!(is_timed_out(
+        leader.join().unwrap().0.expect_err("leader").message()
+    ));
+    for joiner in joiners {
+        let (joined, _) = joiner.join().unwrap();
+        let run = joined.expect("the retry answers every joiner");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "answered");
     }
+    let started = std::fs::read_to_string(rig.cwd.join("pids")).unwrap();
+    assert_eq!(
+        started.lines().count(),
+        2,
+        "round {round}: the leader's child and one shared retry: {started}"
+    );
 }
 
 /// `coalesced` counts reads answered without a child of their own. A
@@ -6312,4 +6372,32 @@ fn an_unmetered_background_spawn_is_admitted_on_a_spent_bucket_a_metered_one_is_
         );
     });
     assert_eq!(gate.state.lock().unwrap().tokens, 0, "no token was spent");
+}
+
+/// A program that is not started says why in words wherever a child is started, also
+/// where the start does not go through the runner.
+#[test]
+fn a_program_that_is_not_started_says_why_at_every_start() {
+    let disk = tempfile::tempdir().unwrap();
+    let folder = disk.path().canonicalize().unwrap();
+    let rounds = [vec!["waylode-test-tool".to_string()]];
+    let folders = [folder.join("absent")];
+    for (roots, said) in [
+        (vec![folder.clone()], "is not installed"),
+        (vec![], "could not tell"),
+    ] {
+        let (program, _) =
+            super::env::program_outside("waylode-test-tool", &rounds, &folders, None, &roots);
+        let mut cmd = Command::new(program);
+        let error =
+            crate::procguard::spawn(&mut cmd, "test tool", crate::procguard::Ownership::Owned)
+                .err()
+                .expect("nothing to start");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert_eq!(error.raw_os_error(), None, "{error}");
+        let message = for_a_person(error.to_string());
+        assert!(message.contains(said), "{message}");
+        assert!(message.contains("waylode-test-tool"), "{message}");
+        assert!(!message.contains("nonexistent"), "{message}");
+    }
 }

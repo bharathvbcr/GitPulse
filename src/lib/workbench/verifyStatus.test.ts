@@ -10,10 +10,10 @@ beforeEach(() => native.mockReset());
 describe("verify status", () => {
   it("never comments or posts for real unless asked", async () => {
     native.mockResolvedValue({});
-    await postVerifyResult("/repo", "task");
-    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", comment: false, dryRun: false });
-    await postVerifyResult("/repo", "task", { comment: true, dryRun: true });
-    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", comment: true, dryRun: true });
+    await postVerifyResult("/repo", "task", "acme/app");
+    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", repository: "acme/app", comment: false, dryRun: false });
+    await postVerifyResult("/repo", "task", "acme/app", { comment: true, dryRun: true });
+    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", repository: "acme/app", comment: true, dryRun: true });
   });
   it("reads and saves the per-repository opt-in", async () => {
     native.mockResolvedValue(false);
@@ -24,7 +24,7 @@ describe("verify status", () => {
   });
   it("lets a refusal reach the caller instead of reading as success", async () => {
     native.mockRejectedValueOnce({ code: "verify_status_disabled", message: "posting is off for this repository" });
-    await expect(postVerifyResult("/repo", "task")).rejects.toMatchObject({ code: "verify_status_disabled" });
+    await expect(postVerifyResult("/repo", "task", "acme/app")).rejects.toMatchObject({ code: "verify_status_disabled" });
   });
 });
 

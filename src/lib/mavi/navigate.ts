@@ -35,3 +35,14 @@ export function composeMaviThread(message = "", options: ComposeOptions = {}): v
   repoStore.setActiveTab("mavi");
   maviStore.requestCompose(message, options);
 }
+
+/**
+ * Opens an existing thread with `text` in its message box, for the person to
+ * send. False, going nowhere, when that thread is gone.
+ */
+export function continueMaviThread(key: string, text: string, options: Pick<ComposeOptions, "onSent"> = {}): boolean {
+  // First the text: a composer reads its draft once, when the page opens.
+  if (!maviStore.placeInDraft(key, text, options.onSent)) return false;
+  void showMaviThread(key);
+  return true;
+}

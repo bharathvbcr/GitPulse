@@ -52,22 +52,60 @@ describe("minimumSplitHeight", () => {
     expect(minimumSplitHeight(nested, "p1")).toBe(2 * min);
   });
 
-  it("honours an uneven ratio, so the smaller side still gets its minimum", () => {
-    const uneven = splitPane(null, "p1", "p2", "col", "after", 0.25);
-    const total = minimumSplitHeight(uneven, "p1");
-    const boxes = computeSplitLayout(uneven, "p1").panes;
-    for (const id of ["p1", "p2"]) expect(boxes[id].height * total).toBeGreaterThanOrEqual(min - 1e-9);
-    expect(total).toBeCloseTo(min / 0.25);
+  it("does not grow with an uneven ratio", () => {
+    for (const ratio of [SPLIT_RATIO_MIN, 0.25, 0.5, 0.75, SPLIT_RATIO_MAX]) {
+      expect(minimumSplitHeight(splitPane(null, "p1", "p2", "col", "after", ratio), "p1")).toBe(2 * min);
+    }
   });
 
-  it("gives every pane of a full grid at least its minimum at the returned height", () => {
-    let root = splitPane(null, "p1", "p2", "col", "after", 0.3);
-    root = splitPane(root, "p2", "p3", "col", "after", 0.6);
-    root = splitPane(root, "p1", "p4", "row", "after", 0.5);
-    const total = minimumSplitHeight(root, "p1");
-    for (const box of Object.values(computeSplitLayout(root, "p1").panes)) {
-      expect(box.height * total).toBeGreaterThanOrEqual(min - 1e-9);
+  it("is enough for the layout to give every pane of a full grid its minimum, at any dock height", () => {
+    let root = splitPane(null, "p1", "p2", "col", "after", 0.15);
+    root = splitPane(root, "p2", "p3", "col", "after", 0.85);
+    root = splitPane(root, "p1", "p4", "row", "after", 0.4);
+    const needed = minimumSplitHeight(root, "p1");
+    expect(needed).toBe(3 * min);
+    for (const dock of [120, 280, 600, 750, 1200]) {
+      const canvas = Math.max(dock, needed);
+      const boxes = Object.values(computeSplitLayout(root, "p1", null, dock).panes);
+      for (const box of boxes) expect(box.height * canvas).toBeGreaterThanOrEqual(min - 1e-6);
+      expect(boxes.reduce((area, box) => area + box.width * box.height, 0)).toBeCloseTo(1);
     }
+  });
+});
+
+describe("computeSplitLayout in a dock of a known height", () => {
+  const uneven = splitPane(null, "p1", "p2", "col", "after", 0.25);
+  const heights = (dock: number) => {
+    const canvas = Math.max(dock, minimumSplitHeight(uneven, "p1"));
+    const { panes, sashes } = computeSplitLayout(uneven, "p1", null, dock);
+    return { p1: panes.p1.height * canvas, p2: panes.p2.height * canvas, sash: sashes[0].box.top * canvas, ratio: sashes[0].ratio };
+  };
+
+  it("holds each side to its minimum where the ratio would squeeze it, and the sash with it", () => {
+    const short = heights(280);
+    expect(short.p1).toBeCloseTo(200);
+    expect(short.p2).toBeCloseTo(200);
+    expect(short.sash).toBeCloseTo(200);
+    expect(short.ratio).toBeCloseTo(0.5);
+    const medium = heights(600);
+    expect(medium.p1).toBeCloseTo(200);
+    expect(medium.p2).toBeCloseTo(400);
+  });
+
+  it("follows the stored ratio once the dock is tall enough", () => {
+    const tall = heights(1000);
+    expect(tall.p1).toBeCloseTo(250);
+    expect(tall.p2).toBeCloseTo(750);
+    expect(tall.ratio).toBeCloseTo(0.25);
+  });
+
+  it("follows the ratios while the height is not known", () => {
+    expect(computeSplitLayout(uneven, "p1").panes.p1.height).toBeCloseTo(0.25);
+  });
+
+  it("leaves a split right to its ratio", () => {
+    const right = splitPane(null, "p1", "p2", "row", "after", 0.15);
+    expect(computeSplitLayout(right, "p1", null, 100).panes.p1).toEqual({ left: 0, top: 0, width: 0.15, height: 1 });
   });
 });
 
@@ -185,6 +223,15 @@ describe("splitTree", () => {
     expect(adjacentPane(root, "topRight", "down")).toBe("bottomRight");
     expect(adjacentPane(root, "bottomRight", "up")).toBe("topRight");
     expect(adjacentPane(root, "bottomRight", "left")).toBe("left");
+  });
+
+  it("navigates by the boxes shown, not by a ratio a short dock holds back", () => {
+    let root = splitPane(null, "topLeft", "topRight", "row", "after", 0.5);
+    root = splitPane(root, "topLeft", "bottomLeft", "col", "after", SPLIT_RATIO_MIN);
+    root = splitPane(root, "topRight", "bottomRight", "col", "after", SPLIT_RATIO_MAX);
+    expect(adjacentPane(root, "bottomLeft", "right", 300)).toBe("bottomRight");
+    // Tall enough for the ratios: the top right pane is the one beside it.
+    expect(adjacentPane(root, "bottomLeft", "right", 2000)).toBe("topRight");
   });
 
   it("serializes and remaps v2 persisted split workspaces across cold-boot tab id changes", async () => {

@@ -9,7 +9,10 @@ import {
   clampTerminalDockHeight,
   fitTerminalDockHeight,
   renderedTerminalDockCssHeight,
+  renderedTerminalDockCssWidth,
   terminalDockCssHeight,
+  terminalDockWidthCeiling,
+  terminalDockWidthPref,
 } from "./dockMetrics";
 
 describe("clampTerminalDockHeight", () => {
@@ -121,5 +124,31 @@ describe("renderedTerminalDockCssHeight", () => {
     expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
     // A drag started from the expanded state is not what an expanded dock renders.
     expect(renderedTerminalDockCssHeight(true, 520, 300)).toBe(expanded);
+  });
+});
+
+describe("the right dock's width", () => {
+  it("treats anything but a finite number as not chosen", () => {
+    for (const value of [undefined, null, "640", Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(terminalDockWidthPref(value)).toBeNull();
+    }
+    expect(terminalDockWidthPref(640.4)).toBe(640);
+    expect(terminalDockWidthPref(1)).toBe(300);
+    expect(terminalDockWidthPref(1e9)).toBe(2400);
+  });
+
+  it("picks expanded, then the drag, then the stored width, then the automatic one", () => {
+    expect(renderedTerminalDockCssWidth(true, 500, 640)).toBe("100%");
+    expect(renderedTerminalDockCssWidth(false, 500, 640)).toContain("min(500px,");
+    expect(renderedTerminalDockCssWidth(false, null, 640)).toBe(
+      "max(300px, min(640px, calc(100% - 240px)))",
+    );
+    expect(renderedTerminalDockCssWidth(false, null, null)).toBe("clamp(300px, 38vw, 720px)");
+  });
+
+  it("leaves the view its room, unless the dock is expanded", () => {
+    expect(terminalDockWidthCeiling(1000, false)).toBe(760);
+    expect(terminalDockWidthCeiling(1000, true)).toBe(1000);
+    expect(terminalDockWidthCeiling(400, false)).toBe(300);
   });
 });

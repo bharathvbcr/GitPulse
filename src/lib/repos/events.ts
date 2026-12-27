@@ -48,8 +48,20 @@ export interface RepoGonePayload {
 }
 
 /**
- * Emitted once per repository and launch when a repository's own Git hooks
- * cannot run because of a Waylode folder. `GitHooksLost` in `commands/repo.rs`.
+ * Emitted when a coverage report the scanner reads was written, gitignored or
+ * not. Never accompanied by `repo-changed`. `CoverageArtifactsChangedPayload`
+ * in `watcher/coverage_watch.rs`.
+ */
+export interface CoverageArtifactsChangedPayload {
+  path: string;
+  /** Repo-relative and bounded: "at least these". */
+  artifacts: string[];
+}
+
+/**
+ * Emitted once per repository and launch when a repository's Waylode hook folder
+ * leaves hooks missing or out of date until the person acts. `GitHooksLost` in
+ * `commands/repo.rs`.
  */
 export interface GitHooksLostPayload {
   path: string;

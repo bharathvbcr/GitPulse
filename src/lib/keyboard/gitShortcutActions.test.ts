@@ -31,7 +31,16 @@ function makeRepo(overrides: Partial<GitShortcutRepoApi> = {}): GitShortcutRepoA
     captureTarget: vi.fn(() => TARGET),
     stageFile: vi.fn(async () => ({ ok: true })),
     unstageFile: vi.fn(async () => ({ ok: true })),
+    // A file Git cannot stash, so the shortcut asks and discards it outright.
+    previewDiscard: vi.fn(async (_newOnly: boolean, _target: MutationTarget, path: string) => ({
+      checkout: TARGET.path,
+      files: [],
+      left: [{ path, reason: "it has staged changes as well" }],
+    })),
+    discardChangesBatch: vi.fn(async () => ({ ok: true })),
     discardChanges: vi.fn(async () => ({ ok: true })),
+    undoDiscard: vi.fn(async () => ({ ok: true })),
+    setError: vi.fn(),
     setAmending: vi.fn(),
     fetch: vi.fn(async () => ({ ok: true })),
     pull: vi.fn(async () => ({ ok: true })),
@@ -227,6 +236,24 @@ describe("gitShortcutActions", () => {
         expect(toasts[0].message).toContain("Couldn't pop the stash");
         expect(toasts[0].message).toContain(error);
       }
+    });
+
+    it("discards the selected file into a stash entry when Git can hold it", async () => {
+      const files = [{ path: "src/main.ts", kind: "modified" as const, token: "t" }];
+      const repo = makeRepo({
+        previewDiscard: vi.fn(async () => ({ checkout: TARGET.path, files, left: [] })),
+      });
+      dispatchGitShortcutAction("git.discard_changes", false, {
+        getRepoState: () => makeState(),
+        repo,
+        dispatchSurfaceAction: () => false,
+        askConfirm: vi.fn(async () => true),
+        openCommandPalette: vi.fn(),
+      });
+      await flushMicrotasks();
+      expect(repo.previewDiscard).toHaveBeenCalledWith(false, TARGET, "src/main.ts");
+      expect(repo.discardChangesBatch).toHaveBeenCalledWith(files, TARGET);
+      expect(repo.discardChanges).not.toHaveBeenCalled();
     });
 
     it("skips discardChanges and createBranch when the user cancels or enters whitespace", async () => {

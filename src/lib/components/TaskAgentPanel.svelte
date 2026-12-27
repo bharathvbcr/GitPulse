@@ -79,6 +79,7 @@
   import { readEventLoopDelay } from "../runtime/loadCadence";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
+  import { MAVI_HINT } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
@@ -125,7 +126,15 @@
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
   let preparePending = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  /** Mavi is being opened with this task. */
+  let toMavi = $state(false);
+  let form = $state<{ launch: () => Promise<void>; sendToMavi: () => Promise<boolean> }>();
+  async function sendToMavi() {
+    if (disabled || dirty || launching || preparePending || toMavi) return;
+    toMavi = true;
+    try { await form?.sendToMavi(); }
+    finally { toMavi = false; }
+  }
 
   let detail = $state<TaskRun | null>(null);
   /**
@@ -198,8 +207,10 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
+  const RUN_KIND_LABELS: Record<TaskRun["kind"], string> = { external_terminal: "Terminal", managed: "Managed", mavi: "Mavi" };
   const ACTION_FAILURES: Record<string, readonly [verb: string, object: string]> = {
     "Opening terminal": ["open", "the terminal"],
+    "Opening thread": ["open", "the thread"],
     "Trusting": ["trust", "the checkout"],
     "Opening conversation": ["open", "the conversation"],
     "Stopping": ["stop", "the agent"],
@@ -454,6 +465,18 @@
       if (said) say(run.id, outcome.kind === "failed" ? "error" : "note", said);
     });
   }
+  /** A delegated Mavi thread is read, answered and messaged in Mavi, not from here. */
+  function showInMavi(run: TaskRun) {
+    return act(run, { label: "Opening thread", mutates: false }, async () => {
+      const key = run.mavi_thread_key;
+      const [{ showMaviThread }, { maviStore }] = await Promise.all([import("../mavi/navigate"), import("../mavi/store.svelte")]);
+      if (!key || !maviStore.record(key)) {
+        say(run.id, "note", "That thread is no longer in Mavi's list. Its worktree and branch are still there.");
+        return;
+      }
+      await showMaviThread(key);
+    });
+  }
   function trust(run: TaskRun) {
     return act(run, { label: "Trusting", mutates: true }, async () => {
       await trustAttemptCheckout(run);
@@ -597,11 +620,11 @@
   {@const mayMutate = canAct(run.id, inflight, mutationHolder, true)}
   {@const working = inflight[run.id]}
   {@const slotNote = slotHeldNote(run.id, inflight, mutationHolder)}
-  {@const hasMutating = offer.ownWorktree || canRelease(run) || ((run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)) || (run.kind === "managed" && ["prepared", "starting"].includes(run.state) && !expired) || (view.waiting?.role === "attempt" && view.waiting.reason === "trust")}
+  {@const hasMutating = offer.ownWorktree || canRelease(run) || (run.kind !== "mavi" && (run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)) || (run.kind === "managed" && ["prepared", "starting"].includes(run.state) && !expired) || (view.waiting?.role === "attempt" && view.waiting.reason === "trust")}
   <article class="run" class:is-live={holding} data-tone={holding ? row.tone : null} data-testid="agent-run" data-run-id={run.id} data-run-state={run.state}>
     <div class="run-head">
       <strong>{PROVIDER_LABELS[run.provider] ?? run.provider}</strong>
-      <span class="kind">{run.kind === "managed" ? "Managed" : "Terminal"}</span>
+      <span class="kind">{RUN_KIND_LABELS[run.kind]}</span>
       <!-- One ladder for every attempt (taskSessions.ts::attemptStage). Polite,
            so a transition is announced without interrupting; fixed in the
            head row, so a longer label wraps the row rather than moving it. -->
@@ -683,6 +706,9 @@
       {#if run.kind === "external_terminal" && OPENABLE.includes(run.state) && !expired}
         <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showTerminal(run)} disabled={!free}><SquareTerminal size={12} /> Show terminal</button>
       {/if}
+      {#if run.kind === "mavi"}
+        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showInMavi(run)} disabled={!free} data-testid="agent-open-mavi">Open in Mavi</button>
+      {/if}
       {#if view.waiting?.role === "attempt" && view.waiting.reason === "trust"}
         <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => trust(run)} disabled={!mayMutate} data-testid="agent-trust" title="Asks whether to trust this checkout's repository. The agent starts once you do.">Trust checkout…</button>
       {/if}
@@ -702,7 +728,7 @@
         {#if ["prepared", "starting"].includes(run.state) && !expired}<button class="gp-btn" data-size="sm" type="button" onclick={() => resumeManaged(run)} disabled={!mayMutate}>Start or recover managed run</button>{/if}
         {#if ["starting", "running", "unresolved"].includes(run.state)}<button class="gp-btn" data-size="sm" type="button" onclick={() => stopManaged(run)} disabled={!free}>Stop managed run</button>{/if}
         <button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>View output and settings</button>{/if}
-      {#if (run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state) && !view.sessions.some((session) => session.role === "resumed")}<button class="gp-btn" data-size="sm" type="button" onclick={() => resume(run)} disabled={!mayMutate} title={`Starts ${run.provider === "agy" ? "an Antigravity" : "a Claude Code"} tab in this run's checkout that continues its conversation, in the same permission mode. You stay on this task.`}>Resume conversation</button>{/if}
+      {#if run.kind !== "mavi" && (run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state) && !view.sessions.some((session) => session.role === "resumed")}<button class="gp-btn" data-size="sm" type="button" onclick={() => resume(run)} disabled={!mayMutate} title={`Starts ${run.provider === "agy" ? "an Antigravity" : "a Claude Code"} tab in this run's checkout that continues its conversation, in the same permission mode. You stay on this task.`}>Resume conversation</button>{/if}
       {#if run.state === "prepared"}<button class="gp-btn" data-size="sm" type="button" onclick={() => cancel(run)} disabled={!free}>Cancel preparation</button>{/if}
       <button class="gp-btn" data-size="sm" type="button" onclick={() => openCheckout(run)} disabled={!free} data-testid="agent-open-checkout" title={`Opens ${run.cwd} as the active repository tab. Starts nothing.`}>Open checkout</button>
       {#if offer.review}<button class="gp-btn" data-size="sm" type="button" onclick={() => review(run)} disabled={!free} data-testid="agent-review" title={`Opens ${run.cwd} on its uncommitted changes.`}>Review changes</button>{/if}
@@ -717,7 +743,7 @@
 
     <!-- A message back to this attempt's agent. Offered whenever there is an agent that ran; the host says which
          way it would go, or why none, and nothing is sent until the reader confirms (SendToAgent). -->
-    {#if SENDABLE.includes(run.state)}<SendToAgent runId={run.id} taskTitle={run.task_title} />{/if}
+    {#if run.kind !== "mavi" && SENDABLE.includes(run.state)}<SendToAgent runId={run.id} taskTitle={run.task_title} />{/if}
 
     {#if run.kind === "managed" && run.provider_state}<p>Provider turn: {run.provider_state}. {run.provider_state === "completed" ? "Review the result before accepting the task." : ""}</p>{/if}
     {#if run.kind === "managed" && detail?.id === run.id}
@@ -802,9 +828,10 @@
       onPending={(next) => { preparePending = next; }}
     />
     <div class="launch-row">
-      <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
+      <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok || toMavi}>
         {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
       </button>
+      <button class="gp-btn" data-variant="secondary" data-size="md" type="button" data-testid="task-agent-mavi" title={dirty ? "Save this task first: Mavi gets its saved revision." : MAVI_HINT} onclick={() => void sendToMavi()} disabled={disabled || dirty || launching || preparePending || toMavi}>{toMavi ? "Opening Mavi…" : "Send to Mavi"}</button>
       {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>
     <p class="meta">The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes. Its process ending never does.</p>

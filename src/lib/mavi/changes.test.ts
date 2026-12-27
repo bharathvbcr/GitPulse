@@ -85,3 +85,38 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 });
+
+describe("allTurnTotals over a thread it has counted before", () => {
+  const edit = (id: string, name = "Edit") =>
+    JSON.stringify({ type: "assistant", message: { id, content: [{ type: "tool_use", id, name, input: { file_path: `/r/${id}.ts`, old_string: "a", new_string: "b\nc", content: "1\n2\n3" } }] } });
+  const result = (id: string, lines: string[] | null, isError = false) =>
+    JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: id, content: "x", is_error: isError }] },
+      ...(lines ? { tool_use_result: { structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines }] } } : {}),
+    });
+
+  it("reads each edit's lines once, and counts again when its hunks, tool or outcome change", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
+    applyLine(state, edit("t"));
+    expect(allTurnTotals(state, null).get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+    applyLine(state, result("t", ["-a", "+b", "+c", "+d"]));
+    const tool = state.items.find((i) => i.kind === "tool")!;
+    if (tool.kind !== "tool") throw new Error("no tool");
+    let reads = 0;
+    const lines = tool.patch![0]!.lines;
+    tool.patch = [{ ...tool.patch![0]!, get lines() { reads += 1; return lines; } }];
+    expect(allTurnTotals(state, null).get(1)).toEqual({ files: 1, added: 3, removed: 1 });
+    applyLine(state, edit("u"));
+    expect(allTurnTotals(state, null).get(1)).toEqual({ files: 2, added: 5, removed: 2 });
+    expect(reads).toBe(1);
+
+    // A call that failed after all wrote nothing.
+    applyLine(state, result("u", null, true));
+    expect(allTurnTotals(state, null).get(1)).toEqual({ files: 1, added: 3, removed: 1 });
+    tool.patch = null;
+    tool.name = "Write";
+    expect(allTurnTotals(state, null).get(1)).toEqual({ files: 1, added: 3, removed: 0 });
+  });
+});

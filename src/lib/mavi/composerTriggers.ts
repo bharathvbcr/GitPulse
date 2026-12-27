@@ -3,9 +3,14 @@
 
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
 import type { CatalogState } from "../terminal/agentModelCatalog";
+import type { LauncherName } from "./providers";
+import type { MaviBackend, MaviProjectCommand } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
+/** Launchers whose model catalogs the menus load. */
 export type TriggerAgentKind = "claude" | "agy";
+/** Every agent a new thread or terminal session can be started with. */
+export type MaviAgentKind = MaviBackend | "agy";
 
 export interface ActiveTrigger {
   readonly kind: TriggerKind;
@@ -19,16 +24,23 @@ export interface SlashCommandItem {
   readonly command: string;
   readonly label: string;
   readonly description: string;
-  readonly kind: "action" | "prompt";
+  /** `agent`: Claude Code's own command or skill, which it runs when a message starts with it. */
+  readonly kind: "action" | "prompt" | "agent";
   readonly insertText?: string;
   readonly requiresThread?: boolean;
   readonly requiresWorking?: boolean;
   readonly requiresStartPage?: boolean;
+  /** Works only on a thread that runs on this computer. */
+  readonly requiresLocal?: boolean;
+  /** Works only on a Claude Code thread. */
+  readonly requiresClaude?: boolean;
 }
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: MaviAgentKind;
+  /** The custom launcher profile, for an ACP agent. */
+  readonly launcherId?: string;
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
@@ -70,6 +82,25 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     description: "Move this conversation to a Claude Code terminal tab",
     kind: "action",
     requiresThread: true,
+    requiresClaude: true,
+  },
+  {
+    id: "delegate",
+    command: "/delegate",
+    label: "Delegate",
+    description: "Give part of this work to another agent, in a checkout of its own",
+    kind: "action",
+    requiresThread: true,
+    requiresLocal: true,
+  },
+  {
+    id: "continue",
+    command: "/continue",
+    label: "Continue with another agent",
+    description: "End this agent and carry the conversation over to a different one",
+    kind: "action",
+    requiresThread: true,
+    requiresLocal: true,
   },
   {
     id: "stop",
@@ -239,17 +270,96 @@ export function applyTriggerReplacement(
 }
 
 /**
+ * The commands and skills Claude Code runs itself, for the `/` menu: what the
+ * repository keeps (with descriptions), then what a running agent listed.
+ *
+ * A listed name that Mavi's own menu already has is left out. One the
+ * repository keeps is not: it is the project's own command, shown beside
+ * Mavi's. Names come from repository files and the agent, so one that could
+ * not be typed as a single word is dropped.
+ */
+export function agentSlashCommands(
+  project: readonly MaviProjectCommand[],
+  listed: { slashCommands: readonly string[]; skills: readonly string[] } | null,
+): SlashCommandItem[] {
+  const skills = new Set(listed?.skills);
+  const seen = new Set<string>();
+  const out: SlashCommandItem[] = [];
+  const add = (name: string, skill: boolean, description: string) => {
+    if (seen.has(name) || !/^[\p{L}\p{N}_.:-]+$/u.test(name)) return;
+    seen.add(name);
+    out.push({
+      id: `agent:${name}`,
+      command: `/${name}`,
+      label: skill ? "Skill" : "Command",
+      description,
+      kind: "agent",
+      insertText: `/${name} `,
+    });
+  };
+  for (const entry of project) add(entry.name, entry.skill, entry.description);
+  for (const name of [...(listed?.slashCommands ?? []), ...skills]) {
+    if (!SLASH_COMMANDS.some((item) => item.command === `/${name}`)) add(name, skills.has(name), "");
+  }
+  return out;
+}
+
+export interface ProjectCommandState {
+  readonly commands: readonly MaviProjectCommand[];
+  readonly error: string | null;
+}
+
+/**
+ * Reads a repository's commands each time the `/` menu opens, so a file added
+ * since shows up. What was read before stays on screen meanwhile, and after a
+ * failed read; another repository starts from nothing.
+ */
+export function createProjectCommandLoader(deps: {
+  readonly list: (root: string) => Promise<readonly MaviProjectCommand[]>;
+  readonly describeError: (err: unknown) => string;
+  readonly onChange: (state: ProjectCommandState) => void;
+}) {
+  let activeRoot: string | null = null;
+  let request = 0;
+  let commands: readonly MaviProjectCommand[] = [];
+
+  return function sync(root: string | null, open: boolean): Promise<void> | null {
+    if (root !== activeRoot) {
+      activeRoot = root;
+      request += 1;
+      commands = [];
+      deps.onChange({ commands, error: null });
+    }
+    if (!root || !open) return null;
+    const current = ++request;
+    return deps.list(root).then(
+      (found) => {
+        if (current !== request) return;
+        commands = found;
+        deps.onChange({ commands, error: null });
+      },
+      (err: unknown) => {
+        if (current === request) deps.onChange({ commands, error: deps.describeError(err) });
+      },
+    );
+  };
+}
+
+/**
  * Filters slash commands by thread/working context and ranks matches against
- * the command name, label, and description.
+ * the command name, label, and description. `agentCommands` follow Mavi's own.
  */
 export function filterSlashCommands(
   query: string,
-  context: { inThread: boolean; working: boolean },
+  context: { inThread: boolean; working: boolean; local?: boolean; claude?: boolean },
+  agentCommands: readonly SlashCommandItem[] = [],
 ): SlashCommandItem[] {
-  const eligible = SLASH_COMMANDS.filter((item) => {
+  const eligible = [...SLASH_COMMANDS, ...agentCommands].filter((item) => {
     if (item.requiresThread && !context.inThread) return false;
     if (item.requiresWorking && !context.working) return false;
     if (item.requiresStartPage && context.inThread) return false;
+    if (item.requiresLocal && context.local === false) return false;
+    if (item.requiresClaude && context.claude === false) return false;
     return true;
   });
 
@@ -383,6 +493,10 @@ export function filterRepoFiles(
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  /** Codex's models; absent leaves Codex out, an empty list offers it with its own default. */
+  codex?: readonly { id: string; label: string | null }[];
+  /** Custom launcher profiles in ACP mode. */
+  acp?: readonly LauncherName[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -404,6 +518,30 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
   ];
+
+  if (catalogs.codex) {
+    options.push({
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
+      isAgentDefault: true,
+    });
+  }
+  for (const launcher of catalogs.acp ?? []) {
+    options.push({
+      id: `acp:${launcher.id}`,
+      agent: "acp",
+      launcherId: launcher.id,
+      agentLabel: "Custom agent",
+      model: null,
+      label: launcher.label,
+      detail: "Custom launcher, over ACP",
+      isAgentDefault: true,
+    });
+  }
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -447,6 +585,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Antigravity model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 
@@ -644,4 +797,9 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
     retry,
     getState: (): RepoFileTriggerState => state,
   };
+}
+
+/** The id of the trigger menu's option at `index`, which the message box names as the active one. */
+export function triggerOptionId(listboxId: string, index: number): string {
+  return `${listboxId}-${index}`;
 }

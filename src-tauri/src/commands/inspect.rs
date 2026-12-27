@@ -18,7 +18,7 @@ use crate::ipc_error::CommandError;
 /// work for the admission budget to shed or defer.
 #[tauri::command(async)]
 pub async fn cmd_pick_folder() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    crate::logging::on_blocking_pool(|| {
         rfd::FileDialog::new()
             .set_title("Select Git Repository Directory")
             .pick_folder()
@@ -109,6 +109,10 @@ pub async fn cmd_get_file_diff(
 /// with the read's own end is not a failure. The answer says whether a live
 /// read was signalled, which no caller needs to act on.
 ///
+/// Also stops a Manvi action by the `run_id` it was started with
+/// (`cmd_manvi_run_action`); there the caller does read the answer, and asks
+/// again while its run has neither registered nor ended.
+///
 /// Reads nothing and writes nothing in the repository, so it is not guarded.
 #[tauri::command(async)]
 pub fn cmd_cancel_read(request_id: String) -> bool {
@@ -159,25 +163,39 @@ pub async fn cmd_get_commit_file_diff(
     .await
 }
 
+/// What `to` changed since its merge base with `from` (`from...to`); with
+/// `file_path`, that one file of it.
 #[tauri::command(async)]
 pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    file_path: Option<String>,
     ignore_whitespace: Option<bool>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff_with_options(
-            &repo_path,
-            &from,
-            &to,
-            ignore_whitespace.unwrap_or(false),
-        )
+        let ignore_ws = ignore_whitespace.unwrap_or(false);
+        match file_path {
+            Some(path) => GitReader::get_range_file_diff_with_options(
+                &repo_path, &from, &to, &path, ignore_ws,
+            ),
+            None => GitReader::get_range_diff_with_options(&repo_path, &from, &to, ignore_ws),
+        }
     })
     .await
+}
+
+/// The files [`cmd_get_range_diff`] changes, with their counts.
+#[tauri::command(async)]
+pub async fn cmd_get_range_files(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<CompareFiles, IpcError> {
+    off_thread(move || GitReader::get_range_files(&repo_path, &from, &to)).await
 }
 
 /// The direct change between two commits, `from..to` (see
@@ -309,14 +327,23 @@ pub async fn cmd_verify_tag_signature(
     off_thread(move || verify_tag_signature(&repo_path, &tag_name)).await
 }
 
+/// File text at `commit_id`, or without one from the working tree, or from the
+/// index when `from_index` is set.
 #[tauri::command(async)]
 pub async fn cmd_get_file_content(
     repo_path: String,
     file_path: String,
     commit_id: Option<String>,
+    from_index: Option<bool>,
 ) -> Result<String, IpcError> {
-    off_thread(move || GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref()))
-        .await
+    off_thread(move || {
+        if commit_id.is_none() && from_index == Some(true) {
+            GitReader::get_staged_file_content(&repo_path, &file_path)
+        } else {
+            GitReader::get_file_content(&repo_path, &file_path, commit_id.as_deref())
+        }
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -342,7 +369,8 @@ pub async fn cmd_get_file_blob(
 /// Writes a file inside the repository, after the write gate has judged the
 /// path. This is the file editor's save path, so it is a real edit and is
 /// gated as one, and it keeps the file's CRLF endings and refuses to replace
-/// bytes the editor could not decode (see `sandbox_write_edited_text`).
+/// bytes the editor could not decode. The gate and the write are
+/// [`save_file`], which the native window saves through too.
 ///
 /// `expected_base` is the `disk_base` of the blob the draft was made from: the
 /// save is refused as `changed_on_disk` when the file no longer has those
@@ -365,14 +393,17 @@ pub async fn cmd_write_file_content(
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
         Ok((|| {
-            let policy = guard_file(&repo_path, &file_path, "modify")?;
-            let save = if overwrite.unwrap_or(false) {
-                sandbox_overwrite_edited_text
-            } else {
-                sandbox_save_edited_text
-            };
-            let output = save(&repo_path, &file_path, &content, expected_base.as_deref())?;
-            Ok(Guarded { policy, output })
+            let done = save_file(
+                &repo_path,
+                &file_path,
+                &content,
+                expected_base.as_deref(),
+                overwrite.unwrap_or(false),
+            )?;
+            Ok(Guarded {
+                policy: done.policy,
+                output: done.saved,
+            })
         })())
     })
     .await
@@ -423,13 +454,53 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    ignore_whitespace: Option<bool>,
+    ignore_revs: Option<bool>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    let options = BlameOptions {
+        ignore_whitespace: ignore_whitespace.unwrap_or(false),
+        ignore_revs: ignore_revs.unwrap_or(false),
+    };
+    off_thread(move || {
+        GitReader::get_file_blame_with(&repo_path, &file_path, revision.as_deref(), options)
+    })
+    .await
 }
 
 #[tauri::command(async)]
 pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcError> {
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
+}
+
+/// Has the palette's file index for `revision` ready, listing the repository
+/// if it is not. Answers how many files are indexed.
+#[tauri::command(async)]
+pub async fn cmd_palette_warm(repo_path: String, revision: String) -> Result<usize, IpcError> {
+    off_thread(move || crate::palette::warm(&repo_path, &revision)).await
+}
+
+/// One page of the files matching `query`, best first. `revision` names the
+/// repository state the caller sees; an answer from an older one is `stale`.
+#[tauri::command(async)]
+pub async fn cmd_palette_files(
+    repo_path: String,
+    revision: String,
+    query: String,
+    context: Option<crate::palette::PaletteContext>,
+    offset: usize,
+    limit: usize,
+) -> Result<crate::palette::PaletteFileReport, IpcError> {
+    off_thread(move || {
+        crate::palette::search(
+            &repo_path,
+            &revision,
+            &query,
+            &context.unwrap_or_default(),
+            offset,
+            limit,
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]

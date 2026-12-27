@@ -383,7 +383,7 @@ fn a_tracked_folder_replaced_by_a_file_is_left_and_named() {
     let mut left: Vec<(&str, &str)> = plan
         .left
         .iter()
-        .map(|file| (file.path.as_str(), file.reason))
+        .map(|file| (file.path.as_str(), file.reason.as_str()))
         .collect();
     left.sort_unstable();
     assert_eq!(
@@ -396,4 +396,72 @@ fn a_tracked_folder_replaced_by_a_file_is_left_and_named() {
     let done = allow(root(&dir), &shown(&plan)).unwrap();
     assert!(!done.holds_staged);
     assert_eq!(read(dir.path(), "d"), "a file\n");
+}
+
+#[test]
+fn one_path_is_listed_alone_even_among_more_changes_than_a_discard_takes() {
+    let dir = repo(&["one.txt", "two.txt"]);
+    for i in 0..MAX_DISCARD_FILES {
+        write(dir.path(), &format!("new-{i}"), "new\n");
+    }
+    write(dir.path(), "one.txt", "edited\n");
+    assert!(plan(root(&dir), false).is_err());
+
+    let one = plan_path(root(&dir), "one.txt").unwrap();
+    assert_eq!(paths(&one), ["one.txt"]);
+    assert!(one.left.is_empty());
+    let clean = plan_path(root(&dir), "two.txt").unwrap();
+    assert!(clean.files.is_empty() && clean.left.is_empty());
+    assert!(plan_path(root(&dir), "../out").is_err());
+
+    allow(root(&dir), &shown(&one)).unwrap();
+    assert_eq!(read(dir.path(), "one.txt"), "base\n");
+    assert!(dir.path().join("new-0").exists());
+}
+
+#[test]
+fn a_folder_path_lists_its_own_files_only() {
+    let dir = repo(&["one.txt"]);
+    write(dir.path(), "one.txt", "edited\n");
+    write(dir.path(), "sub/a.txt", "a\n");
+    write(dir.path(), "sub/deep/b.txt", "b\n");
+    write(dir.path(), "subway.txt", "no\n");
+    for path in ["sub", "sub/"] {
+        let plan = plan_path(root(&dir), path).unwrap();
+        assert_eq!(paths(&plan), ["sub/a.txt", "sub/deep/b.txt"], "{path}");
+    }
+}
+
+/// Where Git cannot save the file, the plan says so instead of failing: the
+/// person can still discard it, told that there is no way back.
+#[test]
+fn a_path_git_cannot_stash_is_left_with_the_reason() {
+    let left = |dir: &tempfile::TempDir, path: &str| {
+        let plan = plan_path(root(dir), path).unwrap();
+        assert!(plan.files.is_empty());
+        assert_eq!(plan.left.len(), 1);
+        assert_eq!(plan.left[0].path, path);
+        plan.left[0].reason.clone()
+    };
+
+    let dir = repo(&["one.txt", "both.txt"]);
+    write(dir.path(), "both.txt", "staged\n");
+    git_in(dir.path(), &["add", "both.txt"]);
+    write(dir.path(), "both.txt", "staged and more\n");
+    write(dir.path(), "one.txt", "edited\n");
+    assert_eq!(left(&dir, "both.txt"), "it has staged changes as well");
+
+    write(dir.path(), "marked.txt", "new\n");
+    git_in(dir.path(), &["add", "-N", "marked.txt"]);
+    let reason = left(&dir, "one.txt");
+    assert!(reason.starts_with("marked.txt is only marked"), "{reason}");
+
+    let unborn = crate::test_support::git_repo();
+    write(unborn.path(), "new.txt", "new\n");
+    assert!(left(&unborn, "new.txt").contains("no commit yet"));
+
+    let parked = crate::test_support::repo_parked_in_a_sequence(false);
+    write(parked.path(), "new.txt", "new\n");
+    let reason = left(&parked, "new.txt");
+    assert!(reason.starts_with("Cannot stash while"), "{reason}");
 }

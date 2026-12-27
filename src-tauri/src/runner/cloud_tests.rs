@@ -99,6 +99,7 @@ impl Fx {
                     monthly_cap_cents,
                     current_spend_cents: spent,
                     hard_stop: Some(true),
+                    period_ym: None,
                 }),
             },
         )
@@ -158,6 +159,7 @@ fn req() -> ProvisionRequest {
         region: "us-east-1".into(),
         idle_destroy_after_s: 3600,
         estimated_hourly_cents: 2,
+        max_lifetime_s: None,
     }
 }
 
@@ -633,8 +635,15 @@ fn provision_and_teardown_through_the_service() {
     let record = file.runners[0].provisioner.clone().unwrap();
     assert_eq!(record.kind, KIND);
     assert_eq!(record.resource_id, format!("us-east-1/{INSTANCE}"));
-    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 12);
+    // No lifetime set: 24 hours at 2 cents are reserved on top of the 10 spent,
+    // and the helper is told the lifetime that was reserved.
+    assert_eq!(record.reserved_cents, Some(48));
+    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 58);
+    assert_eq!(fx.requests()[0]["params"]["max_lifetime_s"], 24 * 3600);
     assert_eq!(svc.teardown_vm(&vm.id, true).unwrap().result, "destroyed");
+    // Torn down at once, it keeps one billed hour and gives back the rest.
+    let after = registry::load(Some(&fx.state)).unwrap();
+    assert_eq!(after.provision_budget.unwrap().current_spend_cents, 12);
     let sent = fx.requests();
     assert_eq!(sent.last().unwrap()["op"], "teardown");
 }
@@ -721,6 +730,30 @@ fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_wi
     assert_eq!(sent[0]["params"]["instance_type"], "t3.large");
     assert_eq!(sent[0]["params"]["arch"], "x86_64");
     assert_eq!(sent[0]["params"]["max_lifetime_s"], 7200);
+
+    // 4. A lifetime on the request wins over the configured one.
+    let mut shorter = req();
+    shorter.max_lifetime_s = Some(3600);
+    let _ = fx.prov().provision(&shorter).unwrap();
+    assert_eq!(fx.requests()[1]["params"]["max_lifetime_s"], 3600);
+}
+
+/// Without a lifetime on the request, the one in `cloud-vms.json` is what the
+/// budget reserves.
+#[cfg(unix)]
+#[test]
+fn the_configured_lifetime_is_what_the_budget_reserves() {
+    let fx = Fx::new();
+    let mut config = fx.config();
+    config.max_lifetime_s = Some(7200);
+    save_config(&config_path(&fx.state), &config).unwrap();
+    fx.provisioned(GOOD_KEY);
+    service(&fx).provision_vm(req()).unwrap();
+    let file = registry::load(Some(&fx.state)).unwrap();
+    let record = file.runners[0].provisioner.clone().unwrap();
+    assert_eq!(record.reserved_cents, Some(4));
+    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 14);
+    assert_eq!(fx.requests()[0]["params"]["max_lifetime_s"], 7200);
 }
 
 /// The hourly figure the budget counts comes from the instance type the

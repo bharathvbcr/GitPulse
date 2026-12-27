@@ -198,7 +198,7 @@ async function baseAncestry(cwd: string, base: string, head: string): Promise<An
  * the checkout is brought forward and awaited first: selecting at once would
  * diff whatever is in front. False when the checkout never became ready.
  */
-async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
+export async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
   const opts = options();
   const here = get(repoStore);
   if (here.currentPath && identityKey(here.currentPath, opts) === identityKey(cwd, opts) && !here.isLoading && !here.error) {
@@ -236,7 +236,7 @@ export async function openAttemptDiff(
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedRangeFrom === from && view.selectedRangeTo === to;
     if (!here) {
       notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
     } else if (view.selectedDiffError) {
@@ -374,7 +374,7 @@ function mergedSentence(merged: MergeTeardownResult, squash: boolean): string {
   const landed = squash
     ? `Squashed ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch} as one commit`
     : `Merged ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch}`;
-  const note = merged.checkout_note ? ` ${merged.checkout_note}` : "";
+  const note = [merged.checkout_note, merged.scan_note].map((said) => (said ? ` ${said}` : "")).join("");
   if (!merged.worktree_removed) return `${landed}; cleanup pending: ${merged.removal_error ?? "the worktree was not removed"}.${note}`;
   return `${landed}. The worktree was removed.${note}`;
 }
@@ -454,6 +454,8 @@ export interface WorktreeMergeBatchOutcome {
   green_ref_note: string | null;
   /** Set when the landing ran no verification and would be refused once landing fails closed. */
   would_refuse?: string | null;
+  /** Set when the secret scan did not read everything the lane added. */
+  scan_note?: string;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -595,7 +597,7 @@ function formatBatchOutcomeSentence(outcome: WorktreeMergeBatchOutcome, targetBr
   const landed = outcome.already_landed
     ? `${outcome.branch} was already landed into ${targetBranch}`
     : `Merged ${outcome.branch} into ${targetBranch}`;
-  const note = outcome.checkout_note ? ` ${outcome.checkout_note}` : "";
+  const note = [outcome.checkout_note, outcome.scan_note].map((said) => (said ? ` ${said}` : "")).join("");
   if (!outcome.worktree_removed) {
     return `${landed}; cleanup pending: ${outcome.removal_error ?? "the worktree was not removed"}.${note}`;
   }
@@ -799,6 +801,8 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
   if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
+  if (removed.output?.hook_error) parts.push(`Its pre-remove hook did not finish: ${removed.output.hook_error}`);
+  if (removed.output?.hook_notice) parts.push(removed.output.hook_notice);
   if (own.branch?.startsWith(ATTEMPT_BRANCH_PREFIX)) {
     const deleted = await repoStore.deleteBranch(own.branch, false, mutationTarget, true);
     parts.push(deleted.ok ? `Its branch ${own.branch} was deleted.` : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`);

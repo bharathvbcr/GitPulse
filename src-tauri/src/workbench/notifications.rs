@@ -814,14 +814,13 @@ impl<R: tauri::Runtime> crate::alerts::Host for SessionHost<R> {
     /// or has stopped running scripts entirely, is exactly the situation in
     /// which a notification matters most, and its last word would have been
     /// "focused". So an unreported tab counts as unattended and the window's
-    /// own focus is read natively.
+    /// own focus is read natively: the focus of the window that shows the
+    /// session, which may be a detached terminal.
     fn attended(&self, key: &str) -> bool {
-        if !crate::alerts::session_is_visible(key) {
-            return false;
-        }
-        self.app
-            .get_webview_window("main")
-            .is_some_and(|window| window.is_focused().unwrap_or(false))
+        crate::alerts::window_sessions::windows_showing(key)
+            .iter()
+            .filter_map(|label| self.app.get_webview_window(label))
+            .any(|window| window.is_focused().unwrap_or(false))
     }
 
     /// The terminal registry holds the session (one still ending counts: its

@@ -9,4 +9,4 @@ export function workTimeout(value = WORK_TIMEOUT_MS): number {
 }
 
 /** The timeout error's text; the wait itself is `withDeadline` (../async/deadline.ts). */
-export const WORK_DEADLINE_MESSAGE = "Overview refresh deadline exceeded";
+export const WORK_DEADLINE_MESSAGE = "Dashboard refresh deadline exceeded";

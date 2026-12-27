@@ -122,3 +122,32 @@ export function ensureNonEmptyWindow(
   // no band is expressible and the input window is returned as-is.
   return end > start ? { start, end } : win;
 }
+
+/** Which node draws each row of a window: row `start + i` is in slot `slots[i]`. */
+export interface RowSlots {
+  start: number;
+  slots: readonly number[];
+  /** Slot ids handed out so far; the next new one is this number. */
+  used: number;
+}
+
+export const NO_ROW_SLOTS: RowSlots = { start: 0, slots: [], used: 0 };
+
+/**
+ * Slots for the rows of `win`, given the ones drawn before it.
+ *
+ * A row that stays keeps its slot, whatever else changed, because its node may
+ * hold focus or part of a text selection. A row that enters takes the slot of
+ * one that left, and gets a new slot only when there is none, which is when the
+ * window grew. The same window gives back the same object.
+ */
+export function nextRowSlots(prev: RowSlots, win: VirtualWindow): RowSlots {
+  const length = win.end - win.start;
+  const shift = win.start - prev.start;
+  if (shift === 0 && length === prev.slots.length) return prev;
+  const free = prev.slots.filter((_, i) => i < shift || i >= shift + length);
+  let taken = 0;
+  let used = prev.used;
+  const slots = Array.from({ length }, (_, i) => prev.slots[shift + i] ?? free[taken++] ?? used++);
+  return { start: win.start, slots, used };
+}

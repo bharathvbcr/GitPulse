@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { runnerSessionIdFor } from "./runnerSessions";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -267,8 +268,18 @@ it("validates fork resume options fail-closed and delivers resume and custom nam
     requests.request("/repo", "claude", undefined, undefined, { resume: { sessionId: "__agy_continue__", mode: null, fork: true } }),
   ).rejects.toThrow("Claude Code");
   await expect(
-    requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
-  ).rejects.toThrow("Claude Code or Antigravity");
+    requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: true } }),
+  ).rejects.toThrow("Claude Code");
+  for (const [launcher, sessionId] of [["grok", ID], ["codex", "__agy_continue__"]] as const) {
+    await expect(
+      requests.request("/repo", launcher, undefined, undefined, { resume: { sessionId, mode: null, fork: false } }),
+    ).rejects.toThrow("Claude Code, Codex or Antigravity");
+  }
+  const codex = requests.request("/repo-codex", "codex", undefined, undefined, { resume: { sessionId: ID, mode: "edit", fork: false } });
+  const claimedCodex = requests.take("/repo-codex");
+  expect(claimedCodex).toMatchObject({ launcher: "codex", resume: { sessionId: ID, mode: "edit", fork: false } });
+  claimedCodex?.complete();
+  await expect(codex).resolves.toBeUndefined();
 
   const pending = requests.request("/repo-fork", "claude", undefined, undefined, {
     resume: { sessionId: ID, mode: "edit", fork: true },
@@ -476,7 +487,27 @@ describe("a session start in a repository that is not trusted", () => {
     claimed?.complete();
     await pending;
     expect(ensureTrusted).not.toHaveBeenCalled();
+    // A reconnect names the runner session and the ended tab it replaces.
+    const again = requests.requestAttach("/repo", { terminal: { ...spawned, id: "term-runner-2" }, runnerSessionId: "run-1", replacesTabId: "tab-9" });
+    const second = requests.take("/repo");
+    expect(second?.replacesTabId).toBe("tab-9");
+    expect(runnerSessionIdFor("term-runner-2")).toBe("run-1");
+    second?.complete();
+    await again;
     await expect(requests.requestAttach("/repo", { terminal: { ...spawned, id: " " } })).rejects.toThrow("needs the session");
     expect(requests.take("/repo")).toBeNull();
   });
+});
+
+it("carries a saved launcher to the panel, and only in place of a shell", async () => {
+  const requests = createTerminalLaunchRequests();
+  const customLauncher = { id: "goose", label: "Goose" };
+  const launch = requests.request("/repo", "shell", undefined, undefined, { customLauncher });
+  const claimed = requests.take("/repo");
+  expect(claimed).toMatchObject({ launcher: "shell", customLauncher });
+  claimed?.complete();
+  await launch;
+
+  await expect(requests.request("/repo", "claude", undefined, undefined, { customLauncher })).rejects.toThrow("custom launcher");
+  expect(requests.take("/repo")).toBeNull();
 });

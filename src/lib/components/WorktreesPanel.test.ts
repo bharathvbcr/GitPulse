@@ -193,6 +193,14 @@ describe("WorktreesPanel removal safety", () => {
     expect(fn).toMatch(/repoStore\.targetIsActive\(target\)\) return;\s*await load\(\)/);
   });
 
+  it("offers to go past a failed pre_remove hook, and forces only once that is agreed to", () => {
+    const fn = source.slice(source.indexOf("async function offerPastFailedHook"), source.indexOf("async function remove("));
+    expect(fn).toContain('if (outcome.ok || ipcErrorKind(outcome.cause) !== "pre_remove_hook_failed") return outcome;');
+    expect(fn).toMatch(/await askConfirm\([\s\S]*?if \(!agreed \|\| !repoStore\.targetIsActive\(target\)\) return outcome;\s*return repoStore\.removeWorktree\(targetPath, true, target, true\);/);
+    const removeFn = source.slice(source.indexOf("async function remove("), source.indexOf("function open"));
+    expect(removeFn).toContain("force ? outcome : await offerPastFailedHook(outcome, targetPath, target)");
+  });
+
   it("routes every worktree mutation through repoStore with the target captured before the first await", () => {
     // The store journals (kind, label, ok), counts the call for the quit guard
     // and queues it per repository, so the panel keeps none of that itself.
@@ -253,8 +261,8 @@ describe("WorktreesPanel removal safety", () => {
     expect(call, "the create call").toBeGreaterThan(-1);
     for (const declaration of [
       "const targetPath = newPath.trim();",
-      "const branch = newBranch.trim();",
-      "const base = startPoint.trim();",
+      'const branch = useExisting ? "" : newBranch.trim();',
+      "const base = useExisting ? existingBranch : startPoint.trim();",
     ]) {
       const index = body.indexOf(declaration);
       expect(index, declaration).toBeGreaterThan(-1);
@@ -386,6 +394,31 @@ describe("a task state that could not be read is not an unbound worktree", () =>
     const reset = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")));
     expect(reset).toContain("bindingErrors = {};");
     expect(reset).toContain("taskStateError = null;");
+  });
+});
+
+describe("WorktreesPanel checking out an existing branch", () => {
+  const create = source.slice(source.indexOf("async function create()"), source.indexOf("function removeArmTitle"));
+
+  it("sends the chosen branch as the start point, and neither a new branch nor a detach", () => {
+    expect(create).toContain('const branch = useExisting ? "" : newBranch.trim();');
+    expect(create).toContain("const base = useExisting ? existingBranch : startPoint.trim();");
+    expect(create).toContain("detach: !useExisting && !branch,");
+    expect(create).toContain("(useExisting && !base)) return;");
+  });
+
+  it("starts from the new-branch form, and goes back to it after a create and on a tab switch", () => {
+    expect(source).toContain("let useExisting = $state(false);");
+    const reset = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")));
+    for (const code of [create, reset]) {
+      expect(code).toContain("useExisting = false;");
+      expect(code).toContain('existingBranch = "";');
+    }
+  });
+
+  it("does not offer a branch another worktree holds, and says which one", () => {
+    expect(source).toContain("<option value={choice.name} disabled={choice.heldBy !== null}>");
+    expect(source).toContain("(checked out in ${choice.heldBy})");
   });
 });
 
@@ -612,5 +645,25 @@ describe("WorktreesPanel move and repair actions", () => {
     const fn = between("async function submitMove", "async function create()");
     expect(fn).toContain("const target = moveTarget;");
     expect(fn).not.toContain("captureTarget()");
+  });
+});
+
+describe("WorktreesPanel review queue", () => {
+  it("opens a clean lane's commits as a range from the default branch, in the lane's checkout", () => {
+    const step = source.slice(source.indexOf("async function stepReviewWorktree"), source.indexOf("function clearBatchPlan"));
+    expect(source).toContain("const reviewQueue = $derived(worktreeReviewQueue(worktrees));");
+    expect(step).toContain("if (isCleanAheadWorktree(next) && next.branch) {");
+    expect(step).toContain("laneReviewBase($repoStore.branches, next.branch, $repoStore.defaultBranch)");
+    expect(step).toContain("await selectRangeInCheckout(next.path, base, next.branch);");
+    // Uncommitted work still opens as uncommitted work.
+    expect(step).toContain("repoStore.previewUncommitted(next.path)");
+  });
+});
+
+describe("WorktreesPanel row title", () => {
+  it("is built in an expression, where a line break is one", () => {
+    // In static attribute text Svelte leaves "\\n" as a backslash and an n.
+    expect(source).toContain("title={worktreeRowTitle(wt)}");
+    expect(source).not.toMatch(/="[^"{]*(\{[^}]*\}[^"{]*)*\}\\n\{/);
   });
 });

@@ -50,17 +50,26 @@ const LISTINGS = [
     source: "github/actions.rs",
     struct: "GhWorkflow",
   },
+  { subcommand: "pr", fn: "pr_list_leading_args", source: "github/mod.rs", struct: "GhPullRequest" },
+  { subcommand: "pr", fn: "pr_head_leading_args", source: "github/mod.rs", struct: "GhPullRequestHead" },
   { subcommand: "pr", fn: "pr_view_leading_args", source: "github/mod.rs", struct: "GhPullRequestDetail" },
   { subcommand: "pr", fn: "pr_worktree_view_argv", source: "github/pr_worktree.rs", struct: "GhPrWorktreeView" },
 ] as const;
 
-/** The comma-separated field list passed to `--json` inside `fn`. */
+/**
+ * The comma-separated field list passed to `--json` inside `fn`: a literal, or
+ * a `const` of the same file holding one, so two listings can share it.
+ */
 function requestedFields(source: string, fn: string): string[] {
-  const start = source.indexOf(`fn ${fn}(`);
+  const start = source.search(new RegExp(`fn ${fn}(?:<[^>]*>)?\\(`));
   expect(start, `${fn} must exist`).toBeGreaterThanOrEqual(0);
   const marker = source.indexOf('"--json"', start);
   expect(marker, `${fn} must pass --json`).toBeGreaterThanOrEqual(0);
-  const literal = /"([^"]+)"/.exec(source.slice(marker + '"--json"'.length));
+  const argument = source.slice(marker + '"--json"'.length);
+  const shared = /^,\s*([A-Z][A-Z0-9_]*)\b/.exec(argument)?.[1];
+  const literal = shared
+    ? new RegExp(`const ${shared}: &str =\\s*"([^"]+)"`).exec(source)
+    : /"([^"]+)"/.exec(argument);
   expect(literal, `${fn} must pass a field list after --json`).not.toBeNull();
   return (literal?.[1] ?? "").split(",").map((field) => field.trim());
 }

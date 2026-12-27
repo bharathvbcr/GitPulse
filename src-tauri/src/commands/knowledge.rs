@@ -10,17 +10,23 @@ use crate::ipc_error::CommandError;
 /// Renders markdown for embedding through MarkDev's renderer. With a note
 /// location (`repo_path` + repo-relative `file_path`) relative pictures are
 /// embedded from that repository; without one nothing is read from disk.
+/// `github_text` is for text written on GitHub, whose comments and fold tags
+/// are taken out instead of shown; a note's location rules it out.
 #[tauri::command(async)]
 pub async fn cmd_markdown_render(
     text: String,
     repo_path: Option<String>,
     file_path: Option<String>,
+    github_text: Option<bool>,
 ) -> Result<crate::markdown::RenderedMarkdown, IpcError> {
     off_thread(move || {
         // A location is both or neither: a path without its repository could
         // only be resolved against something the caller did not name.
         let note = match (repo_path.as_deref(), file_path.as_deref()) {
             (Some(repo), Some(file)) => Some((repo, file)),
+            (None, None) if github_text == Some(true) => {
+                return crate::markdown::render_github(&text);
+            }
             (None, None) => None,
             _ => {
                 return Err("a note location needs both repo_path and file_path"
@@ -33,14 +39,19 @@ pub async fn cmd_markdown_render(
     .await
 }
 
-/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions.
+/// Refreshes tracked documents; watcher work yields subprocess capacity to user
+/// actions. A background refresh of a repository with no vault loaded builds
+/// nothing and returns a zeroed status, which does not mean "no documents".
 #[tauri::command(async)]
 pub async fn cmd_docs_refresh(
     repo_path: String,
     background: Option<bool>,
 ) -> Result<crate::docs::DocsStatus, IpcError> {
     if background.unwrap_or(false) {
-        off_thread_background(move || crate::docs::refresh(&repo_path)).await
+        off_thread_background(move || {
+            Ok(crate::docs::refresh_if_cached(&repo_path)?.unwrap_or_default())
+        })
+        .await
     } else {
         off_thread(move || crate::docs::refresh(&repo_path)).await
     }
@@ -574,5 +585,31 @@ done
         assert!(result.is_err(), "{result:?}");
         assert!(dir.path().join("docs/Roadmap.md").exists());
         assert!(!dir.path().join("plans").exists());
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::test_support::{git_in, git_repo, write};
+
+    #[test]
+    fn a_background_docs_refresh_builds_nothing_until_the_vault_is_loaded() {
+        let _resident = crate::docs::test_residency_guard();
+        let dir = git_repo();
+        write(dir.path(), "docs/Guide.md", "# Guide\n");
+        git_in(dir.path(), &["add", "docs/Guide.md"]);
+        let repo = dir.path().to_str().unwrap().to_string();
+        let refresh = |background| {
+            tauri::async_runtime::block_on(cmd_docs_refresh(repo.clone(), background))
+                .expect("cmd_docs_refresh")
+        };
+
+        assert_eq!(refresh(Some(true)), crate::docs::DocsStatus::default());
+        assert_eq!(refresh(None).note_count, 1);
+
+        write(dir.path(), "docs/Extra.md", "# Extra\n");
+        git_in(dir.path(), &["add", "docs/Extra.md"]);
+        assert_eq!(refresh(Some(true)).note_count, 2);
     }
 }

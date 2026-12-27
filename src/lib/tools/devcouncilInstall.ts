@@ -8,13 +8,27 @@
  * The in-app ladder installs `devmap` or `manvi`; this module also powers the
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
+import { devmap_rev, manvi_rev } from "../../../sidecar-pins.json";
 import type { HostOS } from "../platform";
 import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
-export const MANVI_GO_INSTALL_LATEST =
-  "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
+/**
+ * Remote installs build the revisions this app was built against. The newest
+ * DevCouncil can write a code map this build cannot read. `sidecar-pins.json`
+ * is the file `src-tauri/build.rs` compiles its own pins from.
+ */
+export const MANVI_GO_INSTALL =
+  `go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@${manvi_rev}`;
+
+/**
+ * What a Manvi checkout installs: `manvi`, and the launcher that pairs a Claude
+ * key with its workspace. `go install` refuses every package when a plain path
+ * is missing, but only warns when a `...` pattern matches nothing, so a checkout
+ * from before the launcher still installs `manvi`.
+ */
+const MANVI_PACKAGES = ["./cmd/manvi", "./cmd/anthropic-account..."];
 
 /** Wall-clock budget matching the in-app install deadline (20 minutes). */
 export const INSTALL_TIMEOUT_SECS = 1200;
@@ -229,10 +243,12 @@ function unsafePath(path: string): boolean {
   return /[\0\n\r]/.test(path);
 }
 
-const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`;
-const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcstore dc-store`;
-const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcverify dc-verify`;
-const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcgrep dc-grep`;
+const CARGO_INSTALL_DEVCOUNCIL =
+  `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${devmap_rev} --locked --force`;
+const REMOTE_DEVMAP = `${CARGO_INSTALL_DEVCOUNCIL} devmap-cli`;
+const REMOTE_DCSTORE = `${CARGO_INSTALL_DEVCOUNCIL} --bin dcstore dc-store`;
+const REMOTE_DCVERIFY = `${CARGO_INSTALL_DEVCOUNCIL} --bin dcverify dc-verify`;
+const REMOTE_DCGREP = `${CARGO_INSTALL_DEVCOUNCIL} --bin dcgrep dc-grep`;
 
 function remoteCommands(preset: Exclude<DevcouncilPreset, "all">): string[] {
   if (preset === "devmap") return [REMOTE_DEVMAP];
@@ -361,8 +377,8 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
     const moduleDir = windows ? joinWin(checkout, "manvi") : joinUnix(checkout, "manvi");
     const quoted = windows ? quoteWin(moduleDir) : quoteUnix(moduleDir);
     return {
-      command: `go -C ${quoted} install ./cmd/manvi`,
-      argv: ["go", "-C", moduleDir, "install", "./cmd/manvi"],
+      command: `go -C ${quoted} install ${MANVI_PACKAGES.join(" ")}`,
+      argv: ["go", "-C", moduleDir, "install", ...MANVI_PACKAGES],
       label: "Install Manvi from local checkout",
       timeoutSecs,
       runnable: true,
@@ -370,7 +386,7 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
   }
 
   return {
-    command: MANVI_GO_INSTALL_LATEST,
+    command: MANVI_GO_INSTALL,
     label: "Install Manvi via Go",
     timeoutSecs,
     runnable: true,

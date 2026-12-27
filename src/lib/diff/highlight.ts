@@ -68,10 +68,14 @@ export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "shell",
 ]);
 
-/** Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
-export function usesBackendHighlight(language: SupportedLanguage): boolean {
-  const name = language as string;
-  return name !== "plaintext" && name !== "diff";
+/**
+ * Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect).
+ *
+ * A plain string: the backend knows languages the {@link SupportedLanguage}
+ * tokenizer does not (`detectLanguageHintFromPath`).
+ */
+export function usesBackendHighlight(language: string): boolean {
+  return language !== "plaintext" && language !== "diff";
 }
 
 /**
@@ -112,7 +116,7 @@ export function exceedsUtf8Bytes(text: string, limit: number): boolean {
 }
 
 /** Whether `language` should be highlighted in Rust when a whole file is available. */
-export function usesTreeSitter(language: SupportedLanguage): boolean {
+export function usesTreeSitter(language: string): boolean {
   return usesBackendHighlight(language);
 }
 
@@ -430,7 +434,7 @@ export function composeLineSpans(
  * an empty success: failure is `null`.
  */
 export async function highlightDocument(
-  language: SupportedLanguage,
+  language: string,
   code: string,
 ): Promise<SyntaxToken[][] | null> {
   if (!usesBackendHighlight(language) || code.length === 0) return null;

@@ -119,7 +119,9 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     for (const ink of [palette.text, palette.textMuted]) {
       expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     }
-    expect(measureFloor(preset.theme.appearance, palette).floor).toBe(plan.materialFloor);
+    // Light glass keeps the minimum thickness it has by default, under any palette.
+    const measured = measureFloor(preset.theme.appearance, palette).floor;
+    expect(plan.materialFloor).toBe(preset.theme.appearance === "light" ? Math.max(0.3, measured) : measured);
   });
 });
 

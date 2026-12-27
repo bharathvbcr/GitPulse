@@ -188,6 +188,21 @@ export function getCandidatePromotionState(candidate: {
   }
 }
 
+/**
+ * What a candidate's checks came to. A pass of the affected tests alone warns:
+ * it says nothing about the rest of the suite.
+ */
+export function candidateCiChip(
+  candidate: Pick<ComparisonRow, "status" | "ci_passed" | "ci_narrowed" | "own_checks">,
+): { label: string; tone: "ok" | "warn" | "danger" | "neutral" } {
+  if (candidate.own_checks) return { label: "Not verified", tone: "warn" };
+  if (candidate.ci_passed === false) return { label: "CI failed", tone: "danger" };
+  if (candidate.ci_passed !== true) return { label: candidate.status, tone: "neutral" };
+  return candidate.ci_narrowed
+    ? { label: "Affected tests passed", tone: "warn" }
+    : { label: "CI passed", tone: "ok" };
+}
+
 export interface BestOfNCandidateResult {
   id: string;
   label: string;
@@ -197,6 +212,8 @@ export interface BestOfNCandidateResult {
   worktree_path: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Only the tests its changes reach were run, not the whole suite. */
+  ci_narrowed?: boolean;
   /** Why its run is no verdict: it changes what its check runs. */
   own_checks?: string | null;
   /** Why its agent was not given the permission to edit without asking. */
@@ -249,6 +266,7 @@ export interface PromotionMergeResult {
   checkout_advanced?: boolean;
   checkout_fallback?: boolean;
   checkout_note?: string | null;
+  scan_note?: string | null;
 }
 
 /** Mirrors Rust engine::best_of_n::RetiredCandidateOutcome. */
@@ -301,6 +319,8 @@ export function formatPromotionOutcome(
   if (branchError) {
     warnings.push(`Branch cleanup warning: ${branchError}`);
   }
+  const scanNote = report.merge.scan_note?.trim();
+  if (scanNote) warnings.push(scanNote);
   for (const lane of report.retired) {
     if (lane.error) {
       warnings.push(`${lane.candidate_id}: ${lane.error}`);
@@ -356,6 +376,8 @@ export interface ComparisonRow {
   branch: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Only the tests its changes reach were run, not the whole suite. */
+  ci_narrowed?: boolean;
   /** Why its run is no verdict: it changes what its check runs. */
   own_checks?: string | null;
   /** Why its agent was not given the permission to edit without asking. */
@@ -691,6 +713,7 @@ export function syncMatrixWithRaceUpdate(
           ...row,
           status: cand.status,
           ci_passed: cand.ci_passed,
+          ci_narrowed: cand.ci_narrowed,
           own_checks: cand.own_checks,
           edits_withheld: cand.edits_withheld,
           files_changed: cand.files_changed,

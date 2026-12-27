@@ -188,6 +188,26 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
     ]);
   });
 
+  it("reopens a Codex offer in its recorded mode", async () => {
+    const offer = makeOffer({ row_id: "row-codex", launcher: "codex", native_id: UUID_1, repo_path: "/work/repo", cwd: "/work/repo", mode: "edit", end_state: "lost" });
+    setSessionLedgerViewForTest({ offers: [offer], reopenable_count: 1, unreadable_count: 0 });
+    const enqueued: TaskTerminalRequest[] = [];
+    const outcome = await reopenSessionLedgerOffer(offer, {
+      check: async () => ({ offer }),
+      repo: {
+        showRepositorySurface: () => {},
+        snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+        activateTab: async () => {},
+        openRepo: async () => true,
+        setTerminalOpen: () => true,
+        identity: { caseInsensitive: false },
+      },
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(outcome.reopened).toBe(true);
+    expect(enqueued).toMatchObject([{ provider: "codex", resume: { sessionId: UUID_1, mode: "edit", ledgerRowId: "row-codex" } }]);
+  });
+
   it("keeps the row listed with a per-row error when cwd is gone or reopen check fails", async () => {
     const goneError = "Recorded working directory /work/gone no longer exists.";
     const offer = makeOffer({ row_id: "row-gone", cwd: "/work/gone", end_state: "lost" });

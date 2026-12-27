@@ -589,6 +589,7 @@ mod tests {
             .expect("bind a throwaway port");
         let dead = closed.local_addr().unwrap();
         drop(closed);
+        crate::test_support::wait_refused(dead);
         let live = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let live_addr = live.local_addr().unwrap();
 
@@ -603,6 +604,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             drop(listener);
+            crate::test_support::wait_refused(addr);
             addr
         };
         let (a, b) = (bind(), bind());

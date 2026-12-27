@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
-import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
+import { changedFileDetail, changedLinesSummary, filterChangedFiles, filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, newestArtifactMs } from "./explorer";
+import type { ChangedFileCoverage, CoverageArtifact, CoverageFamilyStatus, DiffCoverageSummary, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
   ({ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped, totals: { lines_found: 0, lines_hit: 0, percentage: 0 } });
@@ -118,5 +118,49 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+});
+
+const changed = (path: string, verdict: ChangedFileCoverage["verdict"], hit = 0, found = 0, over: Partial<ChangedFileCoverage> = {}): ChangedFileCoverage =>
+  ({ path, language: "TypeScript", color_hex: "#000", verdict, changed_lines_total: found, changed_lines_found: found, changed_lines_hit: hit, changed_percentage: found ? hit / found * 100 : 0, ...over });
+
+const summarize = (files: ChangedFileCoverage[], truncated = false): DiffCoverageSummary => {
+  const count = (verdict: string) => files.filter(f => f.verdict === verdict).length;
+  const sum = (key: "changed_lines_found" | "changed_lines_hit") => files.reduce((total, f) => total + f[key], 0);
+  return { files, changed_lines_found: sum("changed_lines_found"), changed_lines_hit: sum("changed_lines_hit"), percentage: 0, verified_files: count("verified"), partial_files: count("partial"), stale_files: count("stale"), unmeasured_files: count("unmeasured"), truncated };
+};
+
+describe("changed lines", () => {
+  const edits = [
+    changed("src/old.ts", "stale", 0, 0, { changed_lines_total: 3, baseline: { lines_found: 10, lines_hit: 9, percentage: 90 } }),
+    changed("src/b.ts", "partial", 1, 2),
+    changed("src/a.ts", "partial", 1, 6),
+    changed("lib/new.rs", "unmeasured", 0, 0, { language: "Rust", changed_lines_total: 1 }),
+    changed("src/done.ts", "verified", 4, 4),
+  ];
+  it("filters by path and language, and never sorts an unmeasured file as fully missed", () => {
+    expect(filterChangedFiles(edits, " SRC/ ", "TypeScript", "path").map(f => f.path)).toEqual(["src/a.ts", "src/b.ts", "src/done.ts", "src/old.ts"]);
+    expect(filterChangedFiles(edits, "", "", "missed").map(f => f.path)).toEqual(["src/a.ts", "src/b.ts", "src/done.ts", "src/old.ts", "lib/new.rs"]);
+    expect(filterChangedFiles(edits, "", "", "coverage")[0].path).toBe("src/a.ts");
+    expect(edits[0].path).toBe("src/old.ts");
+  });
+  it("quotes a stale file's old totals as history, not as a result", () => {
+    expect(changedFileDetail(edits[0])).toBe("3 changed lines, edited after the coverage report was written. Before the edit, 9 of 10 lines were hit.");
+    expect(changedFileDetail(edits[3])).toBe("No report measured its 1 changed line.");
+    expect(changedFileDetail(changed("a", "partial", 1, 2, { changed_lines_total: 5 }))).toBe("1 of 2 measured changed lines hit. 3 more not instrumented.");
+  });
+  it("only calls the edits covered when every one was measured and hit", () => {
+    expect(changedLinesSummary(undefined)).toBeNull();
+    expect(changedLinesSummary(summarize([]))).toBeNull();
+    expect(changedLinesSummary(summarize(edits))).toEqual({ text: "6/12 changed lines hit · 1 changed file stale · 1 unmeasured", tone: "warn" });
+    expect(changedLinesSummary(summarize([edits[4]]))).toEqual({ text: "4/4 changed lines hit", tone: "ok" });
+    expect(changedLinesSummary(summarize([edits[4]], true))?.tone).toBe("neutral");
+    expect(changedLinesSummary(summarize([edits[3], edits[4]]))?.tone).toBe("neutral");
+  });
+  it("dates the newest report that was read", () => {
+    const report = (artifacts: CoverageArtifact[]): CoverageReport => ({ files: [], families: [], languages: [], artifacts, overall: { lines_found: 1, lines_hit: 1, percentage: 100 }, truncated: false });
+    expect(newestArtifactMs(null)).toBeNull();
+    expect(newestArtifactMs(report([artifact(false)]))).toBeNull();
+    expect(newestArtifactMs(report([{ ...artifact(true), modified_at_ms: 900 }, { ...artifact(false), modified_at_ms: 500 }, { ...artifact(false), modified_at_ms: 700 }]))).toBe(700);
   });
 });

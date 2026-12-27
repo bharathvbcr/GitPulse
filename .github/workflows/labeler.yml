@@ -1,11 +1,15 @@
 name: Labeler
 
 # Labels a pull request by the paths it changes, from .github/labeler.yml.
-# pull_request_target runs with a write token even for forks, so this job never
-# checks out or runs the pull request's code: actions/labeler reads the changed
-# file list through the API and takes labeler.yml from the base branch.
+# This used pull_request_target until GitHub began refusing that event on public
+# repositories without an Actions policy that allows it: every run ended in
+# startup_failure, with no job and no log. pull_request needs no such policy, but
+# gives a read-only token to a pull request from a fork or from Dependabot, which
+# cannot add a label, so those are skipped (Dependabot sets its own labels).
+# The job checks nothing out: actions/labeler reads the changed file list and
+# labeler.yml through the API.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 # Fail closed: the job gets only what it writes below.
@@ -14,6 +18,9 @@ permissions:
 
 jobs:
   label:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

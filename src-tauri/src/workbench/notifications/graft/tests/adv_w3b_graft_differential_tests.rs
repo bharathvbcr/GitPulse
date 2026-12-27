@@ -170,7 +170,7 @@ fn held_absent_and_unusable_socket_paths_map_as_before() {
     assert_eq!(exchange(&missing, REQUEST, BUDGET), Outcome::Absent);
     // A socket file nobody listens on any more.
     let dead = dir.path().join("dead.sock");
-    drop(UnixListener::bind(&dead).unwrap());
+    crate::test_support::dead_socket(&dead);
     assert_eq!(
         old_exchange(&dead, REQUEST, BUDGET),
         exchange(&dead, REQUEST, BUDGET)

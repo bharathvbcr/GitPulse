@@ -573,3 +573,34 @@ describe("FleetView agent sessions", () => {
     expect(agentKindsTitle([])).toBe("Show this repository in Agents.");
   });
 });
+
+/** The behaviour itself is driven in a real browser by `harness/fleet.html`. */
+describe("FleetView long lists, collapsed bands and the Columns menu", () => {
+  it("windows a long list inside its one table, under fixed columns", () => {
+    expect(source).not.toContain("<VirtualList");
+    expect(source.match(/<table\b/g)).toHaveLength(1);
+    expect(source).toContain("class:table-fixed={windowed}");
+    expect(source).toContain("<colgroup>");
+    expect(source).toContain('data-testid="fleet-spacer-top"');
+    expect(source).toContain('data-testid="fleet-spacer-bottom"');
+  });
+
+  it("blames collapsed bands for hidden matches before it blames the search", () => {
+    const collapsedBranch = source.indexOf("visibleRows.length === 0 && matched.length > 0");
+    const noMatchBranch = source.indexOf('visibleRows.length === 0 && query.trim() !== ""');
+    expect(collapsedBranch).toBeGreaterThan(-1);
+    expect(noMatchBranch).toBeGreaterThan(collapsedBranch);
+  });
+
+  it("opens a collapsed band before focusing a row inside it", () => {
+    const focus = source.slice(source.indexOf("async function focusRow("));
+    const opened = focus.indexOf("toggleBand(band.severity)");
+    expect(opened).toBeGreaterThan(-1);
+    expect(focus.indexOf("await focusRowAt(index)")).toBeGreaterThan(opened);
+  });
+
+  it("closes the Columns menu through the shared popover", () => {
+    expect(source).toContain("use:popover={columnMenuDismissal} out:popoverExit");
+    expect(source).toContain('if (reason === "escape") restoreFocusTo(columnMenuTrigger)');
+  });
+});

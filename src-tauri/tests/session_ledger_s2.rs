@@ -447,7 +447,8 @@ fn s2_07_refuses_raw_flags_checks_locators_and_blocks_hook_argv() {
     assert_eq!(agy_cont[0], "--continue");
     assert!(agy_cont.windows(2).any(|w| w[0] == "--add-dir"));
 
-    for provider in ["codex", "grok", "manvi"] {
+    assert!(has_transcript_locator("codex"));
+    for provider in ["grok", "manvi"] {
         assert!(!has_transcript_locator(provider));
         let check = check_session_resumability(provider, Some(sid), cwd);
         assert!(!check.resumable);

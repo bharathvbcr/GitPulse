@@ -10,7 +10,7 @@
  */
 import type { CommitFileChange } from "../stores/graphStore";
 
-/** `cmd_get_compare_files`: the files `from..to` changes. */
+/** `cmd_get_compare_files` (the files `from..to` changes) and `cmd_get_range_files` (`from...to`). */
 export interface CompareFiles {
   files: CommitFileChange[];
   /** Present and true when the list was cut at its byte budget. */

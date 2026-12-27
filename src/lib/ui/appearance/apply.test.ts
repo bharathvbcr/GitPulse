@@ -36,6 +36,7 @@ import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced }
 import { exportTheme } from "./themeSchema";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
+const motionCss = readFileSync(new URL("../../styles/wallpaperMotion.css", import.meta.url), "utf8");
 
 const mac = { theme: "dark", nativeMaterial: true } as const;
 const macLight = { theme: "light", nativeMaterial: true } as const;
@@ -648,17 +649,20 @@ describe("the wallpaper", () => {
     expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;');
     expect(css).toContain('html.macos[data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;');
     // The moving layer sits under body, below every in-flow box, and moves only transform and opacity.
-    const layer = /\.gp-wallpaper-motion \{([^}]*)\}/.exec(css)?.[1] ?? "";
+    const layer = /\.gp-wallpaper-motion \{([^}]*)\}/.exec(motionCss)?.[1] ?? "";
     expect(layer).toMatch(/position: fixed;/);
     expect(layer).toMatch(/z-index: -1;/);
-    for (const [, name, body] of css.matchAll(/@keyframes (gp-wp-[a-z]+) \{([\s\S]*?)\n\}/g)) {
+    const keyframes = [...motionCss.matchAll(/@keyframes (gp-wp-[a-z]+) \{([\s\S]*?)\n\}/g)];
+    expect(keyframes.length).toBeGreaterThan(0);
+    for (const [, name, body] of keyframes) {
       const properties = [...body.matchAll(/^\s*([a-z-]+):/gm)].map((match) => match[1]);
       expect(properties.every((property) => property === "transform" || property === "opacity"), name).toBe(true);
     }
     // Movement is declared only where motion is welcome.
-    const motionBlock = css.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
-    expect(css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
-    expect(css).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);
+    const motionBlock = motionCss.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
+    expect(motionBlock).toBeGreaterThan(-1);
+    expect(motionCss.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
+    expect(css + motionCss).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);
   });
 });
 

@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { squashNotice } from "../branches/types";
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -98,7 +99,9 @@
       const outcome = await repoStore.mergeBranch(mergeRef(chosen), mode);
       if ($repoStore.currentPath !== request.repoPath) return;
       if (outcome.ok) {
-        toastStore.success(mode === "squash"
+        const said = mode === "squash" ? squashNotice(typeof outcome.output === "string" ? outcome.output : null) : null;
+        if (said) toastStore.warning(said, undefined, 0);
+        else toastStore.success(mode === "squash"
           ? `Squashed ${chosen.name} into ${request.targetBranch}`
           : `Merged ${chosen.name} into ${request.targetBranch}`);
         onClose();

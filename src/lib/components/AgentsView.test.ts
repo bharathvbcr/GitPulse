@@ -32,6 +32,15 @@ describe("AgentsView", () => {
     expect(html).not.toContain("couldn't be read");
   });
 
+  it("says the filter hid the Mavi threads instead of that there is no agent work", () => {
+    expect(source).toContain('filter !== "all" && rawMaviRows.length === 0 ? maviRowsUnder("all").length : 0');
+    const empty = source.slice(source.indexOf('data-testid="agents-empty"'), source.indexOf("<table"));
+    const hidden = empty.indexOf("{:else if maviHiddenByFilter > 0}");
+    // A plane still being read, or one that failed, says so first.
+    expect(hidden).toBeGreaterThan(empty.lastIndexOf("Still reading"));
+    expect(empty.indexOf("No agent work yet")).toBeGreaterThan(hidden);
+  });
+
   it("keeps gaps on the page when the attention column is hidden", () => {
     const gaps = source.indexOf('data-testid="agents-gaps"');
     const table = source.indexOf("<table");

@@ -42,13 +42,19 @@ jobs:
     # minutes and the lib suite was cut off 16 minutes in, and ci.yml documents
     # 51-101 minutes for the same build from a cold cache. A leg cancelled at
     # its limit reports no verdict at all, so it gets ci.yml's 180 (about 110
-    # minutes on 2026-12-08, run 47968452540). Linux keeps 60: it finishes in
-    # about 30, and a hung Linux leg should not hold a runner for three hours.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 60 }}
+    # minutes on 2026-12-08, run 47968452540). Linux has 90: green runs took 40
+    # minutes on 2026-12-26, and a hung Linux leg should not hold a runner for
+    # three hours.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 90 }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+    env:
+      # As in coverage.yml: with debug info the test programs fill the Linux
+      # runner's disk, and the linker ends with a bus error at 0 MB free. Set
+      # for the job, so that it is part of the Rust cache's key.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -78,7 +84,7 @@ jobs:
           cache-on-failure: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -173,13 +179,22 @@ jobs:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
+      # One after the other, each with its own step and time stamps: built in
+      # one go, rustc compiled the library and its test harness side by side and
+      # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the library's unit tests first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+
+      - name: Build the rest of the test suite
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run
+
       # --no-fail-fast: a suite that never ran must not read like one that
       # passed, so every binary runs even after one fails.
       - name: Rust Unit & Integration Tests (8 threads)
-        env:
-          # As in coverage.yml: with debug info the test programs fill the Linux
-          # runner's disk, and the linker ends with a bus error at 0 MB free.
-          CARGO_PROFILE_DEV_DEBUG: "0"
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
@@ -187,3 +202,9 @@ jobs:
           else
             cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --test-threads=8
           fi
+
+      - name: Disk space used
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh src-tauri/target src-tauri/crates/target src-tauri/crates/waylode-vt/target crates/*/target 2>/dev/null || true

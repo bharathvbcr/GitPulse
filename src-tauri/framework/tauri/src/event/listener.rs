@@ -9,12 +9,23 @@ use super::{EmitArgs, Event, EventId, EventTarget};
 use std::{
   boxed::Box,
   cell::Cell,
-  collections::{HashMap, HashSet},
+  collections::{HashMap, HashSet, VecDeque},
   sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex, MutexGuard, TryLockError,
     atomic::{AtomicU32, Ordering},
   },
+  thread::ThreadId,
+  time::Duration,
 };
+
+/// How many actions one emit takes over from others before those on other threads wait
+/// for it to end. Without a bound, a thread that emits as fast as the queue empties
+/// keeps that emit from ever returning, and the queue grows until memory runs out.
+const TAKEN_OVER: usize = 64;
+
+/// How long such an action waits before it is queued all the same. The wait has to end:
+/// the handler that is running may itself be waiting for the thread that waits here.
+const HAND_OVER_WAIT: Duration = Duration::from_millis(10);
 
 /// What to do with the pending handler when resolving it?
 enum Pending {
@@ -57,10 +68,27 @@ impl JsHandler {
 
 type WebviewLabel = String;
 
+type Handlers = HashMap<crate::EventName, HashMap<EventId, Handler>>;
+
+/// Actions requested while an emit was calling handlers, oldest first.
+#[derive(Default)]
+struct PendingQueue {
+  actions: VecDeque<Pending>,
+  /// An emit holds the handlers lock and will run `actions` before releasing it.
+  /// Only then may an action be queued: any other holder of the lock is about to
+  /// release it without looking here, so an action queued behind it would wait for
+  /// an unrelated later event.
+  dispatcher: Option<ThreadId>,
+  /// Actions queued since that emit began.
+  taken_over: usize,
+}
+
 /// Holds event handlers and pending event handlers, along with the salts associating them.
 struct InnerListeners {
-  pending: Mutex<Vec<Pending>>,
-  handlers: Mutex<HashMap<crate::EventName, HashMap<EventId, Handler>>>,
+  pending: Mutex<PendingQueue>,
+  /// Signalled when an emit has run every queued action and releases the handlers.
+  dispatched: Condvar,
+  handlers: Mutex<Handlers>,
   js_event_listeners: Mutex<HashMap<WebviewLabel, HashMap<crate::EventName, HashSet<JsHandler>>>>,
   function_name: &'static str,
   listeners_object_name: &'static str,
@@ -78,6 +106,7 @@ impl Default for Listeners {
     Self {
       inner: Arc::new(InnerListeners {
         pending: Mutex::default(),
+        dispatched: Condvar::new(),
         handlers: Mutex::default(),
         js_event_listeners: Mutex::default(),
         function_name: "__internal_unstable_listeners_function_id__",
@@ -103,44 +132,122 @@ impl Listeners {
     self.inner.listeners_object_name
   }
 
-  /// Insert a pending event action to the queue.
-  fn insert_pending(&self, action: Pending) {
+  fn pending(&self) -> MutexGuard<'_, PendingQueue> {
     self
       .inner
       .pending
       .lock()
       .expect("poisoned pending event queue")
-      .push(action)
   }
 
-  /// Finish all pending event actions.
-  fn flush_pending(&self) -> crate::Result<()> {
-    let pending = {
-      let mut lock = self
-        .inner
-        .pending
-        .lock()
-        .expect("poisoned pending event queue");
-      std::mem::take(&mut *lock)
-    };
+  /// Locks the handlers to run `action`, or queues it for the emit that is calling
+  /// handlers now, which may be on this very thread.
+  ///
+  /// Every other holder keeps the lock only to edit the map and runs no foreign code
+  /// while it does, so it is waited for. So is an emit on another thread that has taken
+  /// over enough already, for a moment.
+  fn lock_or_queue(&self, action: Pending) -> Option<(MutexGuard<'_, Handlers>, Pending)> {
+    let mut waited = false;
+    loop {
+      match self.inner.handlers.try_lock() {
+        Ok(handlers) => return Some((handlers, action)),
+        // A handler panicked.
+        Err(TryLockError::Poisoned(_)) => {
+          self.pending().actions.push_back(action);
+          return None;
+        }
+        Err(TryLockError::WouldBlock) => {
+          let mut pending = self.pending();
+          if let Some(dispatcher) = pending.dispatcher {
+            if !waited
+              && pending.taken_over >= TAKEN_OVER
+              && dispatcher != std::thread::current().id()
+            {
+              waited = true;
+              drop(
+                self
+                  .inner
+                  .dispatched
+                  .wait_timeout(pending, HAND_OVER_WAIT)
+                  .expect("poisoned pending event queue"),
+              );
+              continue;
+            }
+            pending.taken_over += 1;
+            pending.actions.push_back(action);
+            return None;
+          }
+        }
+      }
+      std::thread::yield_now();
+    }
+  }
 
-    for action in pending {
-      match action {
-        Pending::Unlisten(id) => self.unlisten(id),
-        Pending::Listen { id, event, handler } => self.listen_with_id(id, event, handler),
-        Pending::Emit(args) => self.emit(args)?,
-        Pending::RemoveForTarget(target) => self.remove_listeners_for_target(target),
+  /// The oldest queued action. With none left, ends the dispatch in the same step, so
+  /// nothing can be queued that this emit will not run.
+  fn next_pending(&self) -> Option<Pending> {
+    let mut pending = self.pending();
+    let action = pending.actions.pop_front();
+    if action.is_none() {
+      pending.dispatcher = None;
+      self.inner.dispatched.notify_all();
+    }
+    action
+  }
+
+  /// Runs `action` and returns the handlers it removed. Dropping a handler can run
+  /// foreign code, so the caller does that once other threads cannot be waiting for
+  /// the lock and this thread may use the listeners again.
+  fn apply(handlers: &mut Handlers, action: Pending) -> Vec<Handler> {
+    match action {
+      Pending::Listen { id, event, handler } => handlers
+        .entry(event)
+        .or_default()
+        .insert(id, handler)
+        .into_iter()
+        .collect(),
+      Pending::Unlisten(id) => handlers
+        .values_mut()
+        .filter_map(|handlers| handlers.remove(&id))
+        .collect(),
+      Pending::RemoveForTarget(target) => {
+        let removed = handlers
+          .values_mut()
+          .flat_map(|handlers| handlers.extract_if(|_, handler| handler.target == target))
+          .map(|(_, handler)| handler)
+          .collect();
+        handlers.retain(|_, handlers| !handlers.is_empty());
+        removed
+      }
+      Pending::Emit(args) => {
+        Self::call_handlers(handlers, &args, &None::<&dyn Fn(&EventTarget) -> bool>);
+        Vec::new()
       }
     }
-
-    Ok(())
   }
 
-  fn listen_with_id(&self, id: EventId, event: crate::EventName, handler: Handler) {
-    match self.inner.handlers.try_lock() {
-      Err(_) => self.insert_pending(Pending::Listen { id, event, handler }),
-      Ok(mut lock) => {
-        lock.entry(event).or_default().insert(id, handler);
+  /// Runs an action that calls no handler, now or from the emit that is under way.
+  fn edit(&self, action: Pending) {
+    if let Some((mut handlers, action)) = self.lock_or_queue(action) {
+      let removed = Self::apply(&mut handlers, action);
+      drop(handlers);
+      drop(removed);
+    }
+  }
+
+  fn call_handlers<F>(handlers: &Handlers, emit_args: &EmitArgs, filter: &Option<F>)
+  where
+    F: Fn(&EventTarget) -> bool,
+  {
+    if let Some(handlers) = handlers.get(&emit_args.event) {
+      let handlers = handlers.iter();
+      let handlers = handlers.filter(|(_, h)| match_any_or_filter(&h.target, filter));
+      let mut shared_payload: Option<Arc<str>> = None;
+      for (&id, Handler { callback, .. }) in handlers {
+        let data = shared_payload
+          .get_or_insert_with(|| Arc::from(emit_args.payload.as_str()))
+          .clone();
+        (callback)(Event::new(id, data))
       }
     }
   }
@@ -154,7 +261,7 @@ impl Listeners {
   ) -> EventId {
     let id = self.next_event_id();
     let handler = Handler::new(target, handler);
-    self.listen_with_id(id, event, handler);
+    self.edit(Pending::Listen { id, event, handler });
     id
   }
 
@@ -180,12 +287,7 @@ impl Listeners {
 
   /// Removes an event listener.
   pub(crate) fn unlisten(&self, id: EventId) {
-    match self.inner.handlers.try_lock() {
-      Err(_) => self.insert_pending(Pending::Unlisten(id)),
-      Ok(mut lock) => lock.values_mut().for_each(|handler| {
-        handler.remove(&id);
-      }),
-    }
+    self.edit(Pending::Unlisten(id));
   }
 
   /// Removes every Rust-side event listener registered for the exact given target.
@@ -193,15 +295,7 @@ impl Listeners {
   /// Called when a window or webview is destroyed so its listeners don't leak.
   /// Global targets such as [`EventTarget::App`], [`EventTarget::Any`] and [`EventTarget::AnyLabel`] are never matched here.
   fn remove_listeners_for_target(&self, target: EventTarget) {
-    match self.inner.handlers.try_lock() {
-      Err(_) => self.insert_pending(Pending::RemoveForTarget(target)),
-      Ok(mut lock) => {
-        for handlers in lock.values_mut() {
-          handlers.retain(|_, handler| handler.target != target);
-        }
-        lock.retain(|_, handlers| !handlers.is_empty());
-      }
-    }
+    self.edit(Pending::RemoveForTarget(target));
   }
 
   /// Emits the given event with its payload based on a filter.
@@ -209,28 +303,22 @@ impl Listeners {
   where
     F: Fn(&EventTarget) -> bool,
   {
-    let mut maybe_pending = false;
-
-    match self.inner.handlers.try_lock() {
-      Err(_) => self.insert_pending(Pending::Emit(emit_args)),
-      Ok(lock) => {
-        if let Some(handlers) = lock.get(&emit_args.event) {
-          let handlers = handlers.iter();
-          let handlers = handlers.filter(|(_, h)| match_any_or_filter(&h.target, &filter));
-          let mut shared_payload: Option<Arc<str>> = None;
-          for (&id, Handler { callback, .. }) in handlers {
-            maybe_pending = true;
-            let data = shared_payload
-              .get_or_insert_with(|| Arc::from(emit_args.payload.as_str()))
-              .clone();
-            (callback)(Event::new(id, data))
-          }
-        }
-      }
+    let Some((mut handlers, action)) = self.lock_or_queue(Pending::Emit(emit_args)) else {
+      return Ok(());
+    };
+    {
+      let mut pending = self.pending();
+      pending.dispatcher = Some(std::thread::current().id());
+      pending.taken_over = 0;
     }
-
-    if maybe_pending {
-      self.flush_pending()?;
+    if let Pending::Emit(emit_args) = &action {
+      Self::call_handlers(&handlers, emit_args, &filter);
+    }
+    // Whatever asked for the lock meanwhile, on any thread and whether or not this
+    // event had a handler: nothing else runs it.
+    while let Some(action) = self.next_pending() {
+      // Dropped while still dispatching, so what they do on drop is queued.
+      drop(Self::apply(&mut handlers, action));
     }
 
     Ok(())
@@ -451,6 +539,89 @@ mod test {
     listeners
       .emit(EmitArgs::new(event.as_str_event(), &()).unwrap())
       .unwrap();
+  }
+
+  /// An emit runs what others queue behind it. One that never stops emitting must not
+  /// keep it from returning.
+  #[test]
+  fn an_emit_returns_while_another_thread_never_stops_emitting() {
+    use std::sync::atomic::AtomicBool;
+
+    let listeners = Listeners::default();
+    let heard = Arc::new(AtomicU32::new(0));
+    let count = heard.clone();
+    let event = crate::EventName::new("heard".to_owned()).unwrap();
+    listeners.listen(event.clone(), EventTarget::Any, move |_| {
+      count.fetch_add(1, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let noisy: Vec<_> = (0..3)
+      .map(|_| {
+        let (listeners, done) = (listeners.clone(), done.clone());
+        std::thread::spawn(move || {
+          let event = crate::EventName::new("unheard".to_owned()).unwrap();
+          // Bounded, so a failure ends the test instead of filling memory.
+          for _ in 0..2_000_000 {
+            if done.load(Ordering::SeqCst) {
+              return true;
+            }
+            listeners
+              .emit(EmitArgs::new(event.as_str_event(), &()).unwrap())
+              .unwrap();
+          }
+          false
+        })
+      })
+      .collect();
+    for _ in 0..200 {
+      listeners
+        .emit(EmitArgs::new(event.as_str_event(), &()).unwrap())
+        .unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    for thread in noisy {
+      assert!(
+        thread.join().unwrap(),
+        "an emit was held up until the noise ended"
+      );
+    }
+    assert_eq!(heard.load(Ordering::SeqCst), 200);
+  }
+
+  /// A handler may wait for a thread that emits more than one emit takes over.
+  #[test]
+  fn a_handler_can_wait_for_a_thread_that_emits_a_lot() {
+    let listeners = Listeners::default();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let seen = heard.clone();
+    let number = crate::EventName::new("number".to_owned()).unwrap();
+    listeners.listen(number.clone(), EventTarget::Any, move |event| {
+      seen
+        .lock()
+        .unwrap()
+        .push(event.payload().parse::<usize>().unwrap());
+    });
+    let start = crate::EventName::new("start".to_owned()).unwrap();
+    let inner = listeners.clone();
+    listeners.listen(start.clone(), EventTarget::Any, move |_| {
+      let (inner, number) = (inner.clone(), number.clone());
+      std::thread::spawn(move || {
+        for n in 0..TAKEN_OVER * 2 {
+          inner
+            .emit(EmitArgs::new(number.as_str_event(), &n).unwrap())
+            .unwrap();
+        }
+      })
+      .join()
+      .unwrap();
+    });
+    listeners
+      .emit(EmitArgs::new(start.as_str_event(), &()).unwrap())
+      .unwrap();
+    assert_eq!(
+      *heard.lock().unwrap(),
+      (0..TAKEN_OVER * 2).collect::<Vec<_>>()
+    );
   }
 
   #[test]

@@ -798,6 +798,12 @@ fn list_is_newest_first_with_stats_and_says_when_it_was_cut() {
     assert!(all.entries[2].additions >= 3);
     // Newer ones are against the previous checkpoint: one new file, one edit.
     assert_eq!(all.entries[0].files, 2);
+    assert_eq!(all.entries[0].touched_files, ["n2.txt", "tracked.txt"]);
+    let answer = serde_json::to_value(&all.entries[0]).unwrap();
+    assert!(
+        answer.get("touched_files").is_none(),
+        "in-process only: {answer}"
+    );
     assert_eq!(all.entries[0].created_at, 20_002);
     assert!(all.entries.iter().all(|e| e.stats_complete));
 
@@ -1717,6 +1723,73 @@ fn a_restore_over_a_clean_tree_is_undone() {
     assert_eq!(read(root, "tracked.txt"), "committed since\n");
 }
 
+/// Once unstaged, what the restore wrote is untracked and in the way of what the
+/// snapshot kept: at its path, or as a file where it needs a folder. Git would
+/// stop over that with the tracked files already changed.
+#[test]
+fn an_undo_refuses_an_untracked_file_where_the_snapshot_kept_one() {
+    for (kept, restored_file) in [("new.txt", "new.txt"), ("d/inner", "d")] {
+        let dir = init();
+        let root = dir.path();
+        let rig = rig(2_000_000);
+        std::fs::write(root.join(restored_file), "turn one\n").unwrap();
+        let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+        std::fs::remove_file(root.join(restored_file)).unwrap();
+        std::fs::create_dir_all(root.join(kept).parent().unwrap()).unwrap();
+        std::fs::write(root.join(kept), "turn two\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
+
+        let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+        git_ok(root, &["reset", "-q"]);
+        let text = root.to_str().unwrap();
+        let mut plan = GitWriter::prepare_op_undo(text, restored.op_snapshot_seq).unwrap();
+        plan.confirm_dirty = true;
+        let error = GitWriter::undo_op_snapshot_with_gate(text, &plan, &mut |_| Ok(()))
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.contains(&format!("include {restored_file}, and an untracked file")),
+            "{error}"
+        );
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        assert_eq!(read(root, restored_file), "turn one\n");
+        assert_eq!(read(root, "tracked.txt"), "base\n");
+
+        std::fs::remove_file(root.join(restored_file)).unwrap();
+        undo(root, restored.op_snapshot_seq);
+        assert_eq!(read(root, kept), "turn two\n");
+        assert_eq!(read(root, "tracked.txt"), "edited\n");
+    }
+}
+
+/// A restore snapshot recorded before restores saved a commit of their own holds
+/// no stash when the tree was clean. It is still on disk for a week.
+#[test]
+fn a_restore_snapshot_without_a_stash_is_undone() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    std::fs::write(root.join("tracked.txt"), "checkpoint\n").unwrap();
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    git_ok(root, &["checkout", "-q", "--", "tracked.txt"]);
+    let snapshot = GitWriter::record_op_snapshot_with_limits(
+        root.to_str().unwrap(),
+        "turn_checkpoint.restore",
+        None,
+        None,
+        crate::ledger::ids::now_millis(),
+        MAX_OPS,
+        OP_EXPIRY_SECS,
+    )
+    .unwrap();
+    assert!(snapshot.stash_oid.is_none());
+    git_ok(root, &["read-tree", "--reset", "-u", &checkpoint_ref]);
+    assert_eq!(read(root, "tracked.txt"), "checkpoint\n");
+
+    undo(root, snapshot.seq);
+    assert_eq!(read(root, "tracked.txt"), "base\n");
+}
+
 /// What a checkpoint would not take, the undo snapshot does not either.
 #[test]
 fn restore_refuses_what_the_snapshot_cannot_hold() {
@@ -1888,4 +1961,42 @@ fn restore_saves_or_refuses_a_file_at_a_checkpoint_folder() {
     assert_eq!(read(root, "d/x"), "base\n");
     undo(root, restored.op_snapshot_seq);
     assert_eq!(read(root, "d"), "a file now\n");
+}
+
+#[test]
+fn turn_checkpoint_refs_fingerprint_tracks_empty_captures_and_branch_switches() {
+    let dir = init();
+    let repo = path_of(&dir);
+
+    let fp_empty_1 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    let fp_empty_2 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_eq!(fp_empty_1.len(), 64);
+    assert_eq!(fp_empty_1, fp_empty_2);
+
+    let r1 = rig(5_000_000);
+    std::fs::write(dir.path().join("tracked.txt"), "change-1\n").unwrap();
+    let c1 = take(&dir, &r1.cfg);
+    assert_eq!(c1.outcome, CaptureOutcome::Captured, "{c1:?}");
+
+    let fp_after_1 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_after_1, fp_empty_1);
+    assert_eq!(
+        fp_after_1,
+        turn_checkpoint_refs_fingerprint(&repo, 50).unwrap()
+    );
+
+    let r2 = rig(5_001_000);
+    std::fs::write(dir.path().join("tracked.txt"), "change-2\n").unwrap();
+    let c2 = take(&dir, &r2.cfg);
+    assert_eq!(c2.outcome, CaptureOutcome::Captured, "{c2:?}");
+
+    let fp_after_2 = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_after_2, fp_after_1);
+
+    // Switching branches changes line.key, so the fingerprint changes even when
+    // the new branch has zero checkpoints.
+    git_ok(dir.path(), &["checkout", "-q", "-b", "feature-branch"]);
+    let fp_other_branch = turn_checkpoint_refs_fingerprint(&repo, 50).unwrap();
+    assert_ne!(fp_other_branch, fp_after_2);
+    assert_ne!(fp_other_branch, fp_empty_1);
 }

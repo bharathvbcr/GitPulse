@@ -14,10 +14,12 @@
 //!   `/usr/bin/ssh` first (falling back to `PATH`), while Windows resolves
 //!   `C:\Windows\System32\OpenSSH\ssh.exe` first (falling back to `PATH`) and
 //!   applies `CREATE_NO_WINDOW` when spawning.
-//! - **Host-key fingerprint machine identity.** Machines are keyed by their
+//! - **Host-key fingerprint machine identity** (not wired into any production
+//!   path, spec 004 T-13). Machines are keyed by their
 //!   canonical `SHA256:<b64>` host-key fingerprint (`herdr-app#1282`), so a
 //!   machine reached over both LAN and Tailscale aliases deduplicates cleanly.
-//! - **Unidirectional trust boundary.** Remote hosts can never invoke local
+//! - **Unidirectional trust boundary** (the type is not wired into any
+//!   production path, spec 004 T-13). Remote hosts can never invoke local
 //!   RPCs (`herdr-core#121`), clipboard access remains local-only
 //!   (`herdr#4833`), and `file://` URIs originating from remote sessions
 //!   resolve strictly on the remote target (`herdr-app#1453`).
@@ -336,6 +338,10 @@ pub fn build_common_options(
         args.push("-o".into());
         args.push(option.into());
     }
+    // Every call names its own command, and ssh refuses to run one beside a
+    // `RemoteCommand` from the person's config.
+    args.push("-o".into());
+    args.push("RemoteCommand=none".into());
     if let Some(dir) = control_dir {
         for option in [
             "ControlMaster=auto".to_string(),
@@ -345,6 +351,12 @@ pub fn build_common_options(
             args.push("-o".into());
             args.push(option);
         }
+    } else {
+        // The person's own config may share connections. This call must not join,
+        // or become, that master: it can be dead after a sleep, and joining one
+        // skips the host-key check. Without a path there is no sharing at all.
+        args.push("-o".into());
+        args.push("ControlPath=none".into());
     }
     Ok(args)
 }
@@ -352,6 +364,8 @@ pub fn build_common_options(
 /// Builds the hardened non-interactive OpenSSH argument vector used by Mavi
 /// remote sessions (`-T`, `BatchMode=yes`, `HARD_SSH_OPTIONS`, keepalives,
 /// `--`, destination, remote command).
+///
+/// Not wired into any production path (spec 004 T-13).
 pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::with_capacity(24);
     args.push("-T".into());
@@ -433,6 +447,8 @@ pub enum MachineMergeOutcome {
 /// Deduplicates remote machines across LAN, Tailscale, and multiple SSH
 /// aliases by keying every identity on its verified SSH host-key fingerprint
 /// (`herdr-app#1282`).
+///
+/// Not wired into any production path (spec 004 T-13).
 #[derive(Debug, Default, Clone)]
 pub struct MachineIdentityIndex {
     by_fingerprint: BTreeMap<String, MachineIdentity>,
@@ -621,6 +637,8 @@ pub struct RemoteFileRef {
 
 /// Explicit unidirectional trust boundary between the local desktop host and
 /// every remote machine (`herdr-core#121`, `herdr#4833`, `herdr-app#1453`).
+///
+/// Not wired into any production path (spec 004 T-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnidirectionalTrustBoundary {
     /// Always `false`: remote processes can never invoke local RPCs.

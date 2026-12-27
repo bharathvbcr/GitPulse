@@ -597,6 +597,100 @@
       check("a 20-toggle docked storm ends open, settled and with a full list", () => width(sidebar()) > 200 && !!$("[data-sidebar-panel], aside.gp-sidebar [role=separator]") && Math.abs(width(pane()) - startWidth) < 2 && full());
     }
 
+    // ---- which rows a scroll touches ----------------------------------------------
+    // Rows are recycled by index, so a step rewrites the rows that enter and
+    // nothing else, and the DOM keeps row order, which is what a screen reader
+    // and a text selection follow.
+    {
+      const el = scroller();
+      const rows = () => $$("[data-row]", el);
+      const at = (index) => $(`[data-row="${index}"]`, el);
+      const scrollTo = async (row) => { el.scrollTop = row * 24; await settle(); };
+      let items = Array.from({ length: 4000 }, (_, i) => i);
+      const inOrder = () => {
+        const drawn = rows().map((node) => Number(node.dataset.row));
+        const wrong = drawn.findIndex((index, i) => index !== drawn[0] + i || rows()[i].textContent !== `Row ${items[index]}`);
+        if (wrong !== -1) throw new Error(`position ${wrong} draws row ${drawn[wrong]} as "${rows()[wrong].textContent}", first ${drawn[0]}`);
+        return full() || drawn.length === items.length;
+      };
+      // Taller than this page has been, so the pane has to add rows.
+      await scrollTo(1000);
+      host.setShellSize(1000, 1200);
+      await settle();
+      await settle();
+      check("a pane that grows mid-list stays where it was scrolled to", () => el.scrollTop === 24000 && inOrder(), () => el.scrollTop);
+      const before = new Map(rows().map((node) => [Number(node.dataset.row), node]));
+      let rewritten = 0;
+      const watch = new MutationObserver((records) => {
+        rewritten += new Set(records.map((r) => (r.target.nodeType === 3 ? r.target.parentElement : r.target))).size;
+      });
+      watch.observe(el, { subtree: true, characterData: true, attributes: true, attributeFilter: ["data-row"] });
+      await scrollTo(1003);
+      watch.disconnect();
+      check("scrolling three rows leaves every row that stays in its own node", () => rows().filter((node) => before.has(Number(node.dataset.row))).every((node) => before.get(Number(node.dataset.row)) === node));
+      check("and rewrites the three that enter, in the nodes of the three that left", () => rewritten === 3 && rows().every((node) => [...before.values()].includes(node)), () => rewritten);
+      check("with the rows still in order", inOrder);
+
+      host.setShellSize(1000, 520);
+      await settle();
+      const held = at(1010);
+      held.tabIndex = -1;
+      held.focus({ preventScroll: true });
+      getSelection().setBaseAndExtent(at(1008).firstChild, 0, at(1012).firstChild, 3);
+      const selected = getSelection().toString();
+      await scrollTo(1006);
+      check("focus and a text selection stay on their rows while those are drawn", () => document.activeElement === at(1010) && held === at(1010) && getSelection().toString() === selected && selected.includes("Row 1009"), () => getSelection().toString());
+      getSelection().removeAllRanges();
+      for (let row = 1009; row <= 1060; row += 3) await scrollTo(row);
+      const focusNow = () => document.activeElement?.dataset?.row ?? document.activeElement?.tagName;
+      check("scrolling a focused row away gives its focus to the list, not to another row", () => document.activeElement === el, focusNow);
+
+      // A jump of most of a window moves the rows that stay, not the others.
+      const focusRow = (index) => { at(index).tabIndex = -1; at(index).focus({ preventScroll: true }); };
+      for (const [from, focused, to] of [[1500, 1525, 1524], [1524, 1518, 1498]]) {
+        await scrollTo(from);
+        focusRow(focused);
+        await scrollTo(to);
+        check(`focus stays on row ${focused} over a jump from row ${from} to ${to}`, () => document.activeElement === at(focused), focusNow);
+      }
+      for (const row of [3000, 200]) {
+        focusRow(Number(rows()[12].dataset.row));
+        await scrollTo(row);
+        check(`and goes to the list over a jump to row ${row}, which leaves no row in place`, () => document.activeElement === el, focusNow);
+      }
+
+      // Nothing scrolls here, so nothing may move to another row.
+      await scrollTo(1000);
+      focusRow(1010);
+      getSelection().setBaseAndExtent(at(1008).firstChild, 0, at(1012).firstChild, 3);
+      const chosen = getSelection().toString();
+      const kept = new Map(rows().map((node) => [node.dataset.row, node]));
+      for (const height of [1500, 700, 1700, 520]) {
+        host.setShellSize(1000, height);
+        await settle();
+        await until(full, `the list re-measures at ${height} px`);
+        check(`focus, a text selection and the drawn rows stay put when the pane becomes ${height} px high mid-list`, () => document.activeElement === at(1010) && getSelection().toString() === chosen && chosen.includes("Row 1009") && at(1010) === kept.get("1010") && at(1000) === kept.get("1000") && inOrder(), () => `${focusNow()} ${getSelection()}`);
+      }
+      getSelection().removeAllRanges();
+
+      for (const row of [1201, 1199, 1230, 1180, 3999, 0, 1, 17, 18, 5, 2000, 1960, 3990, 3960]) {
+        await scrollTo(row);
+        check(`rows are in order and correct after a jump to row ${row}`, inOrder);
+      }
+      for (const height of [300, 301, 640, 324, 520]) {
+        host.setShellSize(1000, height);
+        await settle();
+        await until(full, `the list re-measures at ${height} px`);
+        check(`and after the pane is resized to ${height} px mid-list`, inOrder);
+      }
+      for (const length of [3970, 30, 1, 0, 12, 4000]) {
+        items = Array.from({ length }, (_, i) => i * 2 + 1);
+        host.setItems(items);
+        await settle();
+        check(`and when the list becomes ${length} other rows`, () => (length === 0 ? rows().length === 0 : inOrder()));
+      }
+    }
+
     check("no runtime errors", () => errors.length === 0);
     document.getElementById("result").textContent = `${results.length}/${results.length} passed`;
   }

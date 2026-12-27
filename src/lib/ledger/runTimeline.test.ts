@@ -235,8 +235,38 @@ describe("tokens", () => {
 
   it("sums each response once and reports how many", () => {
     const timeline = projectRunTimeline([usage(3, 400, 1000, 70), usage(2, 100, 2000, 0, 9)], GONE, NOW, 100);
-    expect(timeline.tokens).toEqual({ input: 5, output: 500, cacheRead: 3000, cacheCreation: 70, total: 3575, responses: 2 });
+    expect(timeline.tokens).toEqual({
+      input: 5,
+      output: 500,
+      cacheRead: 3000,
+      cacheCreation: 70,
+      total: 3575,
+      responses: 2,
+      lastTurnContextTokens: 2002,
+    });
     expect(timeline.lastActivityMs).toBe(T(9));
+  });
+
+  it("records the newest response's context alone, whatever order the rows arrive in", () => {
+    const timeline = projectRunTimeline([usage(30_000, 1_000, 4_000, 500, 20), usage(150_000, 2_000, 5_000, 0, 5)], GONE, NOW, 100);
+    expect(timeline.tokens?.input).toBe(180_000);
+    expect(timeline.tokens?.lastTurnContextTokens).toBe(34_500);
+  });
+
+  it("counts a newer subagent response in the totals but not as the latest turn's context", () => {
+    const subagent = (seconds: number) =>
+      row("session.usage", {
+        occurred_at: at(seconds),
+        usage: { input: 1_000, output: 500, cache_read: 19_000, cache_creation: 0 },
+        subagent_id: "a1b2c3",
+      });
+    const own = usage(1_000, 500, 179_000, 0, 5);
+    for (const rows of [[own, subagent(20)], [subagent(20), own]]) {
+      const timeline = projectRunTimeline(rows, GONE, NOW, 100);
+      expect(timeline.tokens).toMatchObject({ total: 201_000, responses: 2, lastTurnContextTokens: 180_000 });
+      expect(timeline.lastActivityMs).toBe(T(20));
+    }
+    expect(projectRunTimeline([subagent(20)], GONE, NOW, 100).tokens?.lastTurnContextTokens).toBe(0);
   });
 
   it("reports no tokens, not zero tokens, when none were recorded", () => {

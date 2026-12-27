@@ -48,10 +48,25 @@ describe("rendered Markdown reaches the document through MarkdownContent only", 
     }
   });
 
+  it("a body links pull requests only for the checkout it was given", () => {
+    const body = readFileSync(join(SRC, "lib/components/MarkdownBody.svelte"), "utf8");
+    expect(body).toContain("const known = $derived(knownFor(repoPath));");
+    expect(body).toContain("pullRequests={$known}");
+    expect(body).not.toMatch(/currentPath|currentRepoPath/);
+  });
+
+  it("a body says how much of its text the renderer left out", () => {
+    const body = readFileSync(join(SRC, "lib/components/MarkdownBody.svelte"), "utf8");
+    expect(body).toContain("omittedBytes = rendered.omittedBytes;");
+    expect(body).toMatch(/\{#if bodyHtml && omittedBytes > 0\}[\s\S]*?role="status"[\s\S]*?not shown/);
+  });
+
   it("the owner prepares before it inserts", () => {
     const owner = readFileSync(join(SRC, OWNER), "utf8");
     const inserts = [...owner.matchAll(/\{@html\s+([^}]+)\}/g)].map((match) => match[1].trim());
     expect(inserts).toEqual(["prepared"]);
-    expect(owner).toContain("const prepared = $derived(prepareRenderedMarkdown(html, note));");
+    // Pull-request links are made inside the prepare step, on the inert
+    // template: nothing rewrites the document after it is inserted.
+    expect(owner).toContain("const prepared = $derived(prepareRenderedMarkdown(html, note, pullRequests));");
   });
 });

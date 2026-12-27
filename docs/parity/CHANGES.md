@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-25: import opens several repositories
+
+- Waylode's "Import from other tools" goes from ◐ to ✅, with a † until it is in a release. It opens the chosen repositories together and keeps their groups as workspaces. The other products were rated ✅ for importing one kind of thing, so the same test applies.
+- P2 stays open for the tools Waylode does not read.
+
 ## 2026-12-25: first performance results
 
 - The first [head-to-head run](runs/2026-12-25-linux.md) fills 15 cells: five measures for Waylode, Sublime Merge and lazygit. Of 1,139 cells, 690 now have a source and 449 are unverified.

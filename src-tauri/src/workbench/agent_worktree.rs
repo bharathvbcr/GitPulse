@@ -522,7 +522,8 @@ pub fn plan_fork_target(
 }
 
 /// What a removal left to say beyond "removed": the files that could not be
-/// deleted and the leftovers of earlier removals the sweep could not clear.
+/// deleted, the leftovers of earlier removals the sweep could not clear and a
+/// `pre_remove` hook that failed or was not approved.
 /// Logged, and returned for a caller that reports it. `None` when nothing.
 fn removal_notice(
     path: &str,
@@ -531,6 +532,8 @@ fn removal_notice(
     let mut parts: Vec<&str> = Vec::new();
     parts.extend(removal.cleanup_error.as_deref());
     parts.extend(removal.sweep_problems.iter().map(String::as_str));
+    parts.extend(removal.hook_error.as_deref());
+    parts.extend(removal.hook_notice.as_deref());
     if parts.is_empty() {
         return None;
     }

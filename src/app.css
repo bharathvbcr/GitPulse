@@ -721,6 +721,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   align-items: start;
 }
 
+@utility gp-pr-ref {
+  /* `#12` inside running text. Quiet on purpose: a number in prose can also be
+     somebody else's, so it reads as text until it is pointed at. */
+  @apply cursor-pointer rounded-xs text-textPrimary underline decoration-dotted underline-offset-2 hover:text-accent focus-visible:outline-2 focus-visible:outline-accent;
+}
+
 @utility gp-prose {
   /* The one place a page keeps a measure: long running text (an explanation of
      several sentences) is unreadable at pane width. 72ch. Never a card, a
@@ -1150,8 +1156,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes).
+       Black is a step off the terminal's own surface, so text in it shows, and
+       no further, because programs mostly use black as text on a coloured bar.
+       The bright colours are the normal ones moved away from the surface, so
+       they differ from them and never lose contrast, whatever the palette. */
+    --gp-ansi-black: color-mix(in srgb, rgb(var(--c-surface)) 80%, rgb(var(--c-text)));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1160,13 +1170,13 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-ansi-cyan: var(--c-syntax-type);
     --gp-ansi-white: rgb(var(--c-text));
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    --gp-ansi-bright-red: color-mix(in srgb, rgb(var(--c-danger)) 70%, white);
+    --gp-ansi-bright-green: color-mix(in srgb, rgb(var(--c-ok)) 70%, white);
+    --gp-ansi-bright-yellow: color-mix(in srgb, rgb(var(--c-warn)) 70%, white);
+    --gp-ansi-bright-blue: color-mix(in srgb, rgb(var(--c-info)) 70%, white);
+    --gp-ansi-bright-magenta: color-mix(in srgb, var(--c-syntax-keyword) 70%, white);
+    --gp-ansi-bright-cyan: color-mix(in srgb, var(--c-syntax-type) 70%, white);
+    --gp-ansi-bright-white: #ffffff;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1205,12 +1215,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-border: 96 104 136;
     --c-accent: 48 64 175;
     --c-text: 34 40 62;
-    --c-text-muted: 99 108 134;
+    --c-text-muted: 76 84 108;
     /* Foundation roles for the light theme: deriveTokens() for the shipped
-       light base. Muted text already sits on the 4.5:1 floor against the
-       darkest light surface, so faint equals muted here rather than going
-       below AA, and no text role is ever translucent. */
-    --c-text-faint: 99 108 134;
+       light base. Muted and faint text are held to 4.5:1 on the plain surfaces
+       and on the 12% accent and 6% warn tints over each of them, and no text
+       role is ever translucent. */
+    --c-text-faint: 84 93 117;
     --c-on-accent: 255 255 255;
     --c-ok: 0 113 49;
     --c-on-ok: 255 255 255;
@@ -1239,8 +1249,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    /* Terminal ANSI defaults, as in the dark block; bright is darker here. */
+    --gp-ansi-black: color-mix(in srgb, rgb(var(--c-surface)) 85%, rgb(var(--c-text)));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1249,12 +1259,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-ansi-cyan: var(--c-syntax-type);
     --gp-ansi-white: rgb(var(--c-text));
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
+    --gp-ansi-bright-red: color-mix(in srgb, rgb(var(--c-danger)) 80%, black);
+    --gp-ansi-bright-green: color-mix(in srgb, rgb(var(--c-ok)) 80%, black);
+    --gp-ansi-bright-yellow: color-mix(in srgb, rgb(var(--c-warn)) 80%, black);
+    --gp-ansi-bright-blue: color-mix(in srgb, rgb(var(--c-info)) 80%, black);
+    --gp-ansi-bright-magenta: color-mix(in srgb, var(--c-syntax-keyword) 80%, black);
+    --gp-ansi-bright-cyan: color-mix(in srgb, var(--c-syntax-type) 80%, black);
     --gp-ansi-bright-white: rgb(var(--c-text));
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
@@ -1767,149 +1777,12 @@ html.macos[data-backdrop][data-backdrop-dim] body {
     var(--gp-backdrop);
 }
 
-/* The moving wallpaper (ui/appearance/wallpaperMotion.ts). While the host has
-   room for it, a single fixed layer under `body` takes over from the still:
-   negative z-index in the root stacking context, so it paints beneath every
-   in-flow box, the shell veil included, exactly where the still stood. Its
-   first frame is the still (same picture, same cover crop, accents starting
-   transparent), so the hand-over cannot be seen. It moves only `transform` and
-   `opacity`: textures rasterise once and the compositor moves them, so no
-   frame repaints a full-window picture. The same fade as the still sits on
-   top through `::after`. */
+/* While the moving wallpaper runs, its layer holds the picture instead of
+   `body`. The layer's own rules are in lib/styles/wallpaperMotion.css, which
+   loads with ui/appearance/wallpaperMotion.ts; the rules that hide it under
+   Reduce Transparency stay here, with the others of their kind. */
 html.macos[data-backdrop][data-backdrop-motion] body {
   background-image: none;
-}
-
-.gp-wallpaper-motion {
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  overflow: hidden;
-  pointer-events: none;
-  contain: strict;
-}
-
-html:not(.macos) .gp-wallpaper-motion,
-html:not([data-backdrop]) .gp-wallpaper-motion,
-html:not([data-backdrop-motion]) .gp-wallpaper-motion {
-  display: none;
-}
-
-.gp-wallpaper-motion > * {
-  /* How long a spinning accent takes to appear, so frame one stays the still. */
-  --gp-wp-in: 4s;
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-}
-
-.gp-wallpaper-motion > video {
-  object-fit: cover;
-}
-
-.gp-wallpaper-motion > .gp-wp-accent {
-  opacity: 0;
-}
-
-.gp-wallpaper-motion::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-color: rgb(var(--c-bg) / var(--gp-backdrop-dim, 0));
-}
-
-/* The movement itself exists only where motion is welcome; under Reduce Motion
-   (system or app) every layer holds its first frame, which is the still. */
-@media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > * {
-    will-change: transform, opacity;
-  }
-
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-drift {
-    animation: gp-wp-drift var(--gp-wp-dur, 90s) ease-in-out infinite alternate;
-  }
-
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-fade {
-    animation: gp-wp-fade var(--gp-wp-dur, 6s) ease-in-out var(--gp-wp-delay, 0s) infinite;
-  }
-
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-sweep {
-    animation: gp-wp-sweep var(--gp-wp-dur, 10s) linear var(--gp-wp-delay, 0s) infinite;
-  }
-
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-spin {
-    animation:
-      gp-wp-spin var(--gp-wp-dur, 90s) linear infinite,
-      gp-wp-in var(--gp-wp-in, 4s) ease-out var(--gp-wp-delay, 0s) forwards;
-  }
-
-  html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-rush {
-    animation: gp-wp-rush var(--gp-wp-dur, 5s) ease-in var(--gp-wp-delay, 0s) infinite;
-  }
-}
-
-@keyframes gp-wp-drift {
-  from {
-    transform: none;
-  }
-  to {
-    transform: scale(1.06) translate(-1%, -0.6%);
-  }
-}
-
-@keyframes gp-wp-fade {
-  0%,
-  100% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes gp-wp-sweep {
-  0% {
-    opacity: 0;
-    transform: translateY(-30%);
-  }
-  12%,
-  88% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(110%);
-  }
-}
-
-@keyframes gp-wp-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes gp-wp-in {
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes gp-wp-rush {
-  0% {
-    opacity: 0;
-    transform: scale(1);
-  }
-  35% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.7);
-  }
 }
 
 html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {
@@ -2912,6 +2785,43 @@ html.dark {
   }
 }
 /* ===== END STATUS POPOVER TOKENS ===== */
+
+/* A drag the page runs itself (`desktop/pageDrag.ts`): the lifted copy, and
+   the cursor that says what a release here does. The cursor is set on every
+   element because the row under the pointer has one of its own. */
+.gp-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background-color: rgb(var(--c-surface));
+  box-shadow: var(--shadow-float);
+  opacity: 0.9;
+  pointer-events: none;
+}
+.gp-drag-ghost * {
+  pointer-events: none;
+}
+html[data-page-drag],
+html[data-page-drag] * {
+  cursor: no-drop !important;
+  user-select: none;
+}
+/* A frame takes the pointer for its own page, so a drag over an HTML preview
+   would never hear the move or the release. */
+html[data-page-drag] iframe,
+html[data-file-drag] iframe {
+  pointer-events: none !important;
+}
+html[data-page-drag="copy"],
+html[data-page-drag="copy"] * {
+  cursor: copy !important;
+}
+html[data-page-drag="move"],
+html[data-page-drag="move"] * {
+  cursor: grabbing !important;
+}
 
 /* Recovery doors that sit inside a moddable region (the palette and shortcuts
    buttons, Diagnostics) carry data-waylode-protected. A mod's selectors never

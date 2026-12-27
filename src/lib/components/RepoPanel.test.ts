@@ -119,6 +119,25 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain("canSync");
   });
 
+  it("adds a submodule through the store, and forgets the form when the repository changes", () => {
+    const { body } = render(RepoPanel);
+    for (const label of ["Submodule URL", "Submodule folder", "Submodule branch, optional", "Add submodule"]) {
+      expect(body).toContain(label);
+    }
+    const submit = source.slice(source.indexOf("function submitAddSubmodule"), source.indexOf("function submitAddRemote"));
+    expect(submit.indexOf("submoduleAddProblem(")).toBeLessThan(submit.indexOf("repoStore.submoduleChange("));
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("stashMessage = \"\";"));
+    for (const line of ['addSubUrl = "";', 'addSubPath = "";', 'addSubBranch = "";', "addSubError = null;"]) {
+      expect(reset).toContain(line);
+    }
+  });
+
+  it("updates one submodule from its remote, after a second click, without its nested ones", () => {
+    expect(source).toContain('kind: "update", path: sub.path, recursive: false, remote: true');
+    expect(source).toContain("Confirm update");
+    expect(source).toContain("canUpdateFromRemote(sub)");
+  });
+
   it("says when the submodule list was capped instead of looking complete", () => {
     expect(source).toContain("submodulesTruncated");
     expect(source).toContain("More exist and are not listed.");
@@ -256,6 +275,36 @@ describe("RepoPanel stash of staged changes only", () => {
 
   it("says in the form what Apply and Pop bring back", () => {
     expect(source).toContain("Apply or Pop brings the stashed changes back unstaged; new files stay staged.");
+  });
+});
+
+describe("RepoPanel reading a stash", () => {
+  it("opens an entry in the diff viewer by object id, beside the quick preview", () => {
+    expect(source).toContain("repoStore.selectStashDiff(entry.oid)");
+    expect(source).toContain("Open in Diff lists every file");
+    expect(source).toContain("previewStash(entry)");
+  });
+});
+
+describe("RepoPanel bringing a stash back", () => {
+  it("offers the staged state for apply and pop, off until it is ticked", () => {
+    expect(source).toContain("let restoreIndex = $state(false);");
+    expect(source).toContain('label="Restore staged state (--index)"');
+    expect(source).toContain('restoreIndex && action !== "drop" ? { restoreIndex } : {}');
+  });
+
+  it("names the branch before it makes one, and says what that does", () => {
+    const form = source.slice(source.indexOf("{#if branchingKey === stashEntryKey(entry)}"), source.indexOf("{#if previewKey === stashEntryKey(entry)}"));
+    expect(form).toContain('stashActionConsequence("branch")');
+    expect(form).toContain("disabled={busy !== null || !stashBranchName.trim()}");
+    expect(source).toContain('repoStore.stashAction("branch", entry, { branchName })');
+  });
+
+  it("forgets both when the repository changes", () => {
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    for (const line of ["restoreIndex = false;", "branchingKey = null;", 'stashBranchName = "";']) {
+      expect(reset).toContain(line);
+    }
   });
 });
 

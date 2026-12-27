@@ -26,7 +26,7 @@
 
 use crate::analyzer::deps::npm_program;
 use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::process::{capture_command, CapturedOutput};
+use crate::engine::process::{capture_project_step, CapturedOutput};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -132,7 +132,7 @@ impl CiTestScope {
 
     /// True when test steps ran only the affected files, so a pass says nothing
     /// about the rest of the suite. A fail-closed run executed the full suite.
-    fn is_narrowed(&self) -> bool {
+    pub(crate) fn is_narrowed(&self) -> bool {
         self.mode == "affected" && !self.fail_closed
     }
 
@@ -2328,6 +2328,16 @@ pub fn run_ci_local_for(
     run_ci_local_with_manifest(repo_path, attempt_task, None)
 }
 
+/// [`run_ci_local_for`] for a checkout whose own work starts at `base`: when it
+/// also has uncommitted files, the tests are chosen from both.
+pub fn run_ci_local_since(
+    repo_path: &str,
+    attempt_task: Option<&str>,
+    base: &str,
+) -> Result<CiLocalReport, CommandError> {
+    run_ci_local_seeded(repo_path, attempt_task, None, Some(base))
+}
+
 /// Runs CI:local against `repo_path`, optionally using a pre-resolved DevMap
 /// affected-test manifest (such as one computed before checking out a candidate
 /// commit into a clean scratch worktree).
@@ -2335,6 +2345,62 @@ pub fn run_ci_local_with_manifest(
     repo_path: &str,
     attempt_task: Option<&str>,
     pre_resolved: Option<&PreResolvedTestManifest>,
+) -> Result<CiLocalReport, CommandError> {
+    run_ci_local_seeded(repo_path, attempt_task, pre_resolved, None)
+}
+
+/// The changed files that choose the affected tests: what is uncommitted and,
+/// with a `base`, what was committed since it.
+///
+/// A checkout with nothing uncommitted gets no seeds even with a `base`, so it
+/// runs the full suite. `Err` is why the set is not known; a part of it must
+/// never pass for the whole.
+fn changed_seeds(repo: &Path, repo_path: &str, base: Option<&str>) -> Result<Vec<String>, String> {
+    let statuses = crate::engine::git_reader::GitReader::get_status(repo_path).map_err(|e| {
+        format!(
+            "could not read git status to seed affected tests: {e}",
+            e = e.message()
+        )
+    })?;
+    let mut seeds = seed_paths_from_statuses(&statuses);
+    let Some(base) = base.filter(|_| !seeds.is_empty()) else {
+        return Ok(seeds);
+    };
+    let committed = git_text(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=none",
+            base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "couldn't read what was committed since {base} to seed affected tests: {e}",
+            e = e.message()
+        )
+    })?;
+    seeds.extend(
+        committed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned),
+    );
+    seeds.sort();
+    seeds.dedup();
+    Ok(seeds)
+}
+
+fn run_ci_local_seeded(
+    repo_path: &str,
+    attempt_task: Option<&str>,
+    pre_resolved: Option<&PreResolvedTestManifest>,
+    base: Option<&str>,
 ) -> Result<CiLocalReport, CommandError> {
     let repo = validate_repo(repo_path)?;
     let ci_cfg = load_declarative_ci_config(&repo)?;
@@ -2359,9 +2425,9 @@ pub fn run_ci_local_with_manifest(
             plan_ci_from_affected(&repo, &manifest.seeds, &manifest.affected, use_nextest)
         }
     } else {
-        let seeds = match crate::engine::git_reader::GitReader::get_status(repo_path) {
-            Ok(statuses) => seed_paths_from_statuses(&statuses),
-            Err(e) => {
+        let seeds = match changed_seeds(&repo, repo_path, base) {
+            Ok(seeds) => seeds,
+            Err(reason) => {
                 // Not knowing the changed-file set is the same class of failure as
                 // an unmatched seed: never narrow tests on a guess.
                 let mut steps = plan_ci_steps(&repo);
@@ -2372,10 +2438,6 @@ pub fn run_ci_local_with_manifest(
                     );
                 }
                 apply_nextest_if_installed(&mut steps, use_nextest);
-                let reason = format!(
-                    "could not read git status to seed affected tests: {e}",
-                    e = e.message()
-                );
                 annotate_full_suite_steps(&mut steps, &reason);
                 let plan = CiPlan {
                     steps,
@@ -2604,13 +2666,8 @@ fn finish_run(
             return (Err(refusal.into()), duration_ms);
         }
 
-        let outcome = capture_command(
-            &step.program,
-            &arg_refs,
-            Some(repo),
-            STEP_TIMEOUT,
-            &step_env_refs,
-        );
+        let outcome =
+            capture_project_step(&step.program, &arg_refs, repo, STEP_TIMEOUT, &step_env_refs);
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (outcome, duration_ms)
     });
@@ -4170,6 +4227,86 @@ mod verification_note_tests {
         r.test_scope =
             CiTestScope::affected(vec!["tests/foo.rs".into()], vec!["src/foo.rs".into()]);
         r
+    }
+
+    /// A commit that renames `a.txt` and adds a file, then an uncommitted file.
+    /// Returns the commit before them.
+    fn commit_then_edit(dir: &Path) -> String {
+        let base = head(dir);
+        std::fs::rename(dir.join("a.txt"), dir.join("renamed.txt")).unwrap();
+        std::fs::write(dir.join("committed.rs"), "pub fn a() {}\n").unwrap();
+        for args in [&["add", "-A"][..], &["commit", "-m", "c1"][..]] {
+            let mut cmd = std::process::Command::new("git");
+            let out = crate::test_support::pin_git(&mut cmd)
+                .args(args)
+                .current_dir(dir)
+                .output_locked()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+        std::fs::write(dir.join("wip.rs"), "pub fn wip() {}\n").unwrap();
+        base
+    }
+
+    /// Tests picked from the uncommitted file alone say nothing about the
+    /// commits before it.
+    #[test]
+    fn a_base_adds_the_committed_files_to_the_uncommitted_ones() {
+        let dir = repo();
+        let path = dir.path().to_str().unwrap();
+        let base = commit_then_edit(dir.path());
+        assert_eq!(
+            changed_seeds(dir.path(), path, Some(&base)).unwrap(),
+            ["a.txt", "committed.rs", "renamed.txt", "wip.rs"]
+        );
+        assert_eq!(
+            changed_seeds(dir.path(), path, None).unwrap(),
+            ["wip.rs"],
+            "without a base only git status is read, as before"
+        );
+
+        std::fs::remove_file(dir.path().join("wip.rs")).unwrap();
+        assert!(
+            changed_seeds(dir.path(), path, Some(&base))
+                .unwrap()
+                .is_empty(),
+            "a clean checkout keeps the full suite"
+        );
+    }
+
+    #[test]
+    fn a_base_that_cannot_be_read_is_not_an_empty_diff() {
+        let dir = repo();
+        let path = dir.path().to_str().unwrap();
+        commit_then_edit(dir.path());
+        for base in ["", "0123456789012345678901234567890123456789"] {
+            let why = changed_seeds(dir.path(), path, Some(base)).expect_err("no such commit");
+            assert!(why.contains("committed since"), "{base:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_run_since_a_base_is_scoped_by_both() {
+        let dir = repo();
+        std::fs::create_dir_all(dir.path().join(".waylode")).unwrap();
+        std::fs::write(
+            dir.path().join(".waylode/ci.toml"),
+            "replace_auto = true\n\n[[step]]\nname = \"Toolchain\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        let base = commit_then_edit(dir.path());
+        crate::test_support::trust_repo(dir.path());
+        let path = dir.path().to_str().unwrap();
+
+        let run =
+            run_ci_local_since(path, None, &base).unwrap_or_else(|e| panic!("{}", e.message()));
+        for file in ["committed.rs", "wip.rs"] {
+            assert!(
+                run.test_scope.seeds.iter().any(|seed| seed == file),
+                "{file}: {:?}",
+                run.test_scope
+            );
+        }
     }
 
     /// A narrowed run's note must not read as a full-suite pass.

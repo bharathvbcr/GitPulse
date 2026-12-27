@@ -106,6 +106,8 @@ export interface ToolConfigView {
     shared_checkout_guard?: SharedCheckoutGuardMode;
     cross_worktree_claim_guard?: SharedCheckoutGuardMode;
     turn_checkpoints?: { enabled: boolean };
+    /** Which tool families agents are given; the page changes only `delegation`. */
+    mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {
       speculative_train_enabled: boolean;
       speculative_train_depth: number;
@@ -234,8 +236,15 @@ export function getToolConfig(): Promise<ToolConfigView> {
   return invoke<ToolConfigView>("cmd_tool_config_get");
 }
 
-export function saveToolConfig(config: ToolConfigView["config"]): Promise<ToolConfigView> {
-  return invoke<ToolConfigView>("cmd_tool_config_save", { config });
+/**
+ * `base` is the config `config` was made from. Rust then leaves the settings an
+ * organization can lock as the person has them, unless `config` changed them.
+ */
+export function saveToolConfig(
+  config: ToolConfigView["config"],
+  base: ToolConfigView["config"] | null,
+): Promise<ToolConfigView> {
+  return invoke<ToolConfigView>("cmd_tool_config_save", { config, base });
 }
 
 export function getToolLadder(tool: ExternalTool): Promise<LadderAssessment> {

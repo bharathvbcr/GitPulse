@@ -229,3 +229,42 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(source).toMatch(/only while it sits on its parent's current tip/);
   });
 });
+
+describe("CodeStackViewer stack sync", () => {
+  it("retargets a pull request through the gate instead of handing over a command to paste", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(run).toContain('{ kind: "edit", number, base: item.baseBranch }');
+    expect(run).toContain("await fillStackTables(plan, created, {");
+    expect(run).toContain('if (item.action === "create" && !created.has(item.branch)) {');
+    expect(source).not.toContain("gh pr edit");
+    const send = source.slice(source.indexOf("async function sendPrAction"), source.indexOf("async function executeSubmitStack"));
+    expect(send).toContain('"cmd_github_pr_action", { repoPath, action, repository }');
+    // The repository the plan was read from, not whichever is chosen by then.
+    expect(run).toContain('const repository = stackPrTarget?.repository ?? "";');
+    expect(send).toContain("harnessStore.recordVerdict(res.policy, repoPath)");
+  });
+});
+
+describe("CodeStackViewer stack sync without a confirmed repository", () => {
+  it("refuses before the first push", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    const refusal = run.indexOf("if (!repository) {");
+    expect(refusal).toBeGreaterThan(-1);
+    expect(run.slice(refusal, run.indexOf("}", refusal))).toContain("nothing was pushed or changed");
+    expect(refusal).toBeLessThan(run.indexOf("repoStore.push("));
+    expect(refusal).toBeLessThan(run.indexOf("repoStore.checkoutBranch("));
+  });
+});
+
+describe("CodeStackViewer pull requests", () => {
+  const preview = source.slice(source.indexOf("async function openSubmitStackPreview"), source.indexOf("async function executeSubmitStack"));
+
+  it("says what the read missed, on the plan itself, for a resolved failure and a thrown one", () => {
+    expect(preview).toContain("submitReadNote = stackReadNote(ctx);");
+    expect(preview).toContain('submitReadNote = stackReadNote(null, describeError(error, "stack"));');
+    expect(source).toContain('data-testid="stack-submit-read-note"');
+    // Running the plan clears its own notices; the doubt about the plan stands.
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(run).not.toContain("submitReadNote");
+  });
+});

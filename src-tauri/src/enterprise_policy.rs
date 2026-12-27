@@ -2,8 +2,9 @@
 //! OS-managed, admin-owned directory:
 //!
 //! - macOS: `/Library/Application Support/Waylode/managed/policy.json`
-//! - Windows: `%ProgramData%\Waylode\managed\policy.json`
 //! - Linux: `/etc/waylode/policy.json`
+//! - Windows: `Waylode\managed\policy.json` in the machine's `ProgramData`. A
+//!   file there that is not an administrator's is passed over.
 //!
 //! Security model:
 //! - Symlinks and non-admin-owned or non-admin-writable files/directories are
@@ -13,20 +14,28 @@
 //! - Security-sensitive consumers (such as `desktop::updater`) fail closed on
 //!   [`PolicyLoadOutcome::Rejected`] so a tampered or misconfigured managed
 //!   policy cannot silently re-enable updates or unlock channels.
+//!   `tool_config` does the same: with a rejected policy its settings cannot be
+//!   read, and the gated MCP tools are refused.
+//! - Settings locked by `locked_tool_config` are enforced by [`locks`].
 
 use crate::isolation::effective::{
-    is_admin_owned_non_writable, managed_enterprise_dirs, verify_managed_paths_ownership,
+    is_admin_owned_non_writable, managed_dirs_for, verify_managed_paths_ownership,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use url::Url;
 
-/// Managed enterprise policy file name inside [`managed_enterprise_dirs`].
+pub mod locks;
+
+/// Managed enterprise policy file name inside the managed directories.
 pub const ENTERPRISE_POLICY_FILE: &str = "policy.json";
 
 /// Supported `policy.json` schema version.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
+
+/// The channels `pinned_channel` can name, without the legacy names it also takes.
+pub const PINNABLE_CHANNELS: &[&str] = &["oss-stable", "oss-beta", "labs-stable", "labs-beta"];
 
 /// Maximum bytes read from `policy.json` (1 MiB) to bound startup I/O.
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
@@ -52,10 +61,14 @@ pub struct EnterprisePolicy {
     /// Optional HTTPS base URL for an enterprise update mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_update_base_url: Option<String>,
-    /// Partial JSON object of `ToolConfig` fields locked by IT policy and
-    /// overlaid onto user-writable `tools.json` during `tool_config::load()`.
+    /// Settings of the user-writable `tools.json` that the policy decides, in the
+    /// shape they have there. Only those in [`locks::LOCKABLE`] can be locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_tool_config: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Keys this build does not know. They are reported, not refused: refusing
+    /// the file would also block updates over a key a newer build understands.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for EnterprisePolicy {
@@ -66,6 +79,7 @@ impl Default for EnterprisePolicy {
             pinned_channel: None,
             custom_update_base_url: None,
             locked_tool_config: None,
+            unknown: serde_json::Map::new(),
         }
     }
 }
@@ -155,7 +169,102 @@ fn validate_policy(mut policy: EnterprisePolicy) -> Result<EnterprisePolicy, Str
 /// Loads `policy.json` from the OS managed directories, enforcing symlink
 /// refusal and admin-ownership / non-writable checks.
 pub fn load_enterprise_policy() -> PolicyLoadOutcome {
-    load_enterprise_policy_in_dirs(&managed_enterprise_dirs(), is_admin_owned_non_writable)
+    #[cfg(test)]
+    if let Some(dir) = test_managed::dir() {
+        return load_enterprise_policy_in_dirs(&[dir], |_| Ok(true));
+    }
+    let outcome = load_enterprise_policy_in_dirs(
+        &managed_dirs_for(ENTERPRISE_POLICY_FILE),
+        is_admin_owned_non_writable,
+    );
+    warn_once_per_reason(&outcome);
+    outcome
+}
+
+/// Logs a rejection when it is new. Settings reads load the policy every few
+/// seconds, and the same line each time would bury the rest of the log.
+fn warn_once_per_reason(outcome: &PolicyLoadOutcome) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let reason = match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => Some(reason.clone()),
+        PolicyLoadOutcome::Absent | PolicyLoadOutcome::Loaded { .. } => None,
+    };
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last != reason {
+        if let Some(reason) = &reason {
+            log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
+        }
+        *last = reason;
+    }
+}
+
+/// Reads the text of a policy file, refusing one over [`MAX_POLICY_BYTES`].
+pub fn read_policy_text(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    if (text.len() as u64) > MAX_POLICY_BYTES {
+        return Err(format!(
+            "enterprise policy '{}' exceeds {MAX_POLICY_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(text)
+}
+
+/// Parses and validates the text of a `policy.json`, as [`load_enterprise_policy`]
+/// does once the file's ownership has been checked.
+pub fn parse_policy(text: &str) -> Result<EnterprisePolicy, String> {
+    validate_policy(serde_json::from_str(text).map_err(|err| format!("malformed JSON: {err}"))?)
+}
+
+/// The verdict on a policy that is not installed.
+#[derive(Debug, Serialize)]
+pub struct PolicyCheck {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub locked_settings: Vec<locks::LockedSetting>,
+    pub problems: Vec<String>,
+}
+
+/// What [`parse_policy`]'s answer would mean once installed.
+pub fn check_policy(parsed: Result<EnterprisePolicy, String>) -> PolicyCheck {
+    match parsed {
+        Ok(policy) => {
+            let problems = policy_problems(&policy);
+            let outcome = PolicyLoadOutcome::Loaded {
+                policy,
+                path: PathBuf::new(),
+            };
+            PolicyCheck {
+                ok: problems.is_empty(),
+                error: None,
+                locked_settings: locks::ActiveLocks::from_outcome(&outcome).settings(),
+                problems,
+            }
+        }
+        Err(error) => PolicyCheck {
+            ok: false,
+            error: Some(error),
+            locked_settings: Vec::new(),
+            problems: Vec::new(),
+        },
+    }
+}
+
+/// Every entry of `policy` that is not in force, with the reason.
+pub fn policy_problems(policy: &EnterprisePolicy) -> Vec<String> {
+    policy
+        .unknown
+        .keys()
+        .map(|key| format!("\"{key}\" is not a policy key this version knows"))
+        .chain(locks::locks_of(policy).1)
+        .collect()
 }
 
 /// Testable core of [`load_enterprise_policy`] accepting explicit directories
@@ -171,7 +280,6 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 let reason = format!("failed to stat '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
                 return PolicyLoadOutcome::Rejected { path, reason };
             }
         };
@@ -181,7 +289,6 @@ where
                 "enterprise policy '{}' is a symlink and is refused",
                 path.display()
             );
-            log::warn!(target: "enterprise_policy", "{reason}");
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
@@ -190,72 +297,204 @@ where
                 "enterprise policy '{}' is not a regular file",
                 path.display()
             );
-            log::warn!(target: "enterprise_policy", "{reason}");
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
         if let Err(reason) = verify_managed_paths_ownership(dir, &[&path], &ownership_check) {
-            log::warn!(
-                target: "enterprise_policy",
-                "rejecting enterprise policy '{}': {reason}",
-                path.display()
-            );
             return PolicyLoadOutcome::Rejected { path, reason };
         }
 
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(err) => {
-                let reason = format!("failed to open '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
+        return match read_policy_text(&path).and_then(|text| {
+            parse_policy(&text).map_err(|err| format!("'{}': {err}", path.display()))
+        }) {
+            Ok(policy) => PolicyLoadOutcome::Loaded { policy, path },
+            Err(reason) => PolicyLoadOutcome::Rejected { path, reason },
         };
-
-        let mut buf = String::new();
-        if let Err(err) = file.take(MAX_POLICY_BYTES + 1).read_to_string(&mut buf) {
-            let reason = format!("failed to read '{}': {err}", path.display());
-            log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-            return PolicyLoadOutcome::Rejected { path, reason };
-        }
-        if (buf.len() as u64) > MAX_POLICY_BYTES {
-            let reason = format!(
-                "enterprise policy '{}' exceeds {MAX_POLICY_BYTES} bytes",
-                path.display()
-            );
-            log::warn!(target: "enterprise_policy", "{reason}");
-            return PolicyLoadOutcome::Rejected { path, reason };
-        }
-
-        let parsed: EnterprisePolicy = match serde_json::from_str(&buf) {
-            Ok(p) => p,
-            Err(err) => {
-                let reason = format!("malformed JSON in '{}': {err}", path.display());
-                log::warn!(target: "enterprise_policy", "rejecting managed policy: {reason}");
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
-        };
-
-        match validate_policy(parsed) {
-            Ok(policy) => return PolicyLoadOutcome::Loaded { policy, path },
-            Err(reason) => {
-                log::warn!(
-                    target: "enterprise_policy",
-                    "rejecting invalid enterprise policy '{}': {reason}",
-                    path.display()
-                );
-                return PolicyLoadOutcome::Rejected { path, reason };
-            }
-        }
     }
 
     PolicyLoadOutcome::Absent
+}
+
+/// Which managed `policy.json` there is, with its modification time and
+/// length, so a cached reading of it is dropped once it is added, changed or
+/// removed. `None` when there is none; one that cannot be examined still counts.
+pub(crate) type PolicyStamp = Option<(PathBuf, Option<(std::time::SystemTime, u64)>)>;
+
+pub(crate) fn managed_policy_stamp() -> PolicyStamp {
+    #[cfg(test)]
+    if let Some(dir) = test_managed::dir() {
+        return policy_stamp_in_dirs(&[dir]);
+    }
+    policy_stamp_in_dirs(&managed_dirs_for(ENTERPRISE_POLICY_FILE))
+}
+
+fn policy_stamp_in_dirs(dirs: &[PathBuf]) -> PolicyStamp {
+    dirs.iter().find_map(|dir| {
+        let path = dir.join(ENTERPRISE_POLICY_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let stamp = meta.modified().ok().map(|at| (at, meta.len()));
+                Some((path, stamp))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some((path, None)),
+        }
+    })
+}
+
+/// Lays the admin-locked fields of `locked` over `base`. Objects merge key by
+/// key, so locking one field leaves its neighbours to the user; any other value
+/// replaces the user's.
+pub(crate) fn merge_json_overlay(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value::Object;
+    for (key, value) in locked {
+        match (base.get_mut(key), value) {
+            (Some(Object(base)), Object(locked)) => merge_json_overlay(base, locked),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The reverse of [`merge_json_overlay`], for a save: puts what `saved` holds
+/// for each locked field back into `next`, so a policy's values are not written
+/// into the user's own file, where they would outlast the policy.
+pub(crate) fn keep_saved_fields(
+    next: &mut serde_json::Map<String, serde_json::Value>,
+    saved: &serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value::Object;
+    let empty = serde_json::Map::new();
+    for (key, value) in locked {
+        // A block left out of either side is one at its defaults.
+        let saved_block = match saved.get(key) {
+            Some(Object(block)) => Some(block),
+            None => Some(&empty),
+            Some(_) => None,
+        };
+        if let (Object(locked), Some(saved_block)) = (value, saved_block) {
+            let block = next
+                .entry(key.clone())
+                .or_insert_with(|| Object(serde_json::Map::new()));
+            if let Object(block) = block {
+                keep_saved_fields(block, saved_block, locked);
+                if block.is_empty() && !saved.contains_key(key) {
+                    next.remove(key);
+                }
+                continue;
+            }
+        }
+        match saved.get(key) {
+            Some(kept) => next.insert(key.clone(), kept.clone()),
+            None => next.remove(key),
+        };
+    }
+}
+
+/// A managed directory for the current test thread, in place of the machine's,
+/// which only an administrator can write.
+#[cfg(test)]
+pub(crate) mod test_managed {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn dir() -> Option<PathBuf> {
+        DIR.with_borrow(Clone::clone)
+    }
+
+    /// Puts the machine's own directory back when dropped.
+    pub(crate) struct Managed;
+
+    impl Managed {
+        pub(crate) fn at(dir: &Path) -> Self {
+            DIR.set(Some(dir.to_path_buf()));
+            Self
+        }
+    }
+
+    impl Drop for Managed {
+        fn drop(&mut self) {
+            DIR.set(None);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn object(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_locked_field_leaves_its_neighbours_and_a_save_puts_the_users_value_back() {
+        let saved = object(json!({
+            "devmap": { "binary": "/opt/devmap", "disabled": false },
+            "list": [1, 2]
+        }));
+        let locked = object(json!({
+            "devmap": { "disabled": true },
+            "list": [3],
+            "left_out": { "switch": true },
+            "scalar": "x"
+        }));
+        let mut in_force = saved.clone();
+        merge_json_overlay(&mut in_force, &locked);
+        assert_eq!(
+            in_force,
+            object(json!({
+                "devmap": { "binary": "/opt/devmap", "disabled": true },
+                "list": [3],
+                "left_out": { "switch": true },
+                "scalar": "x"
+            }))
+        );
+
+        let mut next = in_force;
+        keep_saved_fields(&mut next, &saved, &locked);
+        assert_eq!(next, saved);
+
+        // The user's own change beside a locked field is kept, also in a block
+        // the file did not have.
+        let mut next = object(json!({
+            "devmap": { "binary": "/new/devmap", "disabled": true },
+            "list": [3],
+            "left_out": { "switch": true, "mine": 1 }
+        }));
+        keep_saved_fields(&mut next, &saved, &locked);
+        assert_eq!(
+            next,
+            object(json!({
+                "devmap": { "binary": "/new/devmap", "disabled": false },
+                "list": [1, 2],
+                "left_out": { "mine": 1 }
+            }))
+        );
+    }
+
+    #[test]
+    fn the_stamp_follows_the_policy_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirs = [dir.path().join("none"), dir.path().to_path_buf()];
+        assert_eq!(policy_stamp_in_dirs(&dirs), None);
+        let path = dir.path().join(ENTERPRISE_POLICY_FILE);
+        std::fs::write(&path, "{}").unwrap();
+        let first = policy_stamp_in_dirs(&dirs);
+        assert!(first.is_some());
+        std::fs::write(&path, "{   }").unwrap();
+        assert_ne!(policy_stamp_in_dirs(&dirs), first);
+    }
 
     #[test]
     fn absent_policy_returns_absent() {

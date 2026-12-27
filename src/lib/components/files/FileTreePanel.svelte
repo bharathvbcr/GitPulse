@@ -26,12 +26,17 @@
   import FileCode from "@lucide/svelte/icons/file-code";
   import Eye from "@lucide/svelte/icons/eye";
   import Columns from "@lucide/svelte/icons/columns";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import MoreVertical from "@lucide/svelte/icons/more-vertical";
   import Check from "@lucide/svelte/icons/check";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import FoldVertical from "@lucide/svelte/icons/fold-vertical";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import X from "@lucide/svelte/icons/x";
+  import Bot from "@lucide/svelte/icons/bot";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import ListPlus from "@lucide/svelte/icons/list-plus";
+  import Send from "@lucide/svelte/icons/send";
   import PencilLine from "@lucide/svelte/icons/pencil-line";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import TextSearch from "@lucide/svelte/icons/text-search";
@@ -92,7 +97,7 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { runBatchDiscard } from "../../files/discardFlow";
+  import { runBatchDiscard, runFileDiscard } from "../../files/discardFlow";
   import { toastStore } from "../../stores/toastStore";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
@@ -110,11 +115,27 @@
   import EmptyState from "../EmptyState.svelte";
   import LanguageLogo from "../LanguageLogo.svelte";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
+  import { startFileDrag } from "../../files/fileDrag";
+  import { openFileInCode } from "../../files/openInCode";
+  import { openFileInDock } from "../../files/openInDock";
+  import { publishPathMove } from "../../files/pathMoves";
+  import {
+    addFilesToTray,
+    agentFileActivity,
+    describeTray,
+    editsIn,
+    editTitle,
+    MAX_EDITED_FILES,
+    rangeKeys,
+    sendRowsToAgent,
+  } from "../../files/agentFileActivity";
 
   let {
     repoPath = null,
     onSelectFile,
     onPinFile,
+    onOpenChanges,
+    onOpenToSide,
     onOpenRepo,
     supportsBrowseFolder = false,
     selectedFile = null,
@@ -134,6 +155,10 @@
      */
     onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;
     onPinFile?: (path: string) => void;
+    /** Shows a changed file's diff in the host; without it the menu has no "Open changes". */
+    onOpenChanges?: (path: string) => void;
+    /** Opens a file beside the current one; without it the menu has no "Open to the side". */
+    onOpenToSide?: (path: string) => void;
     /** Optional callback for switching to another Git repository (e.g. pasted external repo path). */
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
     /** True when the host opens files from `$explorerBrowseFolder` itself (e.g. FileViewer / SidebarExplorerPane). */
@@ -206,6 +231,15 @@
   let collapsed = $state<Record<string, boolean>>({});
   let selectedIndex = $state<number>(-1);
   let locatePath = $state<string | null>(null);
+
+  /**
+   * Rows picked together with Ctrl/Cmd click, Shift click or Shift+arrows, by
+   * row key. Separate from the open file and from the cursor (`selectedIndex`),
+   * so picking opens nothing and a plain click still previews. Empty almost
+   * always, and nothing below walks the rows while it is.
+   */
+  let picked = $state.raw<ReadonlySet<string>>(new Set());
+  let pickAnchor: string | null = null;
 
   let contextMenuRow = $state<FileRow | null>(null);
   let menuAnchor = $state<{ x: number; y: number } | null>(null);
@@ -976,7 +1010,43 @@
     closeContextMenu();
   }
 
+  function clearPicked() {
+    pickAnchor = null;
+    if (picked.size > 0) picked = new Set();
+  }
+
+  // Only what is on screen is acted on: a filter or a fold that hides a picked
+  // row takes it out of the count and out of what is sent.
+  const pickedRows = $derived(picked.size === 0 ? [] : rows.filter((row) => picked.has(row.key)));
+
+  function pickTo(index: number) {
+    if (index < 0 || index >= rows.length) return;
+    pickAnchor ??= rows[selectedIndex]?.key ?? rows[index].key;
+    picked = rangeKeys(rows, pickAnchor, index);
+    selectedIndex = index;
+    ensureVisible(index);
+  }
+
+  function togglePicked(index: number) {
+    const key = rows[index].key;
+    const next = new Set(picked);
+    // The first Ctrl/Cmd click adds to the row the cursor is on, as in VS Code.
+    const cursor = rows[selectedIndex];
+    if (next.size === 0 && cursor && cursor.key !== key) next.add(cursor.key);
+    if (!next.delete(key)) next.add(key);
+    picked = next;
+    pickAnchor = key;
+    selectedIndex = index;
+  }
+
+  function handleRowClick(row: FileRow, index: number, event: MouseEvent) {
+    if (event.shiftKey) pickTo(index);
+    else if (event.ctrlKey || event.metaKey) togglePicked(index);
+    else rowAction(row);
+  }
+
   function rowAction(row: FileRow) {
+    clearPicked();
     selectedIndex = rows.findIndex((candidate) => candidate.key === row.key);
     if (row.kind === "dir") {
       toggle(row.path);
@@ -1012,6 +1082,8 @@
   ) {
     event.preventDefault();
     event.stopPropagation();
+    // On a picked row the menu is for all of them; anywhere else it is for that row.
+    if (!picked.has(row.key)) clearPicked();
     selectedIndex = rows.findIndex((candidate) => candidate.key === row.key);
     const eventAnchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const anchor = keyboardAnchor ?? eventAnchor;
@@ -1070,6 +1142,7 @@
   $effect(() => {
     effectiveRepoPath;
     untrack(() => closeContextMenu());
+    untrack(clearPicked);
   });
 
   function handleMenuKeydown(e: KeyboardEvent) {
@@ -1100,6 +1173,7 @@
   }
 
   function moveTreeSelection(index: number) {
+    clearPicked();
     if (rows.length === 0) {
       selectedIndex = -1;
       return;
@@ -1111,6 +1185,32 @@
   function parentRowIndex(index: number): number {
     return parentDirectoryRowIndex(rows, index);
   }
+
+  // A browsed folder is not a checkout an agent works in, so nothing is sent from one.
+  const canSend = $derived(!isBrowseFolder && Boolean(effectiveRepoPath));
+
+  async function sendToAgent(chosen: readonly FileRow[]) {
+    closeContextMenu();
+    const checkout = effectiveRepoPath;
+    if (!checkout) return;
+    await sendRowsToAgent(chosen, checkout);
+  }
+
+  async function addToContextTray(chosen: readonly FileRow[]) {
+    closeContextMenu();
+    // The tray belongs to the repository in front; each entry names its checkout.
+    const repo = $currentRepoPath;
+    const checkout = effectiveRepoPath;
+    if (!repo || !checkout) return;
+    const outcome = await addFilesToTray(chosen.map((row) => row.path), repo, checkout);
+    if (outcome.refused.length > 0) toastStore.warning(describeTray(outcome));
+    else toastStore.info(describeTray(outcome));
+  }
+
+  // Files an agent reported editing in the checkout on show. Read once here for
+  // the whole tree; a row only looks itself up.
+  agentFileActivity.start();
+  const agentEdits = $derived(editsIn($agentFileActivity, isBrowseFolder ? null : effectiveRepoPath));
 
   async function copyPath(path: string) {
     closeContextMenu();
@@ -1242,6 +1342,19 @@
     await loadFiles(repo, true);
   }
 
+  /** The row's file on the Code page, whichever surface this tree is on and whatever its clicks open. */
+  function openInCodeView(path: string) {
+    closeContextMenu();
+    // A plain folder has no repository to bring forward; its host shows it.
+    if (isBrowseFolder || !effectiveRepoPath) chooseFile(path);
+    else void openFileInCode({ root: effectiveRepoPath, path });
+  }
+
+  function openInDock(path: string, mode: "tab" | "split") {
+    closeContextMenu();
+    if (effectiveRepoPath) void openFileInDock(path, effectiveRepoPath, mode);
+  }
+
   /**
    * Rename or move a file or folder. The backend decides between a staged
    * `git mv` (tracked) and a plain rename (untracked) and gates whichever it
@@ -1262,6 +1375,7 @@
     if (!to || to === row.path) return;
     const moved = await repoStore.movePath(row.path, to, scope.target, scope.repoPath);
     if (!reportFailure(moved, "Couldn't move it")) return;
+    publishPathMove(repo, row.path, to);
     // The mutation ran in the repository asked about; what follows reads the
     // one this panel shows now.
     if (!stillShowing(scope)) return;
@@ -1347,16 +1461,7 @@
   async function discardFile(path: string) {
     closeContextMenu();
     if (isOverrideRepo) return;
-    // The repository this file belongs to, held across the confirm.
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    await runFileDiscard({ store: repoStore, ask: askConfirm, say: toastStore.add, path });
   }
 
   // Only the open checkout's changes are listed: a tree of another folder offers no discard.
@@ -1445,6 +1550,11 @@
         closeContextMenu({ restoreFocus: true });
         return;
       }
+      if (picked.size > 0 && !(e.target instanceof HTMLInputElement)) {
+        e.preventDefault();
+        clearPicked();
+        return;
+      }
       if (query) {
         e.preventDefault();
         query = "";
@@ -1454,6 +1564,17 @@
       }
     }
     if (e.target instanceof HTMLInputElement && e.key !== "ArrowDown" && e.key !== "ArrowUp") {
+      return;
+    }
+    if (
+      e.shiftKey &&
+      (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+      !(e.target instanceof HTMLInputElement) &&
+      rows.length > 0
+    ) {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      pickTo(Math.max(0, Math.min(selectedIndex + step, rows.length - 1)));
       return;
     }
     if (e.key === "ArrowDown") {
@@ -1547,6 +1668,8 @@
     const target = locatePath;
     if (!target) return;
     const idx = rows.findIndex((row) => row.path === target);
+    // Before the first listing the rows are the changed files alone, so the row is missing or its place is wrong.
+    if (!hasLoaded && !errorMsg) return;
     untrack(() => {
       if (idx < 0) {
         locatePath = null;
@@ -1624,6 +1747,17 @@
             class="text-faint">/{listedPaths.length}</span
           >{/if}
       </span>
+      {#if pickedRows.length > 0}
+        <span class="text-micro text-accent whitespace-nowrap" role="status" data-testid="file-tree-picked"
+          >{pickedRows.length} selected</span>
+      {/if}
+      {#if agentEdits.dropped > 0}
+        <span
+          class="text-micro text-warn whitespace-nowrap"
+          data-testid="agent-edits-dropped"
+          title="Agents edited more than {MAX_EDITED_FILES} files here. The {agentEdits.dropped} oldest markers were left out."
+        >Agent markers partial</span>
+      {/if}
     </div>
     <div class="flex flex-wrap items-center justify-end gap-0.5 min-w-0 ml-auto">
       {#if !isBrowseFolder}
@@ -1996,6 +2130,7 @@
     class="flex-1 min-h-0 relative"
     role="tree"
     aria-label="Workspace files"
+    aria-multiselectable="true"
     aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
       ? treeItemId(rows[selectedIndex])
       : undefined}
@@ -2043,6 +2178,8 @@
           {#snippet row(r, index)}
             {#if r}
               {@const isOpen = effectiveSelected === r.path}
+              {@const isPicked = picked.has(r.key)}
+              {@const agentEdit = r.kind === "file" ? agentEdits.files.get(r.path) : undefined}
               {@const isCursor = rows[selectedIndex]?.key === r.key}
               {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
               {@const changeKind = classifyFileChange(status)}
@@ -2052,29 +2189,25 @@
                 role="treeitem"
                 tabindex="-1"
                 draggable="true"
-                aria-selected={isOpen}
+                aria-selected={picked.size > 0 ? isPicked : isOpen}
                 aria-level={r.depth + 1}
                 aria-setsize={rows.length}
                 aria-posinset={index + 1}
                 aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
                 ondragstart={(e) => {
-                  const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
-                  const sep = base.includes("\\") ? "\\" : "/";
-                  const fullPath = base ? `${base}${sep}${r.path}` : r.path;
-                  e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
-                  e.dataTransfer?.setData("text/plain", r.path);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-                  terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
+                  startFileDrag(e.dataTransfer, terminalDropZones, effectiveRepoPath ?? "", [{ path: r.path, kind: r.kind }]);
                 }}
                 ondragend={() => {
                   terminalDropZones.endInAppDrag();
                 }}
-                onclick={() => rowAction(r)}
-                ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
+                onclick={(e) => handleRowClick(r, index, e)}
+                ondblclick={(e) => { if (r.kind === "file" && !e.shiftKey && !e.ctrlKey && !e.metaKey) pinFile(r.path); }}
                 onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
                 oncontextmenu={(e) => openContextMenu(r, e)}
                 style="height: {ROW_HEIGHT}px;"
-                class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
+                class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isPicked
+                  ? 'bg-accent/25 text-textPrimary'
+                  : isOpen
                   ? 'bg-accent/15 text-textPrimary'
                   : isCursor
                     ? 'bg-surfaceHover text-textPrimary'
@@ -2149,6 +2282,15 @@
 
                 <!-- Right: Git Status Badge & Churn -->
                 <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
+                  {#if agentEdit}
+                    <span
+                      class="gp-chip shrink-0"
+                      data-tone="info"
+                      data-kind="count"
+                      data-testid="agent-edit-marker"
+                      title={editTitle(agentEdit)}
+                    ><Bot size={10} aria-hidden="true" /><span>Agent</span></span>
+                  {/if}
                   {#if status && changeKind !== "clean"}
                     <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
                     {@const churnTitle = understatedChurnTitle(status)}
@@ -2207,6 +2349,33 @@
     class="fixed min-w-52 max-h-[calc(100vh-1rem)] overflow-y-auto gp-menu gp-pop text-xs text-textPrimary py-1"
     style="z-index: {LAYERS.MENU}"
   >
+    {#if picked.has(row.key) && pickedRows.length > 1}
+      {@const pickedFiles = pickedRows.filter((candidate) => candidate.kind === "file")}
+      <!-- Only what works on every picked row. An action on one file among
+           several picked would not say which file it means. -->
+      <div class="px-2.5 py-1 text-micro text-textMuted font-semibold">{pickedRows.length} selected</div>
+      <div class="gp-menu-sep" role="separator"></div>
+      {#if canSend}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void sendToAgent(pickedRows)}>
+          <Send size={13} class="text-accent" />
+          <span>Send {pickedRows.length} items to agent</span>
+        </button>
+        {#if pickedFiles.length > 0}
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void addToContextTray(pickedFiles)}>
+            <ListPlus size={13} class="text-accent" />
+            <span>Add {pickedFiles.length === 1 ? "1 file" : `${pickedFiles.length} files`} to context tray</span>
+          </button>
+        {/if}
+      {/if}
+      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void copyPath(pickedRows.map((candidate) => candidate.path).join("\n"))}>
+        <Copy size={13} class="text-textMuted" />
+        <span>Copy relative paths</span>
+      </button>
+      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { closeContextMenu({ restoreFocus: true }); clearPicked(); }}>
+        <X size={13} class="text-textMuted" />
+        <span>Clear selection</span>
+      </button>
+    {:else}
     <div class="px-2.5 py-1 text-micro text-textMuted font-mono truncate max-w-xs font-semibold">
       {row.path}
     </div>
@@ -2296,15 +2465,35 @@
           <span>Open SVG Code</span>
         </button>
       {:else}
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-code" onclick={() => openInCodeView(row.path)}>
           <FileCode size={13} class="text-accent" />
-          <span>Open in viewer</span>
+          <span>Open in Code</span>
+        </button>
+      {/if}
+      {#if onOpenToSide && (!isBrowseFolder || supportsBrowseFolder)}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { onOpenToSide(row.path); closeContextMenu(); }}>
+          <Columns size={13} class="text-textMuted" />
+          <span>Open to the side</span>
+        </button>
+      {/if}
+      {#if onOpenChanges && status && classifyFileChange(status) !== "clean"}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { onOpenChanges(row.path); closeContextMenu(); }}>
+          <FileDiff size={13} class="text-info" />
+          <span>Open changes</span>
         </button>
       {/if}
       {#if !isBrowseFolder}
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
           <SquareArrowOutUpRight size={13} class="text-textMuted" />
           <span>Open in editor</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-dock" onclick={() => openInDock(row.path, "tab")}>
+          <SquareTerminal size={13} class="text-textMuted" />
+          <span>Open in the dock</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-open-dock-split" onclick={() => openInDock(row.path, "split")}>
+          <Columns size={13} class="text-textMuted" />
+          <span>Open beside the terminal</span>
         </button>
 
         {#if status}
@@ -2352,6 +2541,20 @@
       {/if}
     {/if}
 
+    {#if canSend}
+      <div class="gp-menu-sep" role="separator"></div>
+      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void sendToAgent([row])}>
+        <Send size={13} class="text-accent" />
+        <span>{row.kind === "dir" ? "Send folder to agent" : "Send file to agent"}</span>
+      </button>
+      {#if row.kind === "file"}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void addToContextTray([row])}>
+          <ListPlus size={13} class="text-accent" />
+          <span>Add to context tray</span>
+        </button>
+      {/if}
+    {/if}
+
     {#if !isBrowseFolder || row.kind !== "dir"}
       <div class="gp-menu-sep" role="separator"></div>
     {/if}
@@ -2378,6 +2581,7 @@
       <FolderOpen size={13} class="text-textMuted" />
       <span>Reveal in file manager</span>
     </button>
+    {/if}
   </div>
 {/if}
 

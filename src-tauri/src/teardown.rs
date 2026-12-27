@@ -23,14 +23,25 @@ pub const TERMINAL_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Stops everything this process started, once. A second caller (a signal
 /// during a normal quit) waits for the first rather than racing it.
-pub fn run(terminals: &TerminalSessions) {
+///
+/// `hosts` begins what has to be asked of other computers, which needs new
+/// processes; what it answers waits for them, briefly, just before the sweep
+/// that refuses every one.
+pub fn run<W: FnOnce()>(terminals: &TerminalSessions, hosts: impl FnOnce() -> W) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // First: a quit has begun. Recorded now, not when teardown ends, because
         // a terminal wait or a procguard hook that wedges and is then killed
         // was still a quit somebody asked for, not a crash.
         crate::logging::crash::mark_clean_exit();
-        steps(terminals, TERMINAL_DEADLINE, || {
+        // Asked early, so a clone has the rest of the teardown to remove its
+        // staging directory before the sweep kills its git. Here and not in
+        // `steps`, which tests run beside other tests' clones.
+        let clones = crate::engine::GitWriter::cancel_all_clones();
+        if clones > 0 {
+            log::info!(target: "shutdown", "asked {clones} running clone(s) to stop");
+        }
+        steps_after(terminals, TERMINAL_DEADLINE, hosts, || {
             let sweep = crate::procguard::reap_all(crate::procguard::CHILD_GRACE);
             if sweep.is_complete() {
                 log::info!(target: "shutdown", "{}", sweep.describe());
@@ -38,6 +49,21 @@ pub fn run(terminals: &TerminalSessions) {
                 log::warn!(target: "shutdown", "{}", sweep.describe());
             }
         });
+    });
+}
+
+/// [`steps`], with `hosts` begun first, so they are asked while the rest is
+/// torn down, and waited for before the sweep.
+pub(crate) fn steps_after<W: FnOnce()>(
+    terminals: &TerminalSessions,
+    deadline: Duration,
+    hosts: impl FnOnce() -> W,
+    sweep: impl FnOnce(),
+) {
+    let hosts_answered = hosts();
+    steps(terminals, deadline, || {
+        hosts_answered();
+        sweep();
     });
 }
 

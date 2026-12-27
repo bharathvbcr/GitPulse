@@ -9,6 +9,7 @@
   import { untrack } from "svelte";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Square from "@lucide/svelte/icons/square";
+  import { DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { maviPrefs, type MaviSummaryEngine } from "../../mavi/prefs.svelte";
   import Dialog from "../Dialog.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -20,6 +21,9 @@
     title,
     working,
     hasActivity,
+    delegated = 0,
+    delegatedUnknown = false,
+    canResume = true,
     onConfirm,
     onclose,
   }: {
@@ -27,6 +31,12 @@
     title: string;
     working: boolean;
     hasActivity: boolean;
+    /** Threads it delegated that are still running: they end with it. */
+    delegated?: number;
+    /** The list of them has not been read, so there may be more. */
+    delegatedUnknown?: boolean;
+    /** Whether this agent can pick its conversation up again. */
+    canResume?: boolean;
     onConfirm: (options: { summarize: boolean; engine: MaviSummaryEngine; model: string }) => void;
     onclose?: () => void;
   } = $props();
@@ -69,12 +79,21 @@
 
   {#if working}
     <div class="gp-notice text-meta mx-0" data-tone="warn" role="status">
-      A turn is running. Ending the agent stops it and closes its process; the conversation is kept and can be resumed. To stop only this turn, use Stop beside the message box.
+      A turn is running. Ending the agent stops it and closes its process; {canResume ? "the conversation is kept and can be resumed" : "the messages stay readable, but this agent can't resume them"}. To stop only this turn, use Stop beside the message box.
     </div>
   {:else}
     <p class="text-xs text-textMuted leading-relaxed">
-      Closes this thread's agent process. The conversation is kept and can be resumed later.
+      Closes this thread's agent process. {canResume ? "The conversation is kept and can be resumed later." : "The messages stay readable, but this agent can't resume them."}
     </p>
+  {/if}
+  {#if delegated > 0}
+    <div class="gp-notice text-meta mx-0 mt-2" data-tone="warn" role="status" data-testid="mavi-end-delegated">
+      {delegated === 1 ? "The thread it delegated is still running and ends" : `${delegated} threads it delegated are still running and end`} too. What they changed stays in their worktrees.
+    </div>
+  {/if}
+
+  {#if delegatedUnknown}
+    <div class="gp-notice text-meta mx-0 mt-2" data-tone="warn" role="status">{DELEGATIONS_UNKNOWN}</div>
   {/if}
 
   <div class="rounded-xl bg-background/50 px-3 py-2.5 flex flex-col gap-2.5 mt-3">

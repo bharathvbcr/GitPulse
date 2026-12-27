@@ -16,6 +16,10 @@ import { isMacOS } from "../platform";
  * action happens twice (the historical double-close bug). `shouldSkipWebviewShortcut`
  * reports when JS must stand down because the native layer owns the chord.
  * In plain browser builds no native menu exists, so nothing is skipped.
+ *
+ * Open, Search Commits and Refresh are the reverse on Windows and Linux: there
+ * the menu carries no accelerator for them, because it would take the key from
+ * a focused terminal, and `offMacMenuChord` answers them in the webview.
  */
 
 export type ShortcutFamily =
@@ -70,6 +74,29 @@ export function classifyShortcut(e: ShortcutKeyState, macOS = isMacOS()): Shortc
     return "openRepo";
   }
   return null;
+}
+
+const OFF_MAC_MENU_CHORDS: ReadonlyMap<string, "open" | "focus-filter" | "refresh"> = new Map([
+  ["o", "open"],
+  ["f", "focus-filter"],
+  ["r", "refresh"],
+]);
+
+/**
+ * The menu item a plain Ctrl+O, Ctrl+F or Ctrl+R stands for where the native
+ * menu does not bind it (`macos_only_accel` in menu.rs), or null.
+ *
+ * Read by letter, or by key position when the layout types no Latin letter
+ * there: a native accelerator, and WebView2's own Ctrl+R, answer those too.
+ */
+export function offMacMenuChord(
+  e: ShortcutKeyState,
+  macOS = isMacOS(),
+): "open" | "focus-filter" | "refresh" | null {
+  if (macOS || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return null;
+  const typed = e.key.toLowerCase();
+  const letter = typed.length === 1 && typed > "\x7f" ? e.code.replace(/^Key/, "").toLowerCase() : typed;
+  return OFF_MAC_MENU_CHORDS.get(letter) ?? null;
 }
 
 /**

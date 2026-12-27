@@ -177,6 +177,24 @@ export interface EgressAuditEntry {
   detail: string;
 }
 
+export type SigningDecision =
+  | "signed"
+  | "rejected_unauthorized"
+  | "rejected_invalid_payload"
+  | "rejected_repo_mismatch"
+  | "rejected_unsupported_format"
+  | "rejected_host_signing_failed";
+
+export interface SigningAuditEntry {
+  timestamp_secs: number;
+  lane_id: string;
+  repo_root: string;
+  object_kind: string;
+  format: string;
+  decision: SigningDecision;
+  detail: string;
+}
+
 export interface HostResignPushResult {
   lane_branch: string;
   previous_sha: string;

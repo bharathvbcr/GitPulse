@@ -159,9 +159,12 @@ pub enum IntegrationKind {
 pub struct IntegrationEntry {
     pub kind: IntegrationKind,
     pub path: String,
-    /// `created`, `updated`, `unchanged`, or `not_ours` for guides; a short
-    /// sentence for the rest.
+    /// For guides, devmap's own word: `created`, `updated`, `adopted`,
+    /// `unchanged`, `not_ours`, `linked`, `malformed_block` or `refused`. A
+    /// short sentence for the rest.
     pub disposition: String,
+    /// What devmap says about the entry. For a `malformed_block` or `refused`
+    /// guide, why it was left alone.
     pub note: Option<String>,
     /// Applying would write this file.
     pub changed: bool,
@@ -243,8 +246,9 @@ fn entries_from(
         // preview over-discloses rather than under-discloses.
         let disposition = text(item, "disposition");
         let changed = match disposition.as_deref() {
-            Some("created") | Some("updated") => true,
-            Some("unchanged") | Some("not_ours") => false,
+            // `adopted` appends a DevMap block to a hand-written guide.
+            Some("created" | "updated" | "adopted") => true,
+            Some("unchanged" | "not_ours" | "linked" | "malformed_block" | "refused") => false,
             Some(_) | None => item
                 .get("changed")
                 .and_then(Value::as_bool)
@@ -260,7 +264,7 @@ fn entries_from(
                     "already current".into()
                 }
             }),
-            note: text(item, "note"),
+            note: text(item, "note").or_else(|| text(item, "reason")),
             changed,
             outside_repo,
         });
@@ -548,6 +552,56 @@ mod tests {
         assert!(plan.is_current(), "{plan:?}");
         assert_eq!(plan.repo_changes, 0);
         assert_eq!(plan.outside_changes, 0);
+    }
+
+    /// Every guide disposition devmap names. The reason is under `reason`, not
+    /// `note`, so a guide it could not maintain was listed without saying why,
+    /// and an adopted one, which is written, was counted as unchanged.
+    #[test]
+    fn a_guide_devmap_could_not_write_says_why_and_an_adopted_one_is_counted() {
+        let guide = |name: &str, disposition: &str, reason: Option<&str>| {
+            json!({
+                "path": format!("/w/project/{name}"),
+                "disposition": disposition,
+                "reason": reason,
+            })
+        };
+        let payload = json!({
+            "guides": [
+                guide("created.md", "created", None),
+                guide("updated.md", "updated", None),
+                guide("adopted.md", "adopted", None),
+                guide("unchanged.md", "unchanged", None),
+                guide("not_ours.md", "not_ours", None),
+                guide("linked.md", "linked", None),
+                guide("malformed.md", "malformed_block", Some("two begin lines, one end line")),
+                guide("refused.md", "refused", Some("permission denied")),
+            ],
+        });
+        let plan = parse_plan(IntegrationHost::Claude, &repo(), &payload, false);
+
+        let written: Vec<&str> = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.changed)
+            .map(|entry| entry.disposition.as_str())
+            .collect();
+        assert_eq!(written, ["created", "updated", "adopted"]);
+        assert_eq!(plan.repo_changes, 3);
+        assert_eq!(plan.protected, ["/w/project/not_ours.md"]);
+
+        let explained: Vec<(&str, &str)> = plan
+            .entries
+            .iter()
+            .filter_map(|entry| Some((entry.disposition.as_str(), entry.note.as_deref()?)))
+            .collect();
+        assert_eq!(
+            explained,
+            [
+                ("malformed_block", "two begin lines, one end line"),
+                ("refused", "permission denied"),
+            ]
+        );
     }
 
     /// A hand-written `AGENTS.md` is the user's. The kernel refuses to

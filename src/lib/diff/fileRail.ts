@@ -23,7 +23,7 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+export type RailSource = "commit" | "compare" | "range" | "stash" | "worktree" | "none";
 
 export interface RailEntry {
   path: string;
@@ -79,10 +79,11 @@ export interface WorktreeFileLike {
 
 export interface RailInput {
   /** How the current selection was made. */
-  selectionKind: "file" | "commit" | "range" | "compare";
+  selectionKind: "file" | "commit" | "range" | "compare" | "stash";
   /**
    * The changed files of the selection on screen: the commit's for a commit,
-   * the comparison's for a compare. Null while they have not landed.
+   * the comparison's for a compare, the range's for a range, the entry's for a
+   * stash. Null while they have not landed.
    */
   commitFiles: readonly CommitFileLike[] | null;
   /** Whether the backend cut that file list short. */
@@ -103,13 +104,17 @@ export const EMPTY_RAIL: FileRail = {
 /**
  * Builds the rail for the current selection.
  *
- * A range diff (`from...to`) gets no rail: the backend returns one combined
- * patch, not a per-file list, and inventing entries by parsing the diff text
- * would produce a list that silently disagrees with what is on screen. A
- * comparison (`base..target`) does: its file list is a read of its own.
+ * A commit, a comparison (`base..target`), a range (`from...to`) and a stash
+ * entry each list the files of a read of their own. Entries are never parsed out of the diff
+ * text, which can be cut short and would then silently miss files.
  */
 export function buildFileRail(input: RailInput): FileRail {
-  if (input.selectionKind === "commit" || input.selectionKind === "compare") {
+  if (
+    input.selectionKind === "commit" ||
+    input.selectionKind === "compare" ||
+    input.selectionKind === "range" ||
+    input.selectionKind === "stash"
+  ) {
     const files = input.commitFiles;
     // Null means the details have not landed yet — distinct from a commit
     // that genuinely changed nothing, which is why the rail renders nothing

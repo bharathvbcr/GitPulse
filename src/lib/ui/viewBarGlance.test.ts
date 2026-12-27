@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import type { CollisionRisk } from "../insights/types";
 import type { PullRequestInfo } from "../github/types";
 import {
-  branchPullRequest,
   compactAge,
   fetchGlance,
   overlapGlance,
@@ -81,19 +80,6 @@ describe("stashGlance", () => {
     const capped = stashGlance({ entries: 50, truncated: true, failed: false });
     expect(capped?.text).toBe("50+");
     expect(capped?.label).toContain("At least 50 stash entries");
-  });
-});
-
-describe("branchPullRequest", () => {
-  it("finds the open pull request whose head is this branch", () => {
-    const prs = [pr({ number: 1, head_ref: "other" }), pr({ number: 2 })];
-    expect(branchPullRequest(prs, "feat/cache")?.number).toBe(2);
-  });
-
-  it("finds none without a branch (detached HEAD), for a fork's same-named branch, or for a closed one", () => {
-    expect(branchPullRequest([pr()], null)).toBeNull();
-    expect(branchPullRequest([pr({ is_cross_repository: true })], "feat/cache")).toBeNull();
-    expect(branchPullRequest([pr({ state: "MERGED" }), pr({ state: "closed" })], "feat/cache")).toBeNull();
   });
 });
 

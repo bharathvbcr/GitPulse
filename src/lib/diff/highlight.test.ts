@@ -486,6 +486,14 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     expect(syntaxHighlight).toHaveBeenCalledWith("go", "package main");
     expect(goLines?.[0]?.[0]).toEqual({ text: "package", type: "keyword" });
 
+    // A language only the backend has a grammar for is sent on by name.
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 6, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+    const swiftLines = await highlightDocument("swift", "struct App {}");
+    expect(syntaxHighlight).toHaveBeenCalledWith("swift", "struct App {}");
+    expect(swiftLines?.[0]?.[0]).toEqual({ text: "struct", type: "keyword" });
+
     // Empty span list falls back cleanly to regex tokenizer (`null`) rather than plain text.
     vi.mocked(syntaxHighlight).mockResolvedValueOnce([]);
     await expect(highlightDocument("svelte", "<div />")).resolves.toBeNull();

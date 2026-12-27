@@ -584,6 +584,57 @@ mod tests {
         }
     }
 
+    /// Every name `detectLanguageHintFromPath` (`src/lib/files/syntaxHighlight.ts`)
+    /// sends for a file the frontend tokenizer has no rules for.
+    #[test]
+    fn highlights_every_language_the_code_viewer_only_gets_from_here() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "java",
+                "public class Main { String s = \"hi\"; // note\n int n = 42; }",
+            ),
+            (
+                "kotlin",
+                "class Main { val s = \"hi\" // note\n val n = 42 }",
+            ),
+            (
+                "swift",
+                "struct App {\n    // note\n    let name = \"hi\"\n}\n",
+            ),
+            ("ruby", "def greet\n  # note\n  puts \"hi\"\nend\n"),
+            (
+                "php",
+                "<?php\n// note\nfunction greet() { return \"hi\"; }\n",
+            ),
+            ("csharp", "public class Main { string s = \"hi\"; }"),
+            (
+                "scala",
+                "object Main { val s = \"hi\" // note\n val n = 42 }",
+            ),
+            ("groovy", "def s = \"hi\" // note\n"),
+            ("perl", "my $s = \"hi\"; # note\n"),
+            ("lua", "local s = \"hi\" -- note\n"),
+            ("r", "s <- \"hi\" # note\n"),
+            ("haskell", "main = putStrLn \"hi\" -- note\n"),
+            ("clojure", "(def s \"hi\") ; note\n"),
+            ("erlang", "-module(main).\n% note\ns() -> \"hi\".\n"),
+            ("ocaml", "let s = \"hi\" (* note *)\n"),
+            ("objective-c", "int main() { return 0; } // note\n"),
+            ("objective-c++", "int main() { return 0; } // note\n"),
+        ];
+        for (lang, code) in cases {
+            assert!(supports(lang), "expected supports({lang}) to be true");
+            let spans = highlight(lang, code).expect("highlight should succeed");
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| matches!(s.kind.as_str(), "string" | "comment" | "keyword")),
+                "expected coloured tokens for {lang}: {spans:?}"
+            );
+            assert_valid_spans(lang, code, &spans);
+        }
+    }
+
     #[test]
     fn syntect_fallback_covers_more_than_100_extensions_or_syntaxes() {
         let ss = syntax_set();

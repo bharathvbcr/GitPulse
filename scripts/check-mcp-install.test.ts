@@ -12,6 +12,7 @@ import {
   LEGACY_PLUGIN_ID,
   SERVER_BIN,
   appConfigDir,
+  appLogDir,
   auditHostRegistrations,
   classify,
   classifyHook,
@@ -137,6 +138,27 @@ describe("appConfigDir", () => {
     expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "" })).toBe(
       path.join("/home/dev", ".config", "waylode"),
     );
+  });
+});
+
+describe("appLogDir", () => {
+  it("is the folder docs/LOGS.md names on each system", () => {
+    const none = { state: "", localAppData: "", explicit: "" };
+    expect(appLogDir({ ...none, home: "/Users/dev", platform: "darwin" })).toBe("/Users/dev/Library/Logs/Waylode");
+    expect(appLogDir({ ...none, home: "C:\\Users\\dev", platform: "win32", localAppData: "C:\\Local" })).toBe(
+      "C:\\Local\\Waylode\\logs",
+    );
+    expect(appLogDir({ ...none, home: "/home/dev", platform: "linux" })).toBe("/home/dev/.local/state/waylode");
+    expect(appLogDir({ ...none, home: "/home/dev", platform: "linux", state: "/state" })).toBe("/state/waylode");
+    expect(appLogDir({ ...none, home: "/Users/dev", platform: "darwin", explicit: "/logs" })).toBe("/logs");
+  });
+
+  it("is where the report sends a person who only works in a terminal", () => {
+    const report = formatReport({
+      binPath: null, version: null, storeSchema: null, expected: "1", expectedSchema: 1, status: "absent", violations: [],
+      logDir: "/logs",
+    } as never);
+    expect(report).toMatch(/why a program was not used : see the log files in \/logs/);
   });
 });
 

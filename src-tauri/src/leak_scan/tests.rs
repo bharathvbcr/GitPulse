@@ -16,6 +16,14 @@ pub(crate) fn aws_key_id() -> String {
     format!("AKIA{}", "Q3ZT7KXR2M5NWB8D")
 }
 
+/// The override a person gives by going on past `refused`: its own detail,
+/// through the wire, as the app hands it back.
+pub(crate) fn go_on_past(refused: crate::ipc_error::CommandError) -> staged::Policy {
+    let sent = crate::ipc_error::run_command(|| Err::<(), _>(refused)).expect_err("refused");
+    let wire = serde_json::to_string(&sent.detail).expect("a refusal's detail serialises");
+    staged::Policy::HumanOverride(serde_json::from_str(&wire).expect("it reads back"))
+}
+
 #[test]
 fn the_engine_names_the_vendored_table_version() {
     let manifest = include_str!("../../vendored/dc-redact/Cargo.toml");

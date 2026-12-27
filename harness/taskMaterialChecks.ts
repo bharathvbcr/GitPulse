@@ -114,13 +114,13 @@ export async function checkTaskMaterials(errors: string[]): Promise<{ name: stri
     await wait(() => !!document.querySelector(".task-editor"));
     material(`${mode} task details`, ".task-editor,.task-editor .gp-field:not(.draft),.task-editor select");
     floating(`${mode} task header`, ".task-editor > header");
-    // A saved task is two panes, and only the open one is drawn. The Agent
+    // A saved task is three panes, and only the open one is drawn. The Agent
     // probe below therefore has to open its pane first: `material` measures
     // client rects, so a hidden pane would report "no surfaces" rather than a
     // colour. The assist is on the Task pane, but folded until the reader asks
     // — measuring its glass has to expand it the way a reader would.
-    check(`${mode}: a saved task offers its two panes`,
-      [...document.querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent");
+    check(`${mode}: a saved task offers its three panes`,
+      [...document.querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent,history");
     check(`${mode}: only the selected pane is drawn`,
       [...document.querySelectorAll(".task-editor .pane")].filter(pane => pane.getClientRects().length > 0).length === 1);
     await wait(() => !!document.querySelector('[data-testid="task-assist-toggle"]'));
@@ -168,7 +168,7 @@ export async function checkTaskMaterials(errors: string[]): Promise<{ name: stri
     await closed(".automation .settings");
     check(`${mode}: clicking the board dismisses Auto`, true);
 
-    click('button[aria-label="Inbox"]');
+    click('button[aria-label^="Inbox"]');
     await wait(() => !!document.querySelector(".inbox .empty"));
     material(`${mode} inbox`, ".inbox");
     click(".inbox > details > summary");
@@ -191,7 +191,7 @@ export async function checkTaskMaterials(errors: string[]): Promise<{ name: stri
         (find(`${notifyPanel} [data-testid="notify-unavailable"]`).textContent ?? "").trim().length > 0);
     }
     check(`${mode}: no surfaced transport errors`, !document.querySelector("#board [role=alert]"));
-    click('button[aria-label="Inbox"]');
+    click('button[aria-label^="Inbox"]');
     await closed(".inbox");
   }
   theme.value = "dark"; theme.dispatchEvent(new Event("change", { bubbles: true }));

@@ -1,4 +1,4 @@
-# Overview preview
+# Dashboard (section `overview`) preview
 
 Run `GITPULSE_DEV_PORT=5194 bun run dev -- --host 127.0.0.1`, then open
 `http://127.0.0.1:5194/harness/overview.html`.

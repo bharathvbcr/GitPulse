@@ -28,6 +28,7 @@
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { maviStore } from "../../mavi/store.svelte";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -37,6 +38,7 @@
   let {
     thread,
     root,
+    threadKey = null,
     sessionId,
     focus = $bindable(null),
     turn = $bindable(null),
@@ -44,6 +46,8 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    /** The thread shown, so review comments made in Diff can come back to it. */
+    threadKey?: string | null;
     sessionId: string | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
@@ -147,6 +151,7 @@
 
   async function openInDiff(change: FileChange) {
     if (!(await ensureChangeRepoOpen())) return;
+    if (threadKey && root) maviStore.diffOrigin = { key: threadKey, root };
     await repoStore.selectFileDiff(change.path, false);
     repoStore.setActiveTab("history", "diff");
   }

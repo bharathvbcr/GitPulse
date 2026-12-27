@@ -21,6 +21,8 @@ pub mod legacy;
 pub mod proto;
 mod receipts;
 pub mod server;
+#[cfg(unix)]
+pub mod takeover;
 mod transcripts;
 
 use std::path::PathBuf;

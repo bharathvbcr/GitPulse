@@ -33,6 +33,10 @@
   let keySaved = $derived(status?.keySaved ?? null);
   let account = $derived(status?.account ?? null);
   let accountError = $derived(status?.accountError ?? null);
+  /** Why nobody could say whether a key is saved, or null when that is known. */
+  let keyStoreError = $derived(
+    status && !status.keyStoreAvailable ? (status.keyStoreError ?? "no reason was given") : null,
+  );
   /** The registry decides; a key saved here is not used while it exists. */
   let registryInUse = $derived(Boolean(account || accountError));
   let draft = $state("");
@@ -184,6 +188,10 @@
               Remove
             </button>
           </div>
+        {:else if keyStoreError}
+          <div class="text-textMuted" data-testid="manvi-claude-key-store-error">
+            This account is used either way, but Waylode couldn't check whether a key is also saved: {keyStoreError}
+          </div>
         {/if}
       </div>
     {:else if accountError}
@@ -201,6 +209,10 @@
           Remove
         </button>
       </div>
+    {:else if keyStoreError}
+      <p role="alert" class="text-warn" data-testid="manvi-claude-key-store-error">
+        Waylode couldn't check for a saved Claude API key: {keyStoreError}
+      </p>
     {:else if choice && status}
       <span class="text-warn">
         No Claude API key saved and no ~/.anthropic-accounts registry: Manvi cannot run until you add one.
@@ -218,6 +230,7 @@
         type="password"
         autocomplete="off"
         spellcheck="false"
+        aria-label="Anthropic API key"
         placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
         class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
         bind:value={draft}

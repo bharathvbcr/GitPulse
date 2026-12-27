@@ -18,6 +18,7 @@ import type {
   IsolationPolicy,
   IsolationPosture,
   ReconcileReport,
+  SigningAuditEntry,
 } from "../isolation/types";
 
 export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
@@ -52,7 +53,15 @@ export interface IsolationStoreState {
   backends: BackendProbe[];
   devcontainerAudit: DevcontainerAudit | null;
   egressLog: EgressAuditEntry[];
+  /** Why the egress log could not be read; an empty log is not the same answer. */
+  egressLogError: string | null;
+  signingLog: SigningAuditEntry[];
+  signingLogError: string | null;
   lastReconcileSummary: string | null;
+  /** True once the policy and its floor were read; until then `policy` is a default. */
+  loaded: boolean;
+  /** Why the policy or its floor could not be read. The level in force is unknown while set. */
+  loadError: string | null;
   loading: boolean;
   saving: boolean;
   probing: boolean;
@@ -70,7 +79,12 @@ const INITIAL_STATE: IsolationStoreState = {
   backends: [],
   devcontainerAudit: null,
   egressLog: [],
+  egressLogError: null,
+  signingLog: [],
+  signingLogError: null,
   lastReconcileSummary: null,
+  loaded: false,
+  loadError: null,
   loading: false,
   saving: false,
   probing: false,
@@ -92,13 +106,14 @@ export function resetIsolationStore(): void {
 export async function loadIsolationState(repoPath?: string | null): Promise<void> {
   if (!isTauri()) return;
   store.update((s) => ({ ...s, loading: true, error: null }));
+  // A failed probe says nothing about the policy, so it is not a load failure.
+  const probed = probeIsolationBackends();
   try {
-    const [effectiveOnly, enforced, backends] = await Promise.all([
+    const [effectiveOnly, enforced] = await Promise.all([
       invoke<IsolationPolicy>("cmd_isolation_get_policy"),
       invoke<EnforcedIsolationPolicy>("cmd_isolation_enforce_floor", {
         requested: null,
       }),
-      invoke<BackendProbe[]>("cmd_isolation_probe_backends"),
     ]);
     store.update((s) => ({
       ...s,
@@ -108,18 +123,22 @@ export async function loadIsolationState(repoPath?: string | null): Promise<void
       trustLevel: enforced.trust_level ?? "none",
       orgId: enforced.org_id ?? null,
       violations: enforced.violations ?? [],
-      backends,
+      loaded: true,
+      loadError: null,
       loading: false,
     }));
+    await probed;
     if (repoPath && repoPath.trim().length > 0) {
       await auditDevcontainer(repoPath);
     }
   } catch (err) {
     store.update((s) => ({
       ...s,
+      loaded: false,
       loading: false,
-      error: err instanceof Error ? err.message : String(err),
+      loadError: err instanceof Error ? err.message : String(err),
     }));
+    await probed;
   }
 }
 
@@ -150,6 +169,15 @@ export async function saveIsolationPolicy(
 ): Promise<EnforcedIsolationPolicy | null> {
   if (!isTauri()) {
     store.update((s) => ({ ...s, savedPolicy: next, policy: next }));
+    return null;
+  }
+  // `next` was built from `savedPolicy`, which is only a default when the read
+  // failed: saving it would replace settings nobody has seen.
+  if (get(store).loadError !== null) {
+    store.update((s) => ({
+      ...s,
+      error: "Couldn't read the current isolation settings, so nothing was changed.",
+    }));
     return null;
   }
   store.update((s) => ({ ...s, saving: true, error: null }));
@@ -257,16 +285,29 @@ export async function reconcileContainerLanes(confirmEmpty = false): Promise<Rec
 
 export async function loadEgressAuditLog(limit = 50): Promise<EgressAuditEntry[]> {
   if (!isTauri()) return [];
-  store.update((s) => ({ ...s, error: null }));
+  store.update((s) => ({ ...s, error: null, egressLogError: null }));
   try {
     const egressLog = await invoke<EgressAuditEntry[]>("cmd_isolation_egress_log", { limit });
     store.update((s) => ({ ...s, egressLog }));
     return egressLog;
   } catch (err) {
-    store.update((s) => ({
-      ...s,
-      error: err instanceof Error ? err.message : String(err),
-    }));
+    const reason = err instanceof Error ? err.message : String(err);
+    store.update((s) => ({ ...s, egressLog: [], error: reason, egressLogError: reason }));
+    return [];
+  }
+}
+
+/** The newest `limit` answers the host gave sandboxed sessions that asked for a signature. */
+export async function loadSigningAuditLog(limit = 50): Promise<SigningAuditEntry[]> {
+  if (!isTauri()) return [];
+  store.update((s) => ({ ...s, signingLogError: null }));
+  try {
+    const signingLog = await invoke<SigningAuditEntry[]>("cmd_isolation_signing_log", { limit });
+    store.update((s) => ({ ...s, signingLog }));
+    return signingLog;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    store.update((s) => ({ ...s, signingLog: [], signingLogError: reason }));
     return [];
   }
 }

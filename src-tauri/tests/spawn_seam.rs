@@ -401,6 +401,9 @@ fn every_command_spawn_is_banned_outside_the_locked_seams() {
     let expected: BTreeMap<String, usize> = [
         // A build script is its own single-threaded process.
         ("build.rs", 2),
+        // Not a spawn: the two redactors `tests/redaction_seam.rs` keeps in one
+        // place, and their reference copy in the tests.
+        ("src/ledger/redact.rs", 3),
         // `procguard::spawn` and `LockedSpawn::spawn_locked`, both under the lock.
         ("src/procguard/mod.rs", 2),
     ]
@@ -637,6 +640,14 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         Outside::PersonLaunch,
         "`run_launcher`: the editor a person chose to open a file in stays open when Waylode \
          quits",
+    ),
+    (
+        "src/commands/enterprise.rs",
+        ".opener()",
+        1,
+        Outside::Opener,
+        "opens the policy console in the person's browser, which outlives Waylode: in-process \
+         `ShellExecuteExW` on Windows, `xdg-open` on Linux, and not used on macOS",
     ),
     (
         "src/desktop/shell.rs",

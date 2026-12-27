@@ -242,8 +242,8 @@ describe("IPC wrappers", () => {
       manvi: {},
       onboarding: { skipped_tools: [] as string[], dismissed: false },
     };
-    await saveToolConfig(cfg);
-    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_save", { config: cfg });
+    await saveToolConfig(cfg, cfg);
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_save", { config: cfg, base: cfg });
 
     await getToolLadder("devmap");
     expect(invoke).toHaveBeenCalledWith("cmd_tool_ladder", { tool: "devmap" });

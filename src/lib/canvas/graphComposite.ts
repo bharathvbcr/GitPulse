@@ -99,6 +99,7 @@ export function paintGraphFrame(
     req.scrollTop,
     req.heightCss,
     req.rowOffset ?? 0,
+    req.theme.appearance,
   );
 
   // Long connectors are likewise overlay-owned: a span beyond LOOKBACK_ROWS

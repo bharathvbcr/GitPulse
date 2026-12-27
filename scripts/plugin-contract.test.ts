@@ -1383,8 +1383,11 @@ describe("all Waylode skills stay in lockstep with Rust MCP tools and prompts", 
   );
 
   const toolDefSection = mcpModRs.slice(0, mcpModRs.indexOf("pub const TOOL_PREFIX"));
+  // The thread tools are defined in their own module, which mod.rs adds to its list.
+  const threadsRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "threads.rs"), "utf8");
+  const threadDefs = /pub\(super\) fn tool_definitions\(\)[\s\S]*?\n\}/.exec(threadsRs)?.[0] ?? "";
   const canonicalWaylodeTools = new Set(
-    Array.from(toolDefSection.matchAll(/"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
+    Array.from(`${toolDefSection}\n${threadDefs}`.matchAll(/"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
   );
   const canonicalPrompts = new Set(
     Array.from(promptsRs.matchAll(/name:\s*"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
@@ -1421,6 +1424,7 @@ describe("all Waylode skills stay in lockstep with Rust MCP tools and prompts", 
 
   it("reads non-empty canonical tool and prompt sets from Rust", () => {
     expect(canonicalWaylodeTools.size).toBeGreaterThanOrEqual(66);
+    expect([...canonicalWaylodeTools].filter((name) => name.startsWith("waylode_thread_")).length).toBeGreaterThanOrEqual(5);
     expect(canonicalPrompts.size).toBeGreaterThanOrEqual(4);
     expect(canonicalDevmapTools.size).toBeGreaterThanOrEqual(11);
     expect(skillNames.length).toBeGreaterThanOrEqual(12);

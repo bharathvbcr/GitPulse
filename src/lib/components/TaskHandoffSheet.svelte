@@ -35,6 +35,7 @@
     type HandoffGate,
     type HandoffSettings,
   } from "../workbench/taskHandoff";
+  import { MAVI_HINT } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let {
@@ -73,7 +74,9 @@
    * intention, so the sheet stops offering it and says where the attempt is.
    */
   let prepared = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  /** Mavi is being opened with this task; the sheet closes once it is. */
+  let toMavi = $state(false);
+  let form = $state<{ launch: () => Promise<void>; sendToMavi: () => Promise<boolean> }>();
   /**
    * Closing is refused only while a preparation is in flight. Once the store
    * accepted it, its start belongs to `startPreparedAttempt`, which finishes
@@ -91,7 +94,14 @@
    */
   function launch() {
     if (prepared || busy || !gate.ok) return;
-    void form?.launch();
+    if (!toMavi) void form?.launch();
+  }
+
+  async function sendToMavi() {
+    if (prepared || busy || pending || toMavi) return;
+    toMavi = true;
+    try { if (await form?.sendToMavi()) onClose(); }
+    finally { toMavi = false; }
   }
 
   function onKey(event: KeyboardEvent) {
@@ -148,7 +158,8 @@
       {:else}
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="primary" disabled={!gate.ok} onclick={launch}>
+        <button type="button" class="gp-btn" data-variant="secondary" data-testid="task-handoff-mavi" disabled={busy || pending || toMavi} title={MAVI_HINT} onclick={() => void sendToMavi()}>{toMavi ? "Opening Mavi…" : "Send to Mavi"}</button>
+        <button type="button" class="gp-btn" data-variant="primary" disabled={!gate.ok || toMavi} onclick={launch}>
           {busy ? "Preparing…" : pending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
         </button>
       {/if}

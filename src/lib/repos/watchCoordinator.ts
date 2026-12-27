@@ -34,6 +34,8 @@ export interface WatchCoordinatorDeps {
   findSessionByPath(repoPath: string): RepoSession | undefined;
   applyToSession(id: string, generation: number, patchOrFn: WatchSessionPatch): boolean;
   refresh(repoPath?: string, facet?: HydrationFacet): Promise<void>;
+  /** Files of `path` changed and only its statuses were read again; a full read reports this itself. */
+  onContentChanged(path: string): void;
   holdsPath(path: string): boolean;
   isHidden?: () => boolean;
   /** The macOS watch scope to register with; absent means narrow. */
@@ -136,11 +138,39 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     },
     isHidden,
     refresh: (path) => {
-      const facet = pendingFacets.get(path) ?? "all";
+      const pending = pendingFacets.get(path) ?? "all";
       pendingFacets.delete(path);
-      return deps.refresh(path, facet);
+      return refreshChanged(path, pending);
     },
   });
+
+  /**
+   * A status read clears the session's error and leaves the rest of it alone,
+   * so it is enough only when that rest was read and is sound. A live operation
+   * is re-read too: its conflict count moves with the index.
+   */
+  function statusReadSuffices(path: string): boolean {
+    const session = deps.findSessionByPath(path);
+    return (
+      !!session &&
+      sessionBook.fullHydrated.has(session.id) &&
+      !sessionBook.familyUnknown.has(session.id) &&
+      !session.error &&
+      !session.tagsFailed &&
+      !session.stashFailed &&
+      !session.statsFailed &&
+      !session.operation.probeFailed &&
+      session.operation.operation === null
+    );
+  }
+
+  async function refreshChanged(path: string, pending: HydrationFacet): Promise<void> {
+    const facet = pending === "status" && !statusReadSuffices(path) ? "all" : pending;
+    await deps.refresh(path, facet);
+    if (facet !== "status") return;
+    const session = deps.findSessionByPath(path);
+    if (session && !session.error) deps.onContentChanged(session.path);
+  }
 
   const refreshForeground = createForegroundBinding(() =>
     watcherRefreshPolicy.onVisibilityChange(),
@@ -238,11 +268,13 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     }
     const session = deps.findSessionByPath(changedPath);
     if (!session || session.trustRequired) return;
-    if (isEchoOfOwnWrite(session.path)) return;
 
+    // Kept for a dropped echo too: an outside ref write in that window is
+    // indistinguishable from one, and the next edit must still read it.
     const incomingFacet = facetForChange(change);
     const existingFacet = pendingFacets.get(session.path);
     pendingFacets.set(session.path, mergeFacets(existingFacet, incomingFacet));
+    if (isEchoOfOwnWrite(session.path)) return;
 
     refreshForeground.bind();
     watcherRefreshPolicy.onChange(session.path);

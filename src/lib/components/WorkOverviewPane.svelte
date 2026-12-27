@@ -178,7 +178,7 @@
           Conflicts
         </button>
         <button type="button" class="gp-btn" data-size="sm" onclick={focusOverviewSection}>
-          Overview
+          Dashboard
         </button>
         {#if !live}
           <button type="button" class="gp-btn" data-size="sm" onclick={hideConflicts}>
@@ -237,7 +237,7 @@
     <section
       bind:this={overviewSection}
       tabindex="-1"
-      aria-label="Overview"
+      aria-label="Dashboard"
       class="flex flex-col {showEditor ? 'shrink-0' : 'flex-1 min-h-0'}"
     >
       <WorkView />

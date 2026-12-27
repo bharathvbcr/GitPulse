@@ -29,6 +29,7 @@ import {
   type SteeringPreviewResp,
   type SteeringStatus,
 } from "../protocol/types";
+import { decodeControlPlaneEvent } from "../protocol/decode";
 
 export const RECONNECT_MIN_MS = 250;
 export const RECONNECT_MAX_MS = 15_000;
@@ -420,10 +421,8 @@ export class ControlPlaneClient {
     socket.onMessage((raw) => {
       if (this.ws !== socket) return;
       try {
-        const parsed = JSON.parse(raw) as ControlPlaneEvent;
-        if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
-          this.handleEvent(parsed);
-        }
+        const event = decodeControlPlaneEvent(JSON.parse(raw));
+        if (event) this.handleEvent(event);
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
         this.emitState();

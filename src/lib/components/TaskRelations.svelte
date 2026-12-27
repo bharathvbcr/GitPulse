@@ -514,6 +514,7 @@
         bind:value={entry}
         {disabled}
         maxlength={MAX_CHECKLIST_TEXT}
+        aria-label="New checklist item"
         placeholder="Add a checklist item…"
         onkeydown={(e) => {
           if (e.key === "Enter") {
@@ -610,6 +611,7 @@
         bind:value={query}
         {disabled}
         maxlength="512"
+        aria-label="Find a task by title"
         placeholder="Find a task by title…"
         onkeydown={(e) => {
           if (e.key === "Enter") {

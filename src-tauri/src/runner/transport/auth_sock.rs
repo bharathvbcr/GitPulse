@@ -5,6 +5,8 @@
 //! `(dev, ino, mode, ctime, ctime_nsec)` TOCTOU fingerprinting, non-blocking
 //! socket probing, atomic temp-symlink + `rename` swap, and lease failover.
 //!
+//! Not wired into any production path (spec 004 T-13).
+//!
 //! # Security & reliability invariants
 //!
 //! - **Default OFF, strictly opt-in per machine.** When `policy.enabled == false`,

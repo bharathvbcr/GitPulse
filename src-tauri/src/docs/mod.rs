@@ -262,6 +262,13 @@ fn cache_residency() -> &'static std::sync::RwLock<()> {
     &RESIDENCY
 }
 
+#[cfg(test)]
+pub(crate) fn test_residency_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    cache_residency()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Evicts cold cached repository vaults under the residency lock without
 /// interrupting active readers (which already hold `Arc<CachedVault>`).
 ///
@@ -325,9 +332,17 @@ fn vault_slot(repo: &Path) -> Arc<VaultSlot> {
 /// files after every request that queued before it started. A failed build
 /// publishes nothing.
 fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandError> {
-    use std::sync::atomic::Ordering;
     let repo = validate_repo(repo_path)?;
     let slot = vault_slot(&repo);
+    load_vault_slot(&repo, &slot, force)
+}
+
+fn load_vault_slot(
+    repo: &Path,
+    slot: &VaultSlot,
+    force: bool,
+) -> Result<Arc<CachedVault>, CommandError> {
+    use std::sync::atomic::Ordering;
     if !force {
         if let Some(value) = slot.current() {
             return Ok(value);
@@ -350,7 +365,7 @@ fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandE
         }
     }
     let began = REFRESH_TICKETS.load(Ordering::SeqCst);
-    let value = build_vault(&repo, previous.as_ref())?;
+    let value = build_vault(repo, previous.as_ref())?;
     slot.publish(&value);
     *scan_began = began;
     Ok(value)
@@ -365,7 +380,7 @@ pub struct BrokenLink {
 }
 
 /// Summary of the vault currently cached for a repo.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DocsStatus {
     pub note_count: u32,
@@ -384,6 +399,38 @@ pub struct DocsStatus {
 /// Builds (or rebuilds) the vault for `repo_path` from tracked markdown files.
 pub fn refresh(repo_path: &str) -> Result<DocsStatus, CommandError> {
     Ok(load_vault(repo_path, true)?.status.clone())
+}
+
+/// The slot a background refresh of `repo` has something to refresh in: one
+/// with a published snapshot, or with a build running that may already have
+/// read past the change being reported. Neither allocates a slot nor counts as
+/// a use, so watcher traffic does not keep a vault nobody reads resident.
+fn refreshable_slot(repo: &Path) -> Option<Arc<VaultSlot>> {
+    let slot = vault_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(repo)
+        .map(|entry| Arc::clone(&entry.slot))?;
+    // The build lock before the snapshot: a build publishes before it unlocks,
+    // so one that ends between the two reads is seen as published.
+    let building = matches!(
+        slot.build.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    );
+    (building || slot.current().is_some()).then_some(slot)
+}
+
+/// Refreshes the vault for `repo_path` only if something is using it.
+///
+/// Watcher events for every open repository come here. One whose documents
+/// were never asked for, or whose vault was evicted, returns `None` and spawns
+/// and reads nothing: the next query builds it from the files as they are then.
+pub fn refresh_if_cached(repo_path: &str) -> Result<Option<DocsStatus>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let Some(slot) = refreshable_slot(&repo) else {
+        return Ok(None);
+    };
+    Ok(Some(load_vault_slot(&repo, &slot, true)?.status.clone()))
 }
 
 /// Drops a cached vault so the next query rebuilds.
@@ -932,9 +979,7 @@ mod tests {
     const SETTLED: Duration = Duration::from_secs(5);
 
     fn resident() -> std::sync::RwLockReadGuard<'static, ()> {
-        cache_residency()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        test_residency_guard()
     }
 
     fn write_corpus(dir: &Path, count: usize) {
@@ -1667,6 +1712,79 @@ mod tests {
         assert!(!active.vault.search("Plan", 10).is_empty());
         // Next query transparently rebuilds into the cache.
         assert!(!search(path, "Plan", 10).unwrap().is_empty());
+    }
+
+    /// A background refresh of a repository with no resident vault does no
+    /// work and leaves nothing behind in the cache.
+    fn assert_background_refresh_does_nothing(path: &str) {
+        let repo = validate_repo(path).unwrap();
+        let (listings, reads, scans) = (
+            probe::listings(),
+            probe::files_read(),
+            probe::scans_run(&repo),
+        );
+        assert_eq!(refresh_if_cached(path).unwrap(), None);
+        assert_eq!(probe::listings(), listings, "listed the tracked files");
+        assert_eq!(probe::files_read(), reads, "opened notes");
+        assert_eq!(probe::scans_run(&repo), scans, "built a vault");
+        assert!(
+            !vault_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&repo),
+            "left a cache entry"
+        );
+    }
+
+    #[test]
+    fn a_background_refresh_skips_a_vault_never_opened_or_evicted() {
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        assert_background_refresh_does_nothing(path);
+        // `invalidate` rather than `trim_idle_cache`, which would evict the
+        // vaults of every other test running now.
+        assert_eq!(refresh(path).unwrap().note_count, 4);
+        invalidate(path);
+        assert_background_refresh_does_nothing(path);
+    }
+
+    #[test]
+    fn a_background_refresh_updates_a_resident_vault() {
+        let _resident = resident();
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(refresh(path).unwrap().note_count, 4);
+        write(
+            dir.path(),
+            "docs/Guide.md",
+            "# Guide\n\nbackground-refresh-token\n",
+        );
+        let refreshed = refresh_if_cached(path).unwrap().expect("resident vault");
+        assert_eq!(refreshed.note_count, 4);
+        assert!(!search(path, "background-refresh-token", 5)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_background_refresh_during_the_first_build_is_not_dropped() {
+        // The running build may have read the changed note already, so dropping
+        // the refresh would leave the old text published until the next change.
+        let _resident = resident();
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap().to_string();
+        let repo = validate_repo(&path).unwrap();
+        let pause = probe::arm_pause(&repo);
+        let building = {
+            let path = path.clone();
+            std::thread::spawn(move || refresh(&path))
+        };
+        let entered = pause.wait_entered(Duration::from_secs(60));
+        let slot = refreshable_slot(&repo);
+        pause.release();
+        building.join().unwrap().unwrap();
+        assert!(entered, "the build never reached its file pass");
+        assert!(slot.is_some(), "a refresh during a build was dropped");
     }
 }
 

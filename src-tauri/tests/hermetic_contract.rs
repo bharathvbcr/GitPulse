@@ -221,8 +221,16 @@ fn integration_tests_resolve_state_under_the_per_process_root() {
 /// or it is listed here with a reason.
 const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
+        "DOES_NOT_START",
+        "read only by the stand-in program a Windows test of the Antigravity plugin compiles, which sets it on that one child",
+    ),
+    (
         "GITHUB_STEP_SUMMARY",
         "written to, never read from: a sandbox test that could not run says NOT CHECKED in the CI summary, where a passing test's output is not shown; no result depends on it",
+    ),
+    (
+        "SHELL",
+        "names the login shell the PATH probe asks, only in the app and the terminal host; no state location",
     ),
     (
         "HOME",
@@ -391,6 +399,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     (
         "MERGE_CONFLICTS_REPO",
         "opt-in benchmark driver: the repository an ignored test only reads",
+    ),
+    (
+        "FILE_HISTORY_BENCH",
+        "opt-in measurement input: the repository and file an ignored test only reads (src/engine/file_commits_tests.rs)",
     ),
     (
         "MERGE_FUZZ_SEED",

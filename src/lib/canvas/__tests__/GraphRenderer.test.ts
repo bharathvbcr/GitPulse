@@ -10,7 +10,7 @@ import {
   type LaneConnection,
   type VisualCommitRow,
 } from "../GraphRenderer";
-import { getBranchColor, BRANCH_PALETTE } from "../Palette";
+import { getBranchColor, BRANCH_PALETTE, BRANCH_PALETTE_LIGHT } from "../Palette";
 import { canvasPointFromClient } from "../graphInteraction";
 
 function createMockContext(): CanvasRenderingContext2D {
@@ -779,6 +779,14 @@ describe("drawDanglingStubs overlay API", () => {
     const renderer = new GraphRenderer();
     const { ctx } = stubContext();
     expect(() => renderer.drawDanglingStubs(ctx, [], 0, 0, 0)).not.toThrow();
+  });
+
+  it("strokes in the palette of the appearance it is given", () => {
+    const renderer = new GraphRenderer();
+    const { ctx, raw } = stubContext();
+    renderer.drawDanglingStubs(ctx, [danglingRow("tip")], 0, 1, 0, undefined, 0, "light");
+    expect(raw.strokeStyle).toBe(getBranchColor(DANGLING.color_index, "light"));
+    expect(BRANCH_PALETTE_LIGHT).toContain(raw.strokeStyle);
   });
 });
 

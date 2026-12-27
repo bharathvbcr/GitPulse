@@ -113,6 +113,14 @@ export function asAgentProvider(value: unknown): AgentProvider | null {
 export type RunKind = "external_terminal" | "managed";
 
 /**
+ * Every kind of run the store hands back. `mavi` is a delegated Mavi thread,
+ * which the host records itself (`src-tauri/src/mavi/delegate/council.rs`):
+ * nothing on the board can start one, so it is not a {@link RunKind}. A kind
+ * left out of here makes every list that holds such a run unreadable.
+ */
+export type RecordedRunKind = RunKind | "mavi";
+
+/**
  * How many attempts the profile may hold at once when the user has not
  * chosen — the store's `DEFAULT_ACTIVE_RUNS`. The user's choice lives in
  * agent defaults (Settings → Agents) and the host passes it to the store.

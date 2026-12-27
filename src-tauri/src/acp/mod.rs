@@ -32,7 +32,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,10 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const MAX_STDERR_LINES: usize = 200;
+/// Events held for a reader that has fallen behind. The stdout reader never
+/// waits, so an event past this is lost: a burst of text chunks is far more
+/// than a few hundred.
+const EVENT_QUEUE: usize = 4096;
 
 /// Launch specification for an ACP-capable agent subprocess.
 #[derive(Debug, Clone)]
@@ -122,6 +126,10 @@ pub struct AcpPendingPermission {
     pub request_id: String,
     pub rpc_id: Value,
     pub params: RequestPermissionParams,
+    /// This client's number for the request, from 1. An agent may ask twice
+    /// under one tool call id; the number says which is being answered.
+    #[serde(default)]
+    pub serial: u64,
 }
 
 /// Events emitted from the ACP agent stream for consumers (UI, Mavi, tests).
@@ -150,10 +158,14 @@ type PendingCalls = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpErro
 struct PendingPermissions {
     entries: HashMap<String, AcpPendingPermission>,
     order: VecDeque<String>,
+    numbered: u64,
 }
 
 impl PendingPermissions {
-    fn insert_bounded(&mut self, req: AcpPendingPermission) {
+    /// Holds `req` under its request id, and answers it with its number.
+    fn insert_bounded(&mut self, mut req: AcpPendingPermission) -> AcpPendingPermission {
+        self.numbered += 1;
+        req.serial = self.numbered;
         if !self.entries.contains_key(&req.request_id) {
             while self.entries.len() >= MAX_PENDING_PERMISSIONS {
                 let Some(oldest) = self.order.pop_front() else {
@@ -163,7 +175,8 @@ impl PendingPermissions {
             }
             self.order.push_back(req.request_id.clone());
         }
-        self.entries.insert(req.request_id.clone(), req);
+        self.entries.insert(req.request_id.clone(), req.clone());
+        req
     }
 
     fn remove(&mut self, request_id: &str) -> Option<AcpPendingPermission> {
@@ -264,7 +277,10 @@ impl AcpShared {
     }
 
     fn push_stderr(&self, line: &str) {
-        let redacted: String = dc_redact::redact_secrets(line).chars().take(2000).collect();
+        let redacted: String = crate::ledger::redact::full_text(line)
+            .chars()
+            .take(2000)
+            .collect();
         let mut tail = self
             .stderr_tail
             .lock()
@@ -285,7 +301,7 @@ impl AcpShared {
         let frame = match parse_incoming_frame(trimmed) {
             Ok(frame) => frame,
             Err(_) => {
-                let redacted = dc_redact::redact_secrets(trimmed);
+                let redacted = crate::ledger::redact::full_text(trimmed);
                 let _ = self.events_tx.try_send(AcpEvent::DiagnosticLine(redacted));
                 return;
             }
@@ -340,6 +356,7 @@ impl AcpShared {
                         request_id: request_id.clone(),
                         rpc_id: id.clone(),
                         params: parsed.clone(),
+                        serial: 0,
                     };
                     let callback = self
                         .permission_callback
@@ -365,19 +382,21 @@ impl AcpShared {
                             });
                         } else {
                             // No runtime available: fail closed immediately.
-                            self.pending_permissions
+                            let pending = self
+                                .pending_permissions
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert_bounded(pending.clone());
+                                .insert_bounded(pending);
                             let _ = self
                                 .events_tx
                                 .try_send(AcpEvent::PermissionRequest(pending));
                         }
                     } else {
-                        self.pending_permissions
+                        let pending = self
+                            .pending_permissions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert_bounded(pending.clone());
+                            .insert_bounded(pending);
                         let _ = self
                             .events_tx
                             .try_send(AcpEvent::PermissionRequest(pending));
@@ -442,12 +461,9 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    /// Spawns an ACP agent child process strictly via
-    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
-    pub fn spawn(
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Result<Self, AcpError> {
+    /// The command [`Self::spawn`] runs. Its builds take the build leases a
+    /// terminal agent's take.
+    fn launch_command(config: &AcpLaunchConfig) -> std::process::Command {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -457,13 +473,14 @@ impl AcpClient {
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
-        let mut cmd = crate::engine::process::build_capture_command(
+        let mut cmd = crate::engine::process::build_capture_command_in(
             &config.program,
             &arg_refs,
             Some(&config.cwd),
             &extra_env,
             path_var.as_deref(),
             home.as_deref(),
+            crate::engine::process::PathSource::ForAgent,
         );
         for name in &config.env_remove {
             if !config.env.contains_key(name) {
@@ -473,6 +490,17 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns an ACP agent child process strictly via
+    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    pub fn spawn(
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
+        let mut cmd = Self::launch_command(&config);
 
         let (mut child, registration) =
             procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
@@ -496,7 +524,7 @@ impl AcpClient {
             }
         };
 
-        let (events_tx, events_rx) = mpsc::channel(256);
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let shared = Arc::new(AcpShared {
             config,
             writer: Arc::new(tokio::sync::Mutex::new(Box::pin(stdin))),
@@ -637,17 +665,25 @@ impl AcpClient {
     pub async fn resolve_permission(
         &self,
         request_id: &str,
+        serial: u64,
         decision: AcpPermissionDecision,
     ) -> Result<PermissionOutcome, AcpError> {
-        let req = self
-            .shared
-            .pending_permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request_id)
-            .ok_or_else(|| AcpError::PermissionNotFound {
-                request_id: request_id.to_string(),
-            })?;
+        let req = {
+            let mut held = self
+                .shared
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same = held
+                .entries
+                .get(request_id)
+                .is_some_and(|req| req.serial == serial);
+            same.then(|| held.remove(request_id))
+                .flatten()
+                .ok_or_else(|| AcpError::PermissionNotFound {
+                    request_id: request_id.to_string(),
+                })?
+        };
         let outcome = decision.into_outcome(&req.params.options);
         let frame = encode_response(&req.rpc_id, json!({ "outcome": outcome }));
         self.shared.send_json(&frame).await?;
@@ -658,6 +694,14 @@ impl AcpClient {
     /// `DiagnosticLine`, `StderrLine`, or `Closed`).
     pub async fn next_event(&self) -> Option<AcpEvent> {
         self.events_rx.lock().await.recv().await
+    }
+
+    /// How many events are queued that [`Self::next_event`] has not returned.
+    /// A turn's answer and its last text arrive on different paths, so the
+    /// answer is not the end of the turn until this is 0.
+    pub(crate) fn events_waiting(&self) -> usize {
+        let events = &self.shared.events_tx;
+        events.max_capacity() - events.capacity()
     }
 
     /// Lists currently queued manual permission requests.
@@ -690,6 +734,20 @@ impl AcpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|(_, registration)| registration.pid())
+    }
+
+    /// How the child ended, once: `None` while it runs, and after its end has
+    /// been told. Never blocks and never stops anything.
+    pub(crate) fn poll_exit(&self) -> Option<std::io::Result<ExitStatus>> {
+        let mut held = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, registration) = held.as_mut()?;
+        let ended = registration.poll(|| child.try_wait()).transpose()?;
+        // Reaped, or lost track of: either way there is nothing left to stop.
+        held.take();
+        Some(ended)
     }
 
     /// Shuts down the ACP child process (if spawned) and closes pending calls.
@@ -831,7 +889,7 @@ mod tests {
             R: AsyncRead + Unpin + Send + 'static,
             W: AsyncWrite + Unpin + Send + 'static,
         {
-            let (events_tx, events_rx) = mpsc::channel(256);
+            let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
             let shared = Arc::new(AcpShared {
                 config,
                 writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),
@@ -1103,6 +1161,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reused_tool_call_id_is_resolved_only_by_its_number() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let client = AcpClient::from_io(client_read, client_write, test_config(), None);
+        let mut lines = BufReader::new(server_read).lines();
+
+        let mut numbers = Vec::new();
+        for (rpc, title) in [(7, "List files"), (8, "Delete build")] {
+            let perm = json!({
+                "jsonrpc": "2.0",
+                "id": rpc,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "toolCall": { "toolCallId": "tc-1", "title": title },
+                    "options": [
+                        { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }
+                    ]
+                }
+            });
+            server_write
+                .write_all(format!("{perm}\n").as_bytes())
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), client.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            let AcpEvent::PermissionRequest(pending) = event else {
+                panic!("not a permission request: {event:?}");
+            };
+            numbers.push(pending.serial);
+        }
+        assert_ne!(numbers[0], numbers[1]);
+
+        let allow = || AcpPermissionDecision::SelectOption {
+            option_id: "allow-once".into(),
+        };
+        assert!(client
+            .resolve_permission("tc-1", numbers[0], allow())
+            .await
+            .is_err());
+        client
+            .resolve_permission("tc-1", numbers[1], allow())
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(sent["id"], 8);
+    }
+
+    #[tokio::test]
     async fn cancel_sends_notification_and_cancels_pending_manual_permissions() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (client_read, client_write) = tokio::io::split(client_io);
@@ -1146,6 +1256,19 @@ mod tests {
         let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(r2["method"], "session/cancel");
         assert_eq!(r2["params"]["sessionId"], "sess-cancel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acp_agents_builds_take_leases() {
+        let serial = crate::test_support::env::env_serial();
+        let (home, _env, bin) = crate::test_support::lease_links(&serial);
+        let mut config = AcpLaunchConfig::new("mock-acp", home.path());
+        config.env.insert("PATH".to_owned(), "/own/bin".to_owned());
+        assert_eq!(
+            crate::test_support::command_path(&AcpClient::launch_command(&config)).unwrap(),
+            [bin, "/own/bin".into()]
+        );
     }
 
     #[test]

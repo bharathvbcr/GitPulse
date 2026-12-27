@@ -226,8 +226,8 @@ function declaredAccelerators(): Accelerator[] {
     if (!/^(CmdOrCtrl|Cmd|Ctrl|Alt|Shift|F\d)/.test(value)) continue;
     found.push({ value, bucket: bucketAt(match.index) });
   }
-  // Push goes through `macos_only_accel(CONST, …)`, which binds it on macOS
-  // only, so the `Some(…)` scan never names it.
+  // Push, Open, Search and Refresh go through `macos_only_accel(CONST, …)`,
+  // which binds them on macOS only, so the `Some(…)` scan never names them.
   for (const match of source.matchAll(/macos_only_accel\(\s*([A-Z][A-Z0-9_]+)\s*,/g)) {
     const value = constants.get(match[1]);
     if (value) found.push({ value, bucket: "macos" });
@@ -275,6 +275,32 @@ describe("no two native menu items claim the same accelerator", () => {
     const urgent = UNIFIED_ACTION_CATALOG.find((spec) => spec.id === "agent.next_urgent");
     expect(urgent).toMatchObject({ defaultMac: "⌘⇧J", defaultOther: "Ctrl+Shift+J", defaultConfig: "CmdOrCtrl+Shift+J" });
     expect(UNIFIED_ACTION_CATALOG.filter((spec) => spec.defaultConfig === "CmdOrCtrl+Shift+U")).toEqual([]);
+  });
+
+  it("leaves Ctrl+R, Ctrl+F and Ctrl+O to a focused terminal off macOS, and answers them in the webview", () => {
+    for (const value of ["CmdOrCtrl+O", "CmdOrCtrl+F", "CmdOrCtrl+R"]) {
+      expect(accelerators.filter((a) => a.value === value), value).toEqual([{ value, bucket: "macos" }]);
+    }
+    const app = readFileSync(new URL("../src/App.svelte", import.meta.url), "utf8");
+    const handler = app.slice(
+      app.indexOf("const handleGlobalKeydown"),
+      app.indexOf('window.addEventListener("keydown", handleGlobalKeydown)'),
+    );
+    const shell = handler.indexOf("if (menuChord && shellOwnsKey(e)) {");
+    expect(shell).toBeGreaterThan(-1);
+    // Before anything that could act on the chord.
+    expect(shell).toBeLessThan(handler.indexOf("keymapStore.resolveGlobal("));
+    // A rebinding or an unbinding in Settings is honoured first.
+    expect(handler.indexOf("keymapStore.resolveGlobal(")).toBeLessThan(handler.indexOf("runMenuItem("));
+    // Screen reader mode stops the event at the terminal without cancelling it,
+    // so the page's own Ctrl+R has to be cancelled there too.
+    const session = readFileSync(new URL("../src/lib/components/TerminalSession.svelte", import.meta.url), "utf8");
+    expect(session).toContain("if (offMacMenuChord(domEvent)) domEvent.preventDefault();");
+    // Through the menu's own handlers, so a disabled item stays disabled.
+    expect(handler).toContain("runMenuItem({ id: menuChord, repo_path: get(repoStore).currentPath })");
+    expect(app).toMatch(
+      /subscribeNativeShell: \(handlers\) => \{\s*runMenuItem = \(event\) => dispatchNativeMenu\(event, handlers\);/,
+    );
   });
 
   it("sees both sides of the deliberate platform split", () => {

@@ -9,13 +9,21 @@ import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
-  type HarnessKind,
+  isAntigravity,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
-type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
+type InboxFilter =
+  | "all"
+  | "approvals"
+  | "attention"
+  | "gaps"
+  | "claude"
+  | "antigravity"
+  | "codex"
+  | "manvi";
 
 const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -43,6 +51,7 @@ export default function UnifiedInboxScreen() {
         (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
       );
     }
+    if (filter === "antigravity") return state.sessions.filter((s) => isAntigravity(s.harness));
     return state.sessions.filter((s) => s.harness === filter);
   }, [state.sessions, filter]);
 

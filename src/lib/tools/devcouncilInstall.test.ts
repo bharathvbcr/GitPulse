@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
+import { devmap_rev, manvi_rev } from "../../../sidecar-pins.json";
 import {
   LINUX_PREREQ_REMEDIATION,
-  MANVI_GO_INSTALL_LATEST,
   PREREQ_REMEDIATION,
   PUBLIC_DEVCOUNCIL_GIT,
   WINDOWS_PREREQ_REMEDIATION,
@@ -56,13 +56,13 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.note).toContain("Gusset");
   });
 
-  it("falls back to cargo --git when there is no checkout", () => {
+  it("falls back to cargo --git at the pinned revision when there is no checkout", () => {
     const got = buildDevcouncilInstallCommand({
       preset: "devmap",
       sourceCheckout: null,
     });
     expect(got.command).toBe(
-      `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`,
+      `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${devmap_rev} --locked --force devmap-cli`,
     );
   });
 
@@ -74,6 +74,18 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.command.startsWith("bash -c ")).toBe(true);
     expect(got.command).toContain("dc-store");
     expect(got.command).not.toContain("uv");
+  });
+
+  it("pins every remote DevCouncil build, on every system, to the revision this app supports", () => {
+    for (const windows of [false, true]) {
+      const { command } = buildDevcouncilInstallCommand({
+        preset: "analysis",
+        sourceCheckout: null,
+        windows,
+      });
+      expect(command.match(/cargo install --git /g)).toHaveLength(4);
+      expect(command.split(` --rev ${devmap_rev} --locked `)).toHaveLength(5);
+    }
   });
 
   it("quotes a checkout path that contains a single quote", () => {
@@ -174,7 +186,7 @@ describe("buildManviInstallCommand", () => {
   it("installs manvi from a local checkout on Unix", () => {
     const got = buildManviInstallCommand({ sourceCheckout: "/Users/me/Manvi" });
     expect(got.runnable).toBe(true);
-    expect(got.command).toBe("go -C '/Users/me/Manvi/manvi' install ./cmd/manvi");
+    expect(got.command).toBe("go -C '/Users/me/Manvi/manvi' install ./cmd/manvi ./cmd/anthropic-account...");
   });
 
   it("installs manvi from a local checkout on Windows", () => {
@@ -183,33 +195,36 @@ describe("buildManviInstallCommand", () => {
       windows: true,
     });
     expect(got.runnable).toBe(true);
-    expect(got.command).toBe("go -C 'C:\\Users\\me\\Manvi\\manvi' install ./cmd/manvi");
+    expect(got.command).toBe("go -C 'C:\\Users\\me\\Manvi\\manvi' install ./cmd/manvi ./cmd/anthropic-account...");
   });
 
-  it("falls back to go install @latest when no checkout exists", () => {
+  it("falls back to go install at the pinned revision when no checkout exists", () => {
     const got = buildManviInstallCommand({ sourceCheckout: null });
     expect(got.runnable).toBe(true);
-    expect(got.command).toBe(MANVI_GO_INSTALL_LATEST);
+    expect(got.command).toBe(
+      `go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@${manvi_rev}`,
+    );
   });
 
   it("escapes single quotes and rejects newline/NUL checkout paths", () => {
     const quoted = buildManviInstallCommand({ sourceCheckout: "/Users/o'brien/Manvi" });
     expect(quoted.runnable).toBe(true);
     expect(quoted.command).toContain("/Users/o'\\''brien/Manvi/manvi");
-    expect(quoted.argv).toEqual(["go", "-C", "/Users/o'brien/Manvi/manvi", "install", "./cmd/manvi"]);
+    expect(quoted.argv).toEqual(["go", "-C", "/Users/o'brien/Manvi/manvi", "install", "./cmd/manvi", "./cmd/anthropic-account..."]);
 
     const winQuoted = buildManviInstallCommand({
       sourceCheckout: "C:\\Users\\O'Brien\\Manvi",
       windows: true,
     });
     expect(winQuoted.runnable).toBe(true);
-    expect(winQuoted.command).toBe("go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi");
+    expect(winQuoted.command).toBe("go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi ./cmd/anthropic-account...");
     expect(winQuoted.argv).toEqual([
       "go",
       "-C",
       "C:\\Users\\O'Brien\\Manvi\\manvi",
       "install",
       "./cmd/manvi",
+      "./cmd/anthropic-account...",
     ]);
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);

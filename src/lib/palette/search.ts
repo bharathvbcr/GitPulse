@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createAsyncGuard } from "../async/guard";
-import { listRepoFiles } from "../files/repoListing";
-import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/client";
+import { cancelCodeintelQuery, listWorkspaceRepos, newCodeintelCancelToken, searchSymbols, searchWorkspaceSymbols } from "../codeintel/client";
 import type { CodeintelSymbolHit, WorkspaceFederatedHit, WorkspaceRepoEntry } from "../codeintel/types";
+import { invoke } from "../ipc/invoke";
+import type { ContentMatch, ContentSearchReport } from "../search/types";
 import { boundText, boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
 import type { PaletteMode } from "./model";
 import { describeError } from "../ui/copy/describeFailure";
 
 export interface SearchResult {
-  files: readonly string[];
+  text: ContentMatch[];
   symbols: CodeintelSymbolHit[];
   workspace: WorkspaceFederatedHit[];
   repos: WorkspaceRepoEntry[];
@@ -18,24 +19,47 @@ export interface SearchResult {
   failed: boolean;
   loading: boolean;
 }
-export const emptySearch = (): SearchResult => ({ files: [], symbols: [], workspace: [], repos: [], note: null, failed: false, loading: false });
-export interface SearchRequest { mode: PaletteMode; repoPath: string; text: string; semantic: boolean }
+export const emptySearch = (): SearchResult => ({ text: [], symbols: [], workspace: [], repos: [], note: null, failed: false, loading: false });
+export interface SearchRequest {
+  mode: PaletteMode;
+  repoPath: string;
+  text: string;
+  semantic: boolean;
+  /** Most text matches wanted; the search stops once it has them. */
+  limit?: number;
+}
 export const SEARCH_DELAY_MS = 180;
+/** Text matches the Text mode lists. */
+export const TEXT_LIMIT = 200;
 export const SEARCH_TIMEOUT_MS = 12_000;
 export const searchDependencies = {
   symbols: searchSymbols,
   workspace: searchWorkspaceSymbols,
   repos: listWorkspaceRepos,
-  files: (repoPath: string) => listRepoFiles(repoPath),
+  /** Literal text; a capital letter anywhere makes the case count. */
+  text: (repoPath: string, pattern: string, limit: number, cancelToken: string) =>
+    invoke<ContentSearchReport>("cmd_search_content", {
+      repoPath,
+      pattern,
+      options: { fixed_strings: true, ignore_case: pattern === pattern.toLowerCase(), max_matches: limit },
+      cancelToken,
+    }),
+  cancel: (cancelToken: string) => void cancelCodeintelQuery(cancelToken).catch(() => false),
 };
 
 /** One lifecycle for all remote providers: debounce, clear stale rows, deadline, cleanup.
- * These IPC commands have no cancellation parameter. Cleanup invalidates their
- * results; it does not claim to terminate an already running backend query.
+ * A text search is stopped at cleanup or the deadline. The symbol and workspace
+ * commands take no cancellation: cleanup invalidates their results and does not
+ * claim to end a query that is already running.
  */
 export function scheduleSearch(request: SearchRequest, publish: (result: SearchResult) => void, deps = searchDependencies): () => void {
   const guard = createAsyncGuard();
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  let cancelToken: string | null = null;
+  const stopText = () => {
+    if (cancelToken) deps.cancel(cancelToken);
+    cancelToken = null;
+  };
   const finish = (result: SearchResult) => {
     if (!guard.isLive()) return;
     clearTimeout(deadline);
@@ -44,11 +68,23 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
   };
   publish({ ...emptySearch(), loading: true });
   const debounce = setTimeout(async () => {
-    deadline = setTimeout(() => finish({ ...emptySearch(), failed: true, note: "Search timed out. Try again when the repository is ready." }), SEARCH_TIMEOUT_MS);
+    deadline = setTimeout(() => {
+      stopText();
+      finish({ ...emptySearch(), failed: true, note: "Search timed out. Try again when the repository is ready." });
+    }, SEARCH_TIMEOUT_MS);
     try {
       const result = emptySearch();
-      if (request.mode === "files") result.files = await deps.files(request.repoPath);
-      else if (request.mode === "symbols") {
+      if (request.mode === "text") {
+        cancelToken = newCodeintelCancelToken();
+        const report = await deps.text(request.repoPath, request.text, request.limit ?? TEXT_LIMIT, cancelToken);
+        cancelToken = null;
+        result.text = report.matches;
+        if (report.truncated) {
+          result.note = report.truncated_reason === "match_limit"
+            ? `The first ${report.matches.length} matches. Refine your search for others.`
+            : `Partial: the search stopped early${report.truncated_reason ? ` (${report.truncated_reason.replaceAll("_", " ")})` : ""}.`;
+        }
+      } else if (request.mode === "symbols") {
         const response = await deps.symbols(request.repoPath, request.text, 6000);
         if (!response.available) {
           result.failed = true;
@@ -83,10 +119,11 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
       }
       finish(result);
     } catch (error) {
+      cancelToken = null;
       finish({ ...emptySearch(), failed: true, note: `Couldn't search: ${describeError(error, "palette:search")}` });
     }
   }, SEARCH_DELAY_MS);
-  return () => { guard.cancel(); clearTimeout(debounce); clearTimeout(deadline); };
+  return () => { guard.cancel(); clearTimeout(debounce); clearTimeout(deadline); stopText(); };
 }
 
 /** Registry names are identities. Labels and basename/suffix guesses are not. */

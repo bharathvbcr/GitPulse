@@ -15,13 +15,13 @@ use crate::desktop::updater::{
     evaluate_channel_manifest_with_keyring, extract_suite_tar_gz_safe,
     fetch_and_verify_headless_suite_asset_async, headless_suite_archive_name, load_channel,
     local_install_id, parse_and_validate_suite_lockfile, resolve_headless_suite_target_key,
-    stage_verified_payload, updater_http_client, validate_updater_url, verify_minisign_signature,
-    BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest, DowngradePolicy, InstallKind,
-    LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError, UpdaterKeyring,
-    VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
+    stage_verified_payload, updater_http_client, updates_disabled_by_policy, validate_updater_url,
+    verify_minisign_signature, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
+    DowngradePolicy, InstallKind, LabsEntitlementState, ReleaseChannel, StagedUpdate, UpdaterError,
+    UpdaterKeyring, VerifiedUpdaterTarget, CURRENT_VERSION, MAX_PAYLOAD_BYTES,
 };
 use crate::engine::process::capture_command;
-use crate::enterprise_policy::load_enterprise_policy;
+use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -889,6 +889,48 @@ fn require_suite_install(
     install_kind.require_self_swap()
 }
 
+/// The channel manifest `apply` works from: the test-only file, or the one the
+/// channel publishes.
+///
+/// The enterprise policy is asked first, so a machine whose updates are off (or
+/// whose policy did not validate) neither reads a manifest nor sends a request.
+fn apply_manifest(
+    policy: &PolicyLoadOutcome,
+    channel: ReleaseChannel,
+    manifest_arg: Option<&str>,
+) -> Result<String, String> {
+    if let Some(refused) = updates_disabled_by_policy(policy) {
+        return Err(refused.to_string());
+    }
+    if let Some(path) = manifest_arg {
+        return read_non_symlink_bytes(Path::new(path))
+            .and_then(|b| String::from_utf8(b).map_err(|e| format!("manifest not UTF-8: {e}")));
+    }
+    let custom_base = match policy {
+        PolicyLoadOutcome::Loaded { policy, .. } => policy.custom_update_base_url.as_deref(),
+        _ => None,
+    };
+    let url = channel.manifest_url(custom_base);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+    let client = updater_http_client(Duration::from_secs(20)).map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("manifest fetch failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("manifest fetch returned HTTP {}", resp.status()));
+        }
+        resp.text()
+            .await
+            .map_err(|e| format!("failed to read manifest body: {e}"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_apply(
     yes: bool,
@@ -1006,82 +1048,26 @@ fn run_apply(
     let policy = load_enterprise_policy();
     let entitlement = default_entitlement(channel);
 
-    let manifest_json = match manifest_arg {
-        Some(path) => match read_non_symlink_bytes(Path::new(path))
-            .and_then(|b| String::from_utf8(b).map_err(|e| format!("manifest not UTF-8: {e}")))
-        {
-            Ok(s) => s,
-            Err(err) => {
-                return emit_apply_report(
-                    &UpdateApplyReport {
-                        ok: false,
-                        applied: false,
-                        rolled_back: false,
-                        up_to_date: false,
-                        install_method,
-                        install_kind,
-                        channel: channel.as_str().to_string(),
-                        current_version: CURRENT_VERSION.to_string(),
-                        target_version: String::new(),
-                        bin_dir: bin_dir_str,
-                        backup_path: None,
-                        error: Some(err),
-                    },
-                    json,
-                );
-            }
-        },
-        None => {
-            let custom_base = match &policy {
-                crate::enterprise_policy::PolicyLoadOutcome::Loaded { policy, .. } => {
-                    policy.custom_update_base_url.as_deref()
-                }
-                _ => None,
-            };
-            let url = channel.manifest_url(custom_base);
-            let fetched = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to initialize async runtime: {e}"))
-                .and_then(|rt| {
-                    let client =
-                        updater_http_client(Duration::from_secs(20)).map_err(|e| e.to_string())?;
-                    rt.block_on(async {
-                        let resp = client
-                            .get(&url)
-                            .send()
-                            .await
-                            .map_err(|e| format!("manifest fetch failed: {e}"))?;
-                        if !resp.status().is_success() {
-                            return Err(format!("manifest fetch returned HTTP {}", resp.status()));
-                        }
-                        resp.text()
-                            .await
-                            .map_err(|e| format!("failed to read manifest body: {e}"))
-                    })
-                });
-            match fetched {
-                Ok(s) => s,
-                Err(err) => {
-                    return emit_apply_report(
-                        &UpdateApplyReport {
-                            ok: false,
-                            applied: false,
-                            rolled_back: false,
-                            up_to_date: false,
-                            install_method,
-                            install_kind,
-                            channel: channel.as_str().to_string(),
-                            current_version: CURRENT_VERSION.to_string(),
-                            target_version: String::new(),
-                            bin_dir: bin_dir_str,
-                            backup_path: None,
-                            error: Some(err),
-                        },
-                        json,
-                    );
-                }
-            }
+    let manifest_json = match apply_manifest(&policy, channel, manifest_arg) {
+        Ok(s) => s,
+        Err(err) => {
+            return emit_apply_report(
+                &UpdateApplyReport {
+                    ok: false,
+                    applied: false,
+                    rolled_back: false,
+                    up_to_date: false,
+                    install_method,
+                    install_kind,
+                    channel: channel.as_str().to_string(),
+                    current_version: CURRENT_VERSION.to_string(),
+                    target_version: String::new(),
+                    bin_dir: bin_dir_str,
+                    backup_path: None,
+                    error: Some(err),
+                },
+                json,
+            );
         }
     };
 
@@ -1728,6 +1714,41 @@ mod tests {
             );
         }
         assert!(require_suite_install(InstallKind::LinuxHeadlessSuite, false, false).is_ok());
+    }
+
+    /// A policy that turns updates off is the answer before the manifest is read
+    /// or fetched: the manifest named here does not exist, and the mirror named
+    /// here is a closed local port, so reaching either gives another error.
+    #[test]
+    fn apply_asks_the_policy_before_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-manifest.json");
+        let missing = missing.to_str().unwrap();
+        let loaded = |disabled: bool| PolicyLoadOutcome::Loaded {
+            policy: serde_json::from_value(serde_json::json!({
+                "updates_disabled": disabled,
+                "custom_update_base_url": "https://127.0.0.1:1",
+            }))
+            .unwrap(),
+            path: PathBuf::from("/managed/policy.json"),
+        };
+        let rejected = PolicyLoadOutcome::Rejected {
+            path: PathBuf::from("/managed/policy.json"),
+            reason: "not admin-owned".into(),
+        };
+        let run = |policy: &PolicyLoadOutcome, manifest: Option<&str>| {
+            apply_manifest(policy, ReleaseChannel::OssStable, manifest).unwrap_err()
+        };
+        for manifest in [Some(missing), None] {
+            let err = run(&loaded(true), manifest);
+            assert!(err.contains("updates_disabled is true"), "{err}");
+            let err = run(&rejected, manifest);
+            assert!(err.contains("not admin-owned"), "{err}");
+        }
+        // Allowed, the same call gets as far as the file.
+        for policy in [loaded(false), PolicyLoadOutcome::Absent] {
+            assert!(!run(&policy, Some(missing)).contains("policy"));
+        }
     }
 
     /// The overrides follow the build mode: on in a debug build (the

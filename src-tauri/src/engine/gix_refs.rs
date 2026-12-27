@@ -554,6 +554,15 @@ pub(crate) fn list_branches_payload(
     let Ok(platform) = gix_repo.references() else {
         return Ok(GixRead::Fallback("references"));
     };
+    #[cfg(test)]
+    {
+        use crate::engine::worktree::read_log;
+        read_log::record(
+            read_log::Kind::BranchListing,
+            repo,
+            read_log::Route::InProcess,
+        );
+    }
 
     let mut refs: Vec<(String, gix::ObjectId)> = Vec::new();
     for prefix in ["refs/heads/", "refs/remotes/"] {
@@ -567,7 +576,12 @@ pub(crate) fn list_branches_payload(
             let Ok(name) = r.name().as_bstr().to_str().map(str::to_string) else {
                 return Ok(GixRead::Fallback("non_utf8_ref"));
             };
-            let Ok(id) = r.peel_to_id() else {
+            // Resolve symbolic refs without reading any object, as git's
+            // `%(objectname)` does. Only a dangling symbolic ref is skipped,
+            // as git skips a broken ref. A tip object that cannot be read
+            // falls back below: skipping it would keep a list without that
+            // branch until the ref cache expires.
+            let Ok(id) = r.follow_to_object() else {
                 continue;
             };
             refs.push((name, id.detach()));
@@ -583,7 +597,9 @@ pub(crate) fn list_branches_payload(
         let Ok(obj) = gix_repo.find_object(tip_id) else {
             return Ok(GixRead::Fallback("commit_lookup"));
         };
-        let Ok(commit) = obj.peel_to_commit() else {
+        // Not peeled: on a tag, git prints the tag's own subject and empty
+        // commit fields, so git answers for a tip that is not a commit.
+        let Ok(commit) = obj.try_into_commit() else {
             return Ok(GixRead::Fallback("non_commit_branch"));
         };
         let commit_oid = commit.id().detach();
@@ -794,7 +810,7 @@ mod tests {
     use crate::engine::git_reader::GitReader;
     use crate::engine::process::spawn_labels_during;
     use crate::engine::remotes;
-    use crate::test_support::git_in;
+    use crate::test_support::{git_in, git_stdout};
 
     fn init_trusted_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -857,6 +873,82 @@ mod tests {
             !labels.iter().any(|l| l == "git remote"),
             "expected 0 `git remote` spawns, saw {labels:?}"
         );
+    }
+
+    /// The branch listing's format, as `git_reader::list_against` asks it.
+    const BRANCH_FORMAT: &str = "%(HEAD)%00%(refname)%00%(objectname)%00%(upstream:track)%00%(upstream:short)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)";
+
+    #[test]
+    fn branch_listing_matches_git_for_each_ref_byte_for_byte() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        // A remote-tracking branch as an upstream, and a symbolic ref.
+        let main = git_stdout(p, &["rev-parse", "main"]);
+        let main = main.trim();
+        git_in(p, &["update-ref", "refs/remotes/origin/main", main]);
+        git_in(
+            p,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git_in(p, &["config", "branch.feature.remote", "origin"]);
+        git_in(p, &["config", "branch.feature.merge", "refs/heads/main"]);
+        // A symbolic ref to nothing, which git skips with a warning.
+        git_in(
+            p,
+            &["symbolic-ref", "refs/heads/dangling", "refs/heads/absent"],
+        );
+
+        for base in [None, Some(main)] {
+            let GixRead::Value((text, measured)) = list_branches_payload(p, base).unwrap() else {
+                panic!("in-process listing fell back (base {base:?})");
+            };
+            assert_eq!(measured, base.is_some());
+            let format = match base {
+                Some(base) => format!("--format={BRANCH_FORMAT}%00%(ahead-behind:{base})"),
+                None => format!("--format={BRANCH_FORMAT}"),
+            };
+            let git = git_stdout(
+                p,
+                &["for-each-ref", &format, "refs/heads/", "refs/remotes/"],
+            );
+            assert_eq!(
+                text, git,
+                "in-process listing differs from git for-each-ref (base {base:?})"
+            );
+        }
+    }
+
+    /// An answer is kept in the ref cache, so the in-process listing must
+    /// fall back, not answer without a branch it could not read the way git
+    /// does.
+    #[test]
+    fn branch_listing_falls_back_where_it_cannot_match_git() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        // A tip object that is not in the repository.
+        std::fs::write(
+            p.join(".git/refs/heads/ghost"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            list_branches_payload(p, None).unwrap(),
+            GixRead::Fallback("commit_lookup")
+        ));
+        std::fs::remove_file(p.join(".git/refs/heads/ghost")).unwrap();
+        // A remote-tracking ref on an annotated tag (git refuses one under
+        // refs/heads): git prints the tag's own subject for it.
+        git_in(p, &["tag", "-a", "-m", "a tag", "v1", "feature"]);
+        let tag = git_stdout(p, &["rev-parse", "v1"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/on-tag", tag.trim()]);
+        assert!(matches!(
+            list_branches_payload(p, None).unwrap(),
+            GixRead::Fallback("non_commit_branch")
+        ));
     }
 
     #[test]

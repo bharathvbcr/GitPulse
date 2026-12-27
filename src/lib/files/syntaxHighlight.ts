@@ -6,6 +6,8 @@
  * Tokenizes source code into typed spans for syntax highlighting in both dark and light modes.
  */
 
+import { EXTRA_LANGUAGES, extraLanguageFromPath, type ExtraLanguage } from "./languageRules";
+
 export type TokenType =
   | "keyword"
   | "type"
@@ -46,6 +48,7 @@ export type SupportedLanguage =
   | "toml"
   | "xml"
   | "diff"
+  | ExtraLanguage
   | "plaintext";
 
 /** Detects language id from file path / extension. */
@@ -74,7 +77,22 @@ export function detectLanguageFromPath(filePath: string): SupportedLanguage {
   if (ext === "diff" || ext === "patch") return "diff";
   if (name.endsWith("dockerfile") || name.endsWith("makefile") || name.endsWith("justfile")) return "shell";
 
-  return "plaintext";
+  // Everything above answers as it always has; the wider table only gets the
+  // names nothing above recognised.
+  return extraLanguageFromPath(filePath) ?? "plaintext";
+}
+
+/**
+ * The language name to ask the Rust highlighter for.
+ *
+ * The same answer as {@link detectLanguageFromPath}, except where the backend
+ * tells apart two languages the tokenizer colours by one set of rules. The
+ * names `cmd_syntax_highlight` must resolve are tested in
+ * `src-tauri/src/syntax/mod.rs`; one it does not know keeps the tokenizer's
+ * colours.
+ */
+export function detectLanguageHintFromPath(filePath: string): string {
+  return /\.mm$/i.test(filePath) ? "objective-c++" : detectLanguageFromPath(filePath);
 }
 
 const JS_KEYWORDS = new Set([
@@ -156,7 +174,7 @@ export interface TokenizedLine {
 /** Delimiters that may stay open across a newline, per language. */
 function multilineOpeners(
   language: SupportedLanguage,
-): Array<{ open: string; close: string; type: "comment" | "string" }> {
+): ReadonlyArray<{ open: string; close: string; type: "comment" | "string" }> {
   switch (language) {
     case "python":
       return [
@@ -171,13 +189,14 @@ function multilineOpeners(
     case "svelte":
       return [{ open: "`", close: "`", type: "string" }];
     default:
-      return [];
+      return EXTRA_LANGUAGES[language as ExtraLanguage]?.multiline ?? [];
   }
 }
 
 /** Whether this language closes a block comment with the C-style delimiter. */
 function hasBlockComments(language: SupportedLanguage): boolean {
   return (
+    !(language in EXTRA_LANGUAGES) &&
     language !== "python" &&
     language !== "shell" &&
     language !== "yaml" &&
@@ -254,6 +273,8 @@ export function tokenizeLineWithCarry(
   const len = line.length;
   let openCarry: LineCarry = null;
   const openers = multilineOpeners(language);
+  // Undefined for the languages this tokenizer has always known by name.
+  const extra = EXTRA_LANGUAGES[language as ExtraLanguage];
 
   // Resume first: a line that begins inside a block belongs to that block,
   // whatever its first character would otherwise mean.
@@ -277,9 +298,18 @@ export function tokenizeLineWithCarry(
     }
     const char = line[i];
 
+    // A listed language names its own comment markers. Its multi-line openers
+    // go first: Lua's `--[[` also starts with its line marker.
+    if (extra && !extra.multiline.some((o) => line.startsWith(o.open, i))) {
+      if (extra.lineComments.some((marker) => line.startsWith(marker, i))) {
+        tokens.push({ text: line.slice(i), type: "comment" });
+        break;
+      }
+    }
+
     // Single-line comments
     if (
-      (char === "/" && line[i + 1] === "/") ||
+      (!extra && char === "/" && line[i + 1] === "/") ||
       (language === "python" && char === "#") ||
       (language === "shell" && char === "#") ||
       (language === "yaml" && char === "#") ||
@@ -291,7 +321,7 @@ export function tokenizeLineWithCarry(
     }
 
     // HTML / XML comment <!-- ... -->
-    if (char === "<" && line.slice(i, i + 4) === "<!--") {
+    if (char === "<" && (!extra || extra.markup) && line.slice(i, i + 4) === "<!--") {
       const endIdx = line.indexOf("-->", i + 4);
       if (endIdx !== -1) {
         tokens.push({ text: line.slice(i, endIdx + 3), type: "comment" });
@@ -341,7 +371,7 @@ export function tokenizeLineWithCarry(
     }
 
     // String literals: "...", '...', `...`
-    if (char === '"' || char === "'" || char === "`") {
+    if (extra ? extra.quotes.includes(char) : char === '"' || char === "'" || char === "`") {
       const quote = char;
       let j = i + 1;
       let escaped = false;
@@ -379,7 +409,7 @@ export function tokenizeLineWithCarry(
 
     // HTML / Svelte / XML tags
     if (
-      (language === "html" || language === "svelte" || language === "xml") &&
+      (language === "html" || language === "svelte" || language === "xml" || extra?.markup) &&
       char === "<" &&
       /[a-zA-Z/!:]/.test(line[i + 1] || "")
     ) {
@@ -422,6 +452,8 @@ export function tokenizeLineWithCarry(
       } else if (language === "go" && GO_KEYWORDS.has(word)) {
         type = "keyword";
       } else if (language === "sql" && SQL_KEYWORDS.has(lower)) {
+        type = "keyword";
+      } else if (extra && extra.keywords.has(extra.foldCase ? lower : word)) {
         type = "keyword";
       } else if (COMMON_TYPES.has(word) || (/^[A-Z][a-zA-Z0-9_]*$/.test(word) && !isFunction)) {
         type = "type";

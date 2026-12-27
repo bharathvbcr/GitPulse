@@ -71,7 +71,7 @@ fn commit_body(repo: &Path, oid: &str) -> String {
 fn replay_argv_emits_x_only_when_cherry_pick_commits_with_origin() {
     let commits = vec!["1111111".to_string(), "2222222".to_string()];
     assert_eq!(
-        GitWriter::replay_argv("cherry-pick", &commits, false, true),
+        GitWriter::replay_argv("cherry-pick", &commits, false, true, None).unwrap(),
         vec![
             "git",
             "cherry-pick",
@@ -82,15 +82,15 @@ fn replay_argv_emits_x_only_when_cherry_pick_commits_with_origin() {
         ]
     );
     assert_eq!(
-        GitWriter::replay_argv("cherry-pick", &commits, false, false),
+        GitWriter::replay_argv("cherry-pick", &commits, false, false, None).unwrap(),
         vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
     );
     assert_eq!(
-        GitWriter::replay_argv("cherry-pick", &commits, true, true),
+        GitWriter::replay_argv("cherry-pick", &commits, true, true, None).unwrap(),
         vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
     );
     assert_eq!(
-        GitWriter::replay_argv("revert", &commits, false, true),
+        GitWriter::replay_argv("revert", &commits, false, true, None).unwrap(),
         vec!["git", "revert", "--no-edit", "1111111", "2222222"]
     );
 }
@@ -98,7 +98,7 @@ fn replay_argv_emits_x_only_when_cherry_pick_commits_with_origin() {
 #[test]
 fn cherry_pick_rejects_origin_with_no_commit() {
     let fx = setup_feature_branch(1);
-    let err = GitWriter::cherry_pick(&fx.repo_str, &fx.feature_commits, true, true)
+    let err = GitWriter::cherry_pick(&fx.repo_str, &fx.feature_commits, true, true, None)
         .expect_err("combining record_origin with no_commit must fail");
     assert!(
         err.message().contains("-x") && err.message().contains("--no-commit"),
@@ -110,7 +110,7 @@ fn cherry_pick_rejects_origin_with_no_commit() {
 #[test]
 fn cherry_pick_batch_oldest_first_writes_origin_trailers() {
     let fx = setup_feature_branch(3);
-    GitWriter::cherry_pick(&fx.repo_str, &fx.feature_commits, false, true)
+    GitWriter::cherry_pick(&fx.repo_str, &fx.feature_commits, false, true, None)
         .expect("oldest-first batch cherry-pick with -x should succeed");
 
     let replayed: Vec<String> = git_text(

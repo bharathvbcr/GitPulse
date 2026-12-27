@@ -29,7 +29,9 @@ import {
   loadDocument,
   normalizeDocumentPath,
   openDocuments,
+  refreshHeldDocuments,
   saveDocument,
+  saveDraftAsNewFile,
 } from "./openDocuments";
 import { editorFileSaveQueue } from "./serialSave";
 import type { FileBlob } from "./types";
@@ -43,7 +45,7 @@ interface Disk {
 }
 
 /** A host that answers reads and writes from per-checkout, per-path files. */
-function fakeHost(files: Record<string, Disk>) {
+function fakeHost(files: Record<string, Disk>, eol?: FileBlob["eol"]) {
   const writes: Record<string, unknown>[] = [];
   const reads: string[] = [];
   let writeGate: Promise<void> | null = null;
@@ -63,7 +65,7 @@ function fakeHost(files: Record<string, Disk>) {
         mime: "text/plain",
         text: disk.text,
         invalid_utf8_bytes: 0,
-        eol: "lf",
+        eol: eol ?? (disk.text.includes("\r\n") ? "crlf" : "lf"),
         disk_base: disk.base,
       };
       return blob;
@@ -600,5 +602,352 @@ describe("read-only browse folder mode", () => {
       saveDocument(REPO, "a.ts", "changed\n", { folderMode: true }),
     ).rejects.toThrow(/read-only/i);
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("refreshHeldDocuments", () => {
+  it("reloads only held documents matching changed file or directory paths on worktree events", async () => {
+    const files: Record<string, Disk> = {
+      [`${REPO}:src/a.ts`]: { text: "a1\n", base: "a1" },
+      [`${REPO}:src2/b.ts`]: { text: "b1\n", base: "b1" },
+      [`${REPO}:README.md`]: { text: "r1\n", base: "r1" },
+      ["/work/other:src/a.ts"]: { text: "o1\n", base: "o1" },
+    };
+    const host = fakeHost(files);
+    holdDocument(REPO, "src/a.ts", "code");
+    holdDocument(REPO, "src2/b.ts", "code");
+    holdDocument(REPO, "README.md", "code");
+    holdDocument("/work/other", "src/a.ts", "code");
+    await Promise.all([
+      loadDocument(REPO, "src/a.ts"),
+      loadDocument(REPO, "src2/b.ts"),
+      loadDocument(REPO, "README.md"),
+      loadDocument("/work/other", "src/a.ts"),
+    ]);
+    host.reads.length = 0;
+
+    files[`${REPO}:src/a.ts`] = { text: "a2\n", base: "a2" };
+    files[`${REPO}:src2/b.ts`] = { text: "b2\n", base: "b2" };
+    files[`${REPO}:README.md`] = { text: "r2\n", base: "r2" };
+    files["/work/other:src/a.ts"] = { text: "o2\n", base: "o2" };
+
+    // Directory prefix "src" matches "src/a.ts" without matching sibling "src2/b.ts" or "README.md".
+    await refreshHeldDocuments(REPO, {
+      kinds: ["worktree"],
+      paths: ["src"],
+      paths_truncated: false,
+    });
+
+    expect(host.reads).toEqual([`${REPO}:src/a.ts`]);
+    expect(getDocument(REPO, "src/a.ts")?.blob?.text).toBe("a2\n");
+    expect(getDocument(REPO, "src2/b.ts")?.blob?.text).toBe("b1\n");
+    expect(getDocument(REPO, "README.md")?.blob?.text).toBe("r1\n");
+    expect(getDocument("/work/other", "src/a.ts")?.blob?.text).toBe("o1\n");
+
+    // Exact file path match reloads only that file.
+    host.reads.length = 0;
+    await refreshHeldDocuments(REPO, {
+      kinds: ["worktree", "documents"],
+      paths: ["./README.md"],
+      paths_truncated: false,
+    });
+    expect(host.reads).toEqual([`${REPO}:README.md`]);
+    expect(getDocument(REPO, "README.md")?.blob?.text).toBe("r2\n");
+  });
+
+  it("reloads every held document in the repo on null, truncated, index, ignore, or unknown changes", async () => {
+    const files: Record<string, Disk> = {
+      [`${REPO}:a.ts`]: { text: "a1\n", base: "a1" },
+      [`${REPO}:b.ts`]: { text: "b1\n", base: "b1" },
+    };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.ts", "code");
+    holdDocument(REPO, "b.ts", "terminal-file:1");
+    await loadDocument(REPO, "a.ts");
+    await loadDocument(REPO, "b.ts");
+
+    const broadChanges = [
+      null,
+      { kinds: ["worktree"] as const, paths: ["a.ts"], paths_truncated: true },
+      { kinds: ["index"] as const, paths: ["a.ts"], paths_truncated: false },
+      { kinds: ["ignore"] as const, paths: [".gitignore"], paths_truncated: false },
+      { kinds: ["unknown"] as const, paths: ["a.ts"], paths_truncated: false },
+    ];
+
+    for (const change of broadChanges) {
+      host.reads.length = 0;
+      await refreshHeldDocuments(
+        REPO,
+        change ? { ...change, kinds: [...change.kinds], paths: [...change.paths] } : null,
+      );
+      expect(host.reads.sort()).toEqual([`${REPO}:a.ts`, `${REPO}:b.ts`]);
+    }
+  });
+
+  it("skips unheld drafts and read-only browse folder documents", async () => {
+    const FOLDER = "/Users/someone/notes";
+    const files: Record<string, Disk> = {
+      [`${REPO}:held.ts`]: { text: "h1\n", base: "h1" },
+      [`${REPO}:unheld.ts`]: { text: "u1\n", base: "u1" },
+    };
+    const host = fakeHost(files);
+    holdDocument(REPO, "held.ts", "code");
+    const releaseUnheld = holdDocument(REPO, "unheld.ts", "code");
+    await loadDocument(REPO, "held.ts");
+    await loadDocument(REPO, "unheld.ts");
+    editDocument(REPO, "unheld.ts", "draft\n", "u1\n");
+    releaseUnheld();
+
+    setExplorerBrowseFolder({ folderPath: FOLDER, sourceRepoPath: REPO, truncated: false });
+    holdDocument(FOLDER, "note.md", "code");
+
+    host.reads.length = 0;
+    await refreshHeldDocuments(REPO, null);
+    await refreshHeldDocuments(FOLDER, null);
+
+    expect(host.reads).toEqual([`${REPO}:held.ts`]);
+  });
+
+  it("surfaces a conflict on a dirty held document after an external edit, without a false conflict after local save", async () => {
+    const files: Record<string, Disk> = {
+      [`${REPO}:a.ts`]: { text: "v1\n", base: "b1" },
+    };
+    fakeHost(files);
+    holdDocument(REPO, "a.ts", "code");
+    await loadDocument(REPO, "a.ts");
+
+    // Local save updates disk_base to savedBase; subsequent watcher reload must not raise a conflict.
+    editDocument(REPO, "a.ts", "saved\n", "v1\n");
+    await saveDocument(REPO, "a.ts", "saved\n");
+    await refreshHeldDocuments(REPO, {
+      kinds: ["worktree"],
+      paths: ["a.ts"],
+      paths_truncated: false,
+    });
+    expect(documentConflict(getDocument(REPO, "a.ts"))).toBeNull();
+    expect(getDocument(REPO, "a.ts")?.blob?.text).toBe("saved\n");
+
+    // External edit while dirty reloads blob.disk_base in place and surfaces conflict without losing draft.
+    editDocument(REPO, "a.ts", "my draft\n", "saved\n");
+    files[`${REPO}:a.ts`] = { text: "external\n", base: "ext2" };
+    await refreshHeldDocuments(REPO, {
+      kinds: ["worktree"],
+      paths: ["a.ts"],
+      paths_truncated: false,
+    });
+    const doc = getDocument(REPO, "a.ts");
+    expect(doc?.draft?.content).toBe("my draft\n");
+    expect(doc?.blob?.text).toBe("external\n");
+    expect(documentConflict(doc)).toEqual({ actual: "ext2" });
+  });
+
+  it("costs a burst of changes the running read and one more", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.ts`]: { text: "v1\n", base: "b1" } };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.ts", "code");
+    await loadDocument(REPO, "a.ts");
+    host.reads.length = 0;
+
+    const open = host.gateReads();
+    const first = refreshHeldDocuments(REPO, null);
+    await vi.waitFor(() => expect(host.reads).toHaveLength(1));
+    const burst = Array.from({ length: 20 }, () => refreshHeldDocuments(REPO, null));
+    files[`${REPO}:a.ts`] = { text: "last\n", base: "b2" };
+    open();
+    await Promise.all([first, ...burst]);
+
+    expect(host.reads).toHaveLength(2);
+    expect(getDocument(REPO, "a.ts")?.blob?.text).toBe("last\n");
+  });
+
+  it("waits for a save of the file, so its own write is never a conflict", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.ts`]: { text: "v1\n", base: "b1" } };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.ts", "code");
+    await loadDocument(REPO, "a.ts");
+    editDocument(REPO, "a.ts", "mine\n", "v1\n");
+    host.reads.length = 0;
+
+    const open = host.gateWrites();
+    const saving = saveDocument(REPO, "a.ts", "mine\n");
+    const refreshed = refreshHeldDocuments(REPO, null);
+    await Promise.resolve();
+    expect(host.reads).toEqual([]);
+    open();
+    await Promise.all([saving, refreshed]);
+
+    expect(host.reads).toHaveLength(1);
+    expect(getDocument(REPO, "a.ts")?.draft).toBeNull();
+    expect(documentConflict(getDocument(REPO, "a.ts"))).toBeNull();
+  });
+
+  it("does not put back the text a save replaced while the reload was reading", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.ts`]: { text: "v1\n", base: "b1" } };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.ts", "code");
+    await loadDocument(REPO, "a.ts");
+    editDocument(REPO, "a.ts", "mine\n", "v1\n");
+
+    const before = { path: "a.ts", is_binary: false, is_image: false, mime: "text/plain", text: "v1\n", invalid_utf8_bytes: 0, eol: "lf", disk_base: "b1" };
+    let answer!: (blob: unknown) => void;
+    invokeMock.mockImplementationOnce((() => new Promise((resolve) => { answer = resolve; })) as never);
+    const refreshed = refreshHeldDocuments(REPO, null);
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    await saveDocument(REPO, "a.ts", "mine\n");
+    answer(before);
+    await refreshed;
+
+    expect(host.writes).toHaveLength(1);
+    const doc = getDocument(REPO, "a.ts");
+    expect(doc?.blob?.text).toBe("mine\n");
+    expect(doc?.loading).toBe(false);
+    editDocument(REPO, "a.ts", "more\n", "mine\n");
+    expect(documentConflict(getDocument(REPO, "a.ts"))).toBeNull();
+  });
+
+  it("lets a host's own read answer first, so the host still learns that it failed", async () => {
+    const host = fakeHost({});
+    holdDocument(REPO, "gone.ts", "terminal-file:1");
+    const open = host.gateReads();
+    const own = loadDocument(REPO, "gone.ts");
+    const refreshed = refreshHeldDocuments(REPO, null);
+    open();
+    expect((await own).status).toBe("failed");
+    await refreshed;
+    expect(getDocument(REPO, "gone.ts")?.error).toContain("no such file");
+  });
+});
+
+describe("a draft whose file can no longer be read", () => {
+  async function gone(extra: Record<string, Disk> = {}) {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one\r\n", base: "b1" }, ...extra };
+    const host = fakeHost(files);
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    // As the editor hands it over: both sides already LF.
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    return { files, ...host };
+  }
+
+  it("keeps an editor's blob and says why, until a read succeeds", async () => {
+    const { files } = await gone();
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ blob: { text: "one\r\n" }, draft: { content: "mine\n" } });
+    expect(getDocument(REPO, "a.txt")?.error).toContain("no such file");
+    // The kept blob is not an answer to a later read.
+    expect(await loadDocument(REPO, "a.txt")).toMatchObject({ status: "failed" });
+    files[`${REPO}:a.txt`] = { text: "back", base: "b2" };
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")?.error).toBeNull();
+    expect(documentConflict(getDocument(REPO, "a.txt"))).toEqual({ actual: "b2" });
+  });
+
+  it("still drops the blob of a file that carries no draft", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one", base: "b1" } };
+    fakeHost(files);
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")?.blob).toBeNull();
+  });
+
+  it("is saved to its own path again, asking for a file that is not there", async () => {
+    const { files, writes } = await gone();
+    await saveDraftAsNewFile(REPO, "a.txt", "a.txt");
+    expect(writes.at(-1)).toMatchObject({ expectedBase: "absent", content: "mine\r\n" });
+    expect(files[`${REPO}:a.txt`].text).toBe("mine\r\n");
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ draft: null, error: null });
+  });
+
+  it("is saved under another name and then done with", async () => {
+    const { files } = await gone();
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "./b.txt")).resolves.toBe("b.txt");
+    expect(files[`${REPO}:b.txt`].text).toBe("mine\r\n");
+    expect(getDocument(REPO, "a.txt")?.draft).toBeNull();
+  });
+
+  it("replaces nothing that exists, and keeps the draft", async () => {
+    const { files } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "b.txt")).rejects.toThrow("already exists");
+    files[`${REPO}:a.txt`] = { text: "returned", base: "b3" };
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "a.txt")).rejects.toThrow("already exists");
+    expect(files[`${REPO}:b.txt`].text).toBe("theirs");
+    expect(files[`${REPO}:a.txt`].text).toBe("returned");
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+  });
+
+  it("keeps the draft when it is undone to the original, until the file can be read", async () => {
+    const { files } = await gone();
+    editDocument(REPO, "a.txt", "one\n", "one\n");
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ blob: { text: "one\r\n" }, draft: { content: "one\n" } });
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+    editDocument(REPO, "a.txt", "one\n", "one\n");
+    files[`${REPO}:a.txt`] = { text: "back", base: "b2" };
+    await loadDocument(REPO, "a.txt", { force: true });
+    expect(getDocument(REPO, "a.txt")).toMatchObject({ draft: null, blob: { text: "back" } });
+  });
+
+  it("is not written over another file's own unsaved text", async () => {
+    const { files, writes } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+    holdDocument(REPO, "b.txt", "test");
+    await loadDocument(REPO, "b.txt");
+    editDocument(REPO, "b.txt", "b's own", "theirs");
+    delete files[`${REPO}:b.txt`];
+    await expect(saveDraftAsNewFile(REPO, "a.txt", "b.txt")).rejects.toThrow("has unsaved text of its own");
+    expect(writes).toHaveLength(0);
+    expect(getDocument(REPO, "a.txt")?.draft?.content).toBe("mine\n");
+  });
+
+  it("refuses a path that is not inside the checkout", async () => {
+    const { writes } = await gone();
+    for (const as of ["/tmp/x", "~/x", "C:\\x", "\\\\server\\x"]) {
+      await expect(saveDraftAsNewFile(REPO, "a.txt", as)).rejects.toThrow("inside this checkout");
+    }
+    expect(writes).toHaveLength(0);
+  });
+
+  it("is clean again when text typed during a same-name save returns to what was written", async () => {
+    const { gateWrites } = await gone();
+    const release = gateWrites();
+    const saving = saveDraftAsNewFile(REPO, "a.txt", "a.txt");
+    await flush();
+    editDocument(REPO, "a.txt", "mine more\n", "one\n");
+    release();
+    await saving;
+    expect(getDocument(REPO, "a.txt")?.draft).toMatchObject({ content: "mine more\n", sourceContent: "mine\n" });
+    editDocument(REPO, "a.txt", "mine\n", "one\n");
+    expect(getDocument(REPO, "a.txt")?.draft).toBeNull();
+  });
+
+  it("writes a file that turned mixed as the editor hands it over", async () => {
+    const files: Record<string, Disk> = { [`${REPO}:a.txt`]: { text: "one\r\ntwo\n", base: "b1" } };
+    const { writes } = fakeHost(files, "mixed");
+    holdDocument(REPO, "a.txt", "test");
+    await loadDocument(REPO, "a.txt");
+    editDocument(REPO, "a.txt", "mine\nmore\n", "one\ntwo\n");
+    delete files[`${REPO}:a.txt`];
+    await loadDocument(REPO, "a.txt", { force: true });
+    await saveDraftAsNewFile(REPO, "a.txt", "b.txt");
+    expect(writes.at(-1)).toMatchObject({ content: "mine\nmore\n" });
+  });
+
+  it("knows another file's draft under a different case where the disk does not tell them apart", async () => {
+    vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Mac" });
+    try {
+      const { files, writes } = await gone({ [`${REPO}:b.txt`]: { text: "theirs", base: "b9" } });
+      holdDocument(REPO, "b.txt", "test");
+      await loadDocument(REPO, "b.txt");
+      editDocument(REPO, "b.txt", "b's own", "theirs");
+      delete files[`${REPO}:b.txt`];
+      await expect(saveDraftAsNewFile(REPO, "a.txt", "B.txt")).rejects.toThrow("has unsaved text of its own");
+      expect(writes).toHaveLength(0);
+      // Its own name in another case is not another file's.
+      await expect(saveDraftAsNewFile(REPO, "a.txt", "A.txt")).resolves.toBe("A.txt");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

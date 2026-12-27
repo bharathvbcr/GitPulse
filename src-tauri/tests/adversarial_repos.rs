@@ -198,16 +198,19 @@ fn binary_blob_and_oversize_cap_fail_closed_not_fatal() {
 
     // Sparse 65 MiB file (> MAX_WORKING_TREE_BYTES): committing is fine
     // (zeros compress away, and the commit gate's secret scan streams a
-    // staged blob this size rather than holding it), but the blob reader must
-    // refuse via stat BEFORE reading — Err with the size-limit message, never
-    // an OOM or panic.
+    // staged blob this size rather than holding it), but the blob readers must
+    // decide via stat BEFORE reading: the viewer gets the first bytes, every
+    // other reader the size-limit message, neither an OOM or panic.
     let big = File::create(repo.path().join("big.bin")).unwrap();
     big.set_len(65 * 1024 * 1024).unwrap();
     drop(big);
     GitWriter::commit_files(path, "big", &["big.bin".to_string()])
         .expect("a clean 65 MiB blob is scanned and committed");
     let started = Instant::now();
-    let err = GitReader::get_file_blob(path, "big.bin", None).unwrap_err();
+    let prefix = GitReader::get_file_blob(path, "big.bin", None).unwrap();
+    assert!(prefix.prefix_stamp.is_some());
+    assert!(prefix.base64.unwrap().len() < 32 * 1024);
+    let err = GitReader::get_file_blob_view(path, "big.bin", None).unwrap_err();
     assert!(
         err.contains("size limit"),
         "expected size-cap error, got: {err}",

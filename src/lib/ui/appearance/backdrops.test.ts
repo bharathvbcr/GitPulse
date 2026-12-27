@@ -126,7 +126,7 @@ describe.each(MOTION_TEXTURE_IDS.map((id) => [id] as const))("motion texture %s"
     expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"')).toBe(true);
     expect(svg).toContain('preserveAspectRatio="xMidYMid slice"');
     expect(unbalanced(svg)).toBeNull();
-    // Moving is app.css's job: a texture that animated itself would repaint every frame.
+    // Moving is wallpaperMotion.css's job: a texture that animated itself would repaint every frame.
     for (const forbidden of STATIC_FORBIDDEN) expect(svg).not.toMatch(forbidden);
     for (const match of svg.matchAll(/url\(([^)]*)\)/g)) expect(match[1]).toMatch(/^#[a-z]+$/);
     expect(svg).not.toMatch(/NaN|Infinity|undefined/);

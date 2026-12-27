@@ -1,6 +1,6 @@
 # Workspace Overview hardening
 
-Scope: Workspace → Overview (`WorkView.svelte`) and its projection, loader,
+Scope: Work → Dashboard, called Overview when this was written (`WorkView.svelte`) and its projection, loader,
 refresh lifecycle, and repository-opening destination. The working checkout
 contains concurrent changes to other features; this is not a release audit.
 

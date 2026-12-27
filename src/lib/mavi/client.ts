@@ -7,14 +7,20 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { EffortLevel } from "../terminal/agentDefaults";
+import { readAnswerHandle } from "./answerHandle";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistory,
+  MaviHistoryRequest,
   MaviProbe,
+  MaviProjectCommand,
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
@@ -26,7 +32,7 @@ export const MAVI_STATUS_EVENT = "mavi-status";
 
 /** Least authority first, as the shared policy table orders them. */
 export const MAVI_MODES = [
-  { id: "inspect", label: "Plan only", hint: "Reads and plans. Never edits or runs commands." },
+  { id: "inspect", label: "Plan only", hint: "Reads and plans. Asks before commands your settings do not already allow." },
   { id: "ask", label: "Ask first", hint: "Asks before edits and commands your settings do not already allow." },
   { id: "edit", label: "Edit files", hint: "Edits files without asking. Still asks before other commands." },
   { id: "auto_review", label: "Auto", hint: "The agent's own classifier decides what needs asking." },
@@ -59,9 +65,15 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Claude Code threads only; the agent's own default when absent. */
+  effort?: EffortLevel;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** The agent runtime; the host starts Claude Code when this is absent. */
+  backend?: MaviBackend;
+  /** The custom launcher (an ACP profile in Settings) an `acp` thread runs. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -74,19 +86,26 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
-  answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
-    invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  /** `handle` is an `answerHandle`, or a bare request id. */
+  answer: (id: string, handle: string, decision: "allow" | "deny", message?: string) => {
+    const { requestId, ask } = readAnswerHandle(handle);
+    return invoke<void>("cmd_mavi_answer", { id, requestId, ask, decision, message: message ?? null });
+  },
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  /** `null` is the agent's own default. */
+  setModel: (id: string, model: string | null) => invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
+  listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 

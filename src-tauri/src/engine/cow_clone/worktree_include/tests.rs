@@ -160,6 +160,42 @@ fn an_existing_file_in_the_worktree_is_never_overwritten() {
     );
 }
 
+/// A delegated thread's worktree gets the listed files, but none of agents'
+/// settings files.
+#[test]
+fn agent_settings_are_left_out_where_asked() {
+    let (_main, _parent, anchor, worktree) = repo(".env\n.claude/\n.codex/\n.mcp.json\n");
+    let settings = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".mcp.json",
+    ];
+    write(
+        &anchor,
+        ".worktreeinclude",
+        ".env\n.claude/\n.codex/\n.mcp.json\n",
+    );
+    write(&anchor, ".env", "A=1");
+    write(&anchor, ".claude/commands/go.md", "go");
+    for path in settings {
+        write(&anchor, path, "{}");
+    }
+    let selection = CacheSelection {
+        without_agent_settings: true,
+        ..CacheSelection::unbounded_for_tests()
+    };
+
+    let report = clone_ignored_caches(&anchor, &worktree, &selection).expect("sync ran");
+
+    let mut included = report.included.clone();
+    included.sort();
+    assert_eq!(included, [".claude/commands/go.md", ".env"]);
+    for path in settings {
+        assert!(!worktree.join(path).exists(), "{path}");
+    }
+}
+
 #[test]
 fn no_include_file_is_no_work_and_no_report() {
     let (_main, _parent, anchor, worktree) = repo(".env\n");

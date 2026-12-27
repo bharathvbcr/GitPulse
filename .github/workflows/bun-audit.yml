@@ -103,7 +103,7 @@ jobs:
 
   # Each of these is its own workspace with its own Cargo.lock, so the job
   # above never resolves it. They are held to the same src-tauri/deny.toml.
-  # waylode-protocol and waylode-core-lib are members of src-tauri/crates and
+  # waylode-protocol, waylode-core-lib and waylode-explorer are members of src-tauri/crates and
   # resolve through that workspace's lockfile.
   # Not here yet: the three crates/waylode-gpui-* prototypes. Their graphs hold
   # ttf-parser (RUSTSEC-2026-0192, unmaintained, no fixed release) through gpui

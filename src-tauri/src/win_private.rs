@@ -50,6 +50,12 @@ const INHERIT_TO_CHILDREN: u8 = 0x03;
 /// `FILE_ALL_ACCESS`.
 #[cfg(any(windows, test))]
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+/// The access bits that let someone change, replace or delete a file or
+/// directory: `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`,
+/// `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`,
+/// `WRITE_OWNER`, `GENERIC_ALL` and `GENERIC_WRITE`.
+#[cfg(any(windows, test))]
+const WRITE_ACCESS: u32 = 0x500D_0156;
 
 /// The SID at the start of `bytes`, by its own header: a revision byte of 1,
 /// a sub-authority count of 1 to 15, a six-byte authority and that many
@@ -74,6 +80,36 @@ pub(crate) fn owner_trusted(owner: &[u8], mine: &[Vec<u8>]) -> bool {
 /// SYSTEM and OWNER RIGHTS in. A malformed ACL is not private.
 #[cfg(any(windows, test))]
 pub(crate) fn acl_private(acl: &[u8], mine: &[Vec<u8>]) -> bool {
+    acl_grants_only(acl, u32::MAX, |sid| {
+        sid == SYSTEM_SID || sid == OWNER_RIGHTS_SID || owner_trusted(sid, mine)
+    })
+}
+
+/// Whether something with this owner and DACL is an administrator's and no
+/// one else can change it: what "root-owned, not group- or world-writable" is
+/// on Unix. Others may read it. A missing DACL lets everyone write.
+#[cfg(any(windows, test))]
+pub(crate) fn admin_owned_non_writable(owner: &[u8], dacl: Option<&[u8]>) -> bool {
+    admin_owner(owner)
+        && dacl.is_some_and(|acl| {
+            acl_grants_only(acl, WRITE_ACCESS, |sid| {
+                admin_owner(sid) || sid == OWNER_RIGHTS_SID
+            })
+        })
+}
+
+/// Whether `owner` is the Administrators group or SYSTEM, which own what an
+/// elevated or a management program creates. A standard user cannot give a
+/// file either owner.
+#[cfg(any(windows, test))]
+pub(crate) fn admin_owner(owner: &[u8]) -> bool {
+    owner == ADMINISTRATORS_SID || owner == SYSTEM_SID
+}
+
+/// Whether the ACL in `acl` grants the access bits in `bits` to `trusted` SIDs
+/// only. A malformed ACL, or an allow entry that is not read, is a no.
+#[cfg(any(windows, test))]
+fn acl_grants_only(acl: &[u8], bits: u32, trusted: impl Fn(&[u8]) -> bool) -> bool {
     let Some(header) = acl.get(..8) else {
         return false;
     };
@@ -83,8 +119,6 @@ pub(crate) fn acl_private(acl: &[u8], mine: &[Vec<u8>]) -> bool {
         return false;
     }
     let acl = &acl[..size];
-    let trusted =
-        |sid: &[u8]| sid == SYSTEM_SID || sid == OWNER_RIGHTS_SID || owner_trusted(sid, mine);
     let mut at = 8usize;
     for _ in 0..count {
         let Some(ace) = acl.get(at..at + 4) else {
@@ -109,7 +143,7 @@ pub(crate) fn acl_private(acl: &[u8], mine: &[Vec<u8>]) -> bool {
             continue;
         }
         let mask = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-        if mask == 0 {
+        if mask & bits == 0 {
             continue;
         }
         match sid_at(&body[8..]) {
@@ -151,7 +185,7 @@ pub(crate) fn private_acl(sids: &[&[u8]]) -> Vec<u32> {
 pub(crate) mod sys {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// `SE_FILE_OBJECT`.
     const FILE_OBJECT: u32 = 1;
@@ -196,7 +230,34 @@ pub(crate) mod sys {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    /// `FOLDERID_ProgramData`.
+    const PROGRAM_DATA: Guid = Guid(
+        0x62AB_5D82,
+        0xFDC1,
+        0x4DC3,
+        [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    );
 
     /// An owner SID and DACL, copied out of the descriptor Windows returned.
     pub(crate) struct Security {
@@ -319,6 +380,86 @@ pub(crate) mod sys {
         }
         // SAFETY: the call succeeded, so the pointers come from `descriptor`.
         unsafe { copy_out(owner, dacl, descriptor) }
+    }
+
+    /// Whether `path` is an administrator's and no one else can change it. A
+    /// link or any other reparse point is not: it can lead somewhere else.
+    pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+        let security = of_path(path)
+            .ok_or_else(|| format!("failed to read the owner and DACL of '{}'", path.display()))?;
+        Ok(super::admin_owned_non_writable(
+            &security.owner,
+            security.dacl.as_deref(),
+        ))
+    }
+
+    /// Whether the plain file at `path` exists and does not belong to an
+    /// administrator. A link, and a file whose owner cannot be read, are not
+    /// said to be: the caller's own checks refuse those.
+    pub(crate) fn is_a_users_file(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            && of_path(path).is_some_and(|security| !super::admin_owner(&security.owner))
+    }
+
+    /// The machine's `ProgramData` directory, never taken from the environment
+    /// variable, which whoever starts the process can set: the one on the
+    /// system drive, then the one Windows has on record if that is elsewhere.
+    pub(crate) fn program_data_dirs() -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let on_system_drive = windows_dir()
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|root| root.join("ProgramData"));
+        for dir in on_system_drive.into_iter().chain(known_program_data()) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    fn windows_dir() -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = [0u16; 260];
+        let size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `buffer` is writable and `size` characters long.
+        let written = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), size) };
+        // Zero is a failure; `size` or more means that it did not fit.
+        let path = buffer.get(..usize::try_from(written).ok()?)?;
+        (!path.is_empty()).then(|| std::ffi::OsString::from_wide(path).into())
+    }
+
+    fn known_program_data() -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut path: *mut u16 = std::ptr::null_mut();
+        // SAFETY: the GUID outlives the call, a null token means this user, and
+        // the out-pointer is writable.
+        let status =
+            unsafe { SHGetKnownFolderPath(&PROGRAM_DATA, 0, std::ptr::null_mut(), &mut path) };
+        let found = (status == 0 && !path.is_null()).then(|| {
+            let mut len = 0usize;
+            // SAFETY: on success `path` is a NUL-terminated string, so every
+            // read up to its NUL is inside it.
+            while unsafe { *path.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: the `len` characters before the NUL were just read.
+            std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) }).into()
+        });
+        // SAFETY: Windows asks for this whether or not the call succeeded; null
+        // is allowed.
+        unsafe { CoTaskMemFree(path.cast()) };
+        found
     }
 
     /// Replaces the DACL of the directory at `path` with a protected one that
@@ -495,6 +636,78 @@ mod tests {
         let mut revision = good;
         revision[0] = 9;
         assert!(!acl_private(&revision, &mine()));
+    }
+
+    #[test]
+    fn only_administrators_and_system_are_an_administrators_owner() {
+        assert!(admin_owner(&ADMINISTRATORS_SID));
+        assert!(admin_owner(&SYSTEM_SID));
+        assert!(!admin_owner(&USER));
+        assert!(!admin_owner(&EVERYONE));
+        assert!(!admin_owner(&OWNER_RIGHTS_SID));
+        assert!(!admin_owner(&[]));
+    }
+
+    #[test]
+    fn an_administrators_file_others_only_read_is_not_writable() {
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        let dacl = acl(&[
+            ace(0, 0, FILE_ALL_ACCESS, &ADMINISTRATORS_SID),
+            ace(0, 0, FILE_ALL_ACCESS, &SYSTEM_SID),
+            ace(0, 0, FILE_GENERIC_READ, &EVERYONE),
+        ]);
+        assert!(admin_owned_non_writable(&ADMINISTRATORS_SID, Some(&dacl)));
+        assert!(admin_owned_non_writable(&SYSTEM_SID, Some(&dacl)));
+        assert!(
+            !admin_owned_non_writable(&USER, Some(&dacl)),
+            "a user's own"
+        );
+        assert!(
+            !admin_owned_non_writable(&ADMINISTRATORS_SID, None),
+            "no DACL lets everyone write"
+        );
+        assert!(
+            !admin_owned_non_writable(&ADMINISTRATORS_SID, Some(&dacl[..dacl.len() - 1])),
+            "malformed"
+        );
+        // Each right that lets a user change, replace or delete it.
+        for write in [
+            0x2,
+            0x4,
+            0x10,
+            0x40,
+            0x100,
+            0x1_0000,
+            0x4_0000,
+            0x8_0000,
+            0x1000_0000,
+            0x4000_0000,
+        ] {
+            let dacl = acl(&[
+                ace(0, 0, FILE_ALL_ACCESS, &ADMINISTRATORS_SID),
+                ace(0, 0, FILE_GENERIC_READ | write, &USER),
+            ]);
+            assert!(
+                !admin_owned_non_writable(&ADMINISTRATORS_SID, Some(&dacl)),
+                "{write:#x}"
+            );
+        }
+    }
+
+    /// The real calls: `ProgramData` is found without its variable, and a
+    /// directory this test made can be read but is open to its user.
+    #[cfg(windows)]
+    #[test]
+    fn program_data_is_found_and_a_users_directory_is_not_an_administrators() {
+        let dirs = sys::program_data_dirs();
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().any(|dir| dir.is_dir()), "{dirs:?}");
+        let dir = tempfile::TempDir::new().unwrap();
+        // Protected and with an entry for this user, whoever the owner is.
+        sys::make_private(dir.path()).expect("made private");
+        assert_eq!(sys::is_admin_owned_non_writable(dir.path()), Ok(false));
+        assert!(sys::is_admin_owned_non_writable(&dir.path().join("absent")).is_err());
+        assert!(!sys::is_a_users_file(&dir.path().join("absent")));
     }
 
     /// The real calls, on a real directory: a new one is this user's; once

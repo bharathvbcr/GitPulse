@@ -223,9 +223,10 @@ export interface Metric<T> {
   /**
    * Measure now, bypassing the debounce. `force` also bypasses the
    * minimum-interval floor — that is the user pressing Rescan, which must
-   * always do something.
+   * always do something. `automatic` says nobody asked for it: a repository no
+   * visible panel shows is marked stale instead, and measured when one does.
    */
-  refresh(repoPath: string, options?: { force?: boolean }): Promise<void>;
+  refresh(repoPath: string, options?: { force?: boolean; automatic?: boolean }): Promise<void>;
   /**
    * The repository changed. Marks the snapshot stale immediately and schedules
    * a coalesced refresh. Marking is synchronous on purpose: the UI should say
@@ -502,6 +503,13 @@ export function createMetric<T>(
     }, wait);
   }
 
+  function markChanged(repoPath: string, cell: Cell<T>): void {
+    if (cell.snapshot.value !== null && cell.snapshot.stale === null) {
+      publish(repoPath, cell, { ...cell.snapshot, stale: "repository-changed" });
+    }
+    schedule(repoPath, cell);
+  }
+
   return {
     name: definition.name,
 
@@ -540,6 +548,10 @@ export function createMetric<T>(
     async refresh(repoPath, options): Promise<void> {
       if (disposed) return;
       const cell = touch(repoPath);
+      if (options?.automatic && !canMeasureAutomatically(repoPath, cell)) {
+        markChanged(repoPath, cell);
+        return;
+      }
       if (cell.queuedRefresh) return cell.queuedRefresh;
       // A forced rescan needs a measurement STARTED after the request. Keep
       // the native work slot until it drains, then run one coalesced follow-up.
@@ -575,10 +587,7 @@ export function createMetric<T>(
       // Not tracked means no panel is watching and nothing has been measured;
       // creating state here would grow the map from watcher noise alone.
       if (!cell) return;
-      if (cell.snapshot.value !== null && cell.snapshot.stale === null) {
-        publish(repoPath, cell, { ...cell.snapshot, stale: "repository-changed" });
-      }
-      schedule(repoPath, cell);
+      markChanged(repoPath, cell);
     },
 
     setScope(next): void {

@@ -4,7 +4,44 @@
 //! Repository analysis: pulse, coverage, dependency health, secrets, storage, hygiene.
 
 use super::*;
+use crate::analyzer::coverage::ArtifactLocations;
 use crate::ipc_error::CommandError;
+use std::path::Path;
+
+type CoverageScan = Result<(CoverageReport, ArtifactLocations), CommandError>;
+type CoverageFlights = crate::singleflight::SingleFlight<String, CoverageScan>;
+
+/// Panels and the coverage artifact watcher can ask for the same scan at once.
+fn coverage_flights() -> &'static CoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<CoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(CoverageFlights::default)
+}
+
+/// Joins the scan of `repo_path` already running, or runs one.
+///
+/// A generate step rescans to see what it produced, so a joined scan that
+/// started before the report was written is no answer. It is taken only while
+/// the reports it read are still the ones on disk. Otherwise this asks again:
+/// a flight answers a moment before it is retired, so the next one joined can
+/// still be the same one.
+fn scan_coverage_once(
+    flights: &CoverageFlights,
+    repo_path: &str,
+    scan: impl Fn() -> CoverageScan,
+) -> CoverageScan {
+    loop {
+        let started_here = std::cell::Cell::new(false);
+        let answer = flights.run(repo_path.to_string(), || {
+            started_here.set(true);
+            scan()
+        });
+        let predates_the_reports = !started_here.get()
+            && matches!(&answer, Ok((_, locations)) if !locations.still_current(Path::new(repo_path)));
+        if !predates_the_reports {
+            return answer;
+        }
+    }
+}
 
 #[tauri::command(async)]
 pub async fn cmd_get_pulse_report(
@@ -63,8 +100,21 @@ pub async fn cmd_get_pulse_snapshots(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+pub async fn cmd_scan_coverage(
+    app: AppHandle,
+    state: State<'_, WatcherState>,
+    repo_path: String,
+) -> Result<CoverageReport, IpcError> {
+    let watcher_state = state.inner().clone();
+    off_thread(move || {
+        let (report, locations) = scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan_for_watch(&repo_path)
+        })?;
+        // A repository on screen hears about the next report written there.
+        crate::watcher::coverage_watch::follow(&app, &watcher_state, &repo_path, locations);
+        Ok(report)
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -112,13 +162,22 @@ pub async fn cmd_scan_deps_health(repo_path: String) -> Result<DepsHealthReport,
 /// the report says it was unavailable and why. Kingfisher stdout is parsed in
 /// memory and dropped, never logged. A scan that skipped inputs is `partial`;
 /// no failure or gap is ever implied clean.
+///
+/// `include_history` (absent means false) also reads the commits HEAD, the
+/// local branches and the tags reach, within bounds; a history read in part,
+/// or not at all, makes the scan `partial`.
 #[tauri::command(async)]
 pub async fn cmd_scan_secrets(
     repo_path: String,
     second_opinion: Option<bool>,
+    include_history: Option<bool>,
 ) -> Result<crate::secrets::SecretsReport, IpcError> {
     off_thread(move || {
-        crate::secrets::scan_working_tree(&repo_path, second_opinion.unwrap_or(false))
+        crate::secrets::scan_working_tree(
+            &repo_path,
+            second_opinion.unwrap_or(false),
+            include_history.unwrap_or(false),
+        )
     })
     .await
 }
@@ -303,3 +362,7 @@ pub async fn cmd_hygiene_execute(
 #[cfg(test)]
 #[path = "analysis_deps_flight_tests.rs"]
 mod deps_flight_tests;
+
+#[cfg(test)]
+#[path = "analysis_coverage_flight_tests.rs"]
+mod coverage_flight_tests;

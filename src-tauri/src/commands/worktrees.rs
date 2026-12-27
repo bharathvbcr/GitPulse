@@ -313,7 +313,13 @@ pub(crate) fn remove_worktree_guarded(
     workbench.refuse_if_in_use(target_path)?;
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
     let policy = gate(repo_path, &argv_owned.line())?;
-    let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
+    // Asked again last: a `pre_remove` hook can run for minutes in between.
+    let output = crate::engine::worktree::remove_worktree_after_check(
+        repo_path,
+        target_path,
+        force,
+        &mut |at| workbench.refuse_if_in_use(at).map_err(CommandError::from),
+    )?;
     Ok(Guarded { policy, output })
 }
 
@@ -664,6 +670,9 @@ pub struct WorktreeMergeBatchOutcome {
     /// landing fails closed (phase A: recorded, nothing refused yet).
     #[serde(default)]
     pub would_refuse: Option<String>,
+    /// Set when the secret scan did not read everything the lane added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_note: Option<String>,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -791,6 +800,7 @@ fn failed_batch_outcome(
         checkout_note: None,
         green_ref_note: None,
         would_refuse: None,
+        scan_note: None,
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -1144,6 +1154,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
                         would_refuse: landed.would_refuse,
+                        scan_note: landed.scan_note,
                         worktree_removed: false,
                         removal_error: None,
                         branch_deleted: false,
@@ -1264,6 +1275,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                             match crate::engine::worktree::remove_worktree_after_check(
                                 repo_path,
                                 wt_path,
+                                false,
                                 &mut |at| {
                                     workbench.refuse_if_in_use(at).map_err(CommandError::from)
                                 },

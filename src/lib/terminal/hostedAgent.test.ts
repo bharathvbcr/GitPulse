@@ -10,6 +10,7 @@ import {
   createResumers,
   endedFromOutside,
   readHostedAgent,
+  resolveTranscriptAnswer,
   settleConversation,
   withSessionId,
   type AgentProvider,
@@ -563,5 +564,26 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
         provider: "claude",
       }),
     ).toThrow("distinct");
+  });
+
+  it("resumes a Codex conversation only by the id Codex reported", () => {
+    const storage = memory();
+    const store = createHostedAgentStore(storage);
+    const record = { repoPath: "/work/repo", startDir: null, mode: "edit" as const, startedAt: 1, provider: "codex" as const };
+
+    // Codex names its own thread, so a fresh tab has no id until its hook reports one.
+    const fresh = conversationForStart(store, { attach: null, resumeId: null, args: ["--", "go"], record, provider: "codex" });
+    expect(fresh).toEqual({ args: ["--", "go"], sessionId: null, resume: null });
+
+    store.bindAgentMeta({ terminalId: "term-1", sessionId: ID.toUpperCase(), provider: "codex", repoPath: "/work/repo", startDir: null, mode: "edit" });
+    const reloaded = createHostedAgentStore(storage);
+    expect(reloaded.byTerminal("term-1")).toMatchObject({ sessionId: ID, provider: "codex" });
+
+    const resumed = conversationForStart(reloaded, { attach: null, resumeId: ID, args: [], record, provider: "codex" });
+    expect(resumed).toMatchObject({ sessionId: ID, resume: { session_id: ID, fork: false } });
+    expect(() => conversationForStart(reloaded, { attach: null, resumeId: ID, fork: true, args: [], record, provider: "codex" })).toThrow("Claude Code");
+
+    const gone = resolveTranscriptAnswer(reloaded, ID, "codex", { state: "absent" });
+    expect(gone).toEqual({ offer: null, note: "Codex saved no conversation for this session, so there is nothing to resume." });
   });
 });
