@@ -2216,9 +2216,9 @@ fn the_backup_of_a_restack_stays_as_long_as_it_can_be_undone() {
 
     // Where the records cannot be read, nothing says which one is still needed.
     let extra = later("three");
-    let at = repo
-        .path()
-        .join(".git/gitpulse/restacks")
+    let at = Store::open(repo.path())
+        .unwrap()
+        .dir
         .join(format!("{id}.json"));
     let record = std::fs::read(&at).unwrap();
     std::fs::write(&at, "not json").unwrap();
@@ -2412,4 +2412,371 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
 
     std::fs::write(store.dir.join("0-broken.json"), b"{").unwrap();
     records(repo.path()).expect_err("an unreadable record is not an empty list");
+}
+
+#[test]
+fn legacy_repo_restacks_dir_is_ignored_by_records_acknowledge_and_undo() {
+    let repo = Repo::new();
+    let child_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let legacy_dir = repo.path().join(".git/gitpulse/restacks");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+
+    let forged = RestackRecord {
+        id: "9999999999999-1".to_string(),
+        created_at_ms: 9_999_999_999_999,
+        target_branch: "main".to_string(),
+        snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+        finished: false,
+        undone: false,
+        by_hand: false,
+        undo_held: false,
+        undo_left: Vec::new(),
+        stack_before: Vec::new(),
+        interrupted: false,
+        steps: vec![PostLandRestackStep {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: fork,
+            old_tip: child_tip.clone(),
+            new_tip: Some("--output=/tmp/should-never-exist".to_string()),
+            status: RestackStatus::Rewriting,
+            note: None,
+        }],
+    };
+    let stored = Stored {
+        record: forged.clone(),
+        stack_before: Vec::new(),
+        pid: u32::MAX,
+        pid_start_ns: Some(1),
+        pid_identity: None,
+    };
+    std::fs::write(
+        legacy_dir.join(format!("{}.json", forged.id)),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+    // Also plant corrupt JSON in the legacy dir to confirm it is never even parsed.
+    std::fs::write(legacy_dir.join("0-corrupt.json"), b"{").unwrap();
+
+    assert!(
+        records(repo.path()).unwrap().is_empty(),
+        "forged legacy records under .git/gitpulse/restacks must be ignored"
+    );
+    acknowledge(repo.path(), &forged.id).expect_err("forged legacy id must not be acknowledged");
+    undo(repo.arg(), repo.path(), &forged.id, &FREE)
+        .expect_err("forged legacy id must not be undone");
+    assert_eq!(repo.tip("feat/child"), child_tip);
+
+    // A real restack writes only under state_dir/restacks/<sha256>, never under .git/gitpulse/restacks.
+    std::fs::remove_dir_all(&legacy_dir).unwrap();
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let id = after.record_id.expect("restack record id");
+    assert!(
+        !legacy_dir.exists(),
+        "real restack must not create .git/gitpulse/restacks"
+    );
+    let store = Store::open(repo.path()).unwrap();
+    let state_dir = crate::path_layout::state_dir().unwrap();
+    assert!(store.dir.starts_with(state_dir.join("restacks")));
+    assert!(store.dir.join(format!("{id}.json")).is_file());
+}
+
+#[test]
+fn linked_worktree_shares_host_state_dir_restack_store() {
+    let repo = Repo::new();
+    let before = repo.child("feat/child", "feat/parent");
+    repo.child("feat/other", "main");
+    let wt = repo.worktree("feat/other");
+    crate::test_support::trust_repo(&wt);
+
+    let main_store = Store::open(repo.path()).unwrap();
+    let wt_store = Store::open(&wt).unwrap();
+    assert_eq!(
+        main_store.dir, wt_store.dir,
+        "linked worktree and main checkout must resolve the same host-only restack store"
+    );
+
+    let after = repo.after(PostLandRestackMode::Auto, &FREE);
+    let id = after.record_id.expect("restack record id");
+    let wt_records = records(&wt).unwrap();
+    assert_eq!(wt_records.len(), 1);
+    assert_eq!(wt_records[0].id, id);
+
+    let undone = undo(wt.to_str().unwrap(), &wt, &id, &FREE).unwrap();
+    assert!(undone.undone);
+    assert_eq!(repo.tip("feat/child"), before);
+}
+
+#[test]
+fn store_open_fails_closed_when_state_dir_is_unavailable() {
+    let serial = crate::test_support::env::env_serial();
+    let repo = Repo::new();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove(crate::path_layout::WAYLODE_HOME_ENV)
+        .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, "relative/state");
+
+    assert_eq!(crate::path_layout::state_dir(), None);
+    let err = Store::open(repo.path())
+        .err()
+        .expect("Store::open must fail closed when state_dir() is None");
+    assert!(
+        err.message().contains("state directory"),
+        "unexpected error: {}",
+        err.message()
+    );
+    assert!(
+        !repo.path().join(".git/gitpulse/restacks").exists(),
+        "must never fall back to .git/gitpulse/restacks"
+    );
+}
+
+#[test]
+fn store_write_remove_acknowledge_and_undo_reject_traversal_record_ids() {
+    let repo = Repo::new();
+    let child_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let state_root = tempfile::tempdir().unwrap();
+    let store = Store::open_in(state_root.path(), repo.path()).unwrap();
+
+    let escape_dir = tempfile::tempdir().unwrap();
+    let abs_escape = escape_dir.path().join("escaped");
+    let abs_escape_str = abs_escape.to_string_lossy().into_owned();
+    let overlong = "a".repeat(MAX_RECORD_ID_LEN + 1);
+
+    for bad_id in [
+        "../../escaped",
+        "/tmp/escaped",
+        abs_escape_str.as_str(),
+        "",
+        "dir/child",
+        "bad.id",
+        overlong.as_str(),
+    ] {
+        let bad_record = RestackRecord {
+            id: bad_id.to_string(),
+            created_at_ms: 1,
+            target_branch: "main".to_string(),
+            snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+            finished: true,
+            undone: false,
+            by_hand: false,
+            undo_held: false,
+            undo_left: Vec::new(),
+            stack_before: Vec::new(),
+            interrupted: false,
+            steps: vec![PostLandRestackStep {
+                branch: "feat/child".to_string(),
+                onto: "main".to_string(),
+                fork_point: fork.clone(),
+                old_tip: child_tip.clone(),
+                new_tip: None,
+                status: RestackStatus::Suggested,
+                note: None,
+            }],
+        };
+        store
+            .write(&bad_record)
+            .expect_err(&format!("Store::write must reject id '{bad_id}'"));
+        store
+            .remove(bad_id)
+            .expect_err(&format!("Store::remove must reject id '{bad_id}'"));
+        acknowledge(repo.path(), bad_id)
+            .expect_err(&format!("acknowledge must reject id '{bad_id}'"));
+        undo(repo.arg(), repo.path(), bad_id, &FREE)
+            .expect_err(&format!("undo must reject id '{bad_id}'"));
+    }
+
+    assert!(!state_root.path().join("escaped.json").exists());
+    assert!(!escape_dir.path().join("escaped.json").exists());
+}
+
+#[test]
+fn shows_staged_is_and_undo_reject_git_flag_injection_in_oids() {
+    let repo = Repo::new();
+    let old_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let at = repo.worktree("feat/child");
+    let at_str = at.to_str().unwrap();
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let target = out_dir.path().join("restack-flag-injection.txt");
+    let injected = format!("--output={}", target.display());
+
+    shows(at_str, &old_tip, (&old_tip, &injected))
+        .expect_err("shows must reject --output= in between.1");
+    assert!(!target.exists(), "shows must not invoke git with --output=");
+
+    shows(at_str, &old_tip, (&injected, &old_tip))
+        .expect_err("shows must reject --output= in between.0");
+    assert!(!target.exists());
+
+    shows(at_str, &injected, (&old_tip, &old_tip))
+        .expect_err("shows must reject --output= in commit");
+    assert!(!target.exists());
+
+    staged_is(at_str, &injected).expect_err("staged_is must reject --output= in commit");
+    assert!(!target.exists());
+
+    // Even if a tampered file is somehow placed directly inside the host store,
+    // read_record and undo must reject it before invoking git.
+    let store = Store::open(repo.path()).unwrap();
+    std::fs::create_dir_all(&store.dir).unwrap();
+    let forged = RestackRecord {
+        id: "1700000000000-1".to_string(),
+        created_at_ms: 1_700_000_000_000,
+        target_branch: "main".to_string(),
+        snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+        finished: true,
+        undone: false,
+        by_hand: false,
+        undo_held: false,
+        undo_left: Vec::new(),
+        stack_before: Vec::new(),
+        interrupted: false,
+        steps: vec![PostLandRestackStep {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: fork,
+            old_tip,
+            new_tip: Some(injected),
+            status: RestackStatus::Restacked,
+            note: None,
+        }],
+    };
+    let stored = Stored {
+        record: forged.clone(),
+        stack_before: Vec::new(),
+        pid: std::process::id(),
+        pid_start_ns: None,
+        pid_identity: None,
+    };
+    std::fs::write(
+        store.dir.join(format!("{}.json", forged.id)),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+
+    undo(repo.arg(), repo.path(), &forged.id, &FREE)
+        .expect_err("undo must reject forged --output= new_tip");
+    assert!(
+        !target.exists(),
+        "undo must not create target file via git --output="
+    );
+}
+
+#[test]
+fn read_record_and_store_write_reject_invalid_fields_and_stem_mismatch() {
+    let repo = Repo::new();
+    let old_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let state_root = tempfile::tempdir().unwrap();
+    let store = Store::open_in(state_root.path(), repo.path()).unwrap();
+    std::fs::create_dir_all(&store.dir).unwrap();
+
+    let valid = RestackRecord {
+        id: "1700000000000-7".to_string(),
+        created_at_ms: 1_700_000_000_000,
+        target_branch: "main".to_string(),
+        snapshot_ref: "refs/gitpulse/ops/7".to_string(),
+        finished: true,
+        undone: false,
+        by_hand: true,
+        undo_held: false,
+        undo_left: Vec::new(),
+        stack_before: vec![StackBefore {
+            branch: "feat/child".to_string(),
+            parent: "feat/parent".to_string(),
+            base: Some(fork.clone()),
+            one_of_several: false,
+        }],
+        interrupted: false,
+        steps: vec![PostLandRestackStep {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: fork.clone(),
+            old_tip: old_tip.clone(),
+            new_tip: Some(old_tip.clone()),
+            status: RestackStatus::Restacked,
+            note: None,
+        }],
+    };
+    store.write(&valid).expect("valid record must write");
+    assert_eq!(store.read_all().unwrap().len(), 1);
+
+    // Mismatched file stem on disk must be rejected by read_record.
+    let wrong_stem = store.dir.join("1700000000000-999.json");
+    std::fs::copy(store.dir.join(format!("{}.json", valid.id)), &wrong_stem).unwrap();
+    read_record(&wrong_stem).expect_err("read_record must reject file stem mismatch");
+    std::fs::remove_file(&wrong_stem).unwrap();
+
+    // Mutate each validated field into an invalid value and assert both Store::write and read_record reject it.
+    let cases: Vec<(&str, RestackRecord)> = vec![
+        ("bad target_branch", {
+            let mut r = valid.clone();
+            r.target_branch = "-main".to_string();
+            r
+        }),
+        ("bad snapshot_ref prefix", {
+            let mut r = valid.clone();
+            r.snapshot_ref = "refs/heads/main".to_string();
+            r
+        }),
+        ("bad step.branch", {
+            let mut r = valid.clone();
+            r.steps[0].branch = "refs/heads/feat/child".to_string();
+            r
+        }),
+        ("bad step.onto", {
+            let mut r = valid.clone();
+            r.steps[0].onto = "../main".to_string();
+            r
+        }),
+        ("short step.fork_point", {
+            let mut r = valid.clone();
+            r.steps[0].fork_point = "abcdef12".to_string();
+            r
+        }),
+        ("short step.old_tip", {
+            let mut r = valid.clone();
+            r.steps[0].old_tip = "HEAD".to_string();
+            r
+        }),
+        ("short step.new_tip", {
+            let mut r = valid.clone();
+            r.steps[0].new_tip = Some("deadbeef".to_string());
+            r
+        }),
+        ("bad stack_before.branch", {
+            let mut r = valid.clone();
+            r.stack_before[0].branch = "-evil".to_string();
+            r
+        }),
+        ("bad stack_before.parent", {
+            let mut r = valid.clone();
+            r.stack_before[0].parent = "refs/gitpulse/ops/1".to_string();
+            r
+        }),
+        ("short stack_before.base", {
+            let mut r = valid.clone();
+            r.stack_before[0].base = Some("1234567".to_string());
+            r
+        }),
+    ];
+
+    for (label, bad) in cases {
+        store
+            .write(&bad)
+            .expect_err(&format!("Store::write must reject {label}"));
+        let raw_path = store.dir.join(format!("{}.json", bad.id));
+        let stored = Stored {
+            record: bad.clone(),
+            stack_before: bad.stack_before.clone(),
+            pid: std::process::id(),
+            pid_start_ns: None,
+            pid_identity: None,
+        };
+        std::fs::write(&raw_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        read_record(&raw_path).expect_err(&format!("read_record must reject {label}"));
+    }
 }

@@ -27,10 +27,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::engine::agent_bus::restack_hold;
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
-use crate::engine::git_writer::{repo_mutation_lock, BranchMoves, BranchReplay, OpAsk};
+use crate::engine::git_writer::{
+    is_full_oid, repo_mutation_lock, validate_ref_name, validate_short_ref_name, BranchMoves,
+    BranchReplay, OpAsk,
+};
 use crate::engine::land_queue::PostLandRestackMode;
 use crate::engine::restack_facts;
 use crate::engine::stack_restack::{marks_the_same, stacked_on};
@@ -39,7 +43,9 @@ use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 
-const RECORDS_DIR: &str = "gitpulse/restacks";
+const RESTACKS_DIR: &str = "restacks";
+const SNAPSHOT_REF_PREFIX: &str = "refs/gitpulse/ops/";
+const MAX_RECORD_ID_LEN: usize = 128;
 const RECORD_CAP_BYTES: u64 = 4 * 1024 * 1024;
 /// Finished records kept per repository.
 const MAX_RECORDS: usize = 20;
@@ -957,6 +963,7 @@ pub(crate) fn undo(
     id: &str,
     checks: &Checks<'_>,
 ) -> Result<RestackRecord, CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut records = store.read_all()?;
     let at = records
@@ -1243,6 +1250,9 @@ fn require_unpushed(repo: &Path, step: &PostLandRestackStep) -> Result<(), Stopp
 /// Whether the checkout at `path` shows `commit` as far as the two commits `between`
 /// differ. Whatever else is staged there says nothing about which one it is on.
 fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
+    require_full_oid("between.0", between.0)?;
+    require_full_oid("between.1", between.1)?;
     let names = |args: &[&str]| -> Result<HashSet<String>, CommandError> {
         let run = git_captured(Path::new(path), args)?.require_complete("git diff")?;
         if !run.success {
@@ -1266,6 +1276,7 @@ fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, Comman
 
 /// Whether exactly the files of `commit` are staged in the checkout at `path`.
 fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
     let run = git_captured(
         Path::new(path),
         &["diff-index", "--cached", "--quiet", commit, "--"],
@@ -1280,6 +1291,7 @@ fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
 /// Marks an interrupted restack as seen, so it is not reported again. Changes no
 /// branch, and it can still be undone.
 pub(crate) fn acknowledge(repo: &Path, id: &str) -> Result<(), CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut record = records(repo)?
         .into_iter()
@@ -1399,7 +1411,9 @@ impl ByHand {
             .map(|step| step.branch.clone())
             .collect();
         if moved.is_empty() {
-            self.store.remove(&self.record.id);
+            if let Err(error) = self.store.remove(&self.record.id) {
+                log::warn!(target: "restack", "{}", error.message());
+            }
         } else {
             self.record.finished = true;
             self.store.write_or_log(&self.record);
@@ -1441,21 +1455,100 @@ impl RestackRecord {
     }
 }
 
-/// The records of one repository, a file each, beside its other Waylode state.
+/// Validates that a restack record identifier is safe as a single filename stem
+/// (`[A-Za-z0-9_-]+`, bounded length) so it can never traverse outside the store.
+pub(crate) fn validate_record_id(id: &str) -> Result<(), CommandError> {
+    if id.is_empty()
+        || id.len() > MAX_RECORD_ID_LEN
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid restack record id".into());
+    }
+    Ok(())
+}
+
+fn require_full_oid(field: &str, oid: &str) -> Result<(), CommandError> {
+    if !is_full_oid(oid) {
+        return Err(format!("Invalid {field}: expected a full commit OID").into());
+    }
+    Ok(())
+}
+
+fn validate_record(record: &RestackRecord) -> Result<(), CommandError> {
+    validate_record_id(&record.id)?;
+    validate_short_ref_name(&record.target_branch)?;
+    validate_ref_name(&record.snapshot_ref)?;
+    if !record.snapshot_ref.starts_with(SNAPSHOT_REF_PREFIX) {
+        return Err(
+            format!("Invalid snapshot_ref: must start with '{SNAPSHOT_REF_PREFIX}'").into(),
+        );
+    }
+    for step in &record.steps {
+        validate_short_ref_name(&step.branch)?;
+        validate_short_ref_name(&step.onto)?;
+        require_full_oid("step.fork_point", &step.fork_point)?;
+        require_full_oid("step.old_tip", &step.old_tip)?;
+        if let Some(new_tip) = &step.new_tip {
+            require_full_oid("step.new_tip", new_tip)?;
+        }
+    }
+    for entry in &record.stack_before {
+        validate_short_ref_name(&entry.branch)?;
+        validate_short_ref_name(&entry.parent)?;
+        if let Some(base) = &entry.base {
+            require_full_oid("stack_before.base", base)?;
+        }
+    }
+    Ok(())
+}
+
+fn repo_key(common_dir: &Path) -> Result<String, CommandError> {
+    let canonical = crate::engine::process::canonicalize_plain(common_dir)
+        .map_err(|e| format!("cannot canonicalize {}: {e}", common_dir.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The records of one repository, a file each, under Waylode's host-only state
+/// directory (`<state_dir>/restacks/<sha256(canonical_common_dir)>/`).
+///
+/// Keying by the canonical git common directory lets all linked worktrees of a
+/// repository share one host-only store that sandboxed agents cannot write.
+/// Moving or renaming a repository on disk changes its canonical path, so older
+/// restack history will no longer match the new path; this is an intentional
+/// tradeoff because restack records are short-lived undo history (`MAX_RECORDS`).
 struct Store {
     dir: PathBuf,
 }
 
 impl Store {
     fn open(repo: &Path) -> Result<Self, CommandError> {
+        let state_dir = crate::path_layout::state_dir().ok_or(
+            "Waylode has no state directory for restack records; set HOME or WAYLODE_STATE_DIR",
+        )?;
+        Self::open_in(&state_dir, repo)
+    }
+
+    fn open_in(state_dir: &Path, repo: &Path) -> Result<Self, CommandError> {
+        let common_dir = resolve_git_common_dir(repo)?;
+        let key = repo_key(&common_dir)?;
         Ok(Self {
-            dir: resolve_git_common_dir(repo)?.join(RECORDS_DIR),
+            dir: state_dir.join(RESTACKS_DIR).join(key),
         })
     }
 
     fn write(&self, record: &RestackRecord) -> Result<(), CommandError> {
+        validate_record(record)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
         let pid = std::process::id();
         let stamp = crate::workbench::process_birth::stamp(pid);
         let bytes = serde_json::to_vec_pretty(&Stored {
@@ -1481,11 +1574,11 @@ impl Store {
         }
     }
 
-    fn remove(&self, id: &str) {
+    fn remove(&self, id: &str) -> Result<(), CommandError> {
+        validate_record_id(id)?;
         let path = self.dir.join(format!("{id}.json"));
-        if let Err(error) = std::fs::remove_file(&path) {
-            log::warn!(target: "restack", "cannot remove {}: {error}", path.display());
-        }
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("cannot remove {}: {error}", path.display()).into())
     }
 
     /// Newest first. A record that cannot be read is an error, not a gap.
@@ -1537,6 +1630,14 @@ fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {
         serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
     stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
     stored.record.stack_before = stored.stack_before;
+    validate_record(&stored.record).map_err(|e| unreadable(e.into_message()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| unreadable("invalid filename".to_string()))?;
+    if stem != stored.record.id {
+        return Err(unreadable("record id does not match filename".to_string()).into());
+    }
     Ok(stored.record)
 }
 
