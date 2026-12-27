@@ -25,6 +25,7 @@ import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const WINDOWS = process.platform === "win32";
+const quoted = (path: string) => `'${path.replaceAll("'", "''")}'`;
 const SOURCE = "policy-1.json";
 const TIMEOUT = 60_000;
 
@@ -74,14 +75,16 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  /** `icacls` is replaced by a function unless `real`; it fails on `failOn`. */
-  function install({ failOn = "", real = false, after = "" } = {}) {
+  /** Unless `real`, functions stand in for `icacls`, which fails on `failOn`, and
+   *  for `Get-Acl`, which only Windows has and which gives `owner`. */
+  function install({ failOn = "", owner = "BA", real = false, after = "" } = {}) {
     // The page joins with "\", which is part of a name on other systems.
     const text = commands("R:\\Waylode\\managed\\policy.json").replaceAll(
       /'R:\\([^']*)'/g,
-      (_, path: string) => `'${join(root, ...path.split("\\"))}'`,
+      (_, path: string) => quoted(join(root, ...path.split("\\"))),
     );
-    const stub = `function icacls { $global:LASTEXITCODE = [int]('${failOn}' -and "$args" -like '*${failOn}*') }\n`;
+    const stub = `function icacls { $global:LASTEXITCODE = [int]('${failOn}' -and "$args" -like '*${failOn}*') }
+function Get-Acl { [pscustomobject]@{ Sddl = 'O:${owner}G:SYD:' } }\n`;
     const script = join(root, "install.ps1");
     writeFileSync(script, `${real ? "" : stub}${text}\n${after}`);
     return run(shell, script, downloads);
@@ -121,6 +124,23 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
     expect(readFileSync(installed, "utf8")).toBe("old");
   });
 
+  it("leaves no copy behind when the access of the new file cannot be set", { timeout: TIMEOUT }, () => {
+    old();
+    download();
+    expect(install({ failOn: "policy.json.*/setowner" }).status).not.toBe(0);
+    expect(readdirSync(managed)).toEqual(["policy.json"]);
+    expect(readFileSync(installed, "utf8")).toBe("old");
+  });
+
+  it("refuses a folder that an ordinary user made", { timeout: TIMEOUT }, () => {
+    download();
+    const result = install({ owner: "S-1-5-21-1-2-3-1001" });
+    expect(result.status).not.toBe(0);
+    // The error is wrapped at the width of the console.
+    expect(result.stderr.replaceAll(/[\s|]+/g, " ")).toContain("does not belong to an administrator");
+    expect(existsSync(managed)).toBe(false);
+  });
+
   it("refuses a folder that is a link", { timeout: TIMEOUT }, () => {
     download();
     const elsewhere = join(root, "elsewhere");
@@ -147,8 +167,14 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
 
   it.runIf(elevated)("leaves nobody but administrators able to write", { timeout: TIMEOUT }, () => {
     download();
+    // Authenticated Users may write, as in a folder set up by hand.
+    mkdirSync(managed, { recursive: true });
+    for (const folder of [join(root, "Waylode"), managed]) {
+      const grant = spawnSync("icacls", [folder, "/grant", "*S-1-5-11:(OI)(CI)M"], { encoding: "utf8" });
+      expect(grant).toMatchObject({ status: 0 });
+    }
     const report = `
-foreach ($path in '${join(root, "Waylode")}', '${managed}', '${installed}') {
+foreach ($path in ${[join(root, "Waylode"), managed, installed].map(quoted).join(", ")}) {
   $acl = Get-Acl -LiteralPath $path
   "owner " + $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
   foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {

@@ -84,21 +84,20 @@ pub fn current() -> EnterprisePolicyStatus {
         ),
     );
     for file in [ENTERPRISE_POLICY_FILE, ENTERPRISE_FLOOR_FILE] {
-        let ignored = ignored_managed_files(file);
-        status
-            .problems
-            .extend(ignored.iter().map(|path| ignored_problem(path)));
+        add_ignored(&mut status, &ignored_managed_files(file));
     }
     status
 }
 
-/// An administrator who copied the file without the right owner would
-/// otherwise read "none installed" and find nothing to correct.
-fn ignored_problem(path: &Path) -> String {
-    format!(
-        "\"{}\" is ignored: it does not belong to an administrator",
-        path.display()
-    )
+/// An administrator who copied a file without the right owner would otherwise
+/// read "none installed" and find nothing to correct.
+fn add_ignored(status: &mut EnterprisePolicyStatus, files: &[PathBuf]) {
+    status.problems.extend(files.iter().map(|path| {
+        format!(
+            "\"{}\" is ignored: it does not belong to an administrator",
+            path.display()
+        )
+    }));
 }
 
 /// The isolation policy with its floor. When only the person's own isolation
@@ -305,9 +304,16 @@ mod tests {
     }
 
     #[test]
-    fn an_ignored_file_is_named_as_a_problem() {
-        let problem = ignored_problem(&dirs()[0].join(ENTERPRISE_POLICY_FILE));
+    fn an_ignored_file_is_named_and_is_not_healthy() {
+        let mut status = report(&dirs(), &PolicyLoadOutcome::Absent, no_floor());
+        add_ignored(&mut status, &[]);
+        assert!(status.is_healthy());
+        add_ignored(&mut status, &[dirs()[0].join(ENTERPRISE_POLICY_FILE)]);
+        let [problem] = &status.problems[..] else {
+            panic!("{:?}", status.problems);
+        };
         assert!(problem.contains(ENTERPRISE_POLICY_FILE), "{problem}");
         assert!(problem.contains("is ignored"), "{problem}");
+        assert!(!status.is_healthy());
     }
 }

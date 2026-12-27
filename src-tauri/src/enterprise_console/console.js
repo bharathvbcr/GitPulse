@@ -304,7 +304,9 @@ const quoted = (path) => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** For PowerShell. Accounts are SIDs because their names are translated: 544 is
  *  Administrators, 545 Users and S-1-5-18 SYSTEM. Any user can add folders to
- *  ProgramData, so a link there is refused and nothing is changed recursively.
+ *  ProgramData, and swap one they own for a link at any moment, so a folder that
+ *  is not an administrator's already is refused, as is a link. Nothing is changed
+ *  recursively. /reset drops grants to anyone else.
  *  The installed policy is replaced last, by a copy that is already complete and
  *  has its access set, so a step that fails leaves it in force. */
 function windowsInstall(path) {
@@ -317,17 +319,24 @@ function windowsInstall(path) {
   function Set-Access { icacls @args | Out-Null; if ($LASTEXITCODE) { throw "icacls failed: $args" } }
   foreach ($dir in ${literal(parent)}, ${literal(folder)}) {
     New-Item -ItemType Directory -Force $dir | Out-Null
+    if ((Get-Acl -LiteralPath $dir).Sddl -notmatch '^O:(BA|SY)') { throw "$dir does not belong to an administrator. Look at what is in it, delete it and run this again" }
     if ((Get-Item -Force $dir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw "$dir is a link" }
     Set-Access $dir /setowner '*S-1-5-32-544'
+    Set-Access $dir /reset
     Set-Access $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
   }
   $file = ${literal(path)}
   if (Test-Path $file -PathType Container) { throw "$file is a folder" }
   $new = "$file.$([guid]::NewGuid())"
-  Copy-Item -LiteralPath $source $new
-  Set-Access $new /setowner '*S-1-5-32-544'
-  Set-Access $new /reset
-  Move-Item -Force $new $file
+  try {
+    Copy-Item -LiteralPath $source $new
+    Set-Access $new /setowner '*S-1-5-32-544'
+    Set-Access $new /reset
+    Move-Item -Force $new $file
+  } catch {
+    Remove-Item -Force -ErrorAction SilentlyContinue $new
+    throw
+  }
 }
 wl policy status`;
 }

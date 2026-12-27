@@ -257,7 +257,12 @@ impl Console {
         let status = current();
         ConsoleState {
             version: env!("CARGO_PKG_VERSION"),
-            install_path: status.searched_paths.first().cloned(),
+            // A policy that is already installed is the one to replace, also when
+            // it is not in the first place that is searched.
+            install_path: status
+                .path
+                .clone()
+                .or_else(|| status.searched_paths.first().cloned()),
             macos: cfg!(target_os = "macos"),
             windows: cfg!(windows),
             policy: load_enterprise_policy().loaded().cloned(),
