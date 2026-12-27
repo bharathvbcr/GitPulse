@@ -966,6 +966,7 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - Off until the person turns on **Settings → Agents → Stop agents at these caps** (`enforce` in `spend-breakers.json`); a file saved before that switch existed, or one that cannot be parsed, never turns it on.
 - On, `insights/spend.rs` is asked before an agent run is prepared, before a follow-up to a managed run or a requested terminal agent, and by the `command-gate` and `collision-guard` hooks. A reached cap refuses (`spend_breaker_tripped`), also in bypass mode. Caps or a usage ledger that cannot be read refuse too (`spend_breaker_unreadable`) and name the way out. A repository nobody trusted is let through with a notice.
 - It is a brake, not a budget: costs are list-price estimates from usage already read into the ledger, a session started without Waylode's hooks is stopped only at a launch or follow-up, and read-only tools are not held.
+- While on, and only when Claude is Manvi's model, `manvi serve` is started with the caps (`MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, `MANVI_BUDGET_LEDGER`). A lower limit set in the shell stays. Whether Manvi holds to them is Manvi's own doing, and an older one may ignore them; its count is separate from Waylode's.
 
 ### Process Signal Guard (Linux & macOS Models)
 - The signal guard protects Waylode, `waylode-ptyd`, and child agent sessions from accidental mass-termination by external tools (e.g. `pkill`, `killall`, `pgrep`, `pidof`).

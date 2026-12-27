@@ -60,6 +60,15 @@ describe("SpendBreakerSettings", () => {
     expect(load.slice(usage)).toContain("summaryError = describeError(");
   });
 
+  it("mentions Manvi's caps only while agents stop at them, and never says Manvi enforces them", () => {
+    const body = render(SpendBreakerSettings, { props: { active: true, repoPath: "/tmp/demo-repo" } }).body;
+    expect(body).not.toContain("Manvi");
+    const src = readFileSync(new URL("./SpendBreakerSettings.svelte", import.meta.url), "utf8");
+    const at = src.indexOf('data-testid="spend-breakers-manvi"');
+    expect(src.lastIndexOf("{#if enabled && enforce}", at)).toBeGreaterThan(-1);
+    expect(src.slice(at, at + 400)).toContain("an older Manvi may ignore them");
+  });
+
   it("reads the caps without naming a repository", async () => {
     const settings = { config: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5, enforce: true } };
     invokeMock.mockResolvedValueOnce(settings);

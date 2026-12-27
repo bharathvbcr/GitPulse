@@ -671,13 +671,32 @@ pub async fn cmd_spend_breakers_get(
     off_thread(move || Ok(crate::insights::spend::breaker_settings())).await
 }
 
-/// Persist solo daily & per-session USD runaway circuit breakers locally.
+/// Persist solo daily & per-session USD runaway circuit breakers locally. A
+/// Manvi started with other caps is replaced, so it is given the new ones.
 #[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_spend_breakers_save(
     config: crate::insights::spend::SpendBreakerConfig,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
-    off_thread(move || crate::insights::spend::save_breaker_config(config)).await
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        save_spend_breakers(config, || workbench.retire_claude_worker_unless_running())
+    })
+    .await
+}
+
+/// Saves the caps and calls `retire` when what Manvi is given changed.
+pub(crate) fn save_spend_breakers(
+    config: crate::insights::spend::SpendBreakerConfig,
+    retire: impl FnOnce(),
+) -> Result<crate::insights::spend::SpendBreakerConfig, CommandError> {
+    let before = crate::harness::sidecar::saved_manvi_caps();
+    let saved = crate::insights::spend::save_breaker_config(config)?;
+    if crate::harness::sidecar::saved_manvi_caps() != before {
+        retire();
+    }
+    Ok(saved)
 }
 
 /// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).

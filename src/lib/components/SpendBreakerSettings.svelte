@@ -212,6 +212,12 @@
     }}
   />
 
+  {#if enabled && enforce}
+    <p class="text-micro text-textMuted leading-relaxed" data-testid="spend-breakers-manvi">
+      Waylode also gives these caps to Manvi for its own Claude calls. Manvi keeps a separate count, and an older Manvi may ignore them. A change applies when its current runs end, or when Waylode next starts it.
+    </p>
+  {/if}
+
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
     <label class="flex flex-col gap-1 text-micro text-textMuted">
       <span>Daily cap (USD)</span>

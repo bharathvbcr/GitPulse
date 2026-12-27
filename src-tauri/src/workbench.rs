@@ -525,6 +525,23 @@ impl WorkbenchState {
         }
     }
 
+    /// [`Self::retire_claude_worker`] for a change of spend caps, which is not
+    /// worth ending runs over: a worker that holds them itself is left, and gets
+    /// the new caps when it is next started.
+    pub(crate) fn retire_claude_worker_unless_running(&self) {
+        let worker = match crate::supervisor::lock_or_recover(&self.0.worker).as_ref() {
+            Some((Some(crate::harness::sidecar::ModelSelection::Claude { .. }), worker)) => {
+                worker.clone()
+            }
+            _ => return,
+        };
+        if worker.would_end_runs() {
+            log::info!(target: "workbench", "Manvi holds runs; it gets the new spend caps when it is next started");
+            return;
+        }
+        self.retire_claude_worker();
+    }
+
     /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by
     /// either its external `gp-*` key (hashed via `intake::item_id`) or its raw
     /// board item id (`ft-*` / UUID), returning `(item_id, item_revision, repo_id, repo_revision)`.
