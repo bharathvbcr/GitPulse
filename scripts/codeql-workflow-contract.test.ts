@@ -47,16 +47,12 @@ export function blankRust(source: string): string {
   );
 }
 
-/** True when a cfg predicate can hold only in a test build. */
-export function requiresTest(predicate: string): boolean {
-  const text = predicate.trim();
-  if (text === "test") return true;
-  const inner = /^all\(([\s\S]*)\)$/.exec(text)?.[1];
-  if (inner === undefined) return false;
+/** The comma-separated terms of a cfg list, without splitting nested ones. */
+function cfgTerms(list: string): string[] {
   let depth = 0;
   let term = "";
   const terms: string[] = [];
-  for (const ch of inner) {
+  for (const ch of list) {
     if (ch === "," && depth === 0) {
       terms.push(term);
       term = "";
@@ -66,7 +62,17 @@ export function requiresTest(predicate: string): boolean {
     if (ch === ")") depth -= 1;
     term += ch;
   }
-  return [...terms, term].some(requiresTest);
+  return [...terms, term].filter((entry) => entry.trim() !== "");
+}
+
+/** True when a cfg predicate can hold only in a test build. */
+export function requiresTest(predicate: string): boolean {
+  const text = predicate.trim();
+  if (text === "test") return true;
+  const [, operator, list] = /^(all|any)\s*\(([\s\S]*)\)$/.exec(text) ?? [];
+  if (operator === undefined) return false;
+  const terms = cfgTerms(list);
+  return operator === "all" ? terms.some(requiresTest) : terms.length > 0 && terms.every(requiresTest);
 }
 
 /**
@@ -83,21 +89,24 @@ export function shippedReferences(file: string, source: string): string[][] {
   const scopes: Array<{ depth: number; name: string; test: boolean }> = [];
   let depth = 0;
   const token =
-    /((?:#\s*\[(?:[^[\]]|\[[^\]]*\])*\]\s*)*)(?:pub\s*(?:\([^)]*\)\s*)?)?\bmod\s+(?:r#)?(\w+)\s*([;{])|\binclude!\s*\(|[{}]/g;
+    /((?:#\s*\[(?:[^[\]]|\[[^\]]*\])*\]\s*)*)(?:(?:pub\s*(?:\([^)]*\)\s*)?)?\bmod\s+(?:r#)?(\w+)\s*([;{])|\binclude!\s*\()|[{}]/g;
   for (const match of code.matchAll(token)) {
     const inTest = scopes.some((scope) => scope.test);
     if (match[0] === "{") depth += 1;
     else if (match[0] === "}") {
       depth -= 1;
       if (scopes.at(-1)?.depth === depth) scopes.pop();
-    } else if (match[2] === undefined) {
+    }
+    if (match[0] === "{" || match[0] === "}") continue;
+    // Read cfg from the blanked copy, so that a commented-out one does not count.
+    const cfgs = [...match[1].matchAll(/#\s*\[\s*cfg\s*\(([\s\S]*?)\)\s*\]/g)].map((cfg) => cfg[1]);
+    const test = inTest || cfgs.some(requiresTest);
+    if (match[2] === undefined) {
       const target = /^\s*"([^"]+)"/.exec(source.slice(match.index + match[0].length))?.[1];
-      if (!inTest && target?.endsWith(".rs")) found.push([path.posix.join(dir, target)]);
+      if (!test && target?.endsWith(".rs")) found.push([path.posix.join(dir, target)]);
     } else {
       // Attribute text comes from the source: the blanked copy has no strings.
       const attributes = source.slice(match.index, match.index + match[1].length);
-      const cfgs = [...match[1].matchAll(/#\s*\[\s*cfg\s*\(([\s\S]*?)\)\s*\]/g)].map((cfg) => cfg[1]);
-      const test = inTest || cfgs.some(requiresTest);
       if (match[3] === "{") {
         scopes.push({ depth, name: match[2], test });
         depth += 1;
@@ -212,10 +221,13 @@ describe("the module reader behind that check", () => {
     expect(references("mod plain;\n#[cfg(test)]\nmod tests;\n")).toEqual(["a/src/plain.rs"]);
     expect(references("#[cfg(all(unix, test))] mod x_tests;")).toEqual([]);
     expect(references("mod child;", "a/src/engine.rs")).toEqual(["a/src/engine/child.rs"]);
+    for (const cfg of ["all (unix, test)", "any(test, all(test, unix))", "any(test,)"]) {
+      expect(references(`#[cfg(${cfg})]\nmod x_tests;`), cfg).toEqual([]);
+    }
   });
 
   it("treats a module that some shipped build also has as shipped", () => {
-    for (const cfg of ["not(test)", 'any(test, feature = "x")', "all(unix, not(test))", "unix"]) {
+    for (const cfg of ["not(test)", 'any(test, feature = "x")', "all(unix, not(test))", "unix", "any()"]) {
       expect(references(`#[cfg(${cfg})]\npub(crate) mod x_tests;`), cfg).toEqual(["a/src/x_tests.rs"]);
     }
   });
@@ -223,6 +235,8 @@ describe("the module reader behind that check", () => {
   it("follows #[path], include! and inline modules", () => {
     expect(references('#[path = "other/x_tests.rs"]\nmod x;')[0]).toBe("a/src/other/x_tests.rs");
     expect(references('include!("gen_tests.rs");')).toEqual(["a/src/gen_tests.rs"]);
+    expect(references('#[cfg(test)]\ninclude!("gen_tests.rs");')).toEqual([]);
+    expect(references('// #[cfg(test)]\ninclude!("gen_tests.rs");')).toEqual(["a/src/gen_tests.rs"]);
     expect(references("mod outer { fn f() {} mod inner; }\nmod after;")).toEqual(["a/src/outer/inner.rs", "a/src/after.rs"]);
     expect(references("#[cfg(test)]\nmod tests { fn f() {} mod inner; }\nmod after;")).toEqual(["a/src/after.rs"]);
   });
