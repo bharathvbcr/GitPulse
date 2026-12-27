@@ -1096,8 +1096,8 @@ fn a_script_does_not_look_in_the_current_folder_first() {
     write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
     write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
     write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");
-    // A folder of the repository, which has to go: the child would inherit the `PATH` of
-    // this process otherwise, and that has no `usr/bin` of the test.
+    // A folder of the repository, with nothing the script needs in it. The first kind of
+    // child does not get it, the other two do.
     write(&disk.at("repo/tools/readme.txt"), "");
     let path = std::env::join_paths([disk.at("repo/tools"), disk.at("usr/bin")]).unwrap();
     let home = disk.at("home");
