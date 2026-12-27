@@ -18,6 +18,9 @@ const REPO = fileURLToPath(new URL("..", import.meta.url));
 const read = (file: string) => readFileSync(path.join(REPO, file), "utf8");
 const CONFIG = ".github/codeql/codeql-config.yml";
 
+/** For what reads every Rust file: about a second alone, but a busy macOS runner took it past vitest's 5 s default. */
+const WHOLE_TREE_TIMEOUT_MS = 60_000;
+
 /** The entries of the config's `paths-ignore` list. */
 export function ignorePatterns(config: string): string[] {
   const block = /^paths-ignore:\n((?:[ \t]+.*\n?)*)/m.exec(config)?.[1] ?? "";
@@ -75,17 +78,25 @@ export function requiresTest(predicate: string): boolean {
   return operator === "all" ? terms.some(requiresTest) : terms.length > 0 && terms.every(requiresTest);
 }
 
+/** The paths rustc would try for one declaration, and whether only a test build reads it. */
+interface Reference {
+  candidates: string[];
+  test: boolean;
+}
+
 /**
- * The files `file` pulls in outside `cfg(test)`: `mod name;` (with `#[path]` and
- * inside inline modules) and `include!("...")`. Each entry lists the paths rustc
- * would try, relative to the repository.
+ * The files `file` pulls in: `mod name;` (with `#[path]` and inside inline
+ * modules) and `include!("...")`. Paths are relative to the repository.
  */
-export function shippedReferences(file: string, source: string): string[][] {
+export function fileReferences(file: string, source: string): Reference[] {
+  // Most files declare no other file. Parsing all of them took longer than a
+  // test may on a busy runner, so those are passed over before the slow part.
+  if (!/\bmod\b[^;{]*;|\binclude!/.test(source)) return [];
   const code = blankRust(source);
   const dir = path.posix.dirname(file);
   const stem = path.posix.basename(file, ".rs");
   const own = ["lib", "main", "mod", "build"].includes(stem) ? dir : path.posix.join(dir, stem);
-  const found: string[][] = [];
+  const found: Reference[] = [];
   const scopes: Array<{ depth: number; name: string; test: boolean }> = [];
   let depth = 0;
   const token =
@@ -103,22 +114,23 @@ export function shippedReferences(file: string, source: string): string[][] {
     const test = inTest || cfgs.some(requiresTest);
     if (match[2] === undefined) {
       const target = /^\s*"([^"]+)"/.exec(source.slice(match.index + match[0].length))?.[1];
-      if (!test && target?.endsWith(".rs")) found.push([path.posix.join(dir, target)]);
+      if (target?.endsWith(".rs")) found.push({ candidates: [path.posix.join(dir, target)], test });
     } else {
       // Attribute text comes from the source: the blanked copy has no strings.
       const attributes = source.slice(match.index, match.index + match[1].length);
       if (match[3] === "{") {
         scopes.push({ depth, name: match[2], test });
         depth += 1;
-      } else if (!test) {
+      } else {
         const nested = scopes.map((scope) => scope.name);
         const custom = [...attributes.matchAll(/\bpath\s*=\s*"([^"]+)"/g)].map((entry) => entry[1]);
         const base = path.posix.join(own, ...nested);
-        found.push([
+        const candidates = [
           ...custom.map((entry) => path.posix.join(nested.length > 0 ? base : dir, entry)),
           path.posix.join(base, `${match[2]}.rs`),
           path.posix.join(base, match[2], "mod.rs"),
-        ]);
+        ];
+        found.push({ candidates, test });
       }
     }
   }
@@ -174,7 +186,7 @@ describe("the CodeQL ignore list", () => {
       .split("\0")
       .filter((file) => file !== "" && existsSync(path.join(REPO, file)));
     ignored = new Set(files.filter((file) => patterns.some((pattern) => patternRegExp(pattern).test(file))));
-  });
+  }, WHOLE_TREE_TIMEOUT_MS);
 
   it("has no pattern that matches nothing", () => {
     expect(patterns.length).toBeGreaterThan(0);
@@ -198,25 +210,21 @@ describe("the CodeQL ignore list", () => {
     const declared = new Set<string>();
     const shipped: string[] = [];
     for (const file of files) {
-      const source = read(file);
       const kept = !ignored.has(file) && !isCrateTarget(file, "benches") && !isCrateTarget(file, "examples");
-      for (const candidates of shippedReferences(file, source)) {
-        const target = candidates.find((candidate) => tracked.has(candidate));
-        if (target === undefined) continue;
-        if (kept && ignored.has(target)) shipped.push(`${file} -> ${target}`);
-      }
-      for (const candidates of shippedReferences(file, source.replace(/#\s*\[\s*cfg\s*\(/g, (text) => text.replace("cfg", "cfX")))) {
+      for (const { candidates, test } of fileReferences(file, read(file))) {
         for (const candidate of candidates) declared.add(candidate);
+        const target = candidates.find((candidate) => tracked.has(candidate));
+        if (kept && !test && target !== undefined && ignored.has(target)) shipped.push(`${file} -> ${target}`);
       }
     }
     expect(shipped).toEqual([]);
     expect([...ignored].filter((file) => !isCrateTarget(file, "tests") && !declared.has(file))).toEqual([]);
-    // It reads every Rust file twice: about four seconds on an idle machine.
-  }, 30_000);
+  }, WHOLE_TREE_TIMEOUT_MS);
 });
 
 describe("the module reader behind that check", () => {
-  const references = (source: string, file = "a/src/lib.rs") => shippedReferences(file, source).map((entry) => entry[0]);
+  const references = (source: string, file = "a/src/lib.rs") =>
+    fileReferences(file, source).filter((entry) => !entry.test).map((entry) => entry.candidates[0]);
 
   it("reports a shipped module and passes over a test one", () => {
     expect(references("mod plain;\n#[cfg(test)]\nmod tests;\n")).toEqual(["a/src/plain.rs"]);
@@ -248,6 +256,12 @@ describe("the module reader behind that check", () => {
 
   it("refuses a file it cannot read to the end", () => {
     expect(() => references("mod a { mod b;")).toThrow("braces do not balance");
+  });
+
+  it("still names what a test module declares, so an ignored file nobody declares stands out", () => {
+    expect(fileReferences("a/src/lib.rs", "#[cfg(test)]\nmod x_tests;")).toEqual([
+      { candidates: ["a/src/x_tests.rs", "a/src/x_tests/mod.rs"], test: true },
+    ]);
   });
 
   it("matches the pattern forms the config uses", () => {
