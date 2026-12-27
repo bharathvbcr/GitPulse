@@ -423,7 +423,7 @@
     { key: "commits", label: "Commits", align: "right", width: 130 },
     { key: "activity", label: "Activity", align: "right", width: 100 },
     { key: "loc", label: "Lines", align: "right", width: 190 },
-    { key: "storage", label: "Storage", align: "right", width: 220 },
+    { key: "storage", label: "Storage", align: "right", width: 240 },
     { key: "health", label: "Vulns", align: "right", width: 100 },
     { key: "coverage", label: "Coverage", align: "right", width: 120 },
   ];

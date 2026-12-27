@@ -175,7 +175,9 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     row.querySelector<HTMLButtonElement>(".mavi-delegate-main")!.click();
     (await until(() => button(row, "Ask another agent to review"), "the review button")).click();
     await until(form, "the review form");
-    check("A custom agent cannot be picked to review, and the form says why", () => agent(form()!, "Goose").disabled && agent(form()!, "Goose").closest("label")!.textContent!.includes("Can't review"));
+    await until(() => agent(form()!, "Goose").disabled, "the host's answer about reviewers");
+    check("A custom agent cannot be picked to review, and the form says why", () => agent(form()!, "Goose").closest("label")!.textContent!.includes("cannot review"));
+    check("Another agent can be", () => !agent(form()!, "Codex").disabled);
     press("Escape");
     await closed("mavi-delegate-form");
 
