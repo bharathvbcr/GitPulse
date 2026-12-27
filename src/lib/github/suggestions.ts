@@ -36,6 +36,8 @@ export interface BufferSuggestionTarget {
   readonly endLine: number;
   /** Expected lines currently at `startLine..=endLine`, verified before writing. */
   readonly expectedOriginalLines: readonly string[] | null;
+  /** Lines the diff shows right above `startLine`; they have to be there too. */
+  readonly expectedLinesAbove?: readonly string[];
   /** Replacement lines from the fenced `suggestion` block. */
   readonly replacementLines: readonly string[];
 }
@@ -53,6 +55,7 @@ export interface ApplySuggestionRequest {
   readonly startLine: number;
   readonly endLine: number;
   readonly expectedOriginalLines: readonly string[] | null;
+  readonly expectedLinesAbove?: readonly string[];
   readonly replacementLines: readonly string[];
 }
 
@@ -221,6 +224,16 @@ export function extractOriginalLinesFromHunk(
   return sideLines.slice(sideLines.length - count);
 }
 
+/** Up to `count` lines the hunk shows right above `line`, nearest last; fewer where it starts sooner. */
+export function linesAboveInHunk(diffHunk: string, line: number | null, side: string, count = 3): string[] {
+  if (line === null) return [];
+  for (let wanted = Math.min(count, line - 1); wanted > 0; wanted -= 1) {
+    const found = extractOriginalLinesFromHunk(diffHunk, line - wanted, line - 1, side);
+    if (found) return found;
+  }
+  return [];
+}
+
 /** Builds diff preview lines (removed original lines followed by added suggested lines). */
 export function buildSuggestionDiffLines(
   originalLines: readonly string[] | null,
@@ -297,6 +310,17 @@ export function applySuggestionToBuffer(
     }
   }
 
+  // A line such as `}` is the same in many places, so what stands above it decides.
+  const above = target.expectedLinesAbove ?? [];
+  const aboveStart = sliceStart - above.length;
+  if (aboveStart < 0 || above.some((text, i) => lines[aboveStart + i] !== text.replace(/\r$/, ""))) {
+    return {
+      ok: false,
+      reason: "diverged",
+      message: `The lines above line ${target.startLine} are not the ones in the pull request diff.`,
+    };
+  }
+
   const nextLines = [
     ...lines.slice(0, sliceStart),
     ...target.replacementLines.map((line) => line.replace(/\r$/, "")),
@@ -357,6 +381,7 @@ export async function applySuggestionToLocalFile(
     startLine: request.startLine,
     endLine: request.endLine,
     expectedOriginalLines: request.expectedOriginalLines,
+    expectedLinesAbove: request.expectedLinesAbove,
     replacementLines: request.replacementLines,
   });
   if (!patched.ok) {

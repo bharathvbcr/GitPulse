@@ -886,4 +886,19 @@ describe("native menu accelerators from unified keymapStore", () => {
       MENU_LIMITS.accelerators,
     );
   });
+
+  it("gives a freed chord to the action that took it, and tells the item that had it to let go", () => {
+    for (const os of ["macos", "linux"] as const) {
+      const accelerators = (keys: Record<string, string>) =>
+        buildMenuState(loaded(), prefs(), "system", {}, false, undefined, undefined, 0, 0, undefined, [], os, keys).accelerators;
+      // The Close Tab chord was unbound and then given to Fetch.
+      const taken = accelerators({ "CmdOrCtrl+Shift+W": "git.fetch" });
+      expect(taken?.["close-tab"], os).toBe("unbind");
+      expect(taken?.["fetch"], os).toMatch(/Shift.*W$/);
+      // Two items that swap chords hold each other's, and neither is refused.
+      const swapped = accelerators({ "CmdOrCtrl+Shift+W": "repo.clone", "CmdOrCtrl+Shift+O": "repo.close_tab" });
+      expect(swapped?.["clone"], os).toMatch(/Shift.*W$/);
+      expect(swapped?.["close-tab"], os).toMatch(/Shift.*O$/);
+    }
+  });
 });

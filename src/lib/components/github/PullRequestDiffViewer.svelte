@@ -92,6 +92,8 @@
     threadsRepoPath?: string;
     /** Commits in the pull request for single-commit or incremental range filtering. */
     commits?: readonly PullRequestCommit[];
+    /** More commits exist than the ones listed. */
+    commitsTruncated?: boolean;
     activeRange?: RemoteCommitRangeSelection;
     rangeLoading?: boolean;
     onSelectRange?: (selection: RemoteCommitRangeSelection) => void;
@@ -127,6 +129,7 @@
     sendingThread = false,
     threadsRepoPath,
     commits = [],
+    commitsTruncated = false,
     activeRange = { mode: "all" },
     rangeLoading = false,
     onSelectRange,
@@ -708,7 +711,7 @@
         {#if totalBytes && totalBytes > 0}
           Diff preview truncated (total size {formatByteCount(totalBytes)}).
         {:else}
-          Diff output exceeded the inline preview cap and was truncated.
+          {activeRange.mode === "all" ? "Diff output exceeded the inline preview cap and was truncated." : "GitHub lists only the first files of this range."}
         {/if}
       </span>
     </div>
@@ -776,7 +779,7 @@
             value={activeRange.mode === "commit" && activeRange.headSha ? activeRange.headSha : "all"}
             onchange={(e) => handleCommitSelect((e.currentTarget as HTMLSelectElement).value)}
           >
-            <option value="all">All commits ({commits.length})</option>
+            <option value="all">All commits ({commits.length}{commitsTruncated ? "+" : ""})</option>
             {#each commits as commit (commit.sha)}
               <option value={commit.sha}>
                 {commit.short_sha} · {commit.message_subject || "(no message)"}

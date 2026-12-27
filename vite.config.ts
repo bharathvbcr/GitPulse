@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
@@ -8,6 +9,8 @@ import { isTauriHookEnv, portFromEnv } from "./scripts/dev-port.mjs";
 import { appVersion, appBuild } from "./scripts/app-version.mjs";
 import { privateSourceMaps } from "./scripts/build-evidence.mjs";
 import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
+
+const diagnosticsChannelStandIn = fileURLToPath(new URL("./src/lib/terminal/diagnosticsChannel.ts", import.meta.url));
 
 /**
  * Entry-chunk ceiling. Vendor runtimes (svelte, xterm, lucide, tauri) are split
@@ -331,6 +334,8 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(appVersion()),
     __APP_BUILD_ID__: JSON.stringify(buildStamp.id),
   },
+  // The ligature addon bundles a Node-only import that it calls as it loads (see the stand-in).
+  resolve: { alias: { "node:diagnostics_channel": diagnosticsChannelStandIn } },
   // The terminal worker (`src/lib/terminal/rust/worker.ts`) imports modules.
   worker: { format: "es" },
   build: {

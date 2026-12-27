@@ -7,6 +7,7 @@ import {
   applySuggestionToLocalFile,
   buildSuggestionDiffLines,
   extractOriginalLinesFromHunk,
+  linesAboveInHunk,
   parseSuggestionBlocks,
 } from "./suggestions";
 
@@ -172,6 +173,22 @@ describe("applySuggestionToBuffer", () => {
     });
     expect(oob.ok).toBe(false);
     if (!oob.ok) expect(oob.reason).toBe("out_of_range");
+  });
+});
+
+describe("the lines above a suggestion", () => {
+  const hunk = "@@ -10,4 +10,5 @@ fn a\n const one = 1;\n-const old = 2;\n+const two = 2;\n+const three = 3;\n }";
+
+  it("come from the hunk, nearest last, and are fewer where it starts sooner", () => {
+    expect(linesAboveInHunk(hunk, 13, "RIGHT")).toEqual(["const one = 1;", "const two = 2;", "const three = 3;"]);
+    expect(linesAboveInHunk(hunk, 11, "RIGHT")).toEqual(["const one = 1;"]);
+    expect(linesAboveInHunk(hunk, 10, "RIGHT")).toEqual([]);
+  });
+
+  it("keep a common line from matching somewhere else in the file", () => {
+    const target = { startLine: 2, endLine: 2, expectedOriginalLines: ["}"], replacementLines: ["};"], expectedLinesAbove: ["const three = 3;"] };
+    expect(applySuggestionToBuffer("const three = 3;\n}\n", target)).toEqual({ ok: true, content: "const three = 3;\n};\n" });
+    expect(applySuggestionToBuffer("return other;\n}\n", target)).toMatchObject({ ok: false, reason: "diverged" });
   });
 });
 

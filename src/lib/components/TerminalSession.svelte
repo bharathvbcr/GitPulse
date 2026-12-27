@@ -335,12 +335,11 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
-  import { Terminal as XTerm, type ILinkProvider, type IMarker } from "@xterm/xterm";
+  import { Terminal as XTerm, type ILinkProvider, type IMarker, type ITerminalAddon } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
   import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
-  import { LigaturesAddon } from "@xterm/addon-ligatures";
   import { WebglAddon } from "@xterm/addon-webgl";
   import {
     installUnicodeGraphemesAndMode2027,
@@ -965,7 +964,9 @@
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let graphemeMode: GraphemeModeController | null = null;
-  let ligaturesAddon: LigaturesAddon | null = null;
+  let ligaturesAddon: ITerminalAddon | null = null;
+  /** The xterm on screen, for what an addon needs an open terminal for. */
+  let openXterm: XTerm | null = null;
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
@@ -1717,29 +1718,22 @@
     // Before anything is written, and before `adoptTerm` follows prompts on the same input handler.
     boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
-    // cell while the font draws two. Loading both UnicodeGraphemesAddon
-    // ("15-graphemes") and Unicode11Addon ("11") before anything is written
-    // aligns cursor column, wrapping, ZWJ/VS16/skin-tone/flag clusters, links,
-    // and search with waylode-vt and Ghostty, while honoring DEC Private Mode
-    // 2027 (`CSI ? 2027 h/l/$p`) toggles back to single-scalar Unicode 11.
+    // cell while the font draws two. Both newer tables are loaded before
+    // anything is written. The terminal starts on Unicode 11, as the Rust engine
+    // counts (crates/waylode-term/vt/src/width.rs): a screen handed over between
+    // the two must not change its columns. A program that measures whole grapheme
+    // clusters turns them on with DEC mode 2027 (`CSI ? 2027 h`).
     graphemeMode?.dispose();
     graphemeMode = installUnicodeGraphemesAndMode2027(
       created,
       Unicode11Addon,
       UnicodeGraphemesAddon,
+      false,
     );
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
     created.loadAddon(serializeAddon);
-    if (get(interfaceStore).terminalLigatures) {
-      try {
-        ligaturesAddon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
-        created.loadAddon(ligaturesAddon);
-      } catch {
-        ligaturesAddon = null;
-      }
-    }
     searchAddon.onDidChangeResults((result) => {
       resultIndex = result.resultIndex;
       resultCount = result.resultCount;
@@ -3785,6 +3779,9 @@
         observedHelper.addEventListener("blur", onHelperBlur);
       };
       const mountXterm = (t: XTerm) => {
+        openXterm = t;
+        ligaturesAddon = null;
+        void applyLigatures();
         // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
         host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
         scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
@@ -3928,6 +3925,7 @@
       commandBlocks.clear();
       graphemeMode?.dispose();
       graphemeMode = null;
+      openXterm = null;
       ligaturesAddon?.dispose();
       ligaturesAddon = null;
       term?.dispose();
@@ -3954,22 +3952,33 @@
   const gpuSetting = $derived($interfaceStore.terminalGpu);
   const ligaturesSetting = $derived($interfaceStore.terminalLigatures);
   $effect(() => {
-    const on = ligaturesSetting;
-    if (!term || term instanceof RustTerminal) return;
-    if (on) {
-      if (!ligaturesAddon) {
-        try {
-          ligaturesAddon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
-          term.loadAddon(ligaturesAddon);
-        } catch {
-          ligaturesAddon = null;
-        }
-      }
-    } else if (ligaturesAddon) {
-      ligaturesAddon.dispose();
-      ligaturesAddon = null;
-    }
+    void ligaturesSetting;
+    untrack(() => void applyLigatures());
   });
+  /**
+   * Puts the setting on the xterm on screen. The addon can only join a terminal
+   * that is open, and is read when it is first wanted: it brings a font parser,
+   * which nobody who leaves this off should load, or depend on to get a terminal.
+   */
+  async function applyLigatures(): Promise<void> {
+    const wanted = () => get(interfaceStore).terminalLigatures;
+    if (!wanted()) {
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
+      return;
+    }
+    const target = openXterm;
+    if (!target || ligaturesAddon) return;
+    try {
+      const { LigaturesAddon } = await import("@xterm/addon-ligatures");
+      if (disposed || openXterm !== target || ligaturesAddon || !wanted()) return;
+      const addon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
+      target.loadAddon(addon);
+      ligaturesAddon = addon;
+    } catch (error) {
+      diagnostics.warn("terminal:ligatures", `Font ligatures could not be turned on: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   $effect(() => {
     const on = screenReaderSetting;
     // Rust draws on a canvas, which a screen reader cannot read.

@@ -103,6 +103,7 @@
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import { formatAge, formatSnapshotTime } from "../../storage/format";
   import { sendToAgentFromPage, sendUntrustedToAgentFromPage } from "../../terminal/sendFromPage";
+  import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { openReviewThreads } from "../../github/failureText";
@@ -774,6 +775,10 @@
   let commitsGuard: AsyncGuard | null = null;
   let activeRange = $state<RemoteCommitRangeSelection>({ mode: "all" });
   let rangeFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  /** GitHub lists at most 300 files of a range. */
+  let rangeTruncated = $state(false);
+  /** Only the first page of commits is read. */
+  let prCommitsTruncated = $state(false);
   let rangeFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
   let rangeLoading = $state(false);
   let rangeError = $state<string | null>(null);
@@ -1040,6 +1045,7 @@
       const report = await invoke<PullRequestCommitsReport>("cmd_github_pr_commits", { repoPath, number });
       if (guard.isLive()) {
         prCommits = report.commits;
+        prCommitsTruncated = report.truncated;
         commitsLoadedKey = key;
       }
     } catch {
@@ -1070,6 +1076,7 @@
       const listed = appendPullRequestFiles([], {}, compared.files);
       rangeFiles = listed.files;
       rangeFileStates = listed.states;
+      rangeTruncated = compared.truncated;
     } catch (error) {
       if (guard.isLive()) {
         rangeError = failure("compare", `${base.slice(0, 7)}...${head.slice(0, 7)}`, error);
@@ -1136,6 +1143,16 @@
   }
 
   async function applySuggestion(request: ApplySuggestionRequest): Promise<ApplyLocalSuggestionOutcome> {
+    // The lines can match on another branch too, and the edit would land there.
+    const head = await invoke<string>("cmd_get_head_id", { repoPath }).catch(() => "");
+    if (!detail || head !== detail.head_oid) {
+      const ok = await askConfirm({
+        title: "Apply this suggestion here?",
+        message: `This checkout is at ${head ? shortHash(head) : "a commit that could not be read"}, and the pull request is at ${shortHash(detail?.head_oid ?? "") || "an unknown commit"}. The change to ${visiblePath(request.filePath)} would be made in this checkout as it is.`,
+        confirmLabel: "Apply here",
+      });
+      if (!ok) return { ok: false, message: "The suggestion was not applied." };
+    }
     const outcome = await applySuggestionToLocalFile(repoPath, request);
     if (outcome.ok) {
       toastStore.success(outcome.message);
@@ -2144,9 +2161,9 @@
           patch={rangeFiles ? "" : (diff?.patch ?? "")}
           fileList={rangeFiles ?? prFiles}
           fileStates={rangeFiles ? rangeFileStates : prFileStates}
-          onLoadFile={(path) => void loadPrFile(path)}
+          onLoadFile={rangeFiles ? undefined : (path) => void loadPrFile(path)}
           onLoadFileContent={loadPrFileContent}
-          truncated={!rangeFiles && !prFiles && diff?.truncated}
+          truncated={rangeFiles ? rangeTruncated : !prFiles && diff?.truncated}
           totalBytes={diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
@@ -2166,6 +2183,7 @@
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
           commits={prCommits}
+          commitsTruncated={prCommitsTruncated}
           {activeRange}
           {rangeLoading}
           onSelectRange={(selection) => void selectCommitRange(selection)}

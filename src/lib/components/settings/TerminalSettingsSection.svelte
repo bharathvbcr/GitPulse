@@ -5,7 +5,7 @@
   import { interfaceStore, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
   import { describeTerminalEngines, terminalEngineStatus } from "../../terminal/engineStatus";
   import { SESSION_TYPES } from "../../terminal/tabs";
-  import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../../terminal/viewControls";
+  import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, TERMINAL_SCROLLBACK_MAX } from "../../terminal/viewControls";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import SettingSegment from "../SettingSegment.svelte";
@@ -28,12 +28,20 @@
     { value: "shells", label: "Reopen shells", title: "Splits made only of shells and files open by themselves" },
   ];
 
-  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
-    [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
-      value: String(rows),
-      label: rows.toLocaleString("en-US"),
-      title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
-    }));
+  const SCROLLBACK_PRESETS = [500, 1000, 2000, 4000, 5000, 10000, 20000, TERMINAL_SCROLLBACK_MAX];
+
+  /** The presets, and the value in use when it is none of them: this used to be a number field. */
+  function scrollbackOptions(current: number): { value: string; label: string; title: string }[] {
+    return [...new Set([...SCROLLBACK_PRESETS, current])]
+      .sort((a, b) => a - b)
+      .map((rows) => ({
+        value: String(rows),
+        label: rows.toLocaleString("en-US"),
+        title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
+      }));
+  }
+  const shellScrollback = $derived(scrollbackOptions($interfaceStore.terminalScrollback));
+  const agentScrollback = $derived(scrollbackOptions($interfaceStore.terminalAgentScrollback));
 
   const enginesNow = $derived(describeTerminalEngines($terminalEngineStatus));
   const metaKey = $derived($hostPlatform.os === "macos" ? "Option" : "Alt");
@@ -104,14 +112,14 @@
       <div class="text-meta text-textMuted">Terminal scrollback: shells (rows)</div>
       <SettingSegment
         ariaLabel="Shell terminal scrollback rows"
-        options={TERMINAL_SCROLLBACK_OPTIONS}
+        options={shellScrollback}
         value={String($interfaceStore.terminalScrollback)}
         onselect={(rows) => interfaceStore.setTerminalScrollback(Number(rows))}
       />
       <div class="text-meta text-textMuted">Terminal scrollback: agents and task runs (rows)</div>
       <SettingSegment
         ariaLabel="Agent terminal scrollback rows"
-        options={TERMINAL_SCROLLBACK_OPTIONS}
+        options={agentScrollback}
         value={String($interfaceStore.terminalAgentScrollback)}
         onselect={(rows) => interfaceStore.setTerminalAgentScrollback(Number(rows))}
       />

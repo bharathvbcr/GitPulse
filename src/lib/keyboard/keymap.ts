@@ -618,10 +618,12 @@ export function overrideProblem(
   return null;
 }
 
+/** `freed` names actions that no longer hold their default chord, so it does not count as theirs. */
 export function effectiveChordKeys(
   accepted: Readonly<Record<string, string>>,
   os: HostOS,
   scope: KeyActionScope = "global",
+  freed: ReadonlySet<string> = new Set(),
 ): Map<string, string> {
   // action id -> canonical chord currently bound in `scope`
   const bound = new Map<string, string>();
@@ -629,7 +631,7 @@ export function effectiveChordKeys(
     if (spec.scope !== scope) continue;
     const override = accepted[spec.id] ?? (spec.legacyId ? accepted[spec.legacyId] : undefined);
     const parsed = override ? parseChord(override, os) : null;
-    const key = parsed ? canonicalChordKey(parsed) : defaultChordKey(spec, os);
+    const key = parsed ? canonicalChordKey(parsed) : freed.has(spec.id) ? null : defaultChordKey(spec, os);
     if (key) bound.set(spec.id, key);
   }
   return bound;
@@ -655,6 +657,7 @@ export function takenByOthers(bound: ReadonlyMap<string, string>, actionId: stri
 export function acceptedKeymapOverrides(
   overrides: Readonly<Record<string, string>>,
   os: HostOS,
+  freed: ReadonlySet<string> = new Set(),
 ): { accepted: Record<string, string>; rejected: RejectedKeybinding[] } {
   const accepted: Record<string, string> = {};
   const rejected: RejectedKeybinding[] = [];
@@ -673,7 +676,7 @@ export function acceptedKeymapOverrides(
           : null;
     if (!lookupId) continue;
     const chord = overrides[lookupId];
-    const taken = takenByOthers(effectiveChordKeys(accepted, os, spec.scope), spec.id);
+    const taken = takenByOthers(effectiveChordKeys(accepted, os, spec.scope, freed), spec.id);
     const reason = overrideProblem(spec, parseChord(chord, os), taken, owners);
     if (reason) rejected.push({ actionId: lookupId, chord, reason });
     else accepted[lookupId] = chord;
@@ -690,8 +693,9 @@ export function resolveKeymap(
   overrides: Readonly<Record<string, string>>,
   os: HostOS,
   modBindings: Readonly<Record<string, string>> = {},
+  freed: ReadonlySet<string> = new Set(),
 ): ResolvedKeybinding[] {
-  const { accepted } = acceptedKeymapOverrides({ ...modBindings, ...overrides }, os);
+  const { accepted } = acceptedKeymapOverrides({ ...modBindings, ...overrides }, os, freed);
   return KEYBINDING_SPECS.map((spec) => {
     const defaultChord = os === "macos" ? spec.defaultMac : spec.defaultOther;
     const canonicalSpec = UNIFIED_ACTION_CATALOG.find((entry) => entry.legacyId === spec.id || entry.id === spec.id);

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { NATIVE_UNBOUND, nativeAccelerators } from "../keyboard/nativeAccelerators";
 import { isMacOS, type HostOS } from "../platform";
 import { findActionSpec } from "../keyboard/keymap";
 import { keymapStore } from "../stores/keymapStore";
@@ -223,8 +224,9 @@ export function shouldSkipWebviewShortcut(
     if (!spec?.nativeMenuId) return false;
     const overridden = keymapStore.isActionOverridden(actionId, os);
     if (overridden) {
-      // menuState.ts synced the custom chord to menu.rs, so the native menu owns it.
-      return true;
+      // The native menu owns the custom chord only if menuState.ts could send it one.
+      const sent = nativeAccelerators(keymapStore.getState().keys.global, os)[spec.nativeMenuId];
+      return sent !== undefined && sent !== NATIVE_UNBOUND;
     }
     if (NO_DEFAULT_NATIVE_ACTIONS.has(actionId)) return false;
     if (MACOS_ONLY_NATIVE_ACTIONS.has(actionId)) {

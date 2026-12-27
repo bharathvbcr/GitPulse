@@ -94,4 +94,20 @@ describe("terminal cell widths", () => {
       enabled: false,
     });
   });
+
+  it("can start without clusters, and turns them on when a program asks", async () => {
+    const term = new Terminal({ cols: 40, rows: 4, allowProposedApi: true });
+    const ctrl = installUnicodeGraphemesAndMode2027(term, Unicode11Addon, UnicodeGraphemesAddon, false);
+    const replies: string[] = [];
+    term.onData((data) => replies.push(data));
+    const cursorAfter = async (stream: string) => {
+      await new Promise<void>((resolve) => term.write(stream, resolve));
+      return term.buffer.active.cursorX;
+    };
+    expect(await cursorAfter("\x1b[?2027$p❤️")).toBe(1);
+    expect(replies).toEqual(["\x1b[?2027;2$y"]);
+    expect(await cursorAfter("\r\x1b[?2027h❤️")).toBe(2);
+    ctrl.dispose();
+    term.dispose();
+  });
 });

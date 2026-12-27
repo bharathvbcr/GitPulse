@@ -6,7 +6,7 @@ import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
-import { canonicalChordKey, chordToTauriAccelerator, findActionSpec, parseChord, resolveKeymap } from "../keyboard/keymap";
+import { nativeAccelerators } from "../keyboard/nativeAccelerators";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
@@ -749,43 +749,7 @@ export function buildMenuState(
   const agentsInformational = agentState
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
-  const accelerators: Record<string, string> = {};
-  // Only overrides the keymap accepts reach the native menu: a refused chord
-  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  if (globalKeys) {
-    const overrides: Record<string, string> = {};
-    const boundNativeActions = new Set<string>();
-    const unboundChords = new Set<string>();
-    for (const [chord, actionId] of Object.entries(globalKeys)) {
-      if (actionId === "unbind") {
-        const parsedUnbound = parseChord(chord, os);
-        if (parsedUnbound) unboundChords.add(canonicalChordKey(parsedUnbound));
-        continue;
-      }
-      const spec = findActionSpec(actionId);
-      if (!spec || !spec.nativeMenuId) continue;
-      boundNativeActions.add(spec.id);
-      const defaultParsed = parseChord(os === "macos" ? spec.defaultMac : spec.defaultOther, os);
-      const boundParsed = parseChord(chord, os);
-      if (!boundParsed) continue;
-      if (!defaultParsed || canonicalChordKey(boundParsed) !== canonicalChordKey(defaultParsed)) {
-        overrides[spec.legacyId ?? spec.id] = chord;
-      }
-    }
-    for (const binding of resolveKeymap(overrides, os)) {
-      if (!binding.nativeMenuId) continue;
-      if (Object.keys(accelerators).length >= MENU_LIMITS.accelerators) break;
-      if (binding.overridden) {
-        const accel = chordToTauriAccelerator(binding.chord, os);
-        if (accel) accelerators[binding.nativeMenuId] = accel;
-      } else if (unboundChords.size > 0 && !boundNativeActions.has(binding.id) && !(binding.legacyId && boundNativeActions.has(binding.legacyId))) {
-        const defaultParsed = parseChord(os === "macos" ? binding.defaultMac : binding.defaultOther, os);
-        if (defaultParsed && unboundChords.has(canonicalChordKey(defaultParsed))) {
-          accelerators[binding.nativeMenuId] = "unbind";
-        }
-      }
-    }
-  }
+  const accelerators = globalKeys ? nativeAccelerators(globalKeys, os, MENU_LIMITS.accelerators) : {};
   return {
     // Every list is capped on the way out. The counts below sit well inside
     // their ceilings today, but the ceilings belong to state.rs, and a payload

@@ -17,19 +17,20 @@ export interface GraphemeModeController extends IDisposable {
  * `"15-graphemes"`) alongside the Unicode 11 fallback (`@xterm/addon-unicode11`)
  * and wires DEC Private Mode 2027 (`CSI ? 2027 h` / `CSI ? 2027 l` / `CSI ? 2027 $ p`).
  *
- * Mode 2027 defaults to enabled (`"15-graphemes"`), matching `waylode-vt` and Ghostty.
- * Unsetting Mode 2027 (`CSI ? 2027 l`) switches cleanly to single-scalar `"11"`.
+ * `enabled` is where the mode starts: on, matching `waylode-vt` and Ghostty, unless the
+ * terminal has to count as an engine without clusters does. Unsetting Mode 2027 (`CSI ? 2027 l`) switches cleanly to single-scalar `"11"`.
  */
 export function installUnicodeGraphemesAndMode2027(
   term: XTerm,
   Unicode11AddonCtor: new () => ITerminalAddon,
   UnicodeGraphemesAddonCtor: new () => ITerminalAddon,
+  enabled = true,
 ): GraphemeModeController {
   term.loadAddon(new Unicode11AddonCtor());
   term.loadAddon(new UnicodeGraphemesAddonCtor());
-  term.unicode.activeVersion = UNICODE_GRAPHEMES_VERSION;
+  term.unicode.activeVersion = enabled ? UNICODE_GRAPHEMES_VERSION : UNICODE_FALLBACK_VERSION;
 
-  let mode2027 = true;
+  let mode2027 = enabled;
 
   const setHandler = term.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) => {
     const has2027 = params.some((p) => p === MODE_GRAPHEME_CLUSTERING);

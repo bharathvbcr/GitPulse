@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { nativeAccelerators } from "../keyboard/nativeAccelerators";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   classifyShortcut,
@@ -238,7 +239,20 @@ describe("shouldSkipWebviewShortcut", () => {
       const prevEv = key({ key: "PageUp", code: "PageUp", altKey: true });
       expect(resolveRepoTabCycleDirection(nextEv, true)).toBe(1);
       expect(resolveRepoTabCycleDirection(prevEv, true)).toBe(-1);
-      expect(shouldSkipWebviewShortcut(nextEv, true, true)).toBe(true);
+      // These keys work while typing, so the menu takes no chord without Cmd or Ctrl.
+      // The webview has to answer this one, or nothing would.
+      expect(shouldSkipWebviewShortcut(nextEv, true, true)).toBe(false);
+      keymapStore.rebindAction("global", "repo.next_tab", "CmdOrCtrl+Alt+PageDown");
+      expect(shouldSkipWebviewShortcut(key({ key: "PageDown", code: "PageDown", altKey: true, metaKey: true }), true, true)).toBe(true);
+    });
+
+    it("runs the action that took a freed chord, whichever side answers the key", () => {
+      keymapStore.unbindAction("global", "repo.close_tab");
+      keymapStore.rebindAction("global", "git.fetch", "CmdOrCtrl+Shift+W");
+      const sent = nativeAccelerators(keymapStore.getState().keys.global, "macos");
+      expect(sent["close-tab"]).toBe("unbind");
+      expect(sent["fetch"]).toMatch(/Shift.*W$/);
+      expect(shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, true)).toBe(true);
     });
 
     it("retires off-macOS default fallback chords when repo.open or git.refresh is rebound", () => {

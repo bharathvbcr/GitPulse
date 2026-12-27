@@ -27,6 +27,7 @@
   import { hunkTail } from "../../github/reviewThread";
   import {
     extractOriginalLinesFromHunk,
+    linesAboveInHunk,
     parseSuggestionBlocks,
     type ApplyLocalSuggestionOutcome,
     type ApplySuggestionRequest,
@@ -92,9 +93,18 @@
       ? thread.start_line
       : suggestionEndLine,
   );
-  const suggestionOriginalLines = $derived(
-    extractOriginalLinesFromHunk(thread.diff_hunk, suggestionStartLine, suggestionEndLine, thread.diff_side),
+  // The hunk keeps the numbers of the commit the comment was written on, while `line`
+  // follows later pushes. A thread without that number was never moved.
+  const hunkEndLine = $derived(thread.original_line ?? suggestionEndLine);
+  const hunkStartLine = $derived(
+    hunkEndLine !== null && suggestionEndLine !== null && suggestionStartLine !== null
+      ? hunkEndLine - (suggestionEndLine - suggestionStartLine)
+      : null,
   );
+  const suggestionOriginalLines = $derived(
+    extractOriginalLinesFromHunk(thread.diff_hunk, hunkStartLine, hunkEndLine, thread.diff_side),
+  );
+  const suggestionLinesAbove = $derived(linesAboveInHunk(thread.diff_hunk, hunkStartLine, thread.diff_side));
   const suggestionLineLabel = $derived(
     suggestionStartLine !== null && suggestionEndLine !== null
       ? suggestionStartLine < suggestionEndLine
@@ -232,6 +242,7 @@
                             startLine: suggestionStartLine,
                             endLine: suggestionEndLine,
                             expectedOriginalLines: suggestionOriginalLines,
+                            expectedLinesAbove: suggestionLinesAbove,
                             replacementLines: segment.lines,
                           })
                       : undefined}
