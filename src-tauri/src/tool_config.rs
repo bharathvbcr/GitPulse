@@ -945,6 +945,19 @@ fn lenient_opt_out<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     Ok(value.as_bool().unwrap_or(true))
 }
 
+/// A person's stored answer. One that is there but is not a boolean reads as
+/// "no": it must not become "unanswered", which can send.
+fn lenient_answer<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if !value.is_boolean() {
+        log::warn!("tools.json: auto_verify is not true or false, so it reads as off");
+    }
+    Ok(Some(value.as_bool() == Some(true)))
+}
+
 /// An opt-in switch read leniently: anything but a real `true` is "no", and
 /// costs nothing else in the file (a bad value must neither opt anyone in nor
 /// discard the whole configuration).
@@ -2764,6 +2777,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub compiler_cache_off: bool,
+    /// The person's answer to checking finished tasks automatically. Absent
+    /// until they give one; only [`set_auto_verify`] records it.
+    #[serde(
+        default,
+        deserialize_with = "lenient_answer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_verify: Option<bool>,
     /// Periodic Manvi system steward settings (host-wide and per-repository).
     #[serde(
         default,
@@ -2938,6 +2959,7 @@ impl Default for ToolConfig {
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             compiler_cache_off: false,
+            auto_verify: None,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
@@ -5319,6 +5341,9 @@ fn save_with(
     let _cross_process = FileLock::acquire(&path)?;
     let mut next = config.clone();
     prepare(&path, &mut next)?;
+    // No whole config records the answer about automatic verification: it stays
+    // as the file has it, and is "no" when the file cannot be read.
+    next.auto_verify = read_disk(&path).map_or(Some(false), |own| own.auto_verify);
     // A whole config is sent back by a page that may have read it before the
     // policy changed, so its locked settings are put back rather than refused.
     // Which ones a refused policy locks is not known, so nothing is saved then.
@@ -6033,6 +6058,20 @@ pub fn compiler_cache_enabled_at(path: &std::path::Path) -> bool {
 pub fn set_compiler_cache_enabled(enabled: bool) -> Result<(), String> {
     update(|cfg| {
         cfg.compiler_cache_off = !enabled;
+        Ok(())
+    })
+}
+
+/// The person's answer to checking finished tasks automatically; `None` until
+/// they give one. A config that cannot be read is an error, never "unanswered".
+pub fn auto_verify() -> Result<Option<bool>, String> {
+    load().map(|cfg| cfg.auto_verify)
+}
+
+/// Records the person's answer. Only the app's own command calls this.
+pub fn set_auto_verify(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.auto_verify = Some(enabled);
         Ok(())
     })
 }
@@ -9506,6 +9545,38 @@ mod model_setting_tests {
             stale.manvi_steward.claude_allowed = false;
             save_confirmed_from(&stale, None, &|_, _| true).unwrap();
             assert!(saved(), "nor does it take a yes back");
+        });
+    }
+
+    #[test]
+    fn the_answer_about_automatic_verification_is_only_recorded_by_its_own_setter() {
+        with_temp_config(|path| {
+            let on_disk = || std::fs::read_to_string(path).unwrap();
+            set_compiler_cache_enabled(false).unwrap();
+            assert_eq!(auto_verify(), Ok(None), "unanswered");
+            assert!(
+                !on_disk().contains("auto_verify"),
+                "nothing is written for no answer"
+            );
+
+            let mut stale = load().unwrap();
+            stale.auto_verify = Some(true);
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            assert_eq!(auto_verify(), Ok(None), "a whole config is not an answer");
+
+            set_auto_verify(false).unwrap();
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            save(&ToolConfig::default()).unwrap();
+            assert_eq!(auto_verify(), Ok(Some(false)), "nor does it take a no back");
+
+            for bad in [r#""yes""#, "1", "null"] {
+                std::fs::write(path, format!(r#"{{"version":1,"auto_verify":{bad}}}"#)).unwrap();
+                invalidate_cache();
+                assert_eq!(auto_verify(), Ok(Some(false)), "{bad}");
+            }
+            std::fs::write(path, "not settings").unwrap();
+            invalidate_cache();
+            assert!(auto_verify().is_err(), "unreadable is not unanswered");
         });
     }
 
