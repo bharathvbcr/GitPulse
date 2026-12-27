@@ -9,7 +9,9 @@
 //! and permissions already set, relative to the handle of the one above it. The
 //! handle is what is checked, and what the next step starts from, so replacing a
 //! name in between changes nothing. The handles do not share deletion either: the
-//! folders cannot be renamed or removed until the policy is in place.
+//! folders cannot be renamed or removed until the policy is in place. That last
+//! part is given up for a folder that somebody holds open for themselves alone,
+//! or any user could keep a new policy out (see [`or_held`]).
 
 use crate::enterprise_policy::ENTERPRISE_POLICY_FILE;
 use crate::win_private::{
@@ -42,6 +44,7 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x100;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const FILE_RENAME_INFORMATION: i32 = 10;
@@ -49,6 +52,10 @@ const FILE_DISPOSITION_INFORMATION: i32 = 13;
 const FILE_RENAME_INFORMATION_EX: i32 = 65;
 const REPLACE_IF_EXISTS: u32 = 0x1;
 const POSIX_SEMANTICS: u32 = 0x2;
+const IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+
+/// `ERROR_SHARING_VIOLATION`: somebody has it open in a way that rules this out.
+const IN_USE: i32 = 32;
 
 #[repr(C)]
 struct ObjectAttributes {
@@ -195,6 +202,20 @@ fn open_in(above: &File, name: &OsStr, sddl: &str, how: &Open) -> std::io::Resul
 /// What a folder is opened for: to be examined, and to have files made in it.
 const FOLDER_ACCESS: u32 =
     FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+/// The part of it that Windows grants whatever others share.
+const EXAMINE_ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL;
+
+/// Opens a folder with [`FOLDER_ACCESS`], or only to be examined where somebody
+/// has it open without sharing it, which every user who may read it can do. That
+/// is enough: the owner and the DACL that are checked let nobody but an
+/// administrator open the folder to move it, and files are made in it by the
+/// rights of this process, not of the handle.
+fn or_held(open: impl Fn(u32) -> std::io::Result<File>) -> std::io::Result<File> {
+    match open(FOLDER_ACCESS) {
+        Err(e) if e.raw_os_error() == Some(IN_USE) => open(EXAMINE_ACCESS),
+        opened => opened,
+    }
+}
 
 /// Checks the open `folder` with `trusted`, given its owner and DACL. A link is
 /// refused. Returns the DACL.
@@ -208,7 +229,10 @@ fn check(
         .map_err(|e| failed("examine", path, &e))?
         .file_attributes();
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("'{}' is a link and is refused", path.display()));
+        return Err(format!(
+            "'{}' is a link and is refused, since others may be able to change where it leads",
+            path.display()
+        ));
     }
     let security = crate::win_private::sys::of_handle(folder.as_raw_handle())
         .ok_or_else(|| format!("failed to read the owner of '{}'", path.display()))?;
@@ -226,7 +250,8 @@ fn check(
 /// the policy away later, and the reader would find none.
 fn base_folder(path: &Path) -> Result<File, String> {
     let base = std::fs::OpenOptions::new()
-        .access_mode(FOLDER_ACCESS | SYNCHRONIZE)
+        // No more, or somebody who holds it open could prevent this.
+        .access_mode(EXAMINE_ACCESS | SYNCHRONIZE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -240,14 +265,19 @@ fn base_folder(path: &Path) -> Result<File, String> {
 /// reader does as the person using Waylode. An existing one is never changed.
 fn folder(above: &File, path: &Path) -> Result<File, String> {
     let name = path.file_name().ok_or("the policy folder has no name")?;
-    let open = Open {
-        access: FOLDER_ACCESS,
-        // Not FILE_SHARE_DELETE: see the top of this file.
-        share: FILE_SHARE_READ | FILE_SHARE_WRITE,
-        disposition: FILE_OPEN_IF,
-        options: FILE_DIRECTORY_FILE,
-    };
-    let folder = open_in(above, name, FOLDER, &open).map_err(|e| failed("open", path, &e))?;
+    let folder = or_held(|access| {
+        let how = Open {
+            access,
+            // Not FILE_SHARE_DELETE: see the top of this file.
+            share: FILE_SHARE_READ | FILE_SHARE_WRITE,
+            disposition: FILE_OPEN_IF,
+            // Who holds it can also ask to be told first, and never answer.
+            // This does not wait for them.
+            options: FILE_DIRECTORY_FILE | FILE_COMPLETE_IF_OPLOCKED,
+        };
+        open_in(above, name, FOLDER, &how)
+    })
+    .map_err(|e| failed("open", path, &e))?;
     let dacl = check(&folder, path, admin_owned_non_writable)
         .map_err(|e| format!("{e}. Look at what is in it, delete it and run this again"))?;
     if !all_users_can_examine(dacl.as_deref()) {
@@ -293,12 +323,14 @@ fn set<T>(file: &File, information: &T, class: i32) -> std::io::Result<()> {
     })
 }
 
-/// Gives the open `file` the policy's name in the open folder `dir`, in one step
-/// that replaces the policy that is there.
-fn rename_to_policy(file: &File, dir: &File) -> std::io::Result<()> {
+/// Gives the open `file` the policy's name in the folder it is in, in one step
+/// that replaces the policy that is there, also one that is marked read-only.
+fn rename_to_policy(file: &File) -> std::io::Result<()> {
     let mut rename = Rename {
-        flags: REPLACE_IF_EXISTS | POSIX_SEMANTICS,
-        root: dir.as_raw_handle(),
+        flags: 0,
+        // A name alone stays in the file's own folder. With a folder here, that
+        // one is opened again, and somebody who holds it could prevent it.
+        root: std::ptr::null_mut(),
         name_bytes: 0,
         name: [0; 16],
     };
@@ -311,11 +343,28 @@ fn rename_to_policy(file: &File, dir: &File) -> std::io::Result<()> {
         rename.name_bytes += 2;
     }
     // POSIX semantics replace a policy that Waylode is reading right now. Older
-    // Windows and other file systems do not have them.
-    set(file, &rename, FILE_RENAME_INFORMATION_EX).or_else(|_| {
-        rename.flags = REPLACE_IF_EXISTS;
-        set(file, &rename, FILE_RENAME_INFORMATION)
-    })
+    // Windows and other file systems do not have them, or not the read-only flag.
+    let replace = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+    let mut refused = std::io::Error::from(std::io::ErrorKind::Unsupported);
+    for (flags, class) in [
+        (
+            replace | IGNORE_READONLY_ATTRIBUTE,
+            FILE_RENAME_INFORMATION_EX,
+        ),
+        (replace, FILE_RENAME_INFORMATION_EX),
+        (REPLACE_IF_EXISTS, FILE_RENAME_INFORMATION),
+    ] {
+        rename.flags = flags;
+        match set(file, &rename, class) {
+            Ok(()) => return Ok(()),
+            // The first real reason is the one to report: an older way says no
+            // more than "access denied" for a file in use. Windows that does not
+            // know a way says so with one of these three.
+            Err(e) if matches!(refused.raw_os_error(), None | Some(1 | 50 | 87)) => refused = e,
+            Err(_) => {}
+        }
+    }
+    Err(refused)
 }
 
 /// Creates the file `name` in the open folder `dir`, to become the policy.
@@ -350,9 +399,15 @@ pub(super) fn write(dir: &Path, bytes: &[u8], before_write: impl FnOnce()) -> Re
         .map_err(|e| failed("write", &staged, &e))
         .and_then(|()| {
             // Not `failed`: a refusal here is a file in use, not a missing right.
-            rename_to_policy(&file, &managed).map_err(|e| {
+            rename_to_policy(&file).map_err(|e| {
                 let policy = dir.join(ENTERPRISE_POLICY_FILE);
-                format!("failed to replace '{}': {e}", policy.display())
+                let hint = match e.raw_os_error() {
+                    Some(IN_USE) => ". A program on this machine, of any user, has it open. Close that program or restart the machine, and run this again",
+                    // What older Windows says for both.
+                    Some(5) => ". It may be open in a program, or marked read-only",
+                    _ => "",
+                };
+                format!("failed to replace '{}': {e}{hint}", policy.display())
             })
         });
     if written.is_err() {
@@ -441,6 +496,56 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), "new");
     }
 
+    /// Every user may open these folders to read them, and not share that.
+    #[test]
+    fn a_folder_somebody_holds_open_does_not_keep_a_new_policy_out() {
+        let Some(place) = place() else { return };
+        write(&place.managed, b"old", || {}).unwrap();
+        let base = place.waylode.parent().unwrap();
+        for held in [&place.managed, &place.waylode, base] {
+            let holder = std::fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | SYNCHRONIZE)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(held)
+                .unwrap();
+            let text = held.display().to_string();
+            write(&place.managed, text.as_bytes(), || {}).unwrap();
+            drop(holder);
+            assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), text);
+            assert_eq!(names(&place.managed), [ENTERPRISE_POLICY_FILE]);
+        }
+    }
+
+    #[test]
+    fn a_policy_somebody_holds_open_stays_and_the_reason_is_given() {
+        let Some(place) = place() else { return };
+        write(&place.managed, b"old", || {}).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&place.policy)
+            .unwrap();
+        let error = write(&place.managed, b"new", || {}).unwrap_err();
+        assert!(error.contains("has it open"), "{error}");
+        assert_eq!(names(&place.managed), [ENTERPRISE_POLICY_FILE]);
+        drop(holder);
+        assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), "old");
+        write(&place.managed, b"new", || {}).unwrap();
+        assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), "new");
+    }
+
+    #[test]
+    fn replaces_a_policy_that_is_marked_read_only() {
+        let Some(place) = place() else { return };
+        write(&place.managed, b"old", || {}).unwrap();
+        let mut marked = std::fs::metadata(&place.policy).unwrap().permissions();
+        marked.set_readonly(true);
+        std::fs::set_permissions(&place.policy, marked).unwrap();
+        write(&place.managed, b"new", || {}).unwrap();
+        assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), "new");
+    }
+
     #[test]
     fn the_checked_folders_cannot_be_swapped_before_the_write() {
         let Some(place) = place() else { return };
@@ -505,7 +610,7 @@ mod tests {
         let managed = folder(&waylode, &place.managed).unwrap();
         let mut file = stage(&managed, "staged").unwrap();
         file.write_all(b"new").unwrap();
-        rename_to_policy(&file, &managed).unwrap();
+        rename_to_policy(&file).unwrap();
         assert_eq!(std::fs::read_to_string(&place.policy).unwrap(), "new");
     }
 
