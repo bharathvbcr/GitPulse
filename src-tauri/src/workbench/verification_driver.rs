@@ -48,6 +48,7 @@
 //!   terminal.
 //! - A host that is shutting down stops the sweep without writing.
 
+use super::auto_verify::{Permit, StartedBy, NOT_SENT};
 use super::intake::{self, HELD_MARKER};
 use super::store_probe::FileId;
 use super::verification_gate::{
@@ -120,8 +121,13 @@ pub(crate) fn target_of(item: &Value) -> Option<Target> {
 /// Everything the driver reads from outside the store: the sidecar, git, the
 /// clock and whether the host is going away. Tests supply their own.
 pub(crate) trait Backend {
-    /// Manvi's `work.verify.task` with validated params.
-    fn start(&self, params: Value) -> Result<Value, WorkbenchError>;
+    /// Manvi's `work.verify.task` with validated params. Refuses with
+    /// [`NOT_SENT`] or `verification_needs_answer` when `by` may not send.
+    fn start(&self, params: Value, by: StartedBy) -> Result<Value, WorkbenchError>;
+    /// What automatic verification may do now.
+    fn permit(&self) -> Permit;
+    /// Why the card's check is waiting, as the last sweep left it.
+    fn waiting(&self, id: &str) -> Option<&'static str>;
     fn head_of(&self, worktree: &str) -> Result<String, CommandError>;
     /// The revision verification diffs against: where `head` left the default
     /// branch, or its first parent when `head` is on that branch.
@@ -264,6 +270,8 @@ fn landed_candidate(record: Option<&Record>, logs: &str) -> bool {
 /// The driver's memory between sweeps.
 #[derive(Default)]
 pub(crate) struct Driver {
+    /// Cards the last sweep left waiting for a check that may not be sent.
+    pub(crate) waiting: std::collections::BTreeMap<String, &'static str>,
     attempts: HashMap<(String, String), Attempt>,
     /// Cards whose landed-commit pass the gate held, and when to ask again.
     landed_held: HashMap<(String, String), Instant>,
@@ -364,6 +372,9 @@ impl Driver {
         let ids: Vec<String> = held.iter().map(|(_, _, id)| id.clone()).collect();
         let batch = backend.memo().latest_many(store, &ids);
         let mut seen = HashSet::new();
+        // Asked at most once a sweep, and only when a card needs it.
+        let mut permit = None;
+        self.waiting.clear();
         for (card, target, id) in &held {
             if backend.cancelled() {
                 return report;
@@ -374,7 +385,17 @@ impl Driver {
             };
             let key = (id.clone(), target.head.clone());
             seen.insert(key.clone());
-            self.settle(store, backend, card, id, target, &key, latest, &mut report);
+            self.settle(
+                store,
+                backend,
+                card,
+                id,
+                target,
+                &key,
+                latest,
+                &mut permit,
+                &mut report,
+            );
         }
         // A card that was moved, edited out of its claim, deleted or left for
         // a newer head is no longer waited on.
@@ -393,6 +414,7 @@ impl Driver {
         target: &Target,
         key: &(String, String),
         latest: Result<Option<Record>, String>,
+        permit: &mut Option<Permit>,
         report: &mut Report,
     ) {
         let revision = card["revision"].as_i64().unwrap_or_default();
@@ -411,6 +433,19 @@ impl Driver {
             item_id: id,
         };
         let step = decide(&facts);
+        // Neither a new check nor a "could not run" for one that was never
+        // sent is written while nothing may be sent: the card waits.
+        let unsent = match &step {
+            Step::Start => true,
+            Step::CouldNotRun(_) => !self.attempts.contains_key(key),
+            _ => false,
+        };
+        if unsent {
+            if let Some(why) = permit.get_or_insert_with(|| backend.permit()).waiting() {
+                self.waiting.insert(id.to_owned(), why);
+                return;
+            }
+        }
         match step {
             Step::Skip => {}
             Step::Wait => {
@@ -424,7 +459,13 @@ impl Driver {
                     return;
                 }
                 match start(store, backend, card, id, target) {
-                    Ok(()) => {
+                    // The answer changed during the sweep, or the worker that
+                    // would check cannot take it yet.
+                    Ok(Started::NotSent) => {
+                        let why = backend.permit().waiting().unwrap_or("other_model");
+                        self.waiting.insert(id.to_owned(), why);
+                    }
+                    Ok(Started::Yes) => {
                         self.attempts.insert(
                             key.clone(),
                             Attempt {
@@ -539,6 +580,12 @@ impl Driver {
     }
 }
 
+/// What asking for a check came to.
+enum Started {
+    Yes,
+    NotSent,
+}
+
 /// Ask Manvi to verify `target` for card `id`.
 fn start(
     store: &Store,
@@ -546,7 +593,7 @@ fn start(
     card: &Value,
     id: &str,
     target: &Target,
-) -> Result<(), CommandError> {
+) -> Result<Started, CommandError> {
     let identity = repository_identity(store, card).map_err(|e| e.message)?;
     let local = intake::resolve(&target.worktree).map_err(|e| e.message)?;
     if local.identity != identity {
@@ -573,11 +620,12 @@ fn start(
         "worktree": target.worktree, "base": base, "head": target.head,
     });
     let params = gate::start_params(&input.to_string()).map_err(|e| e.message)?;
-    backend
-        .start(params)
-        .map(|_| ())
-        .map_err(|e| format!("the verification could not be started: {}", e.message))
-        .map_err(CommandError::from)
+    match backend.start(params, StartedBy::Automatic) {
+        Ok(_) => Ok(Started::Yes),
+        // Nothing was sent, so there is no verdict to store.
+        Err(e) if e.code == NOT_SENT || e.code == "model_pending" => Ok(Started::NotSent),
+        Err(e) => Err(format!("the verification could not be started: {}", e.message).into()),
+    }
 }
 
 /// The card's verdict as the board shows it, read from the store alone so it
@@ -595,7 +643,7 @@ pub(crate) fn status(
         .memo()
         .latest(store, id)
         .map_err(|m| WorkbenchError::new("store_error", m))?;
-    Ok(describe(record, backend, &mut HashMap::new(), true))
+    Ok(describe(id, record, backend, &mut HashMap::new(), true))
 }
 
 /// Most cards one batched read answers for: a board page is at most 30 cards
@@ -624,11 +672,9 @@ pub(crate) fn status_batch(
         .latest_many(store, ids)
         .map_err(|m| WorkbenchError::new("store_error", m))?;
     for id in ids {
-        if let Some(record) = records.remove(id) {
-            items.insert(
-                id.clone(),
-                describe(Some(record), backend, &mut heads, false),
-            );
+        let record = records.remove(id);
+        if record.is_some() || backend.waiting(id).is_some() {
+            items.insert(id.clone(), describe(id, record, backend, &mut heads, false));
         }
     }
     Ok(json!({"ok": true, "items": items}))
@@ -637,13 +683,20 @@ pub(crate) fn status_batch(
 /// One record as the board shows it. `heads` memoizes each worktree's head
 /// for the duration of a read; `full` includes the record itself.
 fn describe(
+    id: &str,
     record: Option<Record>,
     backend: &dyn Backend,
     heads: &mut HashMap<String, Result<String, CommandError>>,
     full: bool,
 ) -> Value {
+    let with_waiting = |mut answer: Value| {
+        if let Some(why) = backend.waiting(id) {
+            answer["waiting"] = why.into();
+        }
+        answer
+    };
     let Some(record) = record else {
-        return json!({"ok": true, "state": "none", "stale": false, "record": null});
+        return with_waiting(json!({"ok": true, "state": "none", "stale": false, "record": null}));
     };
     let state = if record.state == STATE_COULD_NOT_RUN {
         "could_not_run"
@@ -663,11 +716,11 @@ fn describe(
             .or_insert_with(|| backend.head_of(&record.worktree))
             .as_ref()
             .is_ok_and(|head| *head != record.head);
-    if full {
+    with_waiting(if full {
         json!({"ok": true, "state": state, "stale": stale, "record": record})
     } else {
         json!({"ok": true, "state": state, "stale": stale})
-    }
+    })
 }
 
 /// A card's manual Verify: the card's worktree is the one its newest claim
@@ -688,6 +741,7 @@ pub(crate) fn run_now(
     backend: &dyn Backend,
     id: &str,
     base_override: Option<&str>,
+    by: StartedBy,
 ) -> Result<Value, WorkbenchError> {
     let card = intake::get_item(store, id)?
         .ok_or_else(|| WorkbenchError::new("not_found", "The task does not exist."))?;
@@ -755,7 +809,7 @@ pub(crate) fn run_now(
         "id": id, "request_id": request, "worktree": local.path, "base": base, "head": head,
     });
     let params = gate::start_params(&input.to_string())?;
-    backend.start(params)
+    backend.start(params, by)
 }
 
 /// A settled pass whose head is exactly `candidate`. An older pass of the
@@ -822,7 +876,7 @@ pub(crate) fn run_at(
         "head": head,
     });
     let params = gate::start_params(&input.to_string())?;
-    backend.start(params)
+    backend.start(params, StartedBy::Automatic)
 }
 
 /// Wait until Manvi's newest record is a pass of `candidate`, judged in
@@ -1103,8 +1157,14 @@ fn default_fork(worktree: &Path, head: &str) -> Result<String, CommandError> {
 pub(crate) struct HostBackend(pub WorkbenchState);
 
 impl Backend for HostBackend {
-    fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
-        self.0.worker_call_current("work.verify.task", params)
+    fn start(&self, params: Value, by: StartedBy) -> Result<Value, WorkbenchError> {
+        self.0.start_verification(params, by)
+    }
+    fn permit(&self) -> Permit {
+        super::auto_verify::permit()
+    }
+    fn waiting(&self, id: &str) -> Option<&'static str> {
+        self.0.verify_waiting(id)
     }
     fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
         gate::current_head(worktree)
@@ -1161,7 +1221,7 @@ pub(crate) fn driver_store(
 
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
-pub(crate) fn install(host: WorkbenchState) {
+pub(crate) fn install(host: WorkbenchState, notify: impl Fn() + Send + 'static) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
         let mut driver = Driver::default();
@@ -1175,6 +1235,11 @@ pub(crate) fn install(host: WorkbenchState) {
                         let report = driver.sweep(open, &backend);
                         if report != Report::default() {
                             log::info!(target: "workbench", "verification driver: {report:?}");
+                        }
+                        // Waiting writes nothing to the store, so the board
+                        // has to be told.
+                        if host.set_verify_waiting(driver.waiting.clone()) {
+                            notify();
                         }
                     }
                 }

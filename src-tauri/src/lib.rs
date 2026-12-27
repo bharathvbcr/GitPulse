@@ -688,8 +688,18 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // this starts that verification and settles the card.
             {
                 use tauri::Manager as _;
+                let changed = app.handle().clone();
                 workbench::verification_driver::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    move || {
+                        use tauri::Emitter as _;
+                        if let Err(error) = changed.emit(
+                            "workbench-changed",
+                            serde_json::json!({"sequence": null, "source": "external"}),
+                        ) {
+                            log::warn!("could not announce waiting verifications: {error}");
+                        }
+                    },
                 );
                 // CI results on an agent's branch reach its task and the
                 // inbox; delivery is the notification coordinator above.

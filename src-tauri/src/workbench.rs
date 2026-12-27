@@ -58,6 +58,7 @@ pub mod terminal_command;
 mod terminal_launch;
 #[cfg(feature = "gui")]
 pub(crate) use terminal_launch::checkout;
+pub(crate) mod auto_verify;
 #[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
@@ -215,6 +216,9 @@ struct Inner {
             Arc<crate::harness::sidecar::ProfileConnection>,
         )>,
     >,
+    /// Cards held for a check that may not be sent, with why, as the last
+    /// sweep of the verification driver left them.
+    verify_waiting: Mutex<std::collections::BTreeMap<String, &'static str>>,
     /// Attempts whose launch is in flight, per lane (see `in_flight.rs`).
     managed_launches: in_flight::Attempts,
     terminal_launches: in_flight::Attempts,
@@ -1017,7 +1021,7 @@ impl WorkbenchState {
         // the stored record), so a down sidecar cannot block or fake a verdict.
         if method == "verifications.start" {
             let params = verification_gate::start_params(input)?;
-            return self.worker_call_current("work.verify.task", params);
+            return self.start_verification(params, auto_verify::StartedBy::Automatic);
         }
         if method == "verifications.get" {
             let params = verification_gate::get_params(input)?;
@@ -1083,7 +1087,14 @@ impl WorkbenchState {
                         ))
                     }
                 };
-                verification_driver::run_now(&store, &backend, id, base)
+                // Only the card's Verify button says it was pressed: a wave
+                // calls this too, and counts as automatic.
+                let by = if parsed["pressed"] == true {
+                    auto_verify::StartedBy::Person
+                } else {
+                    auto_verify::StartedBy::Automatic
+                };
+                verification_driver::run_now(&store, &backend, id, base, by)
             };
         }
         // Manvi proposes; these only start, read or stop a scan, and file or
@@ -1336,6 +1347,31 @@ impl WorkbenchState {
                 log::warn!(target: "workbench", "profile worker retire could not acquire the active request; it stops when that request ends");
             }
         }
+    }
+
+    /// The one place a task is sent to be checked.
+    fn start_verification(
+        &self,
+        params: Value,
+        by: auto_verify::StartedBy,
+    ) -> Result<Value, WorkbenchError> {
+        auto_verify::check(by)?;
+        self.worker_call_current("work.verify.task", params)
+    }
+
+    /// Why the card's check is waiting, if it is.
+    fn verify_waiting(&self, id: &str) -> Option<&'static str> {
+        crate::supervisor::lock_or_recover(&self.0.verify_waiting)
+            .get(id)
+            .copied()
+    }
+
+    /// Replaces the waiting cards and says whether that changed anything.
+    fn set_verify_waiting(&self, next: std::collections::BTreeMap<String, &'static str>) -> bool {
+        let mut held = crate::supervisor::lock_or_recover(&self.0.verify_waiting);
+        let changed = *held != next;
+        *held = next;
+        changed
     }
 
     /// A call that has no model of its own (verify, scan, suggest, managed run
