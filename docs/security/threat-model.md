@@ -85,7 +85,7 @@ is written or sent.
 | Storage | Keychain, Secret Service or DPAPI; headless files must be mode 0400 or 0600 |
 | Logs, ledger, crash report, diagnostics, replay bundle | The shared redactor (`src-tauri/vendored/dc-redact`) and the contextual layer over it (`src-tauri/src/ledger/redact.rs`) |
 | Terminal transcripts | Redacted as a stream, then sealed |
-| Index of saved agent conversations | Off by default and checked in the host; one repository at a time; redacted; a file of mode 0600 that is deleted when the setting is turned off (`src-tauri/src/mavi/transcript_index.rs`) |
+| Index of saved agent conversations | Off by default and checked in the host; one repository at a time; redacted; a file of mode 0600 that is deleted when the setting is turned off in Settings (an edit of `tools.json` by hand leaves it, unread, until **Delete index**) (`src-tauri/src/mavi/transcript_index.rs`) |
 | Interface log and copied report | `src/lib/diagnostics/diagnostics.ts` |
 | Forge and tracker requests | HTTPS only, no redirects, bounded bodies |
 | Child processes | Sandboxed terminals lose inherited variables with credential names |

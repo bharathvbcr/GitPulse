@@ -6,7 +6,7 @@
 //!
 //! **Off by default.** Nothing here reads a conversation or opens the index
 //! unless the person turned on `mavi_conversation_index`, which every entry
-//! point asks here, in the host. Turning it off deletes the index
+//! point asks here, in the host. Turning it off in Settings deletes the index
 //! ([`delete_index`]). The search that needs no index is
 //! [`super::message_search`].
 //!
@@ -1829,6 +1829,29 @@ mod tests {
             assert!(index_files(db).iter().all(|file| !file.exists()));
             assert!(!delete_index().unwrap());
             assert!(look_for(repo, "leak").unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn saving_the_setting_as_off_deletes_the_index_and_another_save_keeps_it() {
+        with_setting(true, |repo, db| {
+            ask(repo, true).unwrap();
+            let save = |edit: &dyn Fn(&mut crate::tool_config::ToolConfig)| {
+                let base = crate::tool_config::load().unwrap();
+                let mut next = base.clone();
+                edit(&mut next);
+                tauri::async_runtime::block_on(crate::commands::cmd_tool_config_save(
+                    next,
+                    Some(base),
+                ))
+                .unwrap();
+            };
+            save(&|config| config.cursor_command_gate = true);
+            assert!(db.exists(), "another setting deleted the index");
+
+            save(&|config| config.mavi_conversation_index = false);
+            assert!(!crate::tool_config::mavi_conversation_index());
+            assert!(index_files(db).iter().all(|file| !file.exists()));
         });
     }
 

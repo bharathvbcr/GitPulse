@@ -327,7 +327,9 @@ pass stops after 30 seconds and says when there is more. The thread filter's
 **Search messages** then also finds conversations in that copy, as it was when you
 last opened the list. The host refuses both commands
 (`cmd_mavi_discover_sessions`, `cmd_mavi_search_sessions`) while the setting is
-off. Turning it off, or **Delete index**, deletes the copy.
+off. Turning it off in Settings, or **Delete index**, deletes the copy. If you turn
+it off by editing `tools.json` yourself, the copy stays, unread, until you press
+**Delete index**.
 
 Opening a saved session makes it a stopped thread and starts no agent; **Resume**
 does, in **Ask first**. Codex's earlier turns are not shown. End the conversation
