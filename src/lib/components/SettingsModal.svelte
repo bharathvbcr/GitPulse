@@ -184,6 +184,7 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import MaviClaudeSettings from "./MaviClaudeSettings.svelte";
   import MaviManviSetting from "./MaviManviSetting.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
@@ -2175,7 +2176,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "agent-starts", "compiler-cache", "spend-breakers"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "mavi-claude", "agent-starts", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2215,6 +2216,9 @@
                   </div>
                   <div data-setting="mavi-manvi-threads" hidden={!shown("mavi-manvi-threads")}>
                     <MaviManviSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="mavi-claude" hidden={!shown("mavi-claude")}>
+                    <MaviClaudeSettings active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="usage-limit-resume" hidden={!shown("usage-limit-resume")}>
                     <UsageLimitResumeSetting active={isOpen && activeSection === "agents"} />

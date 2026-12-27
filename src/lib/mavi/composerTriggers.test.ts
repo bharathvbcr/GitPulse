@@ -555,6 +555,7 @@ describe("skill discovery origins, /mcp action, and menu grouping", () => {
     const inThread = filterSlashCommands("mcp", { inThread: true, working: false });
     expect(inThread.map((c) => c.id)).toEqual(["mcp"]);
     expect(inThread[0]?.kind).toBe("action");
+    expect(filterSlashCommands("mcp", { inThread: true, working: false, claude: false })).toEqual([]);
     const onStartPage = filterSlashCommands("mcp", { inThread: false, working: false });
     expect(onStartPage.map((c) => c.id)).not.toContain("mcp");
   });
@@ -567,7 +568,7 @@ describe("skill discovery origins, /mcp action, and menu grouping", () => {
         { name: "audit", description: "Security audit", skill: true, source: "user" },
       ],
       {
-        slashCommands: ["deploy", "status"],
+        slashCommands: ["deploy", "status", "doctor", "acme:lint"],
         terminalSlashCommands: ["doctor"],
         skills: ["audit", "playwright:browse"],
         plugins: [{ name: "playwright", source: null, version: null }],
@@ -578,7 +579,10 @@ describe("skill discovery origins, /mcp action, and menu grouping", () => {
     expect(byCmd.get("/deploy")).toMatchObject({ origin: "repo", skill: false });
     expect(byCmd.get("/audit")).toMatchObject({ origin: "user", skill: true });
     expect(byCmd.get("/playwright:browse")).toMatchObject({ origin: "plugin", skill: true });
-    expect(byCmd.get("/doctor")).toMatchObject({ origin: "runtime", skill: false });
+    // Bound to a terminal, which Mavi's agent does not have.
+    expect(byCmd.has("/doctor")).toBe(false);
+    // No plugin of that name was listed.
+    expect(byCmd.get("/acme:lint")).toMatchObject({ origin: "runtime" });
     expect(byCmd.get("/status")).toMatchObject({ origin: "runtime", skill: false });
 
     const ordered = orderSlashCommandsForMenu([

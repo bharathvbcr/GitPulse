@@ -563,12 +563,18 @@
   let mcpTone = $derived<"danger" | "warn" | "ok" | "neutral">(
     mcpFailedCount > 0 ? "danger" : mcpNeedsAuthCount > 0 ? "warn" : mcpServers.length > 0 ? "ok" : "neutral",
   );
-  let mcpTitle = $derived.by(() => {
-    if (mcpFailedCount > 0) return `MCP servers (${mcpFailedCount} failed) — click to inspect or reconnect`;
-    if (mcpNeedsAuthCount > 0) return `MCP servers (${mcpNeedsAuthCount} need auth) — click to inspect`;
-    if (mcpServers.length > 0) return `MCP servers (${mcpServers.length} connected) — click to inspect`;
-    return "MCP servers — click to inspect status & workspace trust";
-  });
+  let mcpTitle = $derived(
+    mcpFailedCount > 0
+      ? `MCP servers: ${mcpFailedCount} failed`
+      : mcpNeedsAuthCount > 0
+        ? `MCP servers: ${mcpNeedsAuthCount} need you to sign in`
+        : "MCP servers",
+  );
+  // Healthy servers take no room in the header, unless the person asked for
+  // their status there (`showMcpStatus`), which opens the panel itself.
+  let showMcpPill = $derived(
+    runsClaude && !maviPrefs.showMcpStatus && (mcpFailedCount > 0 || mcpNeedsAuthCount > 0 || (focused && mcpOpen)),
+  );
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
@@ -856,7 +862,7 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
-        {#if record && !showNew && (runsClaude || mcpServers.length > 0)}
+        {#if record && !showNew && showMcpPill}
           <button
             type="button"
             class="gp-btn"
@@ -909,7 +915,15 @@
           >
             <Search size={14} aria-hidden="true" />
           </button>
-          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus servers={thread.mcpServers} />{/if}
+          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus
+              servers={thread.mcpServers}
+              onOpenPanel={runsClaude && onOpenMcp
+                ? () => {
+                    onFocus();
+                    onOpenMcp?.();
+                  }
+                : undefined}
+            />{/if}
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button

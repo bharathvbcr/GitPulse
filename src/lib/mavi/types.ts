@@ -150,14 +150,14 @@ export interface MaviMessageSearch {
   readonly partial: boolean;
 }
 
-/** `MaviProjectCommand` in mavi/commands.rs: a command or skill discovered from repo, user, or plugin directories. */
+/** `MaviProjectCommand` in mavi/commands.rs: a command or skill kept in the repository or, when turned on, the home folder. */
 export interface MaviProjectCommand {
   /** What is typed after the slash. */
   readonly name: string;
   readonly description: string;
   readonly skill: boolean;
-  /** Origin of the entry: repo, user, or plugin. Defaults to "repo" when absent. */
-  readonly source?: "repo" | "user" | "plugin";
+  /** Where it is kept: the repository or the home folder. Absent reads as "repo". */
+  readonly source?: "repo" | "user";
 }
 
 /** One installed plugin reported by Claude Code on `system/init`. */
@@ -172,14 +172,13 @@ export interface MaviMcpWorkspaceServer {
   readonly name: string;
   readonly configFile: string;
   readonly transport: string;
-  readonly authorized: boolean;
 }
 
-/** Read-only workspace MCP and policy snapshot (`cmd_mavi_mcp_context`). */
+/** What the MCP panel shows beside the agent's own report (`cmd_mavi_mcp_context`). */
 export interface MaviMcpContext {
-  readonly strictMcpConfig: boolean;
+  /** Whether reconnecting and reloading are turned on; the host checks again. */
+  readonly actionsAllowed: boolean;
   readonly workspaceServers: readonly MaviMcpWorkspaceServer[];
-  readonly trustFilePresent: boolean;
 }
 
 /** Outcome of `cmd_mavi_mcp_action`. */

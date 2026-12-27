@@ -79,9 +79,10 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     id: "mcp",
     command: "/mcp",
     label: "MCP servers",
-    description: "Inspect MCP server status, reconnect, or reload plugins",
+    description: "See this thread's MCP servers and plugins",
     kind: "action",
     requiresThread: true,
+    requiresClaude: true,
   },
   {
     id: "terminal",
@@ -294,8 +295,9 @@ export interface RuntimeSlashCatalog {
 
 /**
  * The commands and skills Claude Code runs itself, for the `/` menu: what the
- * repository, user, and plugin directories keep (with descriptions), then what
- * a running agent listed on `system/init`.
+ * repository, and the home folder when that is on, keep (with descriptions),
+ * then what a running agent listed on `system/init`. The ones it says need a
+ * terminal of their own are left out.
  *
  * A listed name that Mavi's own menu already has is left out. One discovered on
  * disk is not: it is the project/user/plugin's own command or skill, shown
@@ -329,18 +331,14 @@ export function agentSlashCommands(
   }
   const runtimeOrigin = (name: string): SlashCommandOrigin => {
     const colon = name.indexOf(":");
-    if (colon > 0 && (pluginNames.size === 0 || pluginNames.has(name.slice(0, colon)))) {
+    if (colon > 0 && pluginNames.has(name.slice(0, colon))) {
       return "plugin";
     }
     return "runtime";
   };
-  const runtimeNames = [
-    ...(listed?.slashCommands ?? []),
-    ...(listed?.terminalSlashCommands ?? []),
-    ...skills,
-  ];
-  for (const name of runtimeNames) {
-    if (!SLASH_COMMANDS.some((item) => item.command === `/${name}`)) {
+  const terminalOnly = new Set(listed?.terminalSlashCommands);
+  for (const name of [...(listed?.slashCommands ?? []), ...skills]) {
+    if (!terminalOnly.has(name) && !SLASH_COMMANDS.some((item) => item.command === `/${name}`)) {
       add(name, skills.has(name), "", runtimeOrigin(name));
     }
   }

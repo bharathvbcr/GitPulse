@@ -99,7 +99,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "mavi-manvi-threads", "usage-limit-resume", "agent-starts", "compiler-cache", "spend-breakers"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "mavi-manvi-threads", "mavi-claude", "usage-limit-resume", "agent-starts", "compiler-cache", "spend-breakers"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks", "mavi-ci-watch"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },

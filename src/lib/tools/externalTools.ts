@@ -174,6 +174,10 @@ export interface ToolConfigView {
     continue_after_usage_limit?: boolean;
     /** Whether Mavi offers threads that Manvi runs; absent is off. */
     mavi_manvi_threads?: boolean;
+    /** Whether Mavi may reconnect MCP servers and reload plugins; absent is off. */
+    mavi_mcp_actions?: boolean;
+    /** Whether Mavi's `/` menu lists the home folder's commands and skills; absent is off. */
+    mavi_user_commands?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

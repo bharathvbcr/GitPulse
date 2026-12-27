@@ -3,12 +3,10 @@
 
 <script lang="ts">
   /**
-   * Interactive MCP server status & recovery drawer beside the conversation.
-   * Shows runtime `mcp_servers` from `system/init` and live `mavi_mcp_update`
-   * control responses, exposes Reconnect, Reload Plugins, `--resume` restart
-   * fallback, and terminal auth recovery, and surfaces `--strict-mcp-config`
-   * and read-only `mcp-trust.json` workspace trust state without ever
-   * auto-approving or auto-spawning untrusted `.mcp.json` commands.
+   * The MCP servers of the thread in use, beside its conversation: what its
+   * agent reported, and what the repository declares. Reconnecting a server
+   * and reloading plugins start programs, so both are off until turned on in
+   * Settings; the host checks that too.
    */
   import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import KeyRound from "@lucide/svelte/icons/key-round";
@@ -16,8 +14,6 @@
   import Plug from "@lucide/svelte/icons/plug";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
-  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
-  import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { maviClient } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
@@ -31,18 +27,22 @@
     running,
     initialContext = null,
     onClose,
-    onOpenAuthTerminal,
-    onRestartResume,
+    onOpenShell,
+    onRestart,
+    restartBlocked = null,
   }: {
     thread: ThreadState;
     record: ThreadRecord;
     sessionId: string | null;
     running: boolean;
-    /** Preloaded context for deterministic tests; skipped when null. */
+    /** Context for tests, in place of the host's. */
     initialContext?: MaviMcpContext | null;
     onClose: () => void;
-    onOpenAuthTerminal?: () => void;
-    onRestartResume?: () => Promise<void>;
+    onOpenShell?: () => void;
+    /** Ends the agent and resumes its conversation; says why when it could not. */
+    onRestart?: () => Promise<{ ok: true } | { ok: false; reason: string }>;
+    /** Why the agent cannot be restarted now. */
+    restartBlocked?: string | null;
   } = $props();
 
   let isRemote = $derived(record.target.kind === "ssh");
@@ -57,27 +57,20 @@
   let reconnectingServer = $state<string | null>(null);
   let restarting = $state(false);
   let actionError = $state<string | null>(null);
+  let actionNote = $state<string | null>(null);
   let requiresRestart = $state(false);
 
+  let actionsAllowed = $derived(context?.actionsAllowed === true);
+  let canAct = $derived(actionsAllowed && running && !!sessionId && !restarting);
+
   $effect(() => {
-    const sid = sessionId;
     const root = localRoot;
-    const remote = isRemote;
-    if (initialContext) {
-      context = initialContext;
-      return;
-    }
-    if (remote || !root) {
-      context = null;
-      contextError = null;
-      contextLoading = false;
-      return;
-    }
+    if (initialContext) return;
     let cancelled = false;
     contextLoading = true;
     contextError = null;
     void maviClient
-      .mcpContext(sid, root)
+      .mcpContext(root)
       .then((res) => {
         if (!cancelled) context = res;
       })
@@ -113,49 +106,49 @@
     return null;
   }
 
-  async function handleReloadPlugins() {
-    if (!running || !sessionId || reloadingPlugins) return;
-    reloadingPlugins = true;
+  /** One the agent reported as running or failed; the host refuses the others. */
+  function canReconnect(server: MaviMcpServer): boolean {
+    return ["connected", "failed", "needs-auth"].includes(server.status);
+  }
+
+  async function act(action: "reload_plugins" | "reconnect", serverName?: string) {
     actionError = null;
+    actionNote = null;
     requiresRestart = false;
     try {
-      const res = await maviStore.mcpAction(record.key, "reload_plugins");
-      if (!res.ok) {
+      const res = await maviStore.mcpAction(record.key, action, serverName);
+      if (res.ok) {
+        actionNote = res.message;
+      } else {
         requiresRestart = res.requiresRestart;
-        actionError = res.message || "Couldn't reload plugins in the running session.";
+        actionError = res.message;
       }
     } catch (err) {
       actionError = err instanceof Error ? err.message : String(err);
-    } finally {
-      reloadingPlugins = false;
     }
+  }
+
+  async function handleReloadPlugins() {
+    if (!canAct || reloadingPlugins) return;
+    reloadingPlugins = true;
+    await act("reload_plugins");
+    reloadingPlugins = false;
   }
 
   async function handleReconnect(serverName: string) {
-    if (!running || !sessionId || reconnectingServer !== null) return;
+    if (!canAct || reconnectingServer !== null) return;
     reconnectingServer = serverName;
-    actionError = null;
-    requiresRestart = false;
-    try {
-      const res = await maviStore.mcpAction(record.key, "reconnect", serverName);
-      if (!res.ok) {
-        requiresRestart = res.requiresRestart;
-        actionError = res.message || `Couldn't reconnect ${serverName}.`;
-      }
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : String(err);
-    } finally {
-      reconnectingServer = null;
-    }
+    await act("reconnect", serverName);
+    reconnectingServer = null;
   }
 
-  async function handleRestartResume() {
-    if (!onRestartResume || restarting) return;
+  async function handleRestart() {
+    if (!onRestart || restarting || restartBlocked) return;
     restarting = true;
-    actionError = null;
     try {
-      await onRestartResume();
-      requiresRestart = false;
+      const result = await onRestart();
+      requiresRestart = !result.ok;
+      actionError = result.ok ? null : result.reason;
     } catch (err) {
       actionError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -175,13 +168,17 @@
       class="gp-btn shrink-0"
       data-variant="ghost"
       data-size="sm"
-      disabled={!running || !sessionId || reloadingPlugins}
-      title={running ? "Refresh plugins and MCP servers" : "Resume this thread to refresh plugins"}
+      disabled={!canAct || reloadingPlugins}
+      title={!actionsAllowed
+        ? "Off. Turn it on in Settings → Agents."
+        : running
+          ? "Load this thread's plugins from disk again"
+          : "Resume this thread to reload its plugins"}
       data-testid="mavi-mcp-reload-plugins"
       onclick={() => void handleReloadPlugins()}
     >
       <RefreshCw size={11} class={reloadingPlugins ? "animate-spin" : ""} aria-hidden="true" />
-      <span>Refresh plugins</span>
+      <span>Reload plugins</span>
     </button>
     <button
       type="button"
@@ -198,20 +195,19 @@
   <div class="flex-1 min-h-0 overflow-y-auto mavi-mcp-body px-3 py-3 flex flex-col gap-3">
     {#if isRemote}
       <div class="gp-notice text-meta" data-tone="unknown" data-testid="mavi-mcp-remote-notice">
-        <span>Remote SSH thread: local workspace `.mcp.json` and `mcp-trust.json` scans are skipped. Status reflects runtime session metadata only.</span>
+        <span>Remote SSH thread: only what its agent reported is shown.</span>
       </div>
     {/if}
 
-    {#if context?.strictMcpConfig}
-      <div class="gp-notice text-meta" data-tone="warn" data-testid="mavi-mcp-strict-notice">
-        <ShieldAlert size={14} class="shrink-0 mt-0.5" aria-hidden="true" />
-        <div class="min-w-0 flex-1">
-          <div class="font-medium text-textPrimary">Strict MCP policy active (<code>--strict-mcp-config</code>)</div>
-          <p class="text-micro text-textMuted mt-0.5">
-            Only explicitly managed MCP servers are loaded for this session; unmanaged user or workspace servers are excluded.
-          </p>
-        </div>
-      </div>
+    {#if context && !actionsAllowed}
+      <p class="text-micro text-textMuted" data-testid="mavi-mcp-actions-off">
+        Reconnecting a server and reloading plugins start their programs, so both are off. Turn them on in
+        <strong>Settings → Agents → Reconnect MCP servers from Mavi</strong>.
+      </p>
+    {/if}
+
+    {#if actionNote}
+      <p class="text-meta text-textMuted" role="status" data-testid="mavi-mcp-action-note">{actionNote}</p>
     {/if}
 
     {#if actionError}
@@ -219,19 +215,20 @@
         <CircleAlert size={14} class="shrink-0 mt-0.5" aria-hidden="true" />
         <div class="min-w-0 flex-1 flex flex-col gap-2">
           <span class="break-words">{actionError}</span>
-          {#if requiresRestart && onRestartResume}
+          {#if requiresRestart && onRestart}
             <div>
               <button
                 type="button"
                 class="gp-btn"
                 data-variant="secondary"
                 data-size="sm"
-                disabled={restarting}
-                data-testid="mavi-mcp-restart-resume"
-                onclick={() => void handleRestartResume()}
+                disabled={restarting || !!restartBlocked}
+                title={restartBlocked ?? "Ends this thread's agent and resumes its conversation"}
+                data-testid="mavi-mcp-restart"
+                onclick={() => void handleRestart()}
               >
                 <RotateCcw size={11} class={restarting ? "animate-spin" : ""} aria-hidden="true" />
-                <span>{restarting ? "Restarting…" : "Restart session (--resume)"}</span>
+                <span>{restarting ? "Restarting…" : "Restart the agent"}</span>
               </button>
             </div>
           {/if}
@@ -280,24 +277,24 @@
                   class="gp-btn"
                   data-variant="ghost"
                   data-size="sm"
-                  disabled={!running || !sessionId || reconnectingServer !== null}
+                  disabled={!canAct || !canReconnect(server) || reconnectingServer !== null}
                   data-testid={`mavi-mcp-reconnect-${server.name}`}
                   onclick={() => void handleReconnect(server.name)}
                 >
                   <RefreshCw size={11} class={reconnectingServer === server.name ? "animate-spin" : ""} aria-hidden="true" />
                   <span>{reconnectingServer === server.name ? "Reconnecting…" : "Reconnect"}</span>
                 </button>
-                {#if needsAuth && onOpenAuthTerminal}
+                {#if needsAuth && onOpenShell}
                   <button
                     type="button"
                     class="gp-btn"
                     data-variant="secondary"
                     data-size="sm"
                     data-testid={`mavi-mcp-auth-${server.name}`}
-                    onclick={onOpenAuthTerminal}
+                    onclick={onOpenShell}
                   >
                     <KeyRound size={11} aria-hidden="true" />
-                    <span>Open auth in terminal</span>
+                    <span>Sign in from a shell</span>
                   </button>
                 {/if}
               </div>
@@ -308,43 +305,35 @@
     </section>
 
     {#if !isRemote}
-      <section class="flex flex-col gap-2" aria-label="Workspace MCP trust">
-        <h3 class="gp-label">Workspace .mcp.json trust</h3>
+      <section class="flex flex-col gap-2" aria-label="Servers this repository declares">
+        <h3 class="gp-label">Declared by this repository</h3>
         {#if contextLoading}
-          <p class="text-micro text-textMuted">Checking workspace MCP configuration…</p>
+          <p class="text-micro text-textMuted">Reading its MCP configuration…</p>
         {:else if contextError}
           <p class="text-micro text-danger" role="alert">{contextError}</p>
         {:else if context && context.workspaceServers.length > 0}
           <p class="text-micro text-textMuted">
-            Read-only status from <code>mcp-trust.json</code>. Untrusted workspace servers are never auto-approved or started here.
+            Only listed. Whether one may run is decided by the agent, not here.
           </p>
           <ul class="flex flex-col gap-1.5">
             {#each context.workspaceServers as ws (ws.name)}
-              <li class="gp-card px-2.5 py-2 flex items-center gap-2 min-w-0" data-testid={`mavi-mcp-trust-${ws.name}`}>
-                {#if ws.authorized}
-                  <ShieldCheck size={13} class="text-ok shrink-0" aria-hidden="true" />
-                {:else}
-                  <ShieldAlert size={13} class="text-warn shrink-0" aria-hidden="true" />
-                {/if}
+              <li class="gp-card px-2.5 py-2 flex items-center gap-2 min-w-0" data-testid={`mavi-mcp-declared-${ws.name}`}>
                 <div class="min-w-0 flex-1">
                   <div class="text-xs font-mono text-textPrimary truncate">{ws.name}</div>
                   {#if ws.transport}
                     <div class="text-micro text-textMuted">{ws.configFile} · {ws.transport}</div>
                   {/if}
                 </div>
-                <span class="gp-chip shrink-0" data-tone={ws.authorized ? "ok" : "warn"}>
-                  {ws.authorized ? "Authorized" : "Not authorized in mcp-trust.json"}
-                </span>
               </li>
             {/each}
           </ul>
         {:else}
-          <p class="text-micro text-textMuted">No workspace <code>.mcp.json</code> servers detected in this repository.</p>
+          <p class="text-micro text-textMuted">None in <code>.mcp.json</code> or <code>mcp.json</code>.</p>
         {/if}
       </section>
     {/if}
 
-    {#if onOpenAuthTerminal && !isRemote}
+    {#if onOpenShell && !isRemote}
       <div class="pt-1">
         <button
           type="button"
@@ -352,10 +341,10 @@
           data-variant="ghost"
           data-size="sm"
           data-testid="mavi-mcp-open-terminal"
-          onclick={onOpenAuthTerminal}
+          onclick={onOpenShell}
         >
           <SquareTerminal size={12} aria-hidden="true" />
-          <span>Open shell for MCP auth / diagnostics</span>
+          <span>Open a shell in this thread's worktree</span>
         </button>
       </div>
     {/if}

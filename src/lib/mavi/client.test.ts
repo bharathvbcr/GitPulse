@@ -58,7 +58,7 @@ describe("maviClient", () => {
     await maviClient.listCommands("/r");
     await maviClient.mcpAction("s", "reload_plugins");
     await maviClient.mcpAction("s", "reconnect", "github");
-    await maviClient.mcpContext("s", "/r");
+    await maviClient.mcpContext("/r");
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -88,7 +88,7 @@ describe("maviClient", () => {
       ["cmd_mavi_list_commands", { repoPath: "/r" }],
       ["cmd_mavi_mcp_action", { id: "s", action: "reload_plugins", serverName: null }],
       ["cmd_mavi_mcp_action", { id: "s", action: "reconnect", serverName: "github" }],
-      ["cmd_mavi_mcp_context", { id: "s", repoPath: "/r" }],
+      ["cmd_mavi_mcp_context", { repoPath: "/r" }],
     ]);
   });
 

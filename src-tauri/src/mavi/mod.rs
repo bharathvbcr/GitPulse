@@ -2050,9 +2050,9 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
-/// The Claude Code commands and skills kept in the checkout at `repo_path`
-/// plus user-level and installed plugin skill directories matching Manvi's
-/// `DiscoverUserSkillDirs()`, for the composer's `/` menu.
+/// The Claude Code commands and skills kept in the checkout at `repo_path`,
+/// for the composer's `/` menu, and those in the home folder's `.claude` once
+/// the person turned that on ([`crate::tool_config::mavi_user_commands`]).
 ///
 /// Not gated on repository trust, as [`cmd_mavi_history`] is not: it runs
 /// nothing in the repository and only reads the names and descriptions.
@@ -2060,59 +2060,71 @@ pub async fn cmd_mavi_conversation_check(
 pub async fn cmd_mavi_list_commands(
     repo_path: String,
 ) -> Result<Vec<commands::MaviProjectCommand>, IpcError> {
-    off_thread(move || Ok(commands::list_all(&worktree_root(&repo_path)?))).await
+    off_thread(move || {
+        let root = worktree_root(&repo_path)?;
+        let home = if crate::tool_config::mavi_user_commands() {
+            commands::home_dir()
+        } else {
+            None
+        };
+        Ok(commands::list(&root, home.as_deref()))
+    })
+    .await
 }
 
-/// Triggers an MCP recovery action (`reconnect` or `reload_plugins`) on a
-/// running Mavi Claude Code session over its control channel.
+/// Reconnects one MCP server of a running Claude Code thread, or reloads its
+/// plugins, over its control channel. Both start programs, so this is off
+/// until the person turns it on ([`crate::tool_config::mavi_mcp_actions`]).
 #[tauri::command(async)]
 pub async fn cmd_mavi_mcp_action(
-    state: State<'_, MaviState>,
+    state: tauri::State<'_, MaviState>,
     id: String,
     action: String,
     server_name: Option<String>,
 ) -> Result<session::MaviMcpActionResult, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let parsed = session::McpAction::parse(&action).map_err(CommandError::plain)?;
-        let session = state.get(&id)?;
-        session
-            .mcp_action(parsed, server_name)
-            .map_err(CommandError::plain)
-    })
-    .await
+    off_thread(move || mcp_action(&state, &id, &action, server_name)).await
 }
 
-/// Read-only inspection of workspace `.mcp.json` declarations, `mcp-trust.json`
-/// authorization entries, and `--strict-mcp-config` policy state for a local
-/// thread. Remote SSH threads return an empty local workspace list.
+fn mcp_action(
+    state: &MaviState,
+    id: &str,
+    action: &str,
+    server_name: Option<String>,
+) -> Result<session::MaviMcpActionResult, CommandError> {
+    if !crate::tool_config::mavi_mcp_actions() {
+        return Err(CommandError::plain(
+            "Reconnecting MCP servers and reloading plugins is off. Turn it on in Settings → Agents.",
+        ));
+    }
+    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
+    let session = state.get(id)?;
+    // A repository can declare servers and plugins of its own, and its trust
+    // may have been withdrawn since the thread started.
+    if let MaviTarget::Local { root } = session.summary().target {
+        crate::repository_trust::require(Path::new(&root))?;
+    }
+    session
+        .mcp_action(action, server_name)
+        .map_err(CommandError::plain)
+}
+
+/// What the MCP panel shows beside the agent's own report: the servers the
+/// checkout at `repo_path` declares (none is started or approved here), and
+/// whether the panel's actions are on. An SSH thread has no local checkout.
 #[tauri::command(async)]
 pub async fn cmd_mavi_mcp_context(
-    state: State<'_, MaviState>,
-    id: Option<String>,
     repo_path: Option<String>,
 ) -> Result<mcp::MaviMcpContext, IpcError> {
-    let state = state.inner().clone();
     off_thread(move || {
-        let session = id.as_deref().and_then(|sid| state.get(sid).ok());
-        let is_remote = session
-            .as_ref()
-            .is_some_and(|s| matches!(s.summary().target, MaviTarget::Ssh { .. }));
-        if is_remote {
-            return Ok(mcp::MaviMcpContext::default());
-        }
-        let resolved_root = match repo_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            Some(path) => Some(worktree_root(path)?),
-            None => session.as_ref().and_then(|s| match s.summary().target {
-                MaviTarget::Local { root } => Some(PathBuf::from(root)),
-                MaviTarget::Ssh { .. } => None,
-            }),
+        let workspace_servers = match repo_path {
+            Some(path) => mcp::declared_servers(&worktree_root(&path)?),
+            None => Vec::new(),
         };
-        Ok(mcp::inspect_context(resolved_root.as_deref(), false))
+        Ok(mcp::MaviMcpContext {
+            actions_allowed: crate::tool_config::mavi_mcp_actions(),
+            workspace_servers,
+        })
     })
     .await
 }
@@ -3188,44 +3200,24 @@ mod tests {
         assert!(session::McpAction::parse("auto_trust").is_err());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn skill_discovery_precedence_and_symlink_rejection_work_via_mavi_commands() {
-        use std::os::unix::fs::symlink;
-        let repo = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(repo.path().join(".agents/skills/alpha")).unwrap();
-        std::fs::write(
-            repo.path().join(".agents/skills/alpha/SKILL.md"),
-            "---\ndescription: Repo skill\n---\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(home.path().join(".claude/skills/alpha")).unwrap();
-        std::fs::write(
-            home.path().join(".claude/skills/alpha/SKILL.md"),
-            "---\ndescription: User shadowed\n---\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(home.path().join(".claude/plugins/p1/skills/beta")).unwrap();
-        std::fs::write(
-            home.path().join(".claude/plugins/p1/skills/beta/SKILL.md"),
-            "---\ndescription: Plugin beta\n---\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(outside.path().join("evil")).unwrap();
-        std::fs::write(outside.path().join("evil/SKILL.md"), "nope").unwrap();
-        symlink(
-            outside.path().join("evil"),
-            repo.path().join(".agents/skills/evil"),
-        )
-        .unwrap();
-
-        let listed = commands::list_with_home(repo.path(), Some(home.path()));
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].name, "alpha");
-        assert_eq!(listed[0].source, "repo");
-        assert_eq!(listed[1].name, "beta");
-        assert_eq!(listed[1].source, "plugin");
+    fn mcp_actions_are_refused_until_the_person_turns_them_on() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let refusal = || {
+            mcp_action(&MaviState::default(), "none", "reload_plugins", None)
+                .unwrap_err()
+                .into_message()
+        };
+        crate::tool_config::invalidate_cache();
+        assert!(refusal().contains("Settings → Agents"));
+        std::fs::write(&config, r#"{"version":1,"mavi_mcp_actions":true}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        // Allowed now, it goes on to look for the thread.
+        assert!(refusal().contains("not running in this window"));
     }
 }

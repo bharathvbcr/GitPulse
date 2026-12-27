@@ -34,32 +34,23 @@ describe("MaviMcpDrawer", () => {
     expect(warnings).toEqual([]);
   });
 
-  it("renders connected, failed, and needs-auth servers with strict-mcp-config and read-only mcp-trust.json status", () => {
-    const thread = emptyThread();
-    applyLine(
-      thread,
-      JSON.stringify({
-        type: "system",
-        subtype: "init",
-        plugins: [{ name: "playwright" }],
-        mcp_servers: [
-          { name: "github", status: "connected", source: "user" },
-          { name: "linear", status: "needs-auth", source: "plugin" },
-          { name: "local-db", status: "failed", source: "workspace", error: "auth failed with [REDACTED]" },
-        ],
-      }),
-    );
-
-    const context: MaviMcpContext = {
-      strictMcpConfig: true,
-      trustFilePresent: true,
-      workspaceServers: [
-        { name: "local-db", configFile: ".mcp.json", transport: "stdio", authorized: true },
-        { name: "untrusted-tool", configFile: ".mcp.json", transport: "stdio", authorized: false },
+  const thread = emptyThread();
+  applyLine(
+    thread,
+    JSON.stringify({
+      type: "system",
+      subtype: "init",
+      plugins: [{ name: "playwright" }],
+      mcp_servers: [
+        { name: "github", status: "connected", source: "user" },
+        { name: "linear", status: "needs-auth", source: "plugin" },
+        { name: "local-db", status: "failed", source: "workspace", error: "auth failed with [REDACTED]" },
+        { name: "paused", status: "disabled" },
       ],
-    };
-
-    const html = render(MaviMcpDrawer, {
+    }),
+  );
+  const show = (context: MaviMcpContext) =>
+    render(MaviMcpDrawer, {
       props: {
         thread,
         record: makeRecord(false),
@@ -67,27 +58,41 @@ describe("MaviMcpDrawer", () => {
         running: true,
         initialContext: context,
         onClose: vi.fn(),
-        onOpenAuthTerminal: vi.fn(),
-        onRestartResume: vi.fn(),
+        onOpenShell: vi.fn(),
+        onRestart: vi.fn(),
       },
     }).body;
+  const button = (html: string, id: string) => html.match(new RegExp(`<button[^>]*data-testid="${id}"[^>]*>`))?.[0] ?? "";
 
-    expect(html).toContain('data-testid="mavi-mcp-drawer"');
-    expect(html).toContain('data-testid="mavi-mcp-strict-notice"');
-    expect(html).toContain("--strict-mcp-config");
-    expect(html).toContain('data-testid="mavi-mcp-server-github"');
-    expect(html).toContain('data-testid="mavi-mcp-server-linear"');
-    expect(html).toContain('data-testid="mavi-mcp-server-local-db"');
+  // The panel no longer says that a server is authorized: Manvi's list goes by
+  // a declaration's fingerprint, which a name alone cannot stand in for.
+  it("shows what the agent reported, and what the repository declares without judging it", () => {
+    const html = show({
+      actionsAllowed: true,
+      workspaceServers: [{ name: "local-db", configFile: ".mcp.json", transport: "stdio" }],
+    });
+    for (const name of ["github", "linear", "local-db", "paused"]) {
+      expect(html).toContain(`data-testid="mavi-mcp-server-${name}"`);
+    }
     expect(html).toContain('data-testid="mavi-mcp-error-local-db"');
     expect(html).toContain("auth failed with [REDACTED]");
     expect(html).toContain('data-testid="mavi-mcp-auth-linear"');
-    expect(html).toContain("Open auth in terminal");
-    expect(html).toContain('data-testid="mavi-mcp-reconnect-local-db"');
-    expect(html).toContain('data-testid="mavi-mcp-reload-plugins"');
-    expect(html).toContain('data-testid="mavi-mcp-trust-local-db"');
-    expect(html).toContain("Authorized");
-    expect(html).toContain('data-testid="mavi-mcp-trust-untrusted-tool"');
-    expect(html).toContain("Not authorized in mcp-trust.json");
+    expect(html).toContain('data-testid="mavi-mcp-declared-local-db"');
+    expect(html).not.toMatch(/authorized|trusted/i);
+  });
+
+  it("offers reconnecting and reloading only once they are turned on", () => {
+    const off = show({ actionsAllowed: false, workspaceServers: [] });
+    expect(off).toContain('data-testid="mavi-mcp-actions-off"');
+    expect(button(off, "mavi-mcp-reload-plugins")).toContain("disabled");
+    expect(button(off, "mavi-mcp-reconnect-local-db")).toContain("disabled");
+
+    const on = show({ actionsAllowed: true, workspaceServers: [] });
+    expect(on).not.toContain('data-testid="mavi-mcp-actions-off"');
+    expect(button(on, "mavi-mcp-reload-plugins")).not.toContain("disabled");
+    expect(button(on, "mavi-mcp-reconnect-local-db")).not.toContain("disabled");
+    // One that was turned off stays off.
+    expect(button(on, "mavi-mcp-reconnect-paused")).toContain("disabled");
   });
 
   it("skips local workspace trust scan and shows remote notice on SSH threads", () => {
@@ -114,6 +119,6 @@ describe("MaviMcpDrawer", () => {
     expect(html).toContain('data-testid="mavi-mcp-remote-notice"');
     expect(html).toContain("Remote SSH thread");
     expect(html).toContain('data-testid="mavi-mcp-server-remote-mcp"');
-    expect(html).not.toContain("Workspace .mcp.json trust");
+    expect(html).not.toContain("Declared by this repository");
   });
 });

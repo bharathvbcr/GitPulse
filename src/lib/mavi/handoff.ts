@@ -176,6 +176,42 @@ export async function bringBackToMavi(key: string, acknowledged = false): Promis
   return { ok: true };
 }
 
+/** Whether a thread's agent can be ended and started again on its conversation now, and why not. */
+export function canRestartAgent(record: ThreadRecord): HandoffResult {
+  if (backendOf(record) !== "claude") return { ok: false, reason: "Only a Claude Code thread can be restarted here." };
+  if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };
+  if (record.mode === "bypass") {
+    return { ok: false, reason: "This thread runs in Bypass mode. End its agent, then use Resume, which asks you to confirm the mode." };
+  }
+  const phase = maviStore.summaryOf(record)?.phase;
+  if (phase === "working" || phase === "approval") {
+    return { ok: false, reason: "Wait for the turn to end (or stop it) before restarting the agent." };
+  }
+  if ((maviStore.queues[record.key] ?? []).length > 0) {
+    return { ok: false, reason: "Messages are queued for this thread; send or remove them first." };
+  }
+  if (terminalHolding(record.conversationId)) {
+    return { ok: false, reason: "The conversation is still running in a terminal tab. End it there first." };
+  }
+  return { ok: true };
+}
+
+/** Ends a thread's agent, then resumes its conversation, which starts its MCP servers and plugins afresh. */
+export async function restartAgent(key: string): Promise<HandoffResult> {
+  const record = maviStore.record(key);
+  if (!record) return { ok: false, reason: "That thread is gone." };
+  const allowed = canRestartAgent(record);
+  if (!allowed.ok) return allowed;
+  const summary = maviStore.summaryOf(record);
+  if (summary && summary.phase !== "ended") {
+    await maviStore.stop(key);
+    if (!(await maviStore.waitForEnd(key))) {
+      return { ok: false, reason: "The agent did not stop in time. Resume the thread once it has ended." };
+    }
+  }
+  return bringBackToMavi(key);
+}
+
 /** A plain shell in the thread's worktree, in the dock. Starts nothing in Mavi. */
 export async function openShellHere(key: string): Promise<HandoffResult> {
   const record = maviStore.record(key);

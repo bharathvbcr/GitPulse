@@ -127,11 +127,7 @@ export const maviClient = {
       action,
       serverName: serverName ?? null,
     }),
-  mcpContext: (id?: string | null, repoPath?: string | null) =>
-    invoke<MaviMcpContext>("cmd_mavi_mcp_context", {
-      id: id ?? null,
-      repoPath: repoPath ?? null,
-    }),
+  mcpContext: (repoPath: string | null) => invoke<MaviMcpContext>("cmd_mavi_mcp_context", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 

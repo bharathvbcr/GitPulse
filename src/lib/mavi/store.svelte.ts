@@ -1402,17 +1402,6 @@ class MaviStore {
     return await maviClient.mcpAction(record.sessionId, action, serverName);
   }
 
-  /** Stops a running session and immediately resumes it (`--resume`) to apply MCP/plugin reloads. */
-  async restartForMcp(key: string, acknowledged = false): Promise<void> {
-    const record = this.record(key);
-    if (!record) return;
-    const summary = this.summaryOf(record);
-    if (record.sessionId && summary && summary.phase !== "ended") {
-      await this.stop(key);
-    }
-    await this.resume(key, acknowledged);
-  }
-
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;

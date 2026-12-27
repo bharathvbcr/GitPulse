@@ -40,7 +40,7 @@
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviContinueDialog from "./MaviContinueDialog.svelte";
-  import { openShellHere } from "../../mavi/handoff";
+  import { canRestartAgent, openShellHere, restartAgent } from "../../mavi/handoff";
   import { canResumeConversation } from "../../mavi/providers";
   import { backendOf } from "../../mavi/threads";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
@@ -345,7 +345,9 @@
     mcpOpen = false;
   }
 
-  async function openAuthTerminalForFocused() {
+  let restartCheck = $derived(record ? canRestartAgent(record) : null);
+
+  async function openShellForFocused() {
     if (!record) return;
     const result = await openShellHere(record.key);
     if (!result.ok) toastStore.warning(result.reason);
@@ -510,8 +512,9 @@
           sessionId={record.sessionId}
           {running}
           onClose={hideMcp}
-          onOpenAuthTerminal={() => void openAuthTerminalForFocused()}
-          onRestartResume={() => maviStore.restartForMcp(record.key, record.mode === "bypass")}
+          onOpenShell={record.target.kind === "local" ? () => void openShellForFocused() : undefined}
+          onRestart={() => restartAgent(record.key)}
+          restartBlocked={restartCheck && !restartCheck.ok ? restartCheck.reason : null}
         />
       {/key}
     </div>
