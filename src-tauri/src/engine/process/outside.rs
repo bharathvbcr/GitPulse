@@ -56,8 +56,8 @@ pub(super) mod disk {
         static ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// The accesses `body` made on this thread. Only a test for Unix asks.
-    #[cfg(all(test, unix))]
+    /// The accesses `body` made on this thread.
+    #[cfg(test)]
     pub(in crate::engine::process) fn counted<T>(body: impl FnOnce() -> T) -> (usize, T) {
         let before = ACCESSES.get();
         let answer = body();

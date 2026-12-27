@@ -15,7 +15,6 @@ use super::outside::{
     is_outside, known_repositories, note_repository, on_new_repository, only_verbatim, search,
     with_working_folder, NotFound, Searched,
 };
-#[cfg(unix)]
 use super::{env::default_child_path_with_env, outside::disk};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -902,6 +901,30 @@ fn a_second_question_does_not_read_the_repository_again() {
     // program in it.
     let parts = outside.components().count();
     assert_eq!(second, 3 + parts + 2);
+}
+
+/// The folders of `PATH` are walked where a command is put together. The runner, which
+/// gives a `PATH` to one that has none, does not walk them again.
+#[test]
+fn a_command_is_judged_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (repo, home, bin) = (disk.at("repo"), disk.at("home"), disk.at("usr/bin"));
+    tool_in(&bin);
+    let git = if cfg!(windows) { "git.exe" } else { "git" };
+    std::fs::copy(bin.join(tool_file()), bin.join(git)).unwrap();
+    let (path, home) = (Some(bin.as_os_str()), Some(home.as_os_str()));
+    let source = PathSource::Inherited;
+    let mut cmd = build_capture_command_in(TOOL, &[], Some(&repo), &[], path, home, source);
+    assert_eq!(cmd.get_program(), bin.join(tool_file()));
+    let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+    let child = child.and_then(|(_, value)| value).expect("a PATH");
+    assert_eq!(std::env::split_paths(child).next().as_ref(), Some(&bin));
+    let (again, ()) = disk::counted(|| default_child_path_with_env(&mut cmd, path, home));
+    assert_eq!(again, 0);
+    let git = super::env::git_outside(path, home, std::slice::from_ref(&repo));
+    let child = git.child_path.expect("a PATH");
+    assert_eq!(std::env::split_paths(&child).next(), Some(bin));
 }
 
 /// Windows takes a `..` out of the text of a path, and what a link in front of it means
