@@ -364,58 +364,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "animation animations transition accessibility vestibular reduce motion",
   },
   {
-    id: "terminal-screen-reader",
-    section: "appearance",
-    label: "Terminal screen reader support",
-    keywords: "terminal screen reader voiceover accessibility a11y announce assistive shell console",
-  },
-  {
-    id: "terminal-option-as-meta",
-    section: "appearance",
-    label: "Option as Meta in terminals",
-    keywords:
-      "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
-    requires: "macos",
-  },
-  {
-    id: "terminal-gpu",
-    section: "appearance",
-    label: "GPU terminal rendering",
-    keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
-  },
-  {
-    id: "terminal-rust-engine",
-    section: "appearance",
-    label: "Rust terminal engine",
-    keywords: "terminal rust engine xterm renderer worker thread smooth scrolling fast memory performance shell console",
-  },
-  {
-    id: "terminal-smooth-wheel",
-    section: "appearance",
-    label: "Smooth mouse-wheel scrolling",
-    keywords: "terminal smooth mouse wheel scroll scrolling glide animate animation notch trackpad shell console",
-  },
-  {
-    id: "terminal-copy-on-select",
-    section: "appearance",
-    label: "Select to copy in terminals",
-    keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
-  },
-  {
-    id: "terminal-agent-composer",
-    section: "appearance",
-    label: "Prompt box under agent terminals",
-    keywords:
-      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
-  },
-  {
-    id: "terminal-scrollback",
-    section: "appearance",
-    label: "Terminal scrollback",
-    keywords:
-      "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
-  },
-  {
     id: "timestamps",
     section: "appearance",
     label: "Timestamps",
@@ -839,13 +787,15 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-type",
     section: "terminal",
     label: "Terminal font size & scrollback",
-    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+    keywords:
+      "terminal font size text scrollback scroll back rows lines buffer history shell console agent session memory ram output",
   },
   {
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords:
+      "terminal copy select selection auto mouse highlight clipboard option alt meta mac macos keyboard layout at sign german word motion escape b f smooth wheel scroll scrolling glide animate animation notch trackpad webgl gpu renderer rendering hardware acceleration draw cpu performance glitch rust engine xterm worker thread fast memory screen reader voiceover accessibility a11y announce assistive agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send shell console",
   },
   {
     id: "terminal-browser",

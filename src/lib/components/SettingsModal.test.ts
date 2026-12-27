@@ -969,7 +969,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
