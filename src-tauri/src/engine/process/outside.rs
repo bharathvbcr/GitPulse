@@ -21,7 +21,8 @@
 //! the root of the disk or holds the home folder.
 //!
 //! All of it is read from files. Git is never started to find out, because Git is one of
-//! the programs being looked for. This file needs nothing but the standard library.
+//! the programs being looked for. This file needs nothing but the standard library, and
+//! on Windows the number `fs_entry` reads there for a folder.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -97,15 +98,54 @@ pub(super) mod disk {
         count();
         std::fs::read_dir(path)
     }
+
+    /// The volume and the number of what is at `path`, or of the link that is there when
+    /// `itself`. `None` where the file system has no such numbers.
+    #[cfg(windows)]
+    pub(super) fn number(path: &Path, itself: bool) -> io::Result<Option<(u64, [u8; 16])>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const SHARE_ALL: u32 = 1 | 2 | 4;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER.
+        const NOT_OFFERED: [i32; 3] = [1, 50, 87];
+        count();
+        let link = if itself { OPEN_REPARSE_POINT } else { 0 };
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(BACKUP_SEMANTICS | link)
+            .open(path)?;
+        match crate::fs_entry::windows_file_identity(&file) {
+            // What a file system says that has none for this file.
+            Ok((_, id)) if id == [0; 16] || id == [0xff; 16] => Ok(None),
+            Ok(number) => Ok(Some(number)),
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|n| NOT_OFFERED.contains(&n)) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
-/// What makes two paths the same folder: device and inode, or on Windows, where the
-/// standard library offers no such number, the one name the system gives the folder.
+/// What makes two paths the same folder, also after it was renamed: device and inode, or
+/// on Windows volume and file number. Where a Windows file system has no numbers it is the
+/// one name the system gives the folder, which a rename changes. An error is never taken
+/// for "no numbers": two answers of different kinds would make one folder look like two.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileId(u64, u64);
 #[cfg(windows)]
-type FileId = PathBuf;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileId {
+    Number(u64, [u8; 16]),
+    Name(PathBuf),
+}
 
 #[cfg(unix)]
 fn id_of(meta: &std::fs::Metadata) -> FileId {
@@ -120,7 +160,10 @@ fn file_id(path: &Path) -> io::Result<FileId> {
 
 #[cfg(windows)]
 fn file_id(path: &Path) -> io::Result<FileId> {
-    disk::canonicalize(path)
+    Ok(match disk::number(path, false)? {
+        Some((volume, id)) => FileId::Number(volume, id),
+        None => FileId::Name(disk::canonicalize(path)?),
+    })
 }
 
 fn missing(error: &io::Error) -> bool {
@@ -296,18 +339,17 @@ struct Watched {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
-    #[cfg(unix)]
-    id: FileId,
+    /// On Windows `None` for something watched whose number cannot be read.
+    id: Option<FileId>,
     #[cfg(windows)]
     created: Option<SystemTime>,
     changed: Option<(Option<SystemTime>, u64)>,
 }
 
 impl Seen {
-    fn of(meta: &std::fs::Metadata, timed: bool) -> Self {
+    fn of(id: Option<FileId>, meta: &std::fs::Metadata, timed: bool) -> Self {
         Self {
-            #[cfg(unix)]
-            id: id_of(meta),
+            id,
             #[cfg(windows)]
             created: meta.created().ok(),
             changed: (timed || !meta.is_dir()).then(|| (meta.modified().ok(), meta.len())),
@@ -317,7 +359,14 @@ impl Seen {
 
 fn seen(path: &Path, timed: bool) -> Option<Seen> {
     let meta = disk::symlink_metadata(path).ok()?;
-    Some(Seen::of(&meta, timed))
+    #[cfg(unix)]
+    let id = Some(id_of(&meta));
+    #[cfg(windows)]
+    let id = disk::number(path, true)
+        .ok()
+        .flatten()
+        .map(|(volume, id)| FileId::Number(volume, id));
+    Some(Seen::of(id, &meta, timed))
 }
 
 /// Where a path is, seen from the repositories in question.
@@ -367,6 +416,9 @@ pub(super) struct Boundary {
     /// share most of their way; it is forgotten with each question.
     walked: HashSet<PathBuf>,
     watched: Vec<Watched>,
+    /// The roots' folders that are in no repository. Nothing in such a folder says what it
+    /// is, so another one made in its place has to be noticed by its identity.
+    alone: Vec<(PathBuf, FileId)>,
 }
 
 impl Boundary {
@@ -418,7 +470,9 @@ impl Boundary {
             self.watch(start.join(".git"), false);
             let top = devcouncil.unwrap_or(start);
             if in_a_repository || !holds_the_home_folder(&top, home) {
-                self.tops.push(file_id(&top)?);
+                let id = file_id(&top)?;
+                self.tops.push(id.clone());
+                self.alone.push((top, id));
             }
         }
         Ok(())
@@ -478,19 +532,24 @@ impl Boundary {
         self.watched
             .iter()
             .all(|watched| seen(&watched.path, watched.timed) == watched.seen)
+            && self.alone.iter().all(|(top, id)| match file_id(top) {
+                Ok(now) => now == *id,
+                // Moved away it is still inside, wherever it is now.
+                Err(error) => missing(&error),
+            })
     }
 
     /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
     fn inside(&mut self, dir: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
-        let now = Seen::of(meta, true);
-        if self.judged.get(dir) == Some(&now) {
-            return Ok(false);
-        }
         #[cfg(unix)]
         let id = id_of(meta);
         #[cfg(windows)]
         let id = file_id(dir)?;
+        let now = Seen::of(Some(id.clone()), meta, true);
+        if self.judged.get(dir) == Some(&now) {
+            return Ok(false);
+        }
         if self.tops.contains(&id) {
             return Ok(true);
         }
@@ -709,16 +768,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Where the system finds `root`. For one that is gone, where it would be: Windows writes
+/// what it finds in a form of its own, and a repository that was just moved away has to be
+/// asked about under the name it had.
+fn found_at(root: &Path) -> PathBuf {
+    let mut there = root;
+    let mut gone = Vec::new();
+    loop {
+        match disk::canonicalize(there) {
+            Ok(found) => return gone.iter().rev().fold(found, |path, name| path.join(name)),
+            Err(error) if missing(&error) => {}
+            Err(_) => return root.to_path_buf(),
+        }
+        // There is no name where the path goes up again, and what that means without the
+        // folder in front of it cannot be told.
+        let (Some(parent), Some(name)) = (there.parent(), there.file_name()) else {
+            return root.to_path_buf();
+        };
+        gone.push(name);
+        there = parent;
+    }
+}
+
 /// What is known about the repositories `roots` are in, read again when it is old or a
 /// repository has changed.
 ///
 /// Remembered by where the system finds the roots now, not by how they are written: a link
 /// on the way, or a `..` behind one, can lead elsewhere the next time.
 fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Remembered>>> {
-    let found: Vec<PathBuf> = roots
-        .iter()
-        .map(|root| disk::canonicalize(root).unwrap_or_else(|_| root.clone()))
-        .collect();
+    let found: Vec<PathBuf> = roots.iter().map(|root| found_at(root)).collect();
     let roots = &found[..];
     let asked = (roots.to_vec(), home.map(Path::to_path_buf));
     let known = lock(&BOUNDARIES)
