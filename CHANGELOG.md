@@ -27,6 +27,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
   agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
   2 levels deep, and automatic verification to 3 checks for one card.
+- **Reopen a split after a restart.** When a restart ends the terminals of a split,
+  the split layouts menu offers to reopen it, for 14 days. Agents start fresh and
+  nothing opens by itself, unless you choose **Reopen shells** in **Settings →
+  Terminal → Splits after a restart**, for splits made only of shells and files.
 - **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
   or ask you. Update the plugin from **Connect your agent** after you turn it on.

@@ -547,6 +547,11 @@ export interface InterfacePrefs extends AppearancePrefs {
   sidebarSide: SidebarSide;
   /** Edge of the workspace the terminal dock attaches to when docked. */
   terminalDockPosition: TerminalDockPosition;
+  /**
+   * A split whose terminals ended with the app: `ask` offers it in the split
+   * layouts menu; `shells` also reopens splits of plain shells and files.
+   */
+  terminalReopenSplits: TerminalReopenSplits;
   /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
@@ -559,6 +564,8 @@ export interface InterfacePrefs extends AppearancePrefs {
 
 export type SidebarSide = "left" | "right";
 export type TerminalDockPosition = "bottom" | "right";
+
+export type TerminalReopenSplits = "ask" | "shells";
 export type StatusBarWidgetId =
   | "language"
   | "cadence"
@@ -792,6 +799,7 @@ const DEFAULTS: InterfacePrefs = {
   hiddenSurfaces: [],
   sidebarSide: "left",
   terminalDockPosition: "bottom",
+  terminalReopenSplits: "ask",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   activeProfileId: null,
@@ -1113,6 +1121,7 @@ function readPrefs(): InterfacePrefs {
       hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
+      terminalReopenSplits: parsed.terminalReopenSplits === "shells" ? "shells" : "ask",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
       activeProfileId:
@@ -1517,6 +1526,8 @@ function createInterfaceStore() {
       patch({ sidebarSide: sidebarSide === "right" ? "right" : "left" }),
     setTerminalDockPosition: (terminalDockPosition: TerminalDockPosition) =>
       patch({ terminalDockPosition: terminalDockPosition === "right" ? "right" : "bottom" }),
+    setTerminalReopenSplits: (reopen: TerminalReopenSplits) =>
+      patch({ terminalReopenSplits: reopen === "shells" ? "shells" : "ask" }),
     setZenMode: (zenMode: boolean) => patch({ zenMode }),
     toggleZenMode: () => patch((prefs) => ({ zenMode: !prefs.zenMode })),
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>

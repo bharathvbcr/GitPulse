@@ -4,10 +4,12 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
 import {
+  DEFAULT_INTERFACE_PREFS,
   interfaceStore,
   type SavedInterfaceProfile,
   type SidebarSide,
   type TerminalDockPosition,
+  type TerminalReopenSplits,
 } from "../interfaceStore";
 import { memoryStorage, VIEW_TABS, type ViewTab } from "../../repos/persist";
 import type { GlobalSurfaceName } from "../../features/catalog";
@@ -65,6 +67,15 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).terminalDockPosition).toBe("right");
     interfaceStore.setTerminalDockPosition("left" as unknown as TerminalDockPosition);
     expect(get(interfaceStore).terminalDockPosition).toBe("bottom");
+  });
+
+  it("offers splits lost in a restart, and reopens shells by itself only when chosen", () => {
+    interfaceStore.setTerminalReopenSplits("agents" as unknown as TerminalReopenSplits);
+    expect(get(interfaceStore).terminalReopenSplits).toBe("ask");
+    interfaceStore.setTerminalReopenSplits("shells");
+    expect(get(interfaceStore).terminalReopenSplits).toBe("shells");
+    interfaceStore.setTerminalReopenSplits("ask");
+    expect(DEFAULT_INTERFACE_PREFS.terminalReopenSplits).toBe("ask");
   });
 
   it("has no dock width until one is chosen, then holds it inside its bounds", () => {

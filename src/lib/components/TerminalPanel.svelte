@@ -159,6 +159,18 @@
     type AdoptedFact,
     splitLayoutKey,
   } from "../terminal/reloadRestore";
+  import {
+    captureLostGroups,
+    composeWithLost,
+    describeLost,
+    lostGroupNote,
+    opensByItself,
+    parseLostGroups,
+    planReopen,
+    reusableFileTabs,
+    withoutLostGroup,
+    type LostSplits,
+  } from "../terminal/splitRecovery";
   import { isTauri } from "../platform";
   import {
     describeEndState,
@@ -228,6 +240,7 @@
     parsePersistedSplitWorkspace,
     recordGroupActivePane,
     remapSplitGroups,
+    remapSplitTree,
     removePaneAndReequalize,
     removePaneFromGroups,
     removeSplitGroup,
@@ -1006,17 +1019,42 @@
     toastStore.info(`Saved split recipe "${recipe.name}" (${recipe.panes.length} panes).`);
   }
 
-  function replaySplitRecipe(recipe: SavedSplitRecipe) {
-    if (!repoPath) return;
+  /** A pane a saved recipe or a lost split asks for. */
+  interface PaneSpec {
+    launcher: TabKind;
+    customLauncher?: CustomLauncherRef;
+    label?: string;
+    initialCommand?: string;
+    runs?: boolean;
+    filePath?: string;
+    checkout?: string;
+    pinned?: boolean;
+    /** An open tab to use as this pane, instead of opening one. */
+    reuseTabId?: string | null;
+  }
+
+  /** Opens a tab for each pane, in order, up to the first there is no room for. */
+  function openPanes(specs: readonly PaneSpec[]): string[] {
     const createdPaneIds: string[] = [];
-    for (const spec of recipe.panes) {
-      const kind: SessionKind = spec.launcher === "file" || spec.launcher === "browser" ? "shell" : spec.launcher;
-      if (!canCreateKind(kind)) {
-        sessionError = capacityTitleFor(kind);
+    for (const spec of specs) {
+      if (spec.reuseTabId) {
+        createdPaneIds.push(spec.reuseTabId);
+        continue;
+      }
+      if (!canCreateKind(spec.launcher)) {
+        sessionError = capacityTitleFor(spec.launcher);
         break;
       }
-      const createdId = spec.customLauncher ? newCustomTab(spec.customLauncher) : newTab(kind);
+      let createdId: string | null;
+      if (spec.launcher === "file") {
+        const opened = openFileTab(tabState, { filePath: spec.filePath, checkout: spec.checkout, reuseExisting: false, focus: false });
+        tabState = opened.state;
+        createdId = opened.id;
+      } else {
+        createdId = spec.customLauncher ? newCustomTab(spec.customLauncher) : newTab(spec.launcher);
+      }
       if (!createdId) break;
+      if (spec.pinned) tabState = toggleTabPinned(tabState, createdId, true);
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
       if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
       else if (spec.initialCommand) {
@@ -1026,6 +1064,17 @@
       }
       createdPaneIds.push(createdId);
     }
+    return createdPaneIds;
+  }
+
+  function replaySplitRecipe(recipe: SavedSplitRecipe) {
+    if (!repoPath) return;
+    const createdPaneIds = openPanes(
+      recipe.panes.map((spec) => ({
+        ...spec,
+        launcher: spec.launcher === "file" || spec.launcher === "browser" ? ("shell" as const) : spec.launcher,
+      })),
+    );
     if (createdPaneIds.length < 2) return;
     const materialized = materializeRecipeTree(
       recipe.tree,
@@ -1045,6 +1094,112 @@
     recipesMenuOpen = false;
     toastStore.info(`Opened split recipe "${recipe.name}".`);
   }
+
+  /** Saved splits whose terminals ended with the app or the host, kept to be offered (`splitRecovery`). */
+  let lostSplits = $state<LostSplits | null>(null);
+  /** A screen reader reads it as the description beside the fixed name. */
+  const recipesButtonTitle = $derived(
+    lostSplits
+      ? "Saved split-pane layout recipes — a split from before the restart can be reopened"
+      : "Saved split-pane layout recipes",
+  );
+  /** Set when the saved splits have been read; the one chance for shell splits to reopen by themselves. */
+  let autoReopenArmed = $state(false);
+  const reopenShells = $derived($interfaceStore.terminalReopenSplits === "shells");
+  let reopenSeq = 0;
+
+  function forgetLostSplit(groupId: string) {
+    lostSplits = withoutLostGroup(lostSplits, groupId);
+  }
+
+  /**
+   * Opens a lost split again: every pane or none. Its terminals are new
+   * sessions, and nothing is typed or sent into them.
+   */
+  function reopenLostSplit(groupId: string, byItself = false): boolean {
+    const lost = lostSplits;
+    const group = lost?.groups.find((entry) => entry.id === groupId);
+    if (!repoPath || !lost || !group) return false;
+    // A tab of this dock may not have taken its slot yet, right after a start.
+    const running = Math.max(
+      $terminalSessions.length,
+      tabState.tabs.filter((tab) => tab.launcher !== "file" && tab.launcher !== "browser").length,
+    );
+    const plan = planReopen(lost, group, {
+      tabs: MAX_STRIP_TABS - tabState.tabs.length,
+      sessions: $terminalSessionLimit - running,
+      browser: $hostPlatform.browser_sessions,
+      launchers: new Set($terminalLaunchers.map((entry) => entry.id)),
+      reusable: reusableFileTabs(tabState, splitGroups),
+    });
+    if (!plan.ok) {
+      if (byItself) return false;
+      sessionError =
+        plan.reason === "launcher"
+          ? `Couldn't reopen this split: "${plan.label}" is not among the launchers saved in Settings.`
+          : plan.reason === "browser"
+            ? capacityTitleFor("browser")
+            : `Couldn't reopen this split: there is no room for all of its panes. ${
+                plan.reason === "tabs"
+                  ? `This repository's terminal holds at most ${MAX_STRIP_TABS} tabs — close ended ones first`
+                  : `At most ${$terminalSessionLimit} terminal sessions can be open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`
+              }.`;
+      return false;
+    }
+    const activeBefore = tabState.activeId;
+    const opened = openPanes(
+      plan.panes.map(({ leaf, reuseTabId }) => ({
+        launcher: leaf.launcher,
+        customLauncher: leaf.customLauncher,
+        label: leaf.name,
+        filePath: leaf.filePath,
+        checkout: leaf.checkout,
+        pinned: leaf.pinned,
+        reuseTabId,
+      })),
+    );
+    if (opened.length !== plan.panes.length) return false;
+    const tree = remapSplitTree(group.tree, new Map(plan.panes.map((pane, index) => [pane.leafId, opened[index]])));
+    if (!tree || tree.kind !== "branch") return false;
+    // By itself it takes the view only from the dock's own fresh shell, never
+    // from a tab the person or a request opened.
+    const before = tabState.tabs.find((tab) => tab.id === activeBefore);
+    const takesView = !byItself || !before || (before.launcher === "shell" && !before.customLauncher && !before.attachSessionId);
+    if (takesView) zoomedPaneId = null;
+    applyGroupsAndCoLocate(
+      upsertSplitGroup(splitGroups, tree, {
+        // Its own id: a saved group's number starts over with each page.
+        groupId: `reopened-${Date.now().toString(36)}-${++reopenSeq}`,
+        name: group.name,
+        activePaneId: opened[0],
+      }),
+      activateTab(tabState, takesView ? opened[0] : (activeBefore ?? opened[0])),
+    );
+    forgetLostSplit(groupId);
+    return true;
+  }
+
+  async function reopenFromMenu(groupId: string) {
+    const lost = lostSplits;
+    const group = lost?.groups.find((entry) => entry.id === groupId);
+    if (!lost || !group) return;
+    // Settings in another window may have removed the launcher since.
+    if (leafPaneIds(group.tree).some((id) => lost.leaves[id]?.customLauncher)) await terminalLaunchers.refresh();
+    recipesMenuOpen = false;
+    reopenLostSplit(groupId);
+  }
+
+  // Splits of shells and files, when the person chose to have them reopened.
+  // Asked once per start: changing the setting later opens nothing.
+  $effect(() => {
+    if (!autoReopenArmed || !visible || mode !== "shell" || !$detachedAdoptionSettled) return;
+    untrack(() => {
+      autoReopenArmed = false;
+      const lost = lostSplits;
+      if (!lost || $detachedAdoptionFailed || !reopenShells) return;
+      for (const group of lost.groups) if (opensByItself(lost, group)) reopenLostSplit(group.id, true);
+    });
+  });
   const splitSlotByTabId = $derived.by(() => {
     const map: Record<string, number> = {};
     allSplitLeafIds.forEach((id, index) => {
@@ -1468,9 +1623,14 @@
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
-      if (splitGroups.length > 0) return;
+      lostSplits = null;
       try {
         const stored = globalThis.localStorage?.getItem(key);
+        // Read before the first write of this page, which goes through `composeWithLost`.
+        lostSplits = parseLostGroups(stored);
+        // A host too slow to list its sessions may still be running them.
+        autoReopenArmed = $detachedAdoptionSettled;
+        if (splitGroups.length > 0) return;
         const parsed = parsePersistedSplitWorkspace(stored);
         if (!parsed || parsed.groups.length === 0) return;
         const paneIdMap = new Map<string, string>();
@@ -1590,6 +1750,7 @@
             usedCurrentTabs.add(fallbackExisting.id);
           }
         }
+        lostSplits = captureLostGroups(parsed, paneIdMap) ?? lostSplits;
         const restoredGroups = remapSplitGroups(parsed.groups, paneIdMap);
         if (restoredGroups.length > 0) {
           const targetGroup =
@@ -1652,6 +1813,7 @@
     const key = repoPath ? splitLayoutKey(repoPath) : null;
     const currentGroups = splitGroups;
     const currentActiveGroupId = activeGroup?.id ?? null;
+    const lost = lostSplits;
     if (pendingSplitWrite && pendingSplitWrite.key !== key) {
       flushPendingSplitPersist();
     }
@@ -1673,7 +1835,7 @@
         }
         pendingSplitWrite = null;
       }
-      const stripOnly = composeWorkspaceWithStrip(null, strip);
+      const stripOnly = composeWithLost(composeWorkspaceWithStrip(null, strip), lost);
       if (
         lastPersistedSplitKey !== key ||
         lastPersistedSplitJson !== stripOnly ||
@@ -1696,15 +1858,15 @@
       if (!draggingSash) structuralLeaves[tab.id] = structuralMeta;
     });
 
-    const serialized = composeWorkspaceWithStrip(
-      serializeSplitWorkspace(currentGroups, leaves, currentActiveGroupId),
-      strip,
+    const serialized = composeWithLost(
+      composeWorkspaceWithStrip(serializeSplitWorkspace(currentGroups, leaves, currentActiveGroupId), strip),
+      lost,
     );
     const structuralJson = draggingSash
       ? lastPersistedStructuralJson
-      : composeWorkspaceWithStrip(
-          serializeSplitWorkspace(currentGroups, structuralLeaves, currentActiveGroupId),
-          strip,
+      : composeWithLost(
+          composeWorkspaceWithStrip(serializeSplitWorkspace(currentGroups, structuralLeaves, currentActiveGroupId), strip),
+          lost,
         );
     const latestKey = pendingSplitWrite ? pendingSplitWrite.key : lastPersistedSplitKey;
     const latestSerialized = pendingSplitWrite
@@ -6611,17 +6773,20 @@
         <button
           bind:this={recipesAnchorEl}
           type="button"
-          class="gp-icon-btn"
+          class="gp-icon-btn relative"
           data-terminal-recipes-btn
           data-testid="terminal-recipes-btn"
           aria-haspopup="menu"
           aria-expanded={recipesMenuOpen}
           disabled={!repoPath}
-          title="Saved split-pane layout recipes"
+          title={recipesButtonTitle}
           aria-label="Saved split-pane layout recipes"
           onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
         >
           <Bookmark size={13} />
+          {#if lostSplits}
+            <span class="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-accent" aria-hidden="true" data-testid="terminal-recipes-lost-dot"></span>
+          {/if}
         </button>
         <div class="relative shrink-0" data-terminal-launcher>
           <button
@@ -8734,6 +8899,35 @@
         role="dialog"
         aria-label="Split-pane recipes"
       >
+        {#if lostSplits}
+          <div class="max-h-40 overflow-y-auto space-y-1" data-testid="terminal-lost-splits">
+            {#each lostSplits.groups as group (group.id)}
+              {@const what = describeLost(lostSplits, group)}
+              {@const note = lostGroupNote(lostSplits, group)}
+              <div class="flex items-start gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
+                <button
+                  type="button"
+                  class="flex-1 min-w-0 text-left"
+                  data-testid="terminal-lost-split-reopen"
+                  onclick={() => void reopenFromMenu(group.id)}
+                >
+                  <span class="block font-medium text-textPrimary">{lostSplits.groups.length === 1 ? "Reopen last split" : "Reopen split"}: {what}</span>
+                  {#if note}<span class="block text-micro text-textMuted">{note}</span>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="terminal-lost-split-forget"
+                  aria-label="Forget split {what}"
+                  onclick={() => forgetLostSplit(group.id)}
+                >
+                  Forget
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
         <div class="flex items-center justify-between gap-2">
           <span class="gp-label">Split-pane recipes</span>
           {#if splitRoot}

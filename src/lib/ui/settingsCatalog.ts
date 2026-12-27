@@ -867,7 +867,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-dock",
     section: "terminal",
     label: "Terminal dock & default new tab",
-    keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent",
+    keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent splits after a restart reopen restore layout panes",
   },
   {
     id: "terminal-type",
@@ -962,6 +962,7 @@ export const SECTION_RESET_FIELDS: Partial<
   views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
   terminal: [
     "terminalDockPosition",
+    "terminalReopenSplits",
     "terminalFontSize",
     "terminalScrollback",
     "terminalAgentScrollback",

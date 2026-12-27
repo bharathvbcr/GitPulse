@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { interfaceStore, type TerminalDockPosition } from "../../stores/interfaceStore";
+  import { interfaceStore, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
   import { SESSION_TYPES } from "../../terminal/tabs";
   import {
     TERMINAL_AGENT_SCROLLBACK_DEFAULT,
@@ -27,6 +27,11 @@
   const DOCK_POSITIONS: readonly { value: TerminalDockPosition; label: string; title: string }[] = [
     { value: "bottom", label: "Bottom", title: "Dock beneath the active workspace pane" },
     { value: "right", label: "Right", title: "Dock beside the active workspace pane" },
+  ];
+
+  const REOPEN_SPLITS: readonly { value: TerminalReopenSplits; label: string; title: string }[] = [
+    { value: "ask", label: "Offer to reopen", title: "Nothing opens until you choose it in the split layouts menu" },
+    { value: "shells", label: "Reopen shells", title: "Splits made only of shells and files open by themselves" },
   ];
 </script>
 
@@ -60,6 +65,18 @@
           <option value={st.kind}>{st.label}</option>
         {/each}
       </select>
+    </div>
+    <div class="flex items-center justify-between gap-4">
+      <div>
+        <div class="text-xs font-medium text-textPrimary">Splits after a restart</div>
+        <p class="text-micro text-textMuted">Reopen shells opens splits made only of shells and files by itself. Splits with an agent or a saved launcher always wait for you.</p>
+      </div>
+      <SettingSegment
+        options={REOPEN_SPLITS}
+        value={$interfaceStore.terminalReopenSplits}
+        ariaLabel="Splits after a restart"
+        onselect={(next) => interfaceStore.setTerminalReopenSplits(next)}
+      />
     </div>
   </section>
 {:else if part === "type"}
