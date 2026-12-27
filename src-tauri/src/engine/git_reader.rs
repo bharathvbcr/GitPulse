@@ -216,6 +216,19 @@ pub struct BlameLine {
     pub previous_path: Option<String>,
 }
 
+/// What a blame looks past, beyond git's defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlameOptions {
+    /// `-w`: a line whose whitespace alone changed keeps its earlier commit.
+    pub ignore_whitespace: bool,
+    /// Look past the commits listed in [`IGNORE_REVS_FILE`].
+    pub ignore_revs: bool,
+}
+
+/// The file at the repository root that lists commits blame should look past.
+/// The name is the convention GitHub and other tools read.
+pub const IGNORE_REVS_FILE: &str = ".git-blame-ignore-revs";
+
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
 ///
 /// A bare `String` could not say that what it carries is a prefix, so a
@@ -271,6 +284,9 @@ pub struct CommitBody {
     pub body: String,
 }
 
+/// The largest `commit.template` file [`GitReader::commit_template`] reads.
+const MAX_COMMIT_TEMPLATE: usize = 64 * 1024;
+
 /// How many commits one notes or bodies read may name: the hover card asks for one at a
 /// time, so this bounds a caller that asks for a whole history.
 pub const MAX_NOTES_BATCH: usize = 200;
@@ -278,9 +294,14 @@ pub const MAX_NOTES_BATCH: usize = 200;
 /// What a patch is read from: one commit against its first parent, or the
 /// direct change between two commits.
 #[derive(Debug, Clone, Copy)]
-enum PatchSource<'a> {
+pub(crate) enum PatchSource<'a> {
     Commit(&'a str),
-    Between { from: &'a str, to: &'a str },
+    Between {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// A `from...to` spec: what `to` changed since its merge base with `from`.
+    Range(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,6 +655,11 @@ pub struct FileBlob {
     /// content, `None` for a commit read, which is not a file on disk.
     #[serde(default)]
     pub disk_base: Option<String>,
+    /// Set when `base64` holds only the start of a binary file that is over
+    /// `budget::MAX_FILE_BYTES`. It changes when the file does, so a viewer can
+    /// tell a refresh from an edit; it is no digest and no save may rest on it.
+    #[serde(default)]
+    pub prefix_stamp: Option<String>,
 }
 
 pub struct GitReader;
@@ -646,6 +672,100 @@ const OWNERSHIP_DEADLINE: Duration = Duration::from_secs(10);
 
 fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
+}
+
+/// Most `git blame`s one ownership report runs at once: enough that a sample
+/// fits in [`OWNERSHIP_DEADLINE`] on a larger repository, few enough to leave
+/// spawn slots and cores for everything else being asked.
+const OWNERSHIP_BLAME_STREAMS: usize = 4;
+
+/// Runs `blame` on each of `files`, on up to `streams` threads that work as the
+/// calling one, and starts none after `deadline`. The answers are in the order
+/// of `files` whichever finished first; `None` is a file that was not started.
+fn blame_sample<T: Send>(
+    files: &[String],
+    streams: usize,
+    deadline: Instant,
+    blame: impl Fn(&str) -> T + Sync,
+) -> Vec<Option<T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<Option<T>>> = Mutex::new(files.iter().map(|_| None).collect());
+    let work = || {
+        while Instant::now() <= deadline {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(at) else { return };
+            let answer = blame(file);
+            answers.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(answer);
+        }
+    };
+    let streams = streams.min(files.len());
+    if streams < 2 {
+        work();
+    } else {
+        let caller = process::read_cancel::CallerScope::capture();
+        std::thread::scope(|scope| {
+            for _ in 0..streams {
+                scope.spawn(|| caller.run(work));
+            }
+        });
+    }
+    answers.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an ownership report keeps of one file's blame. Made where the blame
+/// ran, so the lines themselves are dropped before the next file is read.
+struct FileOwnership {
+    author_lines: HashMap<(String, String), usize>,
+    latest_timestamp: i64,
+    line_ages_days: Vec<u32>,
+    /// The blame was cut off at its byte cap or its deadline: a prefix of the
+    /// file, so every count built from it is a lower bound.
+    cut_short: bool,
+}
+
+/// Blames one file of an ownership sample. `None` when the blame failed.
+fn blame_ownership(
+    repo: &Path,
+    head: &str,
+    file_path: &str,
+    blame_cap: usize,
+    now_secs: i64,
+) -> Option<FileOwnership> {
+    let mut args = vec!["blame", "--porcelain", "-w"];
+    args.extend(mailmap_flag("blame"));
+    args.extend([head, "--", file_path]);
+    let (stdout, incomplete) = git_text_capped(repo, &args, blame_cap).ok()?;
+    let cut_short = incomplete.is_some();
+    // A prefix is kept as a lower bound (flagged); anything else the parser
+    // refuses is a failed blame, never a partial one.
+    let lines = parse_blame_porcelain(&stdout, cut_short).ok()?;
+    let mut file = FileOwnership {
+        author_lines: HashMap::new(),
+        latest_timestamp: 0,
+        line_ages_days: Vec::with_capacity(lines.len()),
+        cut_short,
+    };
+    for line in lines {
+        file.latest_timestamp = file.latest_timestamp.max(line.timestamp);
+        let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
+        file.line_ages_days.push(age_days);
+        *file
+            .author_lines
+            .entry((line.author_name, line.author_email))
+            .or_insert(0) += 1;
+    }
+    Some(file)
+}
+
+/// The author of the most lines. A tie goes to the first by name, then email:
+/// the map's own order differs from run to run.
+fn leading_author(
+    author_lines: HashMap<(String, String), usize>,
+) -> Option<((String, String), usize)> {
+    author_lines
+        .into_iter()
+        .min_by(|(a, a_lines), (b, b_lines)| b_lines.cmp(a_lines).then_with(|| a.cmp(b)))
 }
 
 /// Maximum commits a single pickaxe (`-S`/`-G`) walk requests before stopping.
@@ -1678,9 +1798,20 @@ impl GitReader {
         file_path: &str,
         revision: Option<&str>,
     ) -> Result<Vec<BlameLine>, CommandError> {
+        Self::get_file_blame_with(repo_path, file_path, revision, BlameOptions::default())
+    }
+
+    /// [`GitReader::get_file_blame`] looking past what `options` name.
+    pub fn get_file_blame_with(
+        repo_path: &str,
+        file_path: &str,
+        revision: Option<&str>,
+        options: BlameOptions,
+    ) -> Result<Vec<BlameLine>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let mut args: Vec<&str> = blame_args(&repo, options)?;
         if let Some(revision) = revision {
-            return blame_at_revision(&repo, file_path, revision);
+            return blame_at_revision(&repo, file_path, revision, args);
         }
         // Canonical join resolves existing prefixes through symlinks so a
         // symlinked directory cannot redirect the read outside the repository;
@@ -1703,11 +1834,8 @@ impl GitReader {
         // for every line). This Vec-only API cannot label a prefix as
         // incomplete, so hitting the cap must fail visibly instead of
         // returning partial data.
-        let result = git_text_capped(
-            &repo,
-            &["blame", "--porcelain", "--", file_path],
-            budget::MAX_BLAME_BYTES,
-        );
+        args.extend(["--", file_path]);
+        let result = git_text_capped(&repo, &args, budget::MAX_BLAME_BYTES);
         let (stdout, incomplete) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -1929,6 +2057,14 @@ impl GitReader {
                 args.extend(diff_filter);
                 args.extend([from, to]);
             }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--unified=3"]);
+                if ignore_whitespace {
+                    args.push("-w");
+                }
+                args.extend(diff_filter);
+                args.push(spec);
+            }
         }
         if !pathspecs.is_empty() {
             args.push("--");
@@ -1962,6 +2098,9 @@ impl GitReader {
             }
             PatchSource::Between { from, to } => {
                 args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", from, to]);
+            }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", spec]);
             }
         }
         let (stdout, cut) = git_text_capped(repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
@@ -2135,6 +2274,61 @@ impl GitReader {
             .collect())
     }
 
+    /// The text of the file `commit.template` names, for a new commit's message.
+    /// `None` when none is configured, or it holds nothing but comments.
+    ///
+    /// Comment lines are left out where git would drop them from an edited
+    /// message: the composer commits with `-m`, which keeps them. The file may
+    /// be anywhere the config says, so it must be a regular file of at most
+    /// [`MAX_COMMIT_TEMPLATE`]; one that is not, or that is missing, is an error.
+    pub fn commit_template(repo_path: &str) -> Result<Option<String>, CommandError> {
+        use crate::fs_entry::{read_bounded_regular, BoundedRead};
+        let repo = validate_repo_git_safe(repo_path)?;
+        let config = config_snapshot(&repo)?;
+        let set = |key: &str| {
+            config
+                .get(key)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        if set("commit.template").is_none() {
+            return Ok(None);
+        }
+        // Git expands `~/`, `~user/` and `%(prefix)/`.
+        let configured = git_text(
+            &repo,
+            &["config", "--type=path", "--get", "commit.template"],
+        )?;
+        let path = repo.join(configured.trim_end_matches(['\r', '\n']));
+        let refused = |why: String| {
+            CommandError::from(format!("The commit template {} {why}", path.display()))
+        };
+        let bytes = read_bounded_regular(&path, MAX_COMMIT_TEMPLATE).map_err(|error| {
+            refused(match error {
+                BoundedRead::Io(error) => format!("could not be read: {error}"),
+                BoundedRead::NotRegular => "is not a regular file".to_string(),
+                BoundedRead::TooLarge | BoundedRead::Grew => {
+                    format!("is larger than {} KiB", MAX_COMMIT_TEMPLATE / 1024)
+                }
+            })
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| refused("is not UTF-8 text".into()))?;
+        let keeps_comments = matches!(
+            set("commit.cleanup"),
+            Some("verbatim" | "whitespace" | "scissors")
+        );
+        let comment = set("core.commentstring")
+            .or_else(|| set("core.commentchar"))
+            .filter(|value| *value != "auto")
+            .unwrap_or("#");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| keeps_comments || !line.starts_with(comment))
+            .collect();
+        let kept = kept.join("\n");
+        Ok((!kept.trim().is_empty()).then(|| kept.trim_end().to_string()))
+    }
+
     /// The message body (everything after the summary line) of each of
     /// `commit_ids`, in input order: one `git log --no-walk` that reads the
     /// commit objects and nothing else. The hover card's read, kept apart
@@ -2205,7 +2399,7 @@ impl GitReader {
 
     /// One path of a patch from `source`, with renames and copies paired to
     /// their sources so the file reads as the rename it is.
-    fn file_diff_paired(
+    pub(crate) fn file_diff_paired(
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
@@ -2271,6 +2465,7 @@ impl GitReader {
             let whose = match source {
                 PatchSource::Commit(_) => "the commit's",
                 PatchSource::Between { .. } => "the comparison's",
+                PatchSource::Range(_) => "the range's",
             };
             payload.truncated = true;
             payload.truncation_reason.get_or_insert(format!(
@@ -2296,15 +2491,56 @@ impl GitReader {
         ignore_whitespace: bool,
     ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        Self::capped_diff(
+            &repo,
+            &Self::patch_args(PatchSource::Range(&spec), &[], None, ignore_whitespace),
+        )
+    }
+
+    /// The `from...to` argument of the range reads, once both ends are names
+    /// git cannot take for an option or a range of their own.
+    fn range_spec(from: &str, to: &str) -> Result<String, CommandError> {
         validate_ref_name(from)?;
         validate_ref_name(to)?;
-        let spec = format!("{}...{}", from, to);
-        let mut args = vec!["-c", "core.quotepath=off", "diff", "--unified=3"];
-        if ignore_whitespace {
-            args.push("-w");
-        }
-        args.push(&spec);
-        Self::capped_diff(&repo, &args)
+        Ok(format!("{from}...{to}"))
+    }
+
+    /// One file of [`Self::get_range_diff_with_options`], with a rename paired
+    /// to its source exactly as a commit's file is.
+    pub fn get_range_file_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Range(&spec),
+            file_path,
+            ignore_whitespace,
+        )
+    }
+
+    /// The files [`Self::get_range_diff`] changes, with their counts, capped
+    /// like a commit's list and saying so when it was cut.
+    pub fn get_range_files(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<CompareFiles, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::range_spec(from, to)?;
+        let args = ["diff", "--numstat", "-z", spec.as_str()];
+        let (stdout, cut) = git_text_capped(&repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
+        Ok(CompareFiles {
+            files: parse_numstat_files(&stdout),
+            truncated: cut.is_some(),
+            truncation_reason: cut.map(|reason| reason.describe()),
+        })
     }
 
     pub fn get_commit_files(
@@ -2354,6 +2590,20 @@ impl GitReader {
         }
     }
 
+    /// `file_path` as staged, which is what a staged diff shows: the working
+    /// tree may already hold later edits.
+    pub fn get_staged_file_content(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        sandbox_join(&repo, file_path)?;
+        let bytes = read_index_blob(&repo, file_path)?;
+        build_file_blob(file_path, &bytes, None)
+            .text
+            .ok_or_else(|| "File is binary".into())
+    }
+
     /// The editor open: the blob carries `disk_base`, the version a save of
     /// the draft is judged against, so it names the very bytes the user saw
     /// and is computed eagerly here.
@@ -2394,6 +2644,15 @@ impl GitReader {
         } else {
             match sandbox_join_canonical(&repo, file_path) {
                 Ok(dest) if dest.exists() => {
+                    // Only the viewer (which asks for a base) can show a
+                    // prefix; every other reader still gets the size error.
+                    if with_base {
+                        if let Some(blob) =
+                            crate::engine::asset_read::oversized_binary_blob(file_path, &dest)?
+                        {
+                            return Ok(blob);
+                        }
+                    }
                     let bytes = read_working_tree_file(&dest, MAX_WORKING_TREE_BYTES)?;
                     if with_base {
                         disk_base = Some(crate::diff::content_token(Some(&bytes)));
@@ -3130,73 +3389,44 @@ impl GitReader {
 
         let deadline = started + ownership_deadline();
         let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
-        let mut author_last_seen: HashMap<String, i64> = HashMap::new();
         let mut line_ages_days: Vec<u32> = Vec::new();
         let mut age_dist = CodeAgeDistribution::default();
         let mut orphaned_files: Vec<OrphanedFile> = Vec::new();
         let mut scanned_files = 0;
-        // A blame cut off at its byte cap or its deadline is a prefix of the
-        // file, so every count built from it is a lower bound.
         let mut blame_cut_short = false;
         let mut scanned_lines = 0;
         let mut deadline_hit = false;
         let mut blame_failed = false;
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
+        // One slot of this class stays free for whatever else is being asked.
+        let streams = process::class_slots()
+            .saturating_sub(1)
+            .clamp(1, OWNERSHIP_BLAME_STREAMS);
+        let blamed = blame_sample(&selected_files, streams, deadline, |file_path| {
+            blame_ownership(repo, head, file_path, blame_cap, now_secs)
+        });
+
+        for (file_path, answer) in selected_files.into_iter().zip(blamed) {
+            let Some(answer) = answer else {
                 deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
-                }
-                Err(_) => {
-                    blame_failed = true;
-                    continue;
-                }
+                continue;
             };
-
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
+            let Some(file) = answer else {
                 blame_failed = true;
                 continue;
             };
-            if lines.is_empty() {
+            blame_cut_short |= file.cut_short;
+            if file.line_ages_days.is_empty() {
                 continue;
             }
 
             scanned_files += 1;
-            scanned_lines += lines.len();
+            scanned_lines += file.line_ages_days.len();
 
-            let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
-            let mut file_latest_ts = 0i64;
-
-            for line in lines {
-                let author_key = (line.author_name.clone(), line.author_email.clone());
-                *author_lines.entry(author_key.clone()).or_insert(0) += 1;
-                *file_author_lines.entry(author_key).or_insert(0) += 1;
-
-                let last = author_last_seen
-                    .entry(line.author_email.clone())
-                    .or_insert(0);
-                if line.timestamp > *last {
-                    *last = line.timestamp;
-                }
-                if line.timestamp > file_latest_ts {
-                    file_latest_ts = line.timestamp;
-                }
-
-                let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
-                line_ages_days.push(age_days);
-
+            for (author, count) in &file.author_lines {
+                *author_lines.entry(author.clone()).or_insert(0) += count;
+            }
+            for &age_days in &file.line_ages_days {
                 age_dist.total_lines += 1;
                 if age_days < 30 {
                     age_dist.fresh_lines += 1;
@@ -3210,18 +3440,17 @@ impl GitReader {
                     age_dist.ancient_lines += 1;
                 }
             }
+            line_ages_days.extend(file.line_ages_days);
 
-            if let Some(((p_name, p_email), count)) =
-                file_author_lines.into_iter().max_by_key(|(_, c)| *c)
-            {
-                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
+            if let Some(((p_name, p_email), count)) = leading_author(file.author_lines) {
+                let days_since_commit = (now_secs.saturating_sub(file.latest_timestamp)) / 86400;
                 if days_since_commit >= 180 {
                     orphaned_files.push(OrphanedFile {
                         path: file_path,
                         primary_author: p_name,
                         author_email: p_email,
                         lines_count: count,
-                        last_commit_timestamp: file_latest_ts,
+                        last_commit_timestamp: file.latest_timestamp,
                     });
                 }
             }
@@ -3244,7 +3473,11 @@ impl GitReader {
             })
             .collect();
 
-        primary_authors.sort_by_key(|a| std::cmp::Reverse(a.lines_owned));
+        primary_authors.sort_by(|a, b| {
+            (b.lines_owned.cmp(&a.lines_owned))
+                .then_with(|| a.author_name.cmp(&b.author_name))
+                .then_with(|| a.author_email.cmp(&b.author_email))
+        });
 
         let mut bus_factor = 0;
         let mut cumulative = 0;
@@ -5351,13 +5584,36 @@ pub(crate) fn list_against(
 ) -> Result<AheadBehindListing, CommandError> {
     let fields = query.fields.split("%00").count();
     if query.command == ["for-each-ref"] && query.fields == BRANCH_LIST_FORMAT {
-        if let crate::engine::gix_refs::GixRead::Value((text, measured)) =
-            crate::engine::gix_refs::list_branches_payload(repo, base_oid)?
-        {
+        // Kept under the git route's own argv and namespaces, as the ref
+        // decorations are (68f765f2): whichever route answered, a refresh
+        // over refs that stand still walks no ahead/behind again. Either
+        // route may serve the other's entry. For one stamped state the
+        // in-process route answers every time or falls back every time,
+        // apart from a transient read error, so in practice each entry is
+        // served to the route that wrote it.
+        let format_arg = match base_oid {
+            Some(base) => format!("--format={}%00%(ahead-behind:{base})", query.fields),
+            None => format!("--format={}", query.fields),
+        };
+        let mut args: Vec<&str> = query.command.to_vec();
+        args.push(format_arg.as_str());
+        args.extend_from_slice(query.patterns);
+        let mut in_process = true;
+        let text = ref_cache::through(repo, query.namespaces, &args, || {
+            match crate::engine::gix_refs::list_branches_payload(repo, base_oid)? {
+                crate::engine::gix_refs::GixRead::Value((text, _)) => Ok((text, true)),
+                // Not kept: the git route below answers, and keeps, instead.
+                crate::engine::gix_refs::GixRead::Fallback(_) => {
+                    in_process = false;
+                    Ok((String::new(), false))
+                }
+            }
+        })?;
+        if in_process {
             return Ok(AheadBehindListing {
                 text,
                 fields,
-                measured,
+                measured: base_oid.is_some(),
             });
         }
     } else if query.command == ["for-each-ref"] && query.fields == "%(objectname)" {
@@ -6117,7 +6373,7 @@ fn ls_tree_records(
 /// Index blob for a missing working-tree path. Never concatenates the path
 /// into a `git show` object name (`:path` / `:0:path`): those DWIM globs and
 /// revisions, and a missing glob exits 0 with empty stdout.
-fn read_index_blob(repo: &Path, file_path: &str) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn read_index_blob(repo: &Path, file_path: &str) -> Result<Vec<u8>, CommandError> {
     let entries = ls_files_stage_records(repo, file_path)?;
     let entry = stage0_blob(&entries, file_path)?;
     read_sized_blob(repo, &entry.oid)
@@ -7141,7 +7397,25 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
         return Err("Expected a regular working-tree file".into());
     }
     check_working_tree_size(path, max_bytes)?;
-    // Pinned: the checks above resolved the parent chain by name, so a
+    let file = open_regular_pinned(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read from disk: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "file exceeds the {} MB working-tree size limit",
+            max_bytes / (1024 * 1024)
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// Opens a validated working-tree path for reading: a regular file, reached
+/// through no link.
+pub(crate) fn open_regular_pinned(path: &Path) -> Result<std::fs::File, CommandError> {
+    // Pinned: the caller's checks resolved the parent chain by name, so a
     // directory swapped for a link since then must not redirect this open.
     let file = crate::fs_entry::open_nofollow_pinned(path)
         .map_err(|e| format!("Cannot open file: {e}"))?;
@@ -7158,18 +7432,7 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
     if is_link || !file_meta.is_file() {
         return Err("Expected a regular working-tree file".into());
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read from disk: {e}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "file exceeds the {} MB working-tree size limit",
-            max_bytes / (1024 * 1024)
-        )
-        .into());
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
 /// Pure parser for NUL-separated `ls-files -z` output.
@@ -7274,12 +7537,34 @@ pub(crate) fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
     records
 }
 
-/// [`GitReader::get_file_blame`] at a revision: peel to a commit oid, then
-/// blame the path as recorded in that commit.
+/// The start of the `git blame` command line for `options`, up to the revision
+/// and path. git reads [`IGNORE_REVS_FILE`] relative to the repository root,
+/// where it runs. The file is checked first, so a repository without one is
+/// told so rather than shown git's words about a file nobody named.
+fn blame_args(repo: &Path, options: BlameOptions) -> Result<Vec<&'static str>, CommandError> {
+    let mut args = vec!["blame", "--porcelain"];
+    if options.ignore_whitespace {
+        args.push("-w");
+    }
+    if options.ignore_revs {
+        if !sandbox_join_canonical(repo, IGNORE_REVS_FILE)?.is_file() {
+            return Err(format!(
+                "Blame unavailable: this repository has no {IGNORE_REVS_FILE} file listing commits to ignore"
+            )
+            .into());
+        }
+        args.extend(["--ignore-revs-file", IGNORE_REVS_FILE]);
+    }
+    Ok(args)
+}
+
+/// [`GitReader::get_file_blame_with`] at a revision: peel to a commit oid, then
+/// blame the path as recorded in that commit. `args` is [`blame_args`]'s.
 fn blame_at_revision(
     repo: &Path,
     file_path: &str,
     revision: &str,
+    args: Vec<&str>,
 ) -> Result<Vec<BlameLine>, CommandError> {
     crate::engine::git_writer::validate_oid_or_revision(revision)?;
     // Lexical containment only: the path is read from a tree object, never
@@ -7293,11 +7578,9 @@ fn blame_at_revision(
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
     // Same literal-path note as the working-tree form: `git blame` takes a
     // path, not a pathspec, and rejects `:(literal)` magic.
-    let (stdout, incomplete) = git_text_capped(
-        repo,
-        &["blame", "--porcelain", oid, "--", file_path],
-        budget::MAX_BLAME_BYTES,
-    )?;
+    let mut args: Vec<&str> = args;
+    args.extend([oid, "--", file_path]);
+    let (stdout, incomplete) = git_text_capped(repo, &args, budget::MAX_BLAME_BYTES)?;
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
@@ -7607,7 +7890,7 @@ fn parse_blame_previous(rest: &str, oid_len: Option<usize>) -> Option<(String, S
 /// Reverses git's `quote_c_style`: a double-quoted string with `\a \b \t \n
 /// \v \f \r \" \\` escapes and `\ooo` octal bytes. `None` for anything that is
 /// not a well-formed quoted name, so a malformed path never becomes a target.
-fn unquote_c_style(quoted: &str) -> Option<String> {
+pub(crate) fn unquote_c_style(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
     let bytes = inner.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -7866,7 +8149,7 @@ fn parse_numstat_with_issues(stdout: &str) -> NumstatParse {
 /// Same wire format as [`parse_numstat`], but every record becomes a
 /// [`CommitFileChange`]; renames are reported once under their post-image
 /// path with status "R", binary files keep status "B".
-fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
+pub(crate) fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
     parse_numstat_records(stdout)
         .records
         .into_iter()
@@ -8917,6 +9200,7 @@ pub(crate) fn build_file_blob(
         },
         eol: (!is_binary).then(|| text_shape::line_ending(bytes)),
         disk_base,
+        prefix_stamp: None,
     }
 }
 
@@ -8939,7 +9223,7 @@ fn mime_from_path(path: &str) -> String {
     .to_string()
 }
 
-fn b64_encode(bytes: &[u8]) -> String {
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let capacity = 4 * bytes.len().div_ceil(3);
     let mut out = String::with_capacity(capacity);
@@ -11805,20 +12089,25 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(output.status.success());
         crate::test_support::trust_repo(dir.path());
 
-        // Sparse 64 MiB+1 file: get_file_blob must reject on metadata before
-        // attempting the (never-materialized) read.
+        // Sparse 64 MiB+1 file: every reader but the viewer must reject on
+        // metadata before attempting the (never-materialized) read; the viewer
+        // gets only the first bytes.
         let big = dir.path().join("big.bin");
         std::fs::File::create(&big)
             .unwrap()
             .set_len(MAX_WORKING_TREE_BYTES + 1)
             .unwrap();
-        let err = GitReader::get_file_blob(&dir.path().to_string_lossy(), "big.bin", None)
+        let root = dir.path().to_string_lossy();
+        let err = GitReader::get_file_blob_view(&root, "big.bin", None)
             .expect_err("oversized working-tree file");
         assert!(
             err.contains("working-tree size limit"),
             "got: {err}",
             err = err.message()
         );
+        let blob = GitReader::get_file_blob(&root, "big.bin", None).unwrap();
+        assert!(blob.is_binary && blob.prefix_stamp.is_some() && blob.disk_base.is_none());
+        assert_eq!(blob.base64.unwrap().len(), (16usize * 1024).div_ceil(3) * 4);
     }
 
     /// Coverage.py reports `SF:__main__.py` for `python -m` runs. That path is
@@ -12101,6 +12390,26 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "got: {err}",
             err = err.message()
         );
+    }
+
+    #[test]
+    fn staged_file_content_is_the_index_not_the_working_tree() {
+        let dir = init_git_repo();
+        seed_commit(dir.path());
+        write_and_add_literal(dir.path(), "staged.txt", b"staged one\nstaged two\n");
+        std::fs::write(dir.path().join("staged.txt"), b"edited since\n").unwrap();
+        let repo = dir.path().to_string_lossy();
+
+        assert_eq!(
+            GitReader::get_staged_file_content(&repo, "staged.txt").expect("staged text"),
+            "staged one\nstaged two\n"
+        );
+        assert_eq!(
+            GitReader::get_file_content(&repo, "staged.txt", None).expect("working tree text"),
+            "edited since\n"
+        );
+        assert!(GitReader::get_staged_file_content(&repo, "missing.txt").is_err());
+        assert!(GitReader::get_staged_file_content(&repo, "../outside.txt").is_err());
     }
 
     #[test]
@@ -13766,6 +14075,121 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             );
         }
         assert!(GitReader::get_compare_file_diff(path, &head, &head, "../escape").is_err());
+    }
+
+    /// The range file list and one-file read keep the merge-base meaning of the
+    /// range diff: work the base branch gained later is in neither.
+    #[test]
+    fn range_files_and_file_diff_start_at_the_merge_base() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "base"]);
+        git_in(dir.path(), &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(dir.path().join("feat.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "  base\nfeat edit\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "feat work"]);
+        git_in(dir.path(), &["checkout", "-q", "main"]);
+        std::fs::write(dir.path().join("upstream.txt"), "upstream\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "main work"]);
+
+        let files = GitReader::get_range_files(path, "main", "feat").expect("range files");
+        let mut names: Vec<&str> = files.files.iter().map(|f| f.path.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["feat.txt", "shared.txt"]);
+        assert!(!files.truncated && files.truncation_reason.is_none());
+        let added = files.files.iter().find(|f| f.path == "feat.txt").unwrap();
+        assert_eq!((added.additions, added.deletions), (2, 0));
+
+        let one =
+            GitReader::get_range_file_diff_with_options(path, "main", "feat", "shared.txt", false)
+                .expect("one file")
+                .text;
+        assert!(one.contains("+feat edit") && one.contains("-base"), "{one}");
+        assert!(
+            !one.contains("feat.txt") && !one.contains("upstream.txt"),
+            "{one}"
+        );
+        let ignoring =
+            GitReader::get_range_file_diff_with_options(path, "main", "feat", "shared.txt", true)
+                .expect("one file, whitespace ignored")
+                .text;
+        assert!(
+            ignoring.contains("+feat edit") && !ignoring.contains("-base"),
+            "{ignoring}"
+        );
+    }
+
+    /// A file renamed on the branch reads as the rename it is, through the same
+    /// pairing a commit's file uses.
+    #[test]
+    fn range_file_diff_pairs_a_rename_with_its_source() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "old"]);
+        git_in(dir.path(), &["checkout", "-q", "-b", "feat"]);
+        git_in(dir.path(), &["mv", "old.txt", "new name.txt"]);
+        std::fs::write(dir.path().join("other.txt"), "o\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "rename"]);
+
+        let one = GitReader::get_range_file_diff_with_options(
+            path,
+            "main",
+            "feat",
+            "new name.txt",
+            false,
+        )
+        .expect("renamed file")
+        .text;
+        assert!(one.contains("rename from old.txt"), "{one}");
+        assert!(!one.contains("new file mode"), "{one}");
+        assert!(!one.contains("other.txt"), "{one}");
+
+        let files = GitReader::get_range_files(path, "main", "feat").expect("files");
+        let renamed = files
+            .files
+            .iter()
+            .find(|f| f.path == "new name.txt")
+            .expect("listed");
+        assert_eq!(renamed.status_code, "R");
+    }
+
+    /// An option-shaped end, a range as an end and a path outside the
+    /// repository are refused before git runs.
+    #[test]
+    fn range_file_reads_refuse_bad_ends_and_paths() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "a"]);
+        for bad in ["--output=x", "a..b", ""] {
+            for (from, to) in [(bad, "main"), ("main", bad)] {
+                assert!(
+                    GitReader::get_range_files(path, from, to).is_err(),
+                    "{bad:?}"
+                );
+                assert!(
+                    GitReader::get_range_file_diff_with_options(path, from, to, "a.txt", false)
+                        .is_err(),
+                    "{bad:?}"
+                );
+            }
+        }
+        assert!(GitReader::get_range_file_diff_with_options(
+            path,
+            "main",
+            "main",
+            "../escape",
+            false
+        )
+        .is_err());
     }
 
     /// Notes come back in input order, one row per id, `None` where a commit
@@ -17633,6 +18057,52 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
             .collect()
     }
 
+    #[test]
+    fn commit_template_is_read_as_git_would_offer_it() {
+        // A repository per case: each is one configuration, read once.
+        let read = |config: &[(&str, &str)], content: &[u8]| {
+            let dir = init_repo_with_remotes(&[], "main");
+            std::fs::write(dir.path().join("message.txt"), content).unwrap();
+            for (key, value) in config {
+                git_in(dir.path(), &["config", key, value]);
+            }
+            GitReader::commit_template(dir.path().to_str().unwrap())
+        };
+        let template = ("commit.template", "message.txt");
+        let text = b"\n# Say why\r\nWhy:\n; Refs\n# end\n";
+
+        assert_eq!(read(&[], text).unwrap(), None, "none is configured");
+        assert_eq!(
+            read(&[template], text).unwrap().as_deref(),
+            Some("\nWhy:\n; Refs"),
+            "relative to the repository, without its comments"
+        );
+        assert_eq!(
+            read(&[template, ("core.commentChar", ";")], text)
+                .unwrap()
+                .as_deref(),
+            Some("\n# Say why\nWhy:\n# end")
+        );
+        assert_eq!(
+            read(&[template, ("commit.cleanup", "whitespace")], text)
+                .unwrap()
+                .as_deref(),
+            Some("\n# Say why\nWhy:\n; Refs\n# end")
+        );
+        assert_eq!(read(&[template], b"# only\n\n# comments\n").unwrap(), None);
+
+        let refused = |config: &[(&str, &str)], content: &[u8]| {
+            read(config, content)
+                .expect_err("must be refused")
+                .into_message()
+        };
+        let too_large = vec![b'a'; MAX_COMMIT_TEMPLATE + 1];
+        assert!(refused(&[template], &too_large).contains("larger than 64 KiB"));
+        assert!(refused(&[template], b"\xff\xfe").contains("not UTF-8"));
+        assert!(refused(&[("commit.template", ".git")], text).contains("not a regular file"));
+        assert!(refused(&[("commit.template", "gone.txt")], text).contains("could not be read"));
+    }
+
     /// One click on a commit used to cost two sequential `git show` children
     /// (metadata, then numstat), each waiting on the spawn gate.
     #[test]
@@ -19917,6 +20387,84 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             });
         }
 
+        /// Blamed one file at a time, a larger sample ran into the deadline.
+        #[test]
+        fn a_sample_is_blamed_several_files_at_once_as_the_caller() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let files: Vec<String> = (0..9).map(|n| format!("f{n}")).collect();
+            let running = AtomicUsize::new(0);
+            let deadline = Instant::now() + UNHURRIED;
+            let answers = process::run_as_user_action(|| {
+                blame_sample(&files, 3, deadline, |file| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    // Three starts are only seen by the first file if the
+                    // second and third were started before it finished.
+                    let together = crate::test_support::wait_until(Duration::from_secs(20), || {
+                        running.load(Ordering::SeqCst) >= 3
+                    });
+                    (
+                        file.to_string(),
+                        together,
+                        process::current_admission() == process::Admission::Interactive,
+                    )
+                })
+            });
+            let expected: Vec<_> = files
+                .iter()
+                .map(|file| Some((file.clone(), true, true)))
+                .collect();
+            assert_eq!(answers, expected, "in the order asked");
+        }
+
+        #[test]
+        fn a_sample_starts_no_blame_after_its_deadline() {
+            let files: Vec<String> = (0..9).map(|n| format!("f{n}")).collect();
+            let passed = Instant::now();
+            // Past the instant itself, on a clock that may tick coarsely.
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(20),
+                || Instant::now() > passed
+            ));
+            let answers = blame_sample(&files, 3, passed, |_| panic!("started a blame"));
+            assert_eq!(answers, vec![None::<()>; 9]);
+        }
+
+        /// Authors with the same number of lines were listed in the order of a
+        /// hash map, which differs from one run to the next.
+        #[test]
+        fn authors_with_equal_lines_are_listed_by_name() {
+            let dir = init_repo_with_remotes(&[], "main");
+            let names = ["Hal", "Bea", "Gus", "Ann", "Fay", "Cal", "Eve", "Dan"];
+            let mut tied = HashMap::new();
+            for name in names {
+                write(dir.path(), &format!("{name}.rs"), &lines(3, name));
+                commit_as(
+                    dir.path(),
+                    "feat: x",
+                    &format!("{name} <{name}@example.com>"),
+                );
+                tied.insert((name.to_string(), format!("{name}@example.com")), 3);
+            }
+            let report =
+                unhurried(|| GitReader::knowledge_report(dir.path().to_str().unwrap(), None))
+                    .expect("report");
+            let mut sorted = names;
+            sorted.sort_unstable();
+            let listed: Vec<&str> = report
+                .primary_authors
+                .iter()
+                .map(|a| a.author_name.as_str())
+                .collect();
+            assert_eq!(listed, sorted, "{report:?}");
+            assert_eq!((report.scanned_files, report.scanned_lines), (8, 24));
+
+            let ((leader, _), count) = leading_author(tied.clone()).expect("a leader");
+            assert_eq!((leader.as_str(), count), ("Ann", 3));
+            tied.insert(("Zoe".to_string(), String::new()), 4);
+            let ((leader, _), count) = leading_author(tied).expect("a leader");
+            assert_eq!((leader.as_str(), count), ("Zoe", 4));
+        }
+
         /// More than OWNERSHIP_CHURN_COMMITS commits: a file that was busy
         /// only before the window ranks as untouched. One log walk cannot see
         /// further, so the report says the ranking saw a capped history; a
@@ -21622,5 +22170,54 @@ mod relocated_cli_cycle_tests {
             "unexpected error: {}",
             err.message()
         );
+    }
+
+    #[test]
+    fn blame_looks_past_whitespace_and_the_listed_commits_only_when_asked() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let commit = |text: &str, message: &str| {
+            std::fs::write(root.join("f.txt"), text).unwrap();
+            git_in(root, &["add", "-A"]);
+            git_in(root, &["commit", "-q", "-m", message]);
+            git_text(root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let first = commit("one\ntwo\n", "create");
+        let indent = commit("one\n    two\n", "indent");
+        let whitespace = BlameOptions {
+            ignore_whitespace: true,
+            ..BlameOptions::default()
+        };
+        let revs = BlameOptions {
+            ignore_revs: true,
+            ..BlameOptions::default()
+        };
+        for revision in [None, Some("HEAD")] {
+            let second_line = |options| {
+                GitReader::get_file_blame_with(path, "f.txt", revision, options)
+                    .map(|lines| lines[1].commit_id.clone())
+            };
+            std::fs::write(
+                root.join(IGNORE_REVS_FILE),
+                format!("# formatting\n{indent}\n"),
+            )
+            .unwrap();
+            assert_eq!(second_line(BlameOptions::default()).unwrap(), indent);
+            assert_eq!(second_line(whitespace).unwrap(), first);
+            assert_eq!(second_line(revs).unwrap(), first);
+
+            // Asked for and absent is an answer, not a plain blame.
+            std::fs::remove_file(root.join(IGNORE_REVS_FILE)).unwrap();
+            let error = second_line(revs).expect_err("no list to read");
+            assert!(
+                error.message().contains(IGNORE_REVS_FILE),
+                "{}",
+                error.message()
+            );
+        }
     }
 }

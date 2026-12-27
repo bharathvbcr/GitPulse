@@ -532,6 +532,93 @@ fn future_stamped_events_are_never_pruned() {
     assert_eq!(event_count(&repo), 30);
 }
 
+/// The last connection to close removes `-shm`. A writer that saw it a moment
+/// before and then resolves its path finds nothing, which is an absent file and
+/// not an unreadable one.
+#[test]
+fn a_state_file_that_vanishes_while_it_is_checked_is_absent() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        std::fs::remove_file(path).unwrap();
+        std::fs::canonicalize(path)
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 1, "the second look already finds no file");
+}
+
+/// Looking again is not trusting what is there now: a link that leads nowhere
+/// also resolves to "not found", and SQLite would create its target.
+#[cfg(unix)]
+#[test]
+fn a_link_that_replaces_a_vanished_state_file_is_refused() {
+    let (dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let nowhere = dir.path().join("nowhere");
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(&nowhere, path).unwrap();
+        std::fs::canonicalize(path)
+    });
+    assert_eq!(found.unwrap_err().code, "state_path_symlink");
+}
+
+/// A file that is back at every look and gone at every resolution ends the
+/// check with an error instead of holding the writer.
+#[test]
+fn a_state_file_that_never_settles_is_an_error() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+        Err(std::io::ErrorKind::NotFound.into())
+    });
+    assert_eq!(found.unwrap_err().code, "state_path_changed");
+}
+
+/// Windows answers with a name of its own for a file that is deleted while its path
+/// is resolved. That file is gone; the next look says what is there now. A path that
+/// only looks similar is outside the repository like any other.
+#[cfg(windows)]
+#[test]
+fn a_state_file_deleted_while_windows_resolves_it_is_absent() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    let check = |answer: &str| {
+        std::fs::write(&shm, b"").unwrap();
+        checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+            std::fs::remove_file(path).unwrap();
+            Ok(answer.into())
+        })
+    };
+    for gone in [
+        r"\\?\C:\$Extend\$Deleted\000500000000B31853FE9168",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000001}\$Extend\$Deleted\0005",
+    ] {
+        assert!(check(gone).unwrap().is_none(), "{gone}");
+    }
+    for outside in [
+        r"\\?\C:\elsewhere\$Extend\$Deleted\0005",
+        r"\\?\C:\$Extend\$Deleted",
+        r"\\?\C:\$Extend\$Deleted\0005\below",
+        r"\\?\C:\$Extend\other\0005",
+    ] {
+        assert_eq!(
+            check(outside).unwrap_err().code,
+            "state_path_escape",
+            "{outside}"
+        );
+    }
+}
+
 /// Several writers meeting a ledger that does not exist yet all open it. The
 /// journal-mode switch to WAL can answer `database is locked` at once, without
 /// consulting the busy handler, when another connection is switching the same
@@ -558,4 +645,27 @@ fn writers_racing_to_create_one_ledger_all_open_it() {
             assert_eq!(result.join().unwrap(), Ok(()), "round {round}");
         }
     }
+}
+
+/// SQLite deletes the `-wal` when the last connection closes. A writer whose
+/// check of that file meets the deletion finds no file, not an unreadable one.
+#[test]
+fn a_wal_deleted_while_it_is_checked_counts_as_absent() {
+    let (_dir, repo) = repo_dir();
+    let state = Path::new(&repo).join(".devcouncil");
+    std::fs::create_dir_all(&state).unwrap();
+    let wal = state.join("ledger.sqlite-wal");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&wal, b"").unwrap();
+                let _ = std::fs::remove_file(&wal);
+            }
+        });
+        let failed = (0..20_000)
+            .find_map(|_| checked_state_file_metadata(&wal, Some(Path::new(&repo))).err());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
 }

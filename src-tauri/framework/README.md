@@ -68,6 +68,26 @@ not published upstream releases.
   `default_vbox` instead of `unimplemented!()`, because callers already treat an
   error as "no GTK window" and the panic aborted every Linux mock app that built
   a window with a menu.
+- `Builder::on_web_content_process_terminate`, which upstream gates to macOS and
+  iOS, also runs on Linux and the BSDs: WRY gains
+  `WebViewBuilderExtUnix::with_on_web_content_process_terminate_handler`, connected
+  to WebKitGTK's `web-process-terminated` signal, and the Tauri crates widen their
+  gates to match, so a crashed page is reloaded instead of staying blank. Without a
+  hook, `tauri-runtime-wry` reloads the page as it does on macOS. Retire this change
+  when upstream wires the signal. `src-tauri/tests/gtk_runtime.rs` ends a real web
+  process to cover it.
+- `tauri`'s Rust event listeners (`src/event/listener.rs`) hear every event. Upstream
+  queues what is sent while another event is being handled, and runs the queue only
+  after a later event that has a Rust listener, so an event could wait for good; a
+  queued listener change could too. The emit that is under way now runs whatever was
+  queued, oldest first, before it finishes, and nothing is queued when no emit is
+  under way. Once it has taken over 64 actions, each further call on another thread waits
+  up to 10 ms for it to end before it is queued. That slows such threads down, so the
+  queue can empty; it is no limit on how long the emit under way runs. As upstream, an
+  event that was queued reaches Rust listeners without its target filter; the webviews'
+  listeners keep theirs. `event_delivery` in
+  `src-tauri/tests/desktop_menu_integration.rs` covers it. Retire this change when
+  upstream stops leaving events in that queue.
 - WRY keeps its GTK lint allows (`#![allow(deprecated)]` in `webkitgtk/mod.rs` and
   `synthetic_mouse_events.rs`, the two `check-cfg` entries in `Cargo.toml`), its
   `wkwebview/download.rs` `unused_variables` allow (a release build sees `error`

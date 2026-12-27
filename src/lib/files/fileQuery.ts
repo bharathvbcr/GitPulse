@@ -120,7 +120,8 @@ interface UnwrappedPathCandidate {
   column: number | null;
 }
 
-function stripLocationSuffix(input: string, allowBareWord: boolean): {
+/** Splits a trailing `:line` or `:line:column` off a path. */
+export function stripLocationSuffix(input: string, allowBareWord: boolean): {
   text: string;
   line: number | null;
   column: number | null;

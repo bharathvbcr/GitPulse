@@ -27,25 +27,41 @@
   let importJson = $state("");
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
+  let busy = $state(false);
 
   /** The feature store's own refusal, or a fallback when it gave none. */
   function featureFailure(): string {
     return $featureStore.error ?? "Feature settings could not be saved.";
   }
 
+  /** Runs one change at a time, so a second click cannot start another over it. */
+  async function guarded(action: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    statusMsg = null;
+    errorMsg = null;
+    try {
+      await action();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function applyPreset(id: string) {
     const preset = WORKSPACE_PRESETS.find((p) => p.id === id);
     if (!preset) return;
-    statusMsg = null;
-    errorMsg = null;
-    // What is turned off is Rust's to store, so it goes first: when it is
-    // refused nothing of the preset is applied, and the person is told.
-    if (!(await featureStore.save(preset.disabledFeatures))) {
-      errorMsg = `"${preset.name}" was not applied: ${featureFailure()}`;
-      return;
-    }
-    interfaceStore.applySettingsPatch(preset.prefsPatch);
-    statusMsg = `Applied "${preset.name}" preset.`;
+    await guarded(async () => {
+      // What is turned off is Rust's to store, so it goes first: when it is
+      // refused nothing of the preset is applied, and the person is told.
+      if (!(await featureStore.save(preset.disabledFeatures))) {
+        errorMsg = `"${preset.name}" was not applied: ${featureFailure()}`;
+        return;
+      }
+      interfaceStore.applySettingsPatch(preset.prefsPatch);
+      statusMsg = `Applied "${preset.name}" preset.`;
+    });
   }
 
   function exportProfile() {
@@ -55,10 +71,8 @@
     errorMsg = null;
   }
 
-  async function importProfile() {
-    errorMsg = null;
-    statusMsg = null;
-    try {
+  function importProfile() {
+    return guarded(async () => {
       const parsed = JSON.parse(importJson);
       const res = validateProfileImport(parsed);
       if (!res.ok) {
@@ -84,9 +98,7 @@
         res.skippedFields.length > 0
           ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
           : `Imported "${res.name}".`;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
   }
 
   async function handleExportTools() {
@@ -101,20 +113,17 @@
     }
   }
 
-  async function handleImportTools() {
-    errorMsg = null;
-    try {
+  function handleImportTools() {
+    return guarded(async () => {
       const parsed = JSON.parse(importJson) as Record<string, unknown>;
       await importToolsConfig(parsed);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
   }
 </script>
 
 {#snippet feedback()}
-  {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
+  {#if statusMsg}<div role="status" class="text-micro text-ok">{statusMsg}</div>{/if}
   {#if errorMsg}<div role="alert" class="text-micro text-danger">{errorMsg}</div>{/if}
 {/snippet}
 
@@ -129,6 +138,7 @@
           class="text-left p-3 rounded-xl border transition-colors cursor-pointer {active
             ? 'border-accent bg-accent/10'
             : 'border-edge bg-background/40 hover:border-border'}"
+          disabled={busy}
           onclick={() => void applyPreset(preset.id)}
         >
           <div class="flex items-center justify-between gap-1 text-xs font-semibold text-textPrimary">
@@ -148,6 +158,7 @@
       <input
         type="text"
         bind:value={profileName}
+        aria-label="Profile name"
         placeholder="Profile name"
         class="gp-field text-xs w-44"
         data-size="sm"
@@ -165,6 +176,7 @@
     {#if exportedJson}
       <textarea
         readonly
+        aria-label="Exported JSON"
         value={exportedJson}
         rows={6}
         class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
@@ -174,6 +186,7 @@
     <textarea
       bind:value={importJson}
       rows={4}
+      aria-label="Profile or tools JSON to import"
       placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
       class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
     ></textarea>
@@ -182,7 +195,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={!importJson.trim()}
+        disabled={busy || !importJson.trim()}
         onclick={() => void importProfile()}
       >
         <Upload size={12} />
@@ -192,7 +205,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={!importJson.trim()}
+        disabled={busy || !importJson.trim()}
         onclick={() => void handleImportTools()}
       >
         <Upload size={12} />

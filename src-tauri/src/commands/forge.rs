@@ -12,31 +12,42 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
     // `load_github_context` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the
     // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    off_thread(move || {
+        let mut context = load_github_context(&repo_path);
+        // Offered whatever the listings said: choosing the other remote is how
+        // a person leaves one that cannot be read. A failed read offers nothing.
+        context.remotes = crate::github::github_remote_options(&repo_path).unwrap_or_default();
+        Ok::<_, CommandError>(context)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        remote_name: String::new(),
+        viewer_login: None,
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_end_cursor: None,
+        prs_total_count: None,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+        remotes: Vec::new(),
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -113,6 +124,7 @@ pub async fn cmd_github_create_issue(
     title: String,
     body: String,
     labels: Vec<String>,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // Validate before anything external runs, then judge the exact argv
@@ -120,8 +132,7 @@ pub async fn cmd_github_create_issue(
         // builder (program name included) and consumed by both the gate and
         // the executor, so the judged line can never drift from the run one.
         validate_issue_payload(&title, &body, &labels)?;
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = issue_create_argv(&remote, &title, IssueBody::Inline(&body), &labels);
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -131,18 +142,38 @@ pub async fn cmd_github_create_issue(
     .await
 }
 
+/// Which repository a write from this checkout goes to, and whether that is
+/// somewhere other than `origin`, so the page can say so where the person
+/// clicks.
+#[tauri::command(async)]
+pub async fn cmd_github_write_target(
+    repo_path: String,
+) -> Result<crate::github::GitHubWriteTarget, IpcError> {
+    off_thread(move || crate::github::github_write_target(&repo_path)).await
+}
+
+/// The text of the given issues, for adding them to the task board. Read-only
+/// and ungated, like the listings in [`cmd_github_context`].
+#[tauri::command(async)]
+pub async fn cmd_github_issue_texts(
+    repo_path: String,
+    numbers: Vec<u64>,
+) -> Result<Vec<crate::github::IssueTextInfo>, IpcError> {
+    off_thread(move || crate::github::read_issue_texts(&repo_path, &numbers)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_checkout_pr(
     repo_path: String,
     number: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // pr_checkout_argv refuses a fabricated number before discovery, so
         // an invalid request never produces a judged-but-unexecutable line.
         // One remote discovery feeds both the gate and the executor: the
         // `--repo` the gate approved is exactly the one gh is pinned to.
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = pr_checkout_argv(&remote, number)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -162,8 +193,10 @@ pub async fn cmd_github_open_pr_worktree(
     number: u64,
     cow_caches: bool,
     run_hooks: bool,
+    repository: String,
 ) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
     off_thread(move || {
+        crate::github::shown_github_remote(&repo_path, &repository)?;
         let fold = VerdictFold::default();
         let gate = |repo: &str, argv: &GateArgv<'_>| -> Result<(), String> {
             let verdict = guard_argv(repo, argv)?;
@@ -194,12 +227,92 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// Fetches a single cursor-paginated page of pull requests by `state`,
+/// optional `cursor`, and bounded `page_size` (default 50, max 50). Read-only
+/// and ungated, like [`cmd_github_context`] and [`cmd_github_pr_view`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_page(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::PullRequestPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_pull_request_page(&repo_path, pr_state, cursor.as_deref(), page_size)
+    })
+    .await
+}
+
+/// The open pull requests that ask for the signed-in person's review, in every
+/// repository. Read-only and ungated, and run only when the list is opened or
+/// refreshed.
+#[tauri::command(async)]
+pub async fn cmd_github_review_requests(
+) -> Result<crate::github::inbox_sync::ReviewRequestInbox, IpcError> {
+    off_thread(crate::github::inbox_sync::load_review_requests).await
+}
+
+/// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
+/// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_search(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    search: String,
+) -> Result<crate::github::PullRequestSearch, IpcError> {
+    off_thread(move || crate::github::search_pull_requests(&repo_path, pr_state, &search)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+}
+
+/// One page of a pull request's changed files, for a diff too large to load
+/// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page)).await
+}
+
+/// One file's part of a pull request's diff, for a file whose patch
+/// [`cmd_github_pr_files`] left out. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
+        .await
+}
+
+/// What people wrote on one pull request: comments, reviews and inline threads,
+/// through one GraphQL read. Read-only and ungated like [`cmd_github_pr_view`],
+/// with an explicit `available: false` when nothing was read.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_conversation(
+    repo_path: String,
+    number: u64,
+) -> crate::github::pr_conversation::PullRequestConversation {
+    off_thread(move || {
+        Ok::<_, String>(
+            crate::github::pr_conversation::load_pull_request_conversation(&repo_path, number),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| {
+        crate::github::pr_conversation::PullRequestConversation::unavailable(number, e)
+    })
 }
 
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
@@ -368,6 +481,7 @@ pub async fn cmd_github_pr_execute_plan(
     expected_head_shas: Option<std::collections::BTreeMap<u64, String>>,
     rate_limit_delay_ms: Option<u64>,
     admin: Option<bool>,
+    repository: Option<String>,
 ) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
     off_thread(move || {
         // A click in the panel: admit the rest of this command body as
@@ -378,6 +492,7 @@ pub async fn cmd_github_pr_execute_plan(
         crate::engine::process::mark_user_action(&repo_path);
         let req = crate::github::orchestrate::PrExecuteRequest {
             repo_path,
+            repository,
             plan_hash,
             approval_receipt,
             approved_by,
@@ -434,22 +549,100 @@ pub async fn cmd_lappi_pr_triage_batch(
     off_thread(move || crate::lappi::pr_triage::triage_pr_batch(&repo_path, &prs)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// One paginated page of a pull request's GraphQL conversation timeline
+/// (issue comments, reviews, and inline review comments). Read-only and
+/// lazily loaded when the reviewer opens the Conversation tab.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_timeline(
+    repo_path: String,
+    number: u64,
+    after: Option<String>,
+    page_size: Option<u32>,
+) -> Result<crate::github::PullRequestTimelinePage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_timeline(&repo_path, number, after.as_deref(), page_size)
+    })
+    .await
+}
+
+/// A pull request's review threads: the inline conversations on its diff.
+/// Read-only and lazily loaded when the reviewer opens the Files tab.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestThreadsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
+}
+
+/// Which files of a pull request the reader has marked viewed on GitHub.
+/// Read-only and lazily loaded with the review threads.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_viewed_files(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestViewedFiles, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_viewed_files(&repo_path, number)).await
+}
+
+/// Creates, reviews, comments on, edits, answers review threads of, closes,
+/// reopens, updates or merges a pull request through gh. Each is published on
+/// GitHub, so the frontend confirms first; the reader's own viewed mark on a
+/// file is the one that is not. The argv is built once. The gate judges it, and
+/// for a review sent through the API also the `gh pr review` line that means
+/// the same ([`crate::github::pr_action_gate_lines`]). `repository` names the one the page was showing:
+/// when the checkout now works with another, nothing is sent.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let head = match action {
-            crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
-            _ => None,
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let argv = match &action {
+            crate::github::PrAction::ToggleChecklistItem {
+                number,
+                item_index,
+                expected_checked,
+                expected_body,
+                ..
+            } => {
+                let current = crate::github::fetch_pr_body(&repo_path, &remote, *number)?;
+                let patched = crate::github::patch_checklist_item_body(
+                    &current,
+                    expected_body,
+                    *item_index,
+                    *expected_checked,
+                )?;
+                crate::github::pr_edit_body_argv(&remote, *number, &patched)?
+            }
+            crate::github::PrAction::Edit {
+                number,
+                title,
+                body: Some(body),
+                expected_body: Some(expected_body),
+                base,
+            } => {
+                let current = crate::github::fetch_pr_body(&repo_path, &remote, *number)?;
+                let merged = crate::github::merge_edited_pr_body(&current, expected_body, body)?;
+                let edit = crate::github::PrAction::Edit {
+                    number: *number,
+                    title: title.clone(),
+                    body: Some(merged),
+                    expected_body: Some(expected_body.clone()),
+                    base: base.clone(),
+                };
+                crate::github::pr_action_argv(&remote, &edit, None)?
+            }
+            crate::github::PrAction::Create { .. } => {
+                let head = GitReader::current_branch(&repo_path)?
+                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
+                    .transpose()?;
+                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+            }
+            _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let stdin = crate::github::pr_action_stdin(&action)?;
         let coordinator = crate::github::PrCoordinator::for_repo(&repo_path);
         match action {
@@ -463,6 +656,7 @@ pub async fn cmd_github_pr_action(
                 coordinator.enforce_create_gate(
                     &repo_path,
                     base,
+                    None,
                     draft,
                     override_preflight,
                     override_reason.as_deref(),
@@ -483,12 +677,42 @@ pub async fn cmd_github_pr_action(
                     override_reason.as_deref(),
                 )?;
             }
-            crate::github::PrAction::Review { .. } => {}
+            crate::github::PrAction::Review { .. }
+            | crate::github::PrAction::Comment { .. }
+            | crate::github::PrAction::ToggleChecklistItem { .. }
+            | crate::github::PrAction::ReplyThread { .. }
+            | crate::github::PrAction::ResolveThread { .. }
+            | crate::github::PrAction::Ready { .. }
+            | crate::github::PrAction::Edit { .. }
+            | crate::github::PrAction::Close { .. }
+            | crate::github::PrAction::Reopen { .. }
+            | crate::github::PrAction::UpdateBranch { .. }
+            | crate::github::PrAction::SetFileViewed { .. } => {}
         }
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        // Read before the gate is asked, so a head that moved leaves no record
+        // of an approval.
+        crate::github::ensure_approval_head(&repo_path, &remote, &action)?;
+        let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
+        let policy = crate::github::judge_pr_action(&lines, |words| guard(&repo_path, words))?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Makes the remote called `name` the one every GitHub feature uses, through
+/// `gh repo set-default`, so gh in a terminal works with the same repository.
+#[tauri::command(async)]
+pub async fn cmd_github_set_default_remote(
+    repo_path: String,
+    name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = crate::github::set_default_remote_argv(&repo_path, &name)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::set_default_remote(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -509,6 +733,24 @@ pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
 }
 
+/// The failed jobs of one workflow run and the steps that failed in them.
+/// Read-only and ungated; an unavailable report says why.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> crate::github::actions::FailedRunJobsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::actions::load_failed_run_jobs(
+            &repo_path, run_id,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::actions::FailedRunJobsReport::unavailable(run_id, e))
+}
+
 /// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after
 /// the command gate has judged the exact line. The selector is the workflow's
 /// file path from the listing; only dispatchable workflows succeed upstream.
@@ -517,10 +759,10 @@ pub async fn cmd_github_trigger_workflow(
     repo_path: String,
     workflow: String,
     git_ref: String,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned =
             crate::github::actions::trigger_workflow_argv(&remote, &workflow, &git_ref)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -537,10 +779,10 @@ pub async fn cmd_github_trigger_workflow(
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
@@ -555,10 +797,10 @@ pub async fn cmd_github_rerun_run(
 pub async fn cmd_github_cancel_run(
     repo_path: String,
     run_id: u64,
+    repository: String,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let remote = discover_github_remote(&repo_path)?
-            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
         let argv_owned = crate::github::actions::cancel_run_argv(&remote, run_id)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

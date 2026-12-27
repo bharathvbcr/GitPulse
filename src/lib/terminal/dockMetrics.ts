@@ -15,7 +15,7 @@ import { clampPaneHeight, fitPaneHeight, type PaneBounds } from "../ui/paneHeigh
 export const TERMINAL_DOCK_MIN_HEIGHT = 200;
 export const TERMINAL_DOCK_MAX_HEIGHT = 2400;
 export const TERMINAL_DOCK_DEFAULT_HEIGHT = 280;
-/** Keyboard resize step for the dock separator (ArrowUp/ArrowDown). */
+/** Keyboard resize step for the dock separator. */
 export const TERMINAL_DOCK_RESIZE_STEP = 24;
 
 export const TERMINAL_DOCK_BOUNDS: PaneBounds = {
@@ -90,4 +90,51 @@ export function renderedTerminalDockCssHeight(
 ): string {
   if (expanded) return terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0);
   return terminalDockCssHeight(dragHeight !== null ? dragHeight : storedHeight);
+}
+
+/** A dock at the right of the view: its width, and what the view keeps beside it. */
+export const TERMINAL_DOCK_MIN_WIDTH = 300;
+export const TERMINAL_DOCK_MAX_WIDTH = 2400;
+export const TERMINAL_DOCK_MIN_VIEW_WIDTH = 240;
+
+/** The right dock's width until the reader chooses one: a share of the window. */
+export const TERMINAL_DOCK_AUTO_CSS_WIDTH = "clamp(300px, 38vw, 720px)";
+
+export const TERMINAL_DOCK_WIDTH_BOUNDS: PaneBounds = {
+  min: TERMINAL_DOCK_MIN_WIDTH,
+  max: TERMINAL_DOCK_MAX_WIDTH,
+  fallback: TERMINAL_DOCK_MIN_WIDTH,
+};
+
+/** A chosen dock width in range; anything but a finite number is "not chosen". */
+export function terminalDockWidthPref(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return clampPaneHeight(value, TERMINAL_DOCK_WIDTH_BOUNDS);
+}
+
+/** The widest right dock that still leaves the view beside it usable. */
+export function terminalDockWidthCeiling(containerWidth: number, expanded: boolean): number {
+  return fitPaneHeight(
+    TERMINAL_DOCK_MAX_WIDTH,
+    containerWidth,
+    expanded ? 0 : TERMINAL_DOCK_MIN_VIEW_WIDTH,
+    TERMINAL_DOCK_WIDTH_BOUNDS,
+  );
+}
+
+/**
+ * The CSS width a right dock's box is given, chosen as the height is: expanded,
+ * then a drag in flight, then the stored width, then the automatic one. The
+ * ceiling is a percentage of the row for the reason `terminalDockCssHeight` gives.
+ */
+export function renderedTerminalDockCssWidth(
+  expanded: boolean,
+  dragWidth: number | null,
+  storedWidth: number | null,
+): string {
+  if (expanded) return "100%";
+  const wanted = dragWidth ?? storedWidth;
+  if (wanted === null) return TERMINAL_DOCK_AUTO_CSS_WIDTH;
+  const width = clampPaneHeight(wanted, TERMINAL_DOCK_WIDTH_BOUNDS);
+  return `max(${TERMINAL_DOCK_MIN_WIDTH}px, min(${width}px, calc(100% - ${TERMINAL_DOCK_MIN_VIEW_WIDTH}px)))`;
 }

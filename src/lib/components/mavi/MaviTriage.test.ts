@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import MaviQuestion from "./MaviQuestion.svelte";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
@@ -25,6 +26,7 @@ describe("MaviApproval keyboard triage", () => {
     parentId: null,
     approval: {
       requestId: "req-1",
+      ask: 1,
       state: "open",
       reason: null,
     },
@@ -33,6 +35,28 @@ describe("MaviApproval keyboard triage", () => {
   };
 
   afterEach(() => resetHostPlatformForTests());
+
+  it("offers no answer for a request the host gave no number, and says why", () => {
+    const tool: ToolItem = { ...sampleTool, approval: { requestId: "req-1", state: "open", reason: null } };
+    const { body } = render(MaviApproval, { props: { tool, root: "/repo", onAnswer: async () => {} } });
+    expect(body).toContain("data-unanswerable");
+    expect(body).toContain("Waylode has no record of this request");
+    expect(body).not.toContain("Allow");
+    expect(body).not.toContain("Deny");
+  });
+
+  it("offers no answer for a question the host gave no number", () => {
+    const tool: ToolItem = {
+      ...sampleTool,
+      name: "AskUserQuestion",
+      input: { questions: [{ question: "Which?", header: "Pick", multiSelect: false, options: [{ label: "A", description: "a" }] }] },
+      approval: { requestId: "req-1", state: "open", reason: null },
+    };
+    const { body } = render(MaviQuestion, { props: { tool, onSubmit: async () => {}, onDecline: async () => {} } });
+    expect(body).toContain("data-unanswerable");
+    expect(body).not.toContain("Send answers");
+    expect(body).not.toContain("Decline");
+  });
 
   // The keycaps follow the host platform, so each OS is pinned rather than
   // inherited from whatever machine runs the suite: a Linux runner reads
@@ -54,6 +78,55 @@ describe("MaviApproval keyboard triage", () => {
     expect(body).toContain("Deny");
     expect(body).toContain(allowKeys);
     expect(body).toContain(denyKeys);
+  });
+
+  it("says what the host's checks found, and nothing before they answer", () => {
+    const body = (policy?: { outcome: "passed" | "noted" | "refused"; text: string }) =>
+      render(MaviApproval, {
+        props: {
+          tool: { ...sampleTool, approval: { ...sampleTool.approval!, policy } },
+          root: "/repo",
+          onAnswer: async () => {},
+        },
+      }).body;
+    expect(body()).not.toContain("data-policy");
+    expect(body({ outcome: "passed", text: "" })).toContain("checks did not refuse this");
+    const noted = body({ outcome: "noted", text: "It was not checked." });
+    expect(noted).toContain("It was not checked.");
+    expect(noted).not.toContain("checks did not refuse this");
+  });
+
+  it("offers the Allow button but not its shortcut when the input is hidden", () => {
+    resetHostPlatformForTests({ ...fallbackHostPlatform(), os: "macos" });
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: { ...sampleTool, approval: { ...sampleTool.approval!, hiddenBytes: 300_000 } },
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    const allow = /<button[^>]*title="Allow[^"]*"[^>]*>/.exec(body)?.[0] ?? "";
+    expect(allow).toContain('title="Allow"');
+    expect(allow).not.toContain("disabled");
+    expect(body).not.toContain("⌘↵");
+    expect(body).toContain("⌘⌫");
+  });
+
+  it("sends both shortcut routes through the arm delay and the hidden-input check", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    const bodyOf = (name: string) =>
+      source.slice(source.indexOf(name), source.indexOf("\n  }\n", source.indexOf(name)));
+    for (const name of ["function handleKeydown", "function onKeymapAction"]) {
+      expect(bodyOf(name), name).toContain("approveByShortcut();");
+      expect(bodyOf(name), name).not.toContain('"allow"');
+    }
+    const approve = bodyOf("function approveByShortcut");
+    expect(approve).toContain("if (!guard.admit(keyHeld)) return;");
+    expect(source).toContain('window.addEventListener("keydown", noteHeld, true);');
+    expect(approve.indexOf("if (inputHidden)")).toBeGreaterThan(-1);
+    expect(approve.indexOf("guard.admit(")).toBeLessThan(approve.indexOf("void answer("));
+    // The button is a deliberate press and waits for nothing.
+    expect(source).toContain('onclick={() => answer("allow")}');
   });
 
   it("guards keyboard answers behind Cmd/Ctrl chords in source", () => {
@@ -104,10 +177,11 @@ describe("MaviApproval leaves a covered request unanswered", () => {
   it("does not dispatch the shortcuts while another surface is in front", () => {
     const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
     const branch = app.slice(app.indexOf('case "mavi.approve":'), app.indexOf('case "diff.next_file":'));
-    expect(branch).toContain('$interfaceStore.globalSurface !== "repository" ||');
-    expect(branch).toContain('$repoStore.activeTab !== "mavi" ||');
-    expect(branch.indexOf("viewCoveredByTerminal")).toBeGreaterThan(-1);
-    expect(branch.indexOf("viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
+    const dispatch = branch.indexOf("dispatchKeymapSurfaceAction(action)");
+    for (const condition of ['$interfaceStore.globalSurface === "repository"', '$repoStore.activeTab === "mavi"', "!viewCoveredByTerminal"]) {
+      expect(branch.indexOf(condition), condition).toBeGreaterThan(-1);
+      expect(branch.indexOf(condition), condition).toBeLessThan(dispatch);
+    }
   });
 
   it("checks that nothing covers the card before either shortcut route answers", () => {
@@ -179,9 +253,15 @@ describe("MaviChanges cross-worktree actions", () => {
       permissionMode: null,
       cwd: "/other/worktree",
       agentVersion: null,
+      slashCommands: [],
+      skills: [],
       activity: null,
+      compacting: false,
+      usageLimit: null,
+      turnStartedAt: null,
       costUsd: 0,
       backgroundTasks: [],
+      plan: [],
       lineAt: null,
       turnFiles: {},
       stderr: [],
@@ -210,5 +290,18 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(source).toContain("let canOpen = $derived(Boolean(root));");
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
+  });
+
+  it("lets the diff it opens send review comments back to the thread", () => {
+    const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+    expect(read("./MaviView.svelte")).toContain("threadKey={record.key}");
+    const changes = read("./MaviChanges.svelte");
+    const open = changes.slice(changes.indexOf("async function openInDiff"));
+    expect(open.indexOf("maviStore.diffOrigin = { key: threadKey, root }")).toBeGreaterThan(-1);
+    const diff = read("../DiffViewer.svelte");
+    expect(diff).toContain('data-testid="diff-send-review-comments-thread"');
+    expect(diff).toContain("maviSummary.diffThread($currentRepoPath)");
+    // The way to a new thread stays beside it.
+    expect(diff).toContain('data-testid="diff-send-review-comments-mavi"');
   });
 });

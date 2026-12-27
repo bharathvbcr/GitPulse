@@ -2,15 +2,17 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { currentHeadTip } from "../../stores/headTip";
   import { densityStore } from "../../stores/densityStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
+    detectLanguageHintFromPath,
     tokenizeLineWithCarry,
     createCarryIndex,
     tokenClass,
@@ -19,6 +21,7 @@
   } from "../../files/syntaxHighlight";
   import {
     highlightDocument,
+    MAX_HIGHLIGHT_CHARS,
     usesTreeSitter,
   } from "../../diff/highlight";
   import { copyText } from "../../desktop/clipboard";
@@ -34,6 +37,8 @@
   import Loader2 from "@lucide/svelte/icons/loader-2";
   import Send from "@lucide/svelte/icons/send";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
   import ListPlus from "@lucide/svelte/icons/list-plus";
   import ListTree from "@lucide/svelte/icons/list-tree";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
@@ -47,11 +52,18 @@
     type FileSymbolIntelligence,
   } from "../../codeintel/inlineNavigation";
   import { requestReveal, consumeReveal, goToLineTarget, revealIsFor, revealRequest } from "../../files/revealRequests";
+  import EditorSurface, { type EditorSelection } from "../../files/editing/EditorSurface.svelte";
+  import { composeEditRequest } from "../../files/editing/agentEdit";
+  import { EDITOR_COMMANDS, type EditorCommand } from "../../files/editing/commands";
+  import { foldRanges, foldsHiding, rowOfLine, visibleLines } from "../../files/editing/folding";
+  import { defaultIndent, detectIndent, indentLabel } from "../../files/editing/indent";
+  import { replaceAll, replaceMatch } from "../../files/editing/replace";
   import { portal } from "../../dom/portal";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { LAYERS } from "../../ui/layers";
   import { displayName } from "../../repos/paths";
   import { toastStore } from "../../stores/toastStore";
+  import { isImeComposition } from "../../keyboard/imeGuard";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../../stores/keymapStore";
   import { chooseRecipient, recipientChoice, recipientDirectory, recipientLabel, recipientOptionLabel, recipientView } from "../../terminal/recipient";
   import { addToTray, MAX_TRAY_ENTRIES } from "../../terminal/contextTray";
@@ -72,7 +84,19 @@
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
-  import type { LineEnding } from "../../files/types";
+  import type { Guarded } from "../../stores/harnessStore";
+  import type { LineEnding, SavedFile } from "../../files/types";
+  import type { TextEdit } from "../../files/editing/textEdit";
+  import LanguageGuards from "./LanguageGuards.svelte";
+  import MarginMenu from "../../files/margin/MarginMenu.svelte";
+  import MarginStrip from "../../files/margin/MarginStrip.svelte";
+  import OverviewRuler from "../../files/margin/OverviewRuler.svelte";
+  import { changeStepForKey } from "../../files/margin/marginKeys";
+  import { bodyLength, describeChange, stepChange } from "../../files/margin/marginModel";
+  import { marginPref } from "../../files/margin/marginPref";
+  import { createMarginState } from "../../files/margin/marginState.svelte";
+  import type { MarginView } from "../../files/margin/marginView";
+  import { computeWindow } from "../../dom/virtualWindow";
 
   let {
     filePath,
@@ -80,7 +104,7 @@
     eol = null,
     invalidUtf8Bytes = 0,
     diskBase = null,
-    readOnly = false,
+    readOnly: readOnlyProp = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -90,6 +114,11 @@
     revealScope = null,
     onSendSelectionToAgent,
     agentSend,
+    repoPath,
+    revision = null,
+    previousRevision,
+    previousPath = null,
+    onOpenRevision,
   }: {
     filePath: string;
     content: string;
@@ -122,13 +151,30 @@
      * the active repository's.
      */
     agentSend?: { repoPath: string; checkout: string };
+    /**
+     * The checkout `filePath` is in, for the marks beside the code; null when
+     * it is in none. Left out, it is the checkout sends use, or the active
+     * repository, and none for a read-only file: that can be any folder's.
+     */
+    repoPath?: string | null;
+    /** Set when `content` is the file as of this commit, which makes it read-only. */
+    revision?: string | null;
+    /** With `revision`: the version its changes are marked against. Null marks every line as added. */
+    previousRevision?: string | null;
+    /** The file's path in `previousRevision`, when it had another one. */
+    previousPath?: string | null;
+    /** Shows the file as of a commit. Without it the blame card does not offer that. */
+    onOpenRevision?: (commitId: string, path: string, focusList?: boolean) => void;
   } = $props();
+
+  let readOnly = $derived(readOnlyProp || revision !== null);
 
   let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
   const MAX_RENDER_LINES = 80_000;
+  const NO_PROBLEMS: ReadonlyMap<number, string> = new Map();
 
   let isEditing = $state(false);
   let editDraft = $state("");
@@ -137,6 +183,9 @@
   let copied = $state(false);
   let previousFilePath = "";
   let restoredBefore: string | null = null;
+  let sourceBefore = "";
+  /** The disk version a draft without an owner was made from; see `saveChanges`. */
+  let draftBase: string | null = null;
   let editorGeneration = 0;
 
   let wordWrap = $state(false);
@@ -162,7 +211,8 @@
     const repo = $currentRepoPath;
     const path = filePath;
     symbolIntelGuard?.cancel();
-    if (!repo || !path || isEditing) {
+    // The index describes the current file, so its lines are wrong for an old version.
+    if (!repo || !path || isEditing || revision !== null) {
       symbolIntel = null;
       return;
     }
@@ -204,12 +254,46 @@
 
   function handleTokenClick(event: MouseEvent, lineText: string, clickedText: string, tokenStartOffset: number) {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const direct = extractIdentifierAt(lineText, tokenStartOffset + 1);
-    const symbolName = direct?.name ?? pickIdentifierOnLine(clickedText, 1);
+    const symbolName =
+      lineText.length > MAX_HIGHLIGHT_CHARS
+        ? identifierUnderPointer(event, lineText)
+        : (extractIdentifierAt(lineText, tokenStartOffset + 1)?.name ?? pickIdentifierOnLine(clickedText, 1));
     if (!symbolName) return;
     event.preventDefault();
     event.stopPropagation();
     void jumpToSymbolDefinition(symbolName);
+  }
+
+  /**
+   * The identifier drawn under the pointer, or null when it is on anything else.
+   *
+   * A line past the highlight limit is one token, so the token says nothing
+   * about which name was clicked. Guessing would open the wrong definition.
+   */
+  function identifierUnderPointer(event: MouseEvent, lineText: string): string | null {
+    // Older WebKit has only the second of these.
+    const position = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+    const range = position ? null : document.caretRangeFromPoint?.(event.clientX, event.clientY);
+    const node = position?.offsetNode ?? range?.startContainer;
+    let offset = position?.offset ?? range?.startOffset ?? 0;
+    if (!(node instanceof Text) || !(event.currentTarget as Node).contains(node)) return null;
+    if (offset > 0) {
+      // A caret sits in the nearest gap, which is past the character when its right half is clicked.
+      const before = document.createRange();
+      before.setStart(node, offset - 1);
+      before.setEnd(node, offset);
+      if (before.getBoundingClientRect().right > event.clientX) offset -= 1;
+    }
+    if (showWhitespace) {
+      // Each tab is drawn as four characters.
+      let shown = 0;
+      let index = 0;
+      while (index < lineText.length && (shown += lineText[index] === "\t" ? 4 : 1) <= offset) index += 1;
+      offset = index;
+    }
+    const found = extractIdentifierAt(lineText, offset, true);
+    // The lookup also accepts the name that ends just before the offset.
+    return found && offset < found.endCol ? found.name : null;
   }
 
   function tokenOffsetInLine(tokens: readonly SyntaxToken[], tokenIndex: number): number {
@@ -230,10 +314,17 @@
   let searchInputEl: HTMLInputElement | undefined = $state();
   let findFieldRef: ReturnType<typeof FindField> | undefined = $state();
   let editorTextareaEl: HTMLTextAreaElement | undefined = $state();
+  let editorSurface: ReturnType<typeof EditorSurface> | undefined = $state();
+  let editorNotice = $state<string | null>(null);
+  let tabMovesFocus = $state(false);
+  /** Characters selected in the editor. */
+  let selectedChars = $state(0);
 
   let scrollTop = $state(0);
 
   let language = $derived<SupportedLanguage>(detectLanguageFromPath(filePath));
+  /** What the Rust highlighter is asked for: `language`, or the backend's own name where it has a closer one. */
+  let highlightLanguage = $derived(detectLanguageHintFromPath(filePath));
   /**
    * Why this file must not be edited here, or null. The textarea cannot hold
    * the bytes a lossy decode replaced, nor keep mixed line endings per line,
@@ -264,10 +355,52 @@
     const text = isEditing ? editDraft : content;
     const lines = text.split("\n");
     const truncated = lines.length > MAX_RENDER_LINES;
-    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
+    // `all` is for the editor, which numbers and indents by the whole draft.
+    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated, all: lines };
   });
   let rawLines = $derived(splitFile.lines);
   let linesTruncated = $derived(splitFile.truncated);
+
+  // Folding, in the read view only: the textarea shows every line it holds.
+  // A fold is kept with the text of its line, so a file that changed under it
+  // cannot leave some other lines hidden.
+  let folded = $state.raw<ReadonlyMap<number, string>>(new Map());
+  let foldable = $derived(isEditing ? new Map() : foldRanges(rawLines));
+  let activeFolds = $derived(
+    new Set([...folded].filter(([line, text]) => rawLines[line] === text && foldable.has(line)).map(([line]) => line)),
+  );
+  /** The lines shown, or null with nothing folded, when a row is its line. */
+  let visibleRows = $derived(activeFolds.size > 0 ? visibleLines(rawLines.length, foldable, activeFolds) : null);
+
+  function setFold(lineIdx: number, fold: boolean) {
+    const next = new Map(folded);
+    if (fold && foldable.has(lineIdx)) next.set(lineIdx, rawLines[lineIdx]);
+    else next.delete(lineIdx);
+    folded = next;
+  }
+
+  /** Opens whatever hides a line, so a find hit or a reveal lands on something shown. */
+  function unfoldTo(lineIdx: number) {
+    const hiding = foldsHiding(lineIdx, foldable, activeFolds);
+    if (hiding.length === 0) return;
+    const next = new Map(folded);
+    for (const line of hiding) next.delete(line);
+    folded = next;
+  }
+
+  /** Folds the selected line, or the innermost block around it; unfolds the same. */
+  function foldAtSelection(fold: boolean) {
+    const from = (selectedLine ?? 1) - 1;
+    if (!fold) return setFold(from, false);
+    let start = -1;
+    for (const range of foldable.values()) {
+      if (range.start <= from && range.end >= from && range.start > start && !activeFolds.has(range.start)) start = range.start;
+    }
+    if (start < 0) return;
+    setFold(start, true);
+    selectedLine = start + 1;
+    selectedLineEnd = null;
+  }
 
   /**
    * Where each line starts: inside a block comment, a template literal, or
@@ -293,7 +426,7 @@
   let treeSitterGuard: ReturnType<typeof createAsyncGuard> | null = null;
 
   $effect(() => {
-    const lang = language;
+    const lang = highlightLanguage;
     const text = isEditing ? editDraft : content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
@@ -310,6 +443,8 @@
   });
 
   function tokensForLine(line: string, lineIdx: number): SyntaxToken[] {
+    // A span per token of a minified line freezes the view, so it is drawn plain.
+    if (line.length > MAX_HIGHLIGHT_CHARS) return [{ text: line, type: "text" }];
     const cached = treeSitterLines?.[lineIdx];
     if (cached) return cached;
     return tokenizeLineWithCarry(line ?? "", language, carryAt(lineIdx)).tokens;
@@ -361,10 +496,22 @@
   }
 
   let lastSearchSignature = "";
+  let lastSearchAsked = "";
   $effect(() => {
-    const signature = `${filePath}\u0000${debouncedQuery}\u0000${isCaseSensitive}\u0000${isRegex}\u0000${searchMatches.length}`;
+    const asked = `${filePath}\u0000${debouncedQuery}\u0000${isCaseSensitive}\u0000${isRegex}`;
+    const signature = `${asked}\u0000${searchMatches.length}`;
     if (signature === lastSearchSignature) return;
+    const sameSearch = asked === lastSearchAsked;
     lastSearchSignature = signature;
+    lastSearchAsked = asked;
+    if (sameSearch && untrack(() => isEditing) && searchMatches.length > 0) {
+      // The draft changed, not the question: moving to a hit would take the
+      // caret away from whoever is typing.
+      untrack(() => {
+        currentMatchIdx = Math.min(currentMatchIdx, searchMatches.length - 1);
+      });
+      return;
+    }
     if (searchMatches.length === 0) {
       untrack(() => {
         currentMatchIdx = 0;
@@ -373,7 +520,10 @@
     }
     const anchor = firstMatchFrom(
       searchMatches,
-      Math.max(0, Math.floor(untrack(() => scrollTop) / Math.max(1, untrack(() => rowPx)))),
+      untrack(() => {
+        const row = Math.max(0, Math.floor(scrollTop / Math.max(1, rowPx)));
+        return visibleRows ? (visibleRows[Math.min(row, visibleRows.length - 1)] ?? 0) : row;
+      }),
     );
     const nextIdx = anchor < 0 ? 0 : anchor;
     untrack(() => {
@@ -403,9 +553,105 @@
 
   let matchTicks = $derived(
     isSearchOpen && !isEditing && searchMatches.length > 0
-      ? buildMatchTicks(searchMatches, rawLines.length, currentMatchIdx)
+      ? visibleRows
+        ? buildMatchTicks(
+            searchMatches.map((match) => ({ ...match, lineIndex: rowOfLine(visibleRows, match.lineIndex) })),
+            visibleRows.length,
+            currentMatchIdx,
+          )
+        : buildMatchTicks(searchMatches, rawLines.length, currentMatchIdx)
       : [],
   );
+
+  // --- Beside the code: change marks or blame on the left, an overview on the right ---
+  const contentRevisions = repoStore.contentRevisions;
+  const statusesStore = repoStore.statuses;
+  let marginRepo = $derived(
+    repoPath !== undefined ? repoPath : readOnlyProp && revision === null ? null : (agentSend?.checkout ?? $currentRepoPath),
+  );
+  /** Status and branches in the store are the active repository's; another checkout goes by its content revision. */
+  let marginStatus = $derived(
+    marginRepo !== null && marginRepo === $currentRepoPath
+      ? ($statusesStore.find((status) => status.path === filePath) ?? null)
+      : null,
+  );
+  let committedVersion = $derived.by(() => {
+    // An old version never changes.
+    if (marginRepo === null || revision !== null) return "";
+    const tip = marginRepo === $currentRepoPath ? $currentHeadTip : "";
+    return tip || ($contentRevisions[marginRepo] ?? "");
+  });
+  let blameSide = $derived($marginPref.side === "blame-strip" || $marginPref.side === "blame-names");
+  const margin = createMarginState(() => ({
+    subject: { repo: marginRepo, path: filePath, revision, previousRevision, previousPath, status: marginStatus },
+    version: committedVersion,
+    lines: splitFile.all,
+    wantChanges: $marginPref.side === "changes" || $marginPref.overview,
+    wantBlame: blameSide,
+  }));
+  let marks = $derived(margin.changes.marks ?? []);
+  let sideTrack = $derived(blameSide ? margin.blame : margin.changes);
+  let showMargin = $derived($marginPref.side !== "off" && (sideTrack.marks !== null || sideTrack.pending));
+  /** When the blame was read: ages are measured from then, so they don't shift under the reader. */
+  let blameNow = $derived.by(() => {
+    void margin.blame.source;
+    return Date.now();
+  });
+  let editorAligned = $state(true);
+  let marginNotes = $derived.by(() => {
+    const notes = new Set<string>();
+    if ($marginPref.side !== "off" && sideTrack.note) notes.add(sideTrack.note);
+    if ($marginPref.overview && margin.changes.note) notes.add(margin.changes.note);
+    if (isEditing && !editorAligned) notes.add("Nothing is shown beside a file this long while its lines wrap.");
+    if (linesTruncated && !isEditing) notes.add(`Only the first ${MAX_RENDER_LINES.toLocaleString()} lines are shown.`);
+    return [...notes];
+  });
+
+  let readHeight = $state(0);
+  let readView = $derived.by<MarginView>(() => {
+    const rows = visibleRows?.length ?? rawLines.length;
+    const { start, end } = computeWindow(scrollTop, readHeight, rows, rowPx, 4);
+    const px = Math.max(1, rowPx);
+    const scrollTo = (top: number) => (scrollTop = Math.max(0, Math.min(top, rows * px - readHeight)));
+    return {
+      rows,
+      first: start,
+      last: end,
+      scrollTop,
+      height: readHeight,
+      rowTop: (row) => row * px,
+      topRow: scrollTop / px,
+      rowsInView: readHeight / px,
+      scrollToRow: (row) => scrollTo(row * px),
+      scrollBy: (pixels) => scrollTo(scrollTop + pixels),
+    };
+  });
+
+  let changeAnnouncement = $state("");
+  /** `from` is a change to step from, by its place in `marks`; the menu and the keys go by the caret. */
+  function goToChange(delta: 1 | -1, from?: number) {
+    const total = Math.max(1, Math.min(bodyLength(splitFile.all), rawLines.length));
+    const at =
+      from !== undefined && from < marks.length
+        ? (from + delta + marks.length) % marks.length
+        : stepChange(marks, (selectedLine ?? 1) - 1, delta, total);
+    if (at < 0) {
+      const { note } = margin.changes;
+      const followed = $marginPref.side === "changes" || $marginPref.overview;
+      toastStore.info(
+        note ?? (followed ? "This file has no changes to step through." : "Turn on Changes or the overview in the Margin menu to step through changes."),
+      );
+      return;
+    }
+    handleGoToLine(Math.min(marks[at].start, total - 1) + 1, 1);
+    changeAnnouncement = `${describeChange(marks[at])}. Change ${at + 1} of ${marks.length}.`;
+  }
+
+  // --- Language guards, while editing ---
+  let guardMarks = $state.raw<ReadonlyMap<number, string>>(new Map());
+  function applyGuardFix(edit: TextEdit) {
+    if (!isSaving) editorSurface?.apply(edit);
+  }
 
   function clampColumnForLine(lineNum: number, column?: number | null): number {
     if (column === null || column === undefined || !Number.isInteger(column) || column < 1) {
@@ -423,7 +669,7 @@
     }
     if (shouldFocus) editorTextareaEl.focus();
     editorTextareaEl.setSelectionRange(offset, offset + Math.max(0, length));
-    editorTextareaEl.scrollTop = Math.max(0, (lineNum - 1) * Math.max(1, rowPx) - 80);
+    editorTextareaEl.scrollTop = Math.max(0, (editorSurface?.lineTop(lineNum - 1) ?? (lineNum - 1) * Math.max(1, rowPx)) - 80);
   }
 
   function scrollToMatch(idx: number) {
@@ -440,7 +686,8 @@
   }
 
   function scrollToLine(lineIdx: number) {
-    scrollTop = Math.max(0, lineIdx * rowPx - 80);
+    unfoldTo(lineIdx);
+    scrollTop = Math.max(0, rowOfLine(visibleRows, lineIdx) * rowPx - 80);
   }
 
   function handleGoToLine(targetInput: unknown, column?: number | null) {
@@ -467,7 +714,7 @@
     }
   }
 
-  function handleFindClose() {
+  function focusCode() {
     if (isEditing && editorTextareaEl) {
       editorTextareaEl.focus({ preventScroll: true });
     } else if (codeViewerRoot) {
@@ -478,7 +725,98 @@
   function startEdit() {
     if (readOnly || editBlockedReason) return;
     editDraft = draftContent ?? editBaseline;
+    draftBase = diskBase;
     isEditing = true;
+    const line = selectedLine ?? 1;
+    // Only the caret goes to the line picked while reading. Selecting it would
+    // let the first key typed replace it.
+    void tick().then(() => editorSurface?.focusAt(line, 1));
+  }
+
+  // --- Replace, in the find bar while editing ---
+  let replaceText = $state("");
+  let replaceInputEl: HTMLInputElement | undefined = $state();
+  let searchOptions = $derived({ caseSensitive: isCaseSensitive, regex: isRegex });
+
+  /** Acts on what is in the box now, not on the query the debounce last let through. */
+  function settleQuery() {
+    applySearchQuery.cancel();
+    debouncedQuery = searchQuery;
+  }
+
+  function replaceCurrent() {
+    settleQuery();
+    const match = searchMatches[currentMatchIdx];
+    if (!match || !editorSurface) return;
+    const edit = replaceMatch(editDraft, rawLines, match, debouncedQuery, replaceText, searchOptions);
+    if (!edit || !editorSurface.apply(edit)) return;
+    // On to the next hit after what was just put in, so a replacement that
+    // contains the query is not replaced again.
+    const before = editDraft.slice(0, edit.selectionEnd);
+    const line = before.split("\n").length - 1;
+    const column = before.length - (before.lastIndexOf("\n") + 1);
+    const next = searchMatches.findIndex((hit) => hit.lineIndex > line || (hit.lineIndex === line && hit.colStart >= column));
+    currentMatchIdx = Math.max(0, next);
+    if (searchMatches.length > 0) scrollToMatch(currentMatchIdx);
+    replaceInputEl?.focus({ preventScroll: true });
+  }
+
+  function replaceEvery() {
+    settleQuery();
+    if (!editorSurface) return;
+    const state = {
+      text: editDraft,
+      selectionStart: editorTextareaEl?.selectionStart ?? 0,
+      selectionEnd: editorTextareaEl?.selectionEnd ?? 0,
+    };
+    const { edit, count, truncated } = replaceAll(state, debouncedQuery, replaceText, searchOptions);
+    if (edit && !editorSurface.apply(edit)) return;
+    const done = `Replaced ${count.toLocaleString()} match${count === 1 ? "" : "es"}.`;
+    if (truncated) toastStore.warning(`${done} The search stopped at its limit, so there may be more: replace again.`);
+    else toastStore.info(done);
+    replaceInputEl?.focus({ preventScroll: true });
+  }
+
+  function handleReplaceKey(event: KeyboardEvent) {
+    if (isImeComposition(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.metaKey || event.ctrlKey) replaceEvery();
+      else replaceCurrent();
+    }
+  }
+
+  async function openReplace() {
+    await findFieldRef?.openFind(extractSelectionSeed(editorTextareaEl, codeViewerRoot));
+    await tick();
+    if (searchQuery) replaceInputEl?.focus();
+  }
+
+  // --- Editing commands ---
+  let commandsOpen = $state(false);
+  let commandsAnchor: HTMLElement | undefined = $state();
+  const commandsDismissal = $derived<PopoverOptions>({
+    anchor: { kind: "element", element: commandsAnchor, gap: 4, place: "below", align: "end" },
+    estimate: { width: 260, height: 400 },
+    inset: 8,
+    dismiss: { inside: "[data-editor-commands], [data-editor-commands-trigger]", pointer: "pointerdown", escape: "capture" },
+    menuKeyboard: { restoreFocusTo: () => commandsAnchor },
+    onDismiss: () => (commandsOpen = false),
+  });
+
+  function runEditorCommand(command: EditorCommand) {
+    commandsOpen = false;
+    editorTextareaEl?.focus({ preventScroll: true });
+    editorSurface?.run(command);
+  }
+
+  /** The editor's caret is the selection the send controls and the status bar go by. */
+  function followEditorSelection(selection: EditorSelection) {
+    selectedLine = selection.startLine;
+    selectedLineEnd = selection.endLine === selection.startLine ? null : selection.endLine;
+    selectedColumn = selection.column;
+    selectedChars = selection.length;
   }
 
   async function cancelEdit() {
@@ -499,8 +837,7 @@
     editDraft = editBaseline;
   }
 
-  function onEditInput(event: Event) {
-    const value = (event.currentTarget as HTMLTextAreaElement).value;
+  function onEditInput(value: string) {
     editDraft = value;
     onDraftChange?.(value, editBaseline);
   }
@@ -521,14 +858,16 @@
       } else {
         const repo = $repoStore.currentPath;
         if (!repo) throw new Error("No active repository");
-        // Standalone use has no draft owner to remember the base, so the
-        // file is saved against the version this viewer was handed.
-        await invoke("cmd_write_file_content", {
+        // Standalone use has no draft owner to remember the base, so the file
+        // is saved against the version this text was made from, which is not
+        // the one on hand once the file has changed under the draft.
+        const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
           repoPath: repo,
           filePath: path,
           content: contentToSave,
-          expectedBase: diskBase,
+          expectedBase: draftBase,
         });
+        if (filePath === path && editorGeneration === generation) draftBase = saved.output.disk_base;
         await repoStore.refresh();
       }
       if (filePath !== path || editorGeneration !== generation) return;
@@ -622,6 +961,30 @@
     onSendSelectionToAgent(composed.text, sendCheckout || undefined);
   }
 
+  /** Sends the selected lines with a request left open for the person to finish; nothing is submitted. */
+  function askAgentToEdit() {
+    if (!onSendSelectionToAgent || !filePath) return;
+    if (!selectionRange) {
+      toastStore.error("Select lines first: click a line number, shift-click to extend.");
+      return;
+    }
+    const request = composeEditRequest({
+      path: filePath,
+      checkoutName: displayName(sendCheckout || filePath),
+      startLine: selectionRange.lo,
+      lines: rawLines.slice(selectionRange.lo - 1, selectionRange.hi),
+      unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline,
+    });
+    if (!request.text) {
+      toastStore.error("That selection is past the end of the file.");
+      return;
+    }
+    if (request.omittedLines > 0) {
+      toastStore.warning(`The selection is too long to send whole: ${request.omittedLines} lines were left out, and the text says so.`);
+    }
+    onSendSelectionToAgent(request.text, sendCheckout || undefined);
+  }
+
   function addSelectionToTray() {
     if (!onSendSelectionToAgent || !filePath) return;
     if (!selectionRange) {
@@ -661,11 +1024,20 @@
     if (ident) void jumpToSymbolDefinition(ident);
   }
 
+  /**
+   * An action sent to the whole page is for one viewer: not one in an editor
+   * group that isn't active, nor the editor waiting under an old version.
+   */
+  function takesPageActions(viewer: HTMLElement): boolean {
+    const group = viewer.closest<HTMLElement>("[data-editor-group]");
+    return group?.dataset.activeGroup !== "false" && !viewer.closest("[inert]");
+  }
+
   $effect(() => {
     if (typeof window === "undefined") return;
     const onKeymapAction = (rawEvent: Event) => {
       if (rawEvent.defaultPrevented || isEditing) return;
-      if (!codeViewerRoot || codeViewerRoot.getClientRects().length === 0) return;
+      if (!codeViewerRoot || codeViewerRoot.getClientRects().length === 0 || !takesPageActions(codeViewerRoot)) return;
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action === "code.goto_definition") {
         rawEvent.preventDefault();
@@ -705,6 +1077,30 @@
       e.preventDefault();
       e.stopPropagation();
       sendSelectionToAgent();
+      return;
+    }
+    // VS Code's Replace. Control+H deletes backwards on a Mac, so it is not taken there.
+    const replaceChord = macos
+      ? e.metaKey && e.altKey && !e.shiftKey && e.code === "KeyF"
+      : e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "h";
+    if (isEditing && replaceChord) {
+      e.preventDefault();
+      e.stopPropagation();
+      void openReplace();
+      return;
+    }
+    const changeStep = changeStepForKey(e);
+    if (changeStep !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      goToChange(changeStep);
+      return;
+    }
+    const foldChord = macos ? e.metaKey && e.altKey && !e.shiftKey : e.ctrlKey && e.shiftKey && !e.altKey;
+    if (!isEditing && !inTextInput && foldChord && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+      e.preventDefault();
+      e.stopPropagation();
+      foldAtSelection(e.code === "BracketLeft");
       return;
     }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
@@ -827,12 +1223,16 @@
     if (path !== previousFilePath) {
       previousFilePath = path;
       restoredBefore = restored;
+      sourceBefore = source;
       untrack(() => {
+        draftBase = diskBase;
         editorGeneration += 1;
         editDraft = restored ?? source;
         isEditing = restored !== null;
         isSaving = false;
         saveSuccess = false;
+        folded = new Map();
+        selectedChars = 0;
         selectedLine = null;
         selectedLineEnd = null;
         selectedColumn = 1;
@@ -841,6 +1241,8 @@
     }
     const droppedDraft = restoredBefore !== null && restored === null;
     restoredBefore = restored;
+    const sourceWas = sourceBefore;
+    sourceBefore = source;
     if (restored !== null && !isEditing) {
       untrack(() => {
         editDraft = restored;
@@ -865,6 +1267,17 @@
         if (editDraft === source) return;
         editDraft = source;
         isEditing = false;
+      });
+    } else {
+      // Open for editing with nothing typed, and the file changed on disk. The
+      // editor follows it: old text kept here would be saved as a change to the
+      // new version and undo it. Text typed without a draft owner is kept, with
+      // the version it was made from.
+      void diskBase;
+      untrack(() => {
+        if (editDraft !== sourceWas && editDraft !== source) return;
+        editDraft = source;
+        draftBase = diskBase;
       });
     }
   });
@@ -930,21 +1343,37 @@
     });
   });
 
-  // Calculate indentation stats
-  let indentInfo = $derived.by(() => {
-    let twoSpaces = 0;
-    let fourSpaces = 0;
-    let tabs = 0;
-    for (const l of rawLines.slice(0, 50)) {
-      if (l.startsWith("\t")) tabs++;
-      else if (l.startsWith("    ")) fourSpaces++;
-      else if (l.startsWith("  ")) twoSpaces++;
-    }
-    if (tabs > twoSpaces && tabs > fourSpaces) return "Tabs";
-    if (fourSpaces > twoSpaces) return "Spaces: 4";
-    return "Spaces: 2";
+  let marginRetry = $derived.by(() => {
+    const failed = [margin.changes, margin.blame].filter((track) => track.failed);
+    return failed.length > 0 ? () => failed.forEach((track) => track.retry()) : undefined;
   });
+
+  let indentInfo = $derived(indentLabel(detectIndent(rawLines, defaultIndent(language))));
 </script>
+
+{#snippet marginStrip(view: MarginView)}
+  {#if showMargin && $marginPref.side !== "off"}
+    <MarginStrip
+      {view}
+      side={$marginPref.side}
+      {marks}
+      runs={margin.blame.marks ?? []}
+      visible={visibleRows}
+      base={margin.changes.source ?? []}
+      repo={marginRepo}
+      now={blameNow}
+      {zoomPercent}
+      onStep={goToChange}
+      onFocusBack={focusCode}
+      {onOpenRevision}
+    />
+  {/if}
+{/snippet}
+{#snippet overviewRuler(view: MarginView)}
+  {#if $marginPref.overview}
+    <OverviewRuler {view} {marks} visible={visibleRows} problems={isEditing ? guardMarks : NO_PROBLEMS} />
+  {/if}
+{/snippet}
 
 <div
   bind:this={codeViewerRoot}
@@ -963,9 +1392,10 @@
     open above the bar so they do not cover the file.
   -->
   <div
-    class="relative shrink-0 gp-section-edge select-none"
+    class="flex items-center relative shrink-0 gp-section-edge select-none"
     data-tip-place="above"
   >
+    <div class="relative min-w-0 flex-1">
     <div bind:this={actionBar} class="gp-header-scroll">
       <div class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full">
     <div class="flex items-center gap-2 shrink-0">
@@ -973,7 +1403,7 @@
       <span class="text-faint">•</span>
       <span class="text-meta font-mono text-textMuted">{(byteSize / 1024).toFixed(1)} KB</span>
       <span class="text-faint">•</span>
-      <span class="text-micro font-mono uppercase px-1.5 py-0.5 rounded bg-accent/15 text-accent font-semibold">{language}</span>
+      <span class="text-micro font-mono uppercase px-1.5 py-0.5 rounded bg-accent/15 text-accent font-semibold">{highlightLanguage}</span>
       {#if eolLabel}
         <span class="text-faint">•</span>
         <span
@@ -1014,8 +1444,38 @@
           hasMatches={matchCount > 0}
           onstep={(delta) => (delta === 1 ? nextMatch() : prevMatch())}
           ongotoline={handleGoToLine}
-          onclose={handleFindClose}
+          onclose={focusCode}
         />
+        {#if isEditing && isSearchOpen && searchMode === "find"}
+          <input
+            bind:this={replaceInputEl}
+            bind:value={replaceText}
+            onkeydown={handleReplaceKey}
+            type="text"
+            class="gp-field w-40 shrink-0"
+            data-size="sm"
+            placeholder="Replace with…"
+            aria-label="Replace with"
+            title={isRegex ? "$1 or $<name> inserts a group, $& the match, \\n a line break" : undefined}
+            data-testid="code-replace"
+          />
+          <button
+            type="button"
+            class="gp-btn shrink-0 text-meta"
+            data-size="sm"
+            disabled={matchCount === 0 || isSaving}
+            onclick={replaceCurrent}
+            title="Replace this match (Enter)"
+          >Replace</button>
+          <button
+            type="button"
+            class="gp-btn shrink-0 text-meta"
+            data-size="sm"
+            disabled={matchCount === 0 || isSaving}
+            onclick={replaceEvery}
+            title="Replace every match ({shortcutTextLabel('⌘Enter', $hostPlatform.os)})"
+          >Replace all</button>
+        {/if}
       </div>
 
       {#if onSendSelectionToAgent}
@@ -1060,6 +1520,16 @@
         >
           <ListPlus size={11} />
           <span>Tray</span>
+        </button>
+        <button
+          type="button"
+          onclick={askAgentToEdit}
+          data-testid="code-ask-agent-edit"
+          class="gp-btn py-0.5! px-2! flex items-center gap-1 text-meta"
+          title="Put these lines and an unfinished edit request in the agent's prompt, for you to complete and send"
+        >
+          <MessageSquarePlus size={11} />
+          <span>Ask to edit</span>
         </button>
         {#if pickerOpen && recipients.options.length > 1}
           <div
@@ -1147,42 +1617,46 @@
         >+</button>
       </div>
 
-      <div class="h-3.5 w-1 rounded-full bg-border/50 mx-1" aria-hidden="true"></div>
-
-      <!-- Edit & Save Controls -->
-      {#if !isEditing && !readOnly}
+      {#if isEditing && !readOnly}
         <button
           type="button"
-          onclick={startEdit}
-          disabled={editBlockedReason !== null}
-          title={editBlockedReason ?? undefined}
+          bind:this={commandsAnchor}
+          onclick={() => (commandsOpen = !commandsOpen)}
+          data-editor-commands-trigger
+          data-testid="code-editor-commands"
+          aria-haspopup="menu"
+          aria-expanded={commandsOpen}
           class="gp-btn px-2.5! flex items-center gap-1 text-meta" data-size="sm"
         >
-          <Edit3 size={12} class="text-accent" />
-          <span>Edit</span>
+          <span>Commands</span>
+          <ChevronDown size={12} />
         </button>
-      {:else if isEditing && !readOnly}
-        <button
-          type="button"
-          onclick={cancelEdit}
-          class="gp-btn px-2.5! flex items-center gap-1 text-meta text-textMuted" data-size="sm"
-        >
-          <RotateCcw size={12} />
-          <span>Cancel</span>
-        </button>
-        <button
-          type="button"
-          onclick={saveChanges}
-          disabled={isSaving || !hasUnsavedChanges}
-          class="gp-btn-primary px-3! flex items-center gap-1 text-meta" data-size="sm"
-        >
-          {#if isSaving}
-            <Loader2 size={12} class="animate-spin" />
-          {:else}
-            <Save size={12} />
-          {/if}
-          <span>Save ({shortcutTextLabel("⌘S", $hostPlatform.os)})</span>
-        </button>
+        {#if commandsOpen}
+          <div
+            use:portal={"body"}
+            use:popover={commandsDismissal} out:popoverExit
+            data-editor-commands
+            class="fixed gp-menu gp-pop p-1 min-w-56 max-h-[calc(100vh-16px)] overflow-y-auto flex flex-col font-sans"
+            style="z-index: {LAYERS.MENU}"
+            role="menu"
+            aria-label="Edit commands"
+            tabindex="-1"
+          >
+            {#each EDITOR_COMMANDS as command (command.id)}
+              <button
+                type="button"
+                role={command.id === "tab-moves-focus" ? "menuitemcheckbox" : "menuitem"}
+                aria-checked={command.id === "tab-moves-focus" ? tabMovesFocus : undefined}
+                class="gp-menu-item text-meta"
+                onclick={() => runEditorCommand(command.id)}
+              >
+                <span class="flex-1">{command.label}</span>
+                {#if command.id === "tab-moves-focus" && tabMovesFocus}<Check size={11} class="shrink-0" />{/if}
+                {#if command.keys}<span class="gp-keycap text-micro!">{shortcutTextLabel(command.keys, $hostPlatform.os)}</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
       {/if}
 
       <button
@@ -1203,6 +1677,46 @@
       </div>
     </div>
     <ScrollCue target={actionBar} axis="x" />
+    </div>
+    <!-- Outside the part that scrolls: a way to save must not be a scroll away. -->
+    {#if !readOnly}
+      <div class="flex shrink-0 items-center gap-1.5 pl-1.5 pr-3" data-testid="code-edit-actions">
+        {#if !isEditing}
+          <button
+            type="button"
+            onclick={startEdit}
+            disabled={editBlockedReason !== null}
+            title={editBlockedReason ?? undefined}
+            class="gp-btn px-2.5! flex items-center gap-1 text-meta" data-size="sm"
+          >
+            <Edit3 size={12} class="text-accent" />
+            <span>Edit</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            onclick={cancelEdit}
+            class="gp-btn px-2.5! flex items-center gap-1 text-meta text-textMuted" data-size="sm"
+          >
+            <RotateCcw size={12} />
+            <span>Cancel</span>
+          </button>
+          <button
+            type="button"
+            onclick={saveChanges}
+            disabled={isSaving || !hasUnsavedChanges}
+            class="gp-btn-primary px-3! flex items-center gap-1 text-meta" data-size="sm"
+          >
+            {#if isSaving}
+              <Loader2 size={12} class="animate-spin" />
+            {:else}
+              <Save size={12} />
+            {/if}
+            <span>Save ({shortcutTextLabel("⌘S", $hostPlatform.os)})</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <!-- Main Code Surface -->
@@ -1214,33 +1728,61 @@
     {/if}
     {#if isEditing}
       <!-- Inline Code Editor Mode -->
-      <textarea
-        bind:this={editorTextareaEl}
+      <EditorSurface
+        bind:this={editorSurface}
+        bind:textarea={editorTextareaEl}
+        bind:tabMovesFocus
+        bind:notice={editorNotice}
         value={editDraft}
-        oninput={onEditInput}
+        lines={splitFile.all}
+        {filePath}
+        {language}
+        {rowPx}
+        {zoomPercent}
+        {wordWrap}
+        {showWhitespace}
         disabled={isSaving}
-        spellcheck="false"
-        class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
-        style="font-size: {0.75 * (zoomPercent / 100)}rem;"
-      ></textarea>
+        highlight={!linesTruncated}
+        {matchesByLine}
+        workspaceName={displayName(sendCheckout || filePath)}
+        lineMarks={guardMarks}
+        before={marginStrip}
+        after={overviewRuler}
+        bind:aligned={editorAligned}
+        oninput={onEditInput}
+        onselection={followEditorSelection}
+      />
+      <LanguageGuards
+        path={filePath}
+        text={editDraft}
+        disabled={isSaving}
+        onApply={applyGuardFix}
+        onReveal={(start, end) => editorSurface?.select(start, end)}
+        onLines={(lines) => (guardMarks = lines)}
+      />
     {:else}
       <!-- Read-Only Syntax Highlighted View -->
       <div class="relative flex-1 w-full min-h-0 flex">
-        <div class="relative flex-1 min-w-0 min-h-0">
+        {@render marginStrip(readView)}
+        <div class="relative flex-1 min-w-0 min-h-0" bind:clientHeight={readHeight}>
         <div
           class="font-mono text-xs min-w-full h-full"
-          style="font-size: {0.75 * (zoomPercent / 100)}rem;"
+          style="font-size: {0.75 * (zoomPercent / 100)}rem; tab-size: 4;"
         >
           <VirtualList
-            items={rawLines}
+            itemCount={visibleRows?.length ?? rawLines.length}
             rowHeight={rowPx}
             overscan={OVERSCAN}
             contentWidth
             bind:scrollTop
             class="h-full"
           >
-            {#snippet row(line, lineIdx)}
+            {#snippet row(_, rowIdx)}
+              {@const lineIdx = visibleRows?.[rowIdx] ?? rowIdx}
               {@const lineNum = lineIdx + 1}
+              {@const line = rawLines[lineIdx]}
+              {@const foldRange = foldable.get(lineIdx)}
+              {@const isFolded = activeFolds.has(lineIdx)}
               {@const isHighlighted = selectedLine !== null &&
                 (selectedLineEnd === null
                   ? selectedLine === lineNum
@@ -1269,6 +1811,20 @@
                 >
                   {lineNum}
                 </button>
+                {#if foldRange}
+                  <button
+                    type="button"
+                    class="flex w-4 shrink-0 self-stretch items-center justify-center text-faint transition-colors hover:text-textPrimary"
+                    aria-expanded={!isFolded}
+                    aria-label="{isFolded ? 'Unfold' : 'Fold'} lines {lineNum + 1} to {foldRange.end + 1}"
+                    data-testid="code-fold"
+                    onclick={() => setFold(lineIdx, !isFolded)}
+                  >
+                    {#if isFolded}<ChevronRight size={11} />{:else}<ChevronDown size={11} />{/if}
+                  </button>
+                {:else}
+                  <span class="w-4 shrink-0" aria-hidden="true"></span>
+                {/if}
 
                 <div class="pr-4 whitespace-pre flex items-center">
                   {#if tokens.length === 0}
@@ -1306,6 +1862,10 @@
                         {/if}
                       </span>
                     {/each}
+                  {/if}
+                  {#if isFolded && foldRange}
+                    <span class="ml-2 select-none rounded-sm bg-surfaceHover px-1.5 font-sans text-micro text-textMuted"
+                    >{foldRange.end - lineIdx} line{foldRange.end - lineIdx === 1 ? "" : "s"} folded</span>
                   {/if}
                   {#if symEntry}
                     <span
@@ -1348,6 +1908,7 @@
           </div>
         {/if}
         </div>
+        {@render overviewRuler(readView)}
         {#if outlineOpen}
           <aside
             data-testid="code-symbol-outline"
@@ -1369,7 +1930,7 @@
             <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
               {#if !symbolIntel || !symbolIntel.available}
                 <p class="px-2 py-2 text-micro text-textMuted">
-                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+                  {revision !== null ? "Symbols are listed for the current version of a file only." : symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
                 </p>
               {:else if symbolIntel.entries.length === 0}
                 <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
@@ -1411,17 +1972,44 @@
         data-status-goto-line
       ><span>Ln {selectedLine ?? 1}, Col {selectedColumn}</span></button>
       <span>•</span>
+      {#if isEditing && selectedChars > 0}
+        <span>({selectedChars.toLocaleString()} selected)</span>
+        <span>•</span>
+      {/if}
       <span>{indentInfo}</span>
       <span>•</span>
       <span>UTF-8</span>
+      {#if isEditing}
+        <span>•</span>
+        <button
+          type="button"
+          class="hover:text-textPrimary transition-colors cursor-pointer"
+          aria-pressed={tabMovesFocus}
+          title="Tab indents while editing. To leave the editor, press Escape and then Tab, or switch this ({shortcutTextLabel('⌃M', $hostPlatform.os)})."
+          onclick={() => (tabMovesFocus = !tabMovesFocus)}
+          data-testid="code-tab-mode"
+        >{tabMovesFocus ? "Tab moves focus" : "Tab indents"}</button>
+        {#if editorNotice}
+          <span>•</span>
+          <span class="text-warn" role="status" data-testid="code-editor-notice">{editorNotice}</span>
+        {/if}
+      {/if}
       {#if saveSuccess}
         <span class="text-ok font-semibold flex items-center gap-1">✓ Saved</span>
       {/if}
     </div>
     <div class="flex items-center gap-3 shrink-0">
+      <span class="sr-only" role="status">{changeAnnouncement}</span>
+      <MarginMenu
+        notes={marginNotes}
+        changeCount={margin.changes.marks?.length ?? null}
+        onStep={goToChange}
+        onRetry={marginRetry}
+      />
+      <span>•</span>
       <span>{rawLines.length} lines</span>
       <span>•</span>
-      <span class="text-accent font-semibold">{language.toUpperCase()}</span>
+      <span class="text-accent font-semibold">{highlightLanguage.toUpperCase()}</span>
     </div>
       </div>
     </div>

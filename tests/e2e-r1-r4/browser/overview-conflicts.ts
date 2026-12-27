@@ -68,6 +68,9 @@ mockIPCWithEvents((cmd, args) => {
       },
     ],
     cmd_get_status: () => fx.statuses,
+    // The Dashboard's tasks card: a Tasks store that knows no repository.
+    cmd_git_identity: () => ({ name: null, email: null }),
+    cmd_workbench_request: () => JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null }),
     cmd_repo_operation: () => fx.operation,
     cmd_list_tags: () => ({ tags: [], truncated: false }),
     cmd_stash_list: () => ({ entries: [], truncated: false }),

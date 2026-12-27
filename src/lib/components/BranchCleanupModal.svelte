@@ -506,6 +506,19 @@
           </button>
         </div>
 
+        <!-- What the scan could not check: without it, "Unmerged" reads as a finding. -->
+        {#if scanResult && scanResult.warnings.length > 0}
+          <div
+            class="gp-notice mx-6! mt-0! my-2 max-h-24 overflow-y-auto flex flex-col gap-1 shrink-0 select-text"
+            data-tone="warn"
+            role="status"
+          >
+            {#each scanResult.warnings as warning, i (i)}
+              <p class="break-words">{warning}</p>
+            {/each}
+          </div>
+        {/if}
+
         <!-- Branch Table / List -->
         <div class="flex-1 overflow-y-auto min-h-60 max-h-96 flex flex-col gap-0.5">
           {#if loading}

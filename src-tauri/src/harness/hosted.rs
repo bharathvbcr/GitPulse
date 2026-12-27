@@ -69,8 +69,9 @@ pub(crate) const IDLE_EXIT: &str = "5m";
 /// How long a freshly started server gets to open its socket.
 const START_DEADLINE: Duration = Duration::from_secs(10);
 const CONNECT_POLL: Duration = Duration::from_millis(50);
-/// The most a record file is read from: it is a handful of short fields.
-const MAX_RECORD_BYTES: u64 = 16 * 1024;
+/// The most a record file is read from: a handful of short fields and the folders of one
+/// `PATH`.
+const MAX_RECORD_BYTES: u64 = 256 * 1024;
 /// How long a probe of `manvi serve --help` may take. `cmd_terminal_backend`
 /// asks it on a first read, so the quit question and Settings wait at most this
 /// long; a probe that runs out is `Unknown` and asked again, never remembered.
@@ -443,6 +444,21 @@ pub(crate) struct Record {
     /// What lets a later signal tell this process from a pid that was reused.
     #[serde(default)]
     pub start_us: u64,
+    /// Where the server came from; `None` in a record written before this was kept.
+    /// Such a server is not used, because nobody can say.
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Where a running Manvi and what it starts by name come from. A repository that is opened
+/// later can be the one they are in, so it is judged again before each question.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Origin {
+    /// The program that was started.
+    pub program: String,
+    /// The folders of the `PATH` it was started with, and the store Waylode picked for it.
+    pub handed: Vec<PathBuf>,
 }
 
 const RECORD_VERSION: u8 = 1;
@@ -494,6 +510,7 @@ impl Record {
                 .ok()
                 .and_then(start_of)
                 .unwrap_or(0),
+            origin: None,
         }
     }
 }
@@ -537,6 +554,9 @@ pub(crate) fn read_record(paths: &HostPaths) -> Result<Option<Record>, String> {
 pub(crate) fn write_record(paths: &HostPaths, record: &Record) -> Result<(), String> {
     use std::io::Write;
     let text = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return Err(format!("{} would be too large", paths.record.display()));
+    }
     let temporary = paths
         .dir
         .join(format!("{RECORD_NAME}.{}.tmp", std::process::id()));
@@ -622,6 +642,12 @@ pub(crate) fn end_idle_server(
     if !status.jobs.is_empty() {
         return Err("the hosted Manvi holds runs".into());
     }
+    end_server(paths, record, status)
+}
+
+/// The process the server reported, when it is the one GitPulse recorded.
+#[cfg(unix)]
+fn recorded_pid(record: &Record, status: &ServeStatus) -> Result<i32, String> {
     let pid = status.process_id;
     if pid <= 1 || pid == std::process::id() || pid != record.process_id {
         return Err(format!(
@@ -629,7 +655,33 @@ pub(crate) fn end_idle_server(
             record.process_id
         ));
     }
-    let signed = i32::try_from(pid).map_err(|_| "process id out of range".to_string())?;
+    i32::try_from(pid).map_err(|_| "process id out of range".to_string())
+}
+
+/// Whether [`end_server`] would signal the server's process: it is the recorded one, by its
+/// pid and its start time. Asked before the server is told to stop its runs, so one that is
+/// not ours is left alone altogether.
+#[cfg(unix)]
+pub(crate) fn is_ours_to_end(record: &Record, status: &ServeStatus) -> Result<(), String> {
+    crate::procguard::signal::signal_process(
+        recorded_pid(record, status)?,
+        record.start_us,
+        &start_of,
+        0,
+        "looking at the hosted Manvi",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Ends the server whatever it holds, as [`end_idle_server`] describes.
+#[cfg(unix)]
+pub(crate) fn end_server(
+    paths: &HostPaths,
+    record: &Record,
+    status: &ServeStatus,
+) -> Result<(), String> {
+    let pid = status.process_id;
+    let signed = recorded_pid(record, status)?;
     if start_of(signed).is_none() {
         // Nothing to end: the socket check below finishes the job.
     } else if let Err(error) = crate::procguard::signal::signal_process(
@@ -956,6 +1008,50 @@ pub(crate) fn observed() -> Observed {
     crate::supervisor::lock_or_recover(&OBSERVED).now.clone()
 }
 
+/// Runs that ended with a server that was not used any more (see [`Origin`]).
+struct Interrupted {
+    /// How many there were since the app started.
+    count: usize,
+    /// The ones nobody has been told about yet.
+    untold: Vec<String>,
+}
+
+static INTERRUPTED: Mutex<Interrupted> = Mutex::new(Interrupted {
+    count: 0,
+    untold: Vec::new(),
+});
+
+pub(crate) fn note_interrupted(runs: Vec<String>) {
+    let mut interrupted = crate::supervisor::lock_or_recover(&INTERRUPTED);
+    interrupted.count += runs.len();
+    interrupted.untold.extend(runs);
+}
+
+/// The runs noted since the last time this was asked.
+pub(crate) fn take_interrupted() -> Vec<String> {
+    std::mem::take(&mut crate::supervisor::lock_or_recover(&INTERRUPTED).untold)
+}
+
+/// What to tell the person about them, if there were any.
+pub(crate) fn interrupted_sentence() -> Option<String> {
+    let (runs, whose) = match crate::supervisor::lock_or_recover(&INTERRUPTED).count {
+        0 => return None,
+        1 => ("1 agent run".to_string(), "its"),
+        count => (format!("{count} agent runs"), "their"),
+    };
+    Some(format!(
+        "Waylode ended {runs}, because {whose} agent runtime was not known to come from outside your projects."
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn forget_interrupted() {
+    *crate::supervisor::lock_or_recover(&INTERRUPTED) = Interrupted {
+        count: 0,
+        untold: Vec::new(),
+    };
+}
+
 /// The account of managed-run hosting that Settings shows and the quit
 /// question branches on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,7 +1061,8 @@ pub struct ManagedHosting {
     /// Managed runs are held by a server that survives a quit, right now.
     pub hosted: bool,
     /// One plain sentence: what happens to managed runs when GitPulse quits,
-    /// and, when it is not what was asked for, why.
+    /// and, when it is not what was asked for, why. Before it comes the one about
+    /// interrupted runs, if there were any ([`interrupted_sentence`]).
     pub detail: String,
 }
 
@@ -985,7 +1082,7 @@ pub(crate) fn describe(
                 .to_string(),
         )
     } else if let Observed::FellBack(why) | Observed::Blocked(why) = observed {
-        (false, format!("{ends}: {why}."))
+        (false, format!("{ends}: {}.", why.trim_end_matches('.')))
     } else {
         match support {
             Some(Support::Unsupported(why)) => (false, format!("{ends}: {why}.")),

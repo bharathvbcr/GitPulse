@@ -7,7 +7,7 @@ import type { TerminalResume } from "./sessionLedger";
 import { isSessionId } from "./tabs";
 
 /**
- * The hosted agent conversation (Claude Code or Antigravity) behind every
+ * The hosted agent conversation (Claude Code, Codex or Antigravity) behind every
  * managed agent tab GitPulse hosts.
  *
  * A fresh launch carries a session id GitPulse chose (--session-id for Claude,
@@ -15,7 +15,12 @@ import { isSessionId } from "./tabs";
  * storage, so a tab ended by an external signal can be resumed.
  */
 
-export type AgentProvider = "claude" | "agy";
+export type AgentProvider = "claude" | "agy" | "codex";
+
+/** The provider a tab of this launcher resumes with, or null when none can be. */
+export function agentProvider(launcher: unknown): AgentProvider | null {
+  return launcher === "claude" || launcher === "agy" || launcher === "codex" ? launcher : null;
+}
 
 /** Flags that already say which conversation a launch is. */
 const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
@@ -83,7 +88,7 @@ export function withSessionId(
     const sessionId = namedSessionId(given, ["--resume", "-r", "--session-id", "--conversation"]);
     return { args: [...given], sessionId };
   }
-  if (provider === "agy") {
+  if (provider !== "claude") {
     return { args: [...given], sessionId: null };
   }
   const sessionId = newId().toLowerCase();
@@ -94,7 +99,7 @@ export function withSessionId(
 export interface HostedAgent {
   /** The session/conversation id: what resume takes. */
   sessionId: string;
-  /** The agent provider for this session: "claude" or "agy". */
+  /** The agent provider for this session: "claude", "agy" or "codex". */
   provider: AgentProvider;
   /** The backend's id for the PTY it runs in, once one has started. */
   terminalId: string | null;
@@ -210,7 +215,7 @@ export function readHostedAgent(raw: unknown): HostedAgent | null {
   const sessionId = typeof r.sessionId === "string" && isSessionId(r.sessionId) ? r.sessionId.toLowerCase() : null;
   const repoPath = text(r.repoPath, 4096);
   if (!sessionId || !repoPath || typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt)) return null;
-  const provider: AgentProvider = r.provider === "agy" ? "agy" : "claude";
+  const provider: AgentProvider = agentProvider(r.provider) ?? "claude";
   return {
     sessionId,
     provider,
@@ -307,7 +312,7 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
       const existing = records.get(sessionId);
       const next: HostedAgent = {
         sessionId,
-        provider: meta.provider === "agy" ? "agy" : "claude",
+        provider: meta.provider,
         terminalId,
         repoPath,
         startDir: text(meta.startDir, 4096),
@@ -429,6 +434,8 @@ export function resolveTranscriptAnswer(
       note:
         provider === "agy"
           ? "Antigravity saved no conversation for this session, so there is nothing to resume."
+          : provider === "codex"
+          ? "Codex saved no conversation for this session, so there is nothing to resume."
           : "Claude Code saved no conversation for this session, so there is nothing to resume.",
     };
   }

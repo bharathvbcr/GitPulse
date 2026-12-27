@@ -98,10 +98,8 @@ describe("turnCheckpoints IPC wrappers", () => {
     await getTurnCheckpointSettings();
     await saveTurnCheckpointSettings(true);
     await getClaimGuardSettings();
-    await saveClaimGuardSettings({
-      shared_checkout_guard: "enforce",
-      cross_worktree_claim_guard: "off",
-    });
+    const base = { shared_checkout_guard: "ask", cross_worktree_claim_guard: "off" } as const;
+    await saveClaimGuardSettings({ ...base, shared_checkout_guard: "enforce" }, base);
 
     expect(invoke.mock.calls).toEqual([
       ["cmd_turn_checkpoint_settings"],
@@ -114,6 +112,7 @@ describe("turnCheckpoints IPC wrappers", () => {
             shared_checkout_guard: "enforce",
             cross_worktree_claim_guard: "off",
           },
+          base,
         },
       ],
     ]);

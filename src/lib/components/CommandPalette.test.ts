@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 // Commands and query behavior now live in the typed palette modules; preserve
 // these entry-point contracts across the component and its canonical owners.
-const source = ["CommandPalette.svelte", "../palette/catalog.ts", "../palette/model.ts"]
+const source = ["CommandPalette.svelte", "../palette/catalog.ts", "../palette/model.ts", "../palette/results.ts"]
   .map(path => readFileSync(join(dirname(fileURLToPath(import.meta.url)), path), "utf8")).join("\n");
 
 describe("CommandPalette", () => {
@@ -17,7 +17,7 @@ describe("CommandPalette", () => {
   // receive focus after the palette closes"; the ? help, : symbol, :: workspace,
   // @ branch and # commit modes are each typed and driven there.
   it("supports match highlighting and frecency tracking", () => {
-    expect(source).toContain("highlightMatches");
+    expect(source).toContain("matchPositions");
     expect(source).toContain("readFrecency");
     expect(source).toContain("recordFrecency");
   });
@@ -37,7 +37,7 @@ describe("CommandPalette", () => {
   // single hook is run(), keyed by the mode the result was listed under, and it
   // fires only after the action succeeded.
   it("brings the repository page back after a file, branch, commit or symbol result runs", () => {
-    expect(source).toContain("const lands = modeLandsOnRepositoryPage(mode);");
+    expect(source).toContain("const lands = modeLandsOnRepositoryPage(command.source ?? mode);");
     const action = source.indexOf("const result = await command.action();");
     const failure = source.indexOf("if (failure) {", action);
     const land = source.indexOf("if (lands) showRepositoryPage();", action);

@@ -4,6 +4,8 @@
 import type { BranchInfo, TagInfo } from "./types";
 import { formatTimestamp, type TimestampStyle } from "../ui/timestampStyle";
 import { plural } from "../format";
+import { pullRequestLine } from "../github/prPresentation";
+import type { PullRequestInfo } from "../github/types";
 import { branchHealth, needsAttention } from "./health";
 
 /**
@@ -28,6 +30,7 @@ export function branchTooltip(
   branch: BranchInfo,
   nowSec?: number,
   style: TimestampStyle = "relative",
+  pullRequest: PullRequestInfo | null = null,
 ): string {
   const lines: string[] = [branch.name];
 
@@ -60,6 +63,10 @@ export function branchTooltip(
 
   const meta = [...counts, ...flags].join(" · ");
   if (meta) lines.push(meta);
+
+  // The row's chip sits inside its button, whose accessible name is this text,
+  // so a screen reader hears of the pull request only here.
+  if (pullRequest) lines.push(pullRequestLine(pullRequest));
 
   // The verdict behind the row's health dot. The dot gives way to the row's
   // actions on hover, so the hover text is where its reason has to live.

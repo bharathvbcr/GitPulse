@@ -10,6 +10,7 @@
    * into an inline danger confirmation step with an explicit acknowledgement
    * checkbox so mid-chat escalation never clutters the composer toolbar.
    */
+  import { tick } from "svelte";
   import Check from "@lucide/svelte/icons/check";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import Eye from "@lucide/svelte/icons/eye";
@@ -60,6 +61,7 @@
 
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let panelEl: HTMLDivElement | undefined = $state();
   let confirmingBypass = $state(false);
   let bypassAck = $state(false);
   let submitting = $state(false);
@@ -79,6 +81,7 @@
       escape: "capture",
       resize: true,
     },
+    dialogKeyboard: { initialFocus: (panel) => panel.querySelector<HTMLElement>(`[data-mode="${modeInfo.id}"]`) },
     onDismiss: (reason) => {
       if (isBusy) return;
       close();
@@ -109,6 +112,18 @@
     }
   }
 
+  /** The panel's own step changed under focus: put focus on what the new step starts with. */
+  async function focusInPanel(selector: string) {
+    await tick();
+    panelEl?.querySelector<HTMLElement>(selector)?.focus();
+  }
+
+  /** The trigger is disabled while the change is sent, so it takes focus after, unless focus went elsewhere. */
+  function returnFocus() {
+    const at = document.activeElement;
+    if (!at || at === document.body || at.closest(`[data-mavi-mode-pop="${uid}"]`)) restoreFocusTo(triggerEl);
+  }
+
   async function pick(next: MaviModeId) {
     if (disabled || isBusy) return;
     if (next === mode) {
@@ -120,10 +135,10 @@
       confirmingBypass = true;
       bypassAck = false;
       localError = null;
+      void focusInPanel('input[type="checkbox"]');
       return;
     }
     close();
-    restoreFocusTo(triggerEl);
     submitting = true;
     try {
       await onSelect(next, false);
@@ -131,6 +146,7 @@
       /* caller handles display when closed */
     } finally {
       submitting = false;
+      returnFocus();
     }
   }
 
@@ -175,6 +191,7 @@
 
   {#if open}
     <div
+      bind:this={panelEl}
       use:portal={"body"}
       use:popover={popoverOptions}
       in:popupEnter
@@ -213,6 +230,7 @@
                 confirmingBypass = false;
                 bypassAck = false;
                 localError = null;
+                void focusInPanel('[data-mode="bypass"]');
               }}
             >
               Cancel

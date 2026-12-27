@@ -6,6 +6,7 @@ import Bot from "@lucide/svelte/icons/bot";
 import Bug from "@lucide/svelte/icons/bug";
 import Compass from "@lucide/svelte/icons/compass";
 import MessagesSquare from "@lucide/svelte/icons/messages-square";
+import ClipboardCopy from "@lucide/svelte/icons/clipboard-copy";
 import CircleUserRound from "@lucide/svelte/icons/circle-user-round";
 import Download from "@lucide/svelte/icons/download";
 import FileCode from "@lucide/svelte/icons/file-code";
@@ -35,12 +36,19 @@ import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { keymapStore } from "../stores/keymapStore";
 import { askText } from "../stores/modalStore";
+import { reportFailure } from "../stores/mutationOutcome";
+import { confirmForcePush, planForcePush } from "../branches/forcePush";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
+import { MARGIN_SIDES, marginPref } from "../files/margin/marginPref";
+import { hasUnstagedChanges } from "../files/fileStatus";
+import { filterStore } from "../stores/filterStore";
+import { graphStore } from "../stores/graphStore";
+import { headTip } from "../stores/headTip";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
 import { openSetupWizard } from "../tools/onboardingStore";
@@ -59,6 +67,7 @@ import { harnessStore } from "../stores/harnessStore";
 import { activeSelection } from "../terminal/activeSelection";
 import { trayFor, trayProblem, trayText } from "../terminal/contextTray";
 import { sendToAgentFromPage } from "../terminal/sendFromPage";
+import { copyText } from "../desktop/clipboard";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
@@ -84,6 +93,7 @@ const MANVI_PALETTE_LABELS: Readonly<Record<ManviFocusId, string>> = {
  * "vulnerabilities" stopped finding the pane that runs those scans.
  */
 const MERGED_COMMAND_WORDS: Readonly<Record<string, string>> = {
+  "work:overview": "overview worktrees glance summary",
   "insights:health": "npm vulnerabilities updates outdated audit advisories packages scan working tree secrets",
 };
 const dispatch = (event: string) => { window.dispatchEvent(new CustomEvent(event)); };
@@ -207,6 +217,69 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
   ];
 }
 
+/** Copies `text`, and says so: nothing else on screen shows that a copy worked. */
+export async function copyFromPalette(text: string, what: string): Promise<{ ok: boolean; error?: string }> {
+  if (!(await copyText(text))) return { ok: false, error: `The ${what} couldn't be copied. The clipboard refused it.` };
+  toastStore.success(`Copied ${what}: ${text.length > 80 ? `${text.slice(0, 79)}…` : text}`);
+  return { ok: true };
+}
+
+/** The graph's query splits on spaces and has no quoting, so a path with one has none. */
+function graphPathQuery(path: string): string | null {
+  return !path || /\s/.test(path) ? null : `path:${path}`;
+}
+const GRAPH_PATH_REASON = "The graph can't be filtered by a path with spaces. Use History in Explorer's path bar.";
+
+/** One-step commands for the repository, branch and file in front. */
+function quickCommands(state: RepoState, unavailable: string | undefined, worktree: string | undefined, checkOrigin: () => void): PaletteItem[] {
+  const file = state.selectedFilePath;
+  const noFile = file ? undefined : "Open a file in Explorer first.";
+  const line = file ? lineInEditor(file) : undefined;
+  const head = headTip(state, get(graphStore));
+  const copy = (id: string, label: string, keywords: string, text: string | null | undefined, what: string, missing: string): PaletteItem => ({
+    id, label, description: text || undefined, keywords: `clipboard yank ${keywords}`, category: "Copy", icon: ClipboardCopy,
+    disabledReason: unavailable ?? (text ? undefined : missing),
+    action: () => copyFromPalette(text ?? "", what),
+  });
+  const fallback = state.defaultBranch;
+  const history = file ? graphPathQuery(file) : null;
+  // A partly staged file still has something to stage.
+  const unstaged = state.statuses.some(hasUnstagedChanges);
+  const local = state.branches.some((branch) => !branch.is_remote && branch.name === fallback);
+  return [
+    copy("copy_branch", "Copy branch name", "current git", state.currentBranch, "branch name", "HEAD is not on a branch."),
+    copy("copy_head", "Copy HEAD commit hash", "sha revision current", head, "commit hash", "HEAD has no commit yet."),
+    copy("copy_file_path", "Copy path of open file", "relative filename", file, "path", noFile ?? ""),
+    copy("copy_file_line", "Copy path and line of open file", "relative reference location selection", file && line ? `${file}:${line}` : null, "path", noFile ?? "Select a line in the open file first."),
+    copy("copy_repo_path", "Copy repository path", "folder directory absolute", state.currentPath, "path", "Open a repository first."),
+    {
+      id: "checkout_default", label: `Check out ${fallback ?? "default branch"}`, description: "Go back to the default branch", keywords: "checkout switch default main master trunk", category: "Git actions", icon: GitBranch,
+      disabledReason: worktree ?? (!fallback || !local ? "The default branch has no local copy to check out." : state.currentBranch === fallback ? `Already on ${fallback}.` : undefined),
+      action: () => { checkOrigin(); return repoStore.checkoutBranch(fallback ?? ""); },
+    },
+    {
+      id: "stage_all", label: "Stage all changes", keywords: "add index", category: "Git actions", icon: Plus,
+      disabledReason: worktree ?? (unstaged ? undefined : "Nothing left to stage."),
+      action: () => { checkOrigin(); return repoStore.stageAll(); },
+    },
+    {
+      id: "unstage_all", label: "Unstage all changes", keywords: "reset index", category: "Git actions", icon: Layers,
+      disabledReason: worktree ?? (state.stagedCount > 0 ? undefined : "Nothing is staged."),
+      action: () => { checkOrigin(); return repoStore.unstageAll(); },
+    },
+    {
+      id: "history:file", label: "Show history of open file", description: file ? `Commits that changed ${file}, in the graph` : undefined, keywords: "log commits changed file", category: "Views", icon: icons.history,
+      disabledReason: unavailable ?? noFile ?? (history ? undefined : GRAPH_PATH_REASON),
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("history", "graph");
+        repoStore.setHistoryList("commits");
+        filterStore.setSearch(history ?? "");
+      },
+    },
+  ];
+}
+
 export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) => void, host: PaletteHostActions = {}): PaletteItem[] {
   const unavailable = repoUnavailable(state);
   const worktree = worktreeUnavailable(state);
@@ -215,6 +288,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   // passes this to the store, which runs there or refuses; a command that does
   // not go through the store (the terminal launch) checks it with `checkOrigin`.
   const target: MutationTarget | null = state.activeTabId && state.currentPath ? { tabId: state.activeTabId, path: state.currentPath } : null;
+  const currentInfo = state.branches.find((branch) => branch.is_current && !branch.is_remote);
+  const forcePush = planForcePush(currentInfo);
   const checkOrigin = () => {
     if (!repoStore.targetIsActive(target)) {
       throw Error("The active repository changed. Run the command again in the intended repository.");
@@ -285,8 +360,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     ...(view.id === "work" ? [
       {
         id: "work:conflicts", label: "Resolve conflicts — open the conflict editor or finish a parked merge",
-        description: "Work → Overview · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
-        keywords: "Work Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,
+        description: "Work → Dashboard · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
+        keywords: "Work Dashboard Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,
         disabledReason: unavailable ?? (state.isBare ? "This bare repository has no working tree." : undefined),
         action: () => {
           interfaceStore.setGlobalSurface("repository");
@@ -322,6 +397,16 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       repoStore.setActiveTab("code", "explorer");
       setEditorLens("blame");
     } },
+    // The slim form of the same answers, in the editor itself. Its other door
+    // is the Margin menu in the editor's status bar.
+    ...MARGIN_SIDES.map(({ id, label }): PaletteItem => ({
+      id: `code:margin:${id}`, label: `Beside the code: ${label.toLowerCase()}`, description: "Code → Explorer · What stands on the left of the open file: its changed lines, who last changed each line, or nothing.", keywords: "Code Explorer margin gutter strip minimal at a glance blame authorship age diff changes line", category: "Views", icon: icons.code, disabledReason: unavailable, action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("code", "explorer");
+        setEditorLens("edit");
+        marginPref.change({ side: id });
+      },
+    })),
   ];
   return withFeatureReasons([
     { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },
@@ -390,6 +475,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // Sending code to an agent. Each is listed with its reason when it cannot run
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
+    ...quickCommands(state, unavailable, worktree, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.quick_commit"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, shortcut: shortcutFor("git.create_branch"), closeBefore: true, disabledReason: worktree, action: async () => {
@@ -405,9 +491,18 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       return repoStore.renameBranch(current, name.trim(), target);
     } },
     { id: "fetch", label: "Fetch all remotes", category: "Git actions", icon: Download, shortcut: shortcutFor("git.fetch"), disabledReason: unavailable, action: () => repoStore.fetch(undefined, target) },
-    { id: "pull", label: "Pull (fast-forward)", category: "Git actions", icon: Download, shortcut: shortcutFor("git.pull"), disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
+    { id: "pull", label: "Pull", description: "git pull: merge or rebase, as this repository's settings say", category: "Git actions", icon: Download, shortcut: shortcutFor("git.pull"), disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
+    { id: "pull-ff-only", label: "Pull (fast-forward only)", description: "git pull --ff-only: move the branch forward, or stop if it has diverged from its upstream", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target, { ffOnly: true }) },
+    { id: "pull-autostash", label: "Pull (autostash)", description: "git pull --autostash: set uncommitted changes aside, pull, then put them back", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target, { autostash: true }) },
     { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, shortcut: shortcutFor("git.push"), disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
+    { id: "push-force", label: "Force push current branch…", description: "git push --force-with-lease: replace the published branch after an amend, rebase or restack", category: "Git actions", icon: Upload, closeBefore: true, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : forcePush.ok ? undefined : forcePush.reason), action: async () => {
+      const outcome = await confirmForcePush(currentInfo, target);
+      if (!outcome) return { ok: false };
+      // The palette closed for the question, so it can't show why nothing was pushed.
+      reportFailure(outcome, "Couldn't force push the branch");
+      return outcome;
+    } },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, shortcut: shortcutFor("git.stash_save"), disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
@@ -463,7 +558,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
 
 export function helpCommands(changeMode: (mode: PaletteMode) => void): PaletteItem[] {
   return [
-    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
+    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: entry.prefix ? `Type ${entry.prefix} to search ${entry.label.toLowerCase()}` : "Just type to search everything", description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "help_shortcuts", label: "View all keyboard shortcuts", category: "Help", icon: Keyboard, closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
   ];

@@ -25,6 +25,8 @@
   import X from "@lucide/svelte/icons/x";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
+  import { isUneditedTemplate, noteTemplate, templateDraft } from "../commit/commitTemplate";
+  import { reportPanelError } from "../diagnostics/report";
   import {
     resolveCommitSession,
     sessionDisplayLabel,
@@ -35,7 +37,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
-  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
+  import { ipcErrorKind, shownFindings, type IpcErrorKind, type ShownFindings } from "../ipc/invoke";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -93,6 +95,12 @@
   );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
+  /** Kept from one commit to the next: a project that requires it requires it every time. */
+  let signOff = $state(false);
+  /** This commit's signing: "git" leaves it to `commit.gpgSign`. */
+  let signing = $state<"git" | "sign" | "unsigned">("git");
+  /** What `commit.template` starts a new message with, once it has been read. */
+  let commitTemplate = $state<string | null>(null);
   let coAuthorsOpen = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
@@ -101,10 +109,17 @@
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
-  let commitError = $state<{ message: string; kind: IpcErrorKind } | null>(null);
+  let commitError = $state<{ message: string; kind: IpcErrorKind; shown: ShownFindings | null } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
+  // `isCommitting` is dropped on a repository switch, so coming back to one
+  // whose commit still runs needs the store's own record of it.
+  const mutationActivity = repoStore.mutationActivity;
+  let commitRunning = $derived(
+    isCommitting ||
+      Boolean($currentRepoPath && $mutationActivity[$currentRepoPath]?.includes("commit")),
+  );
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending && commitTarget === null);
@@ -113,24 +128,31 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
+  let uneditedTemplate = $derived(isUneditedTemplate(commitTemplate, commitMessage));
   let commitDisabled = $derived(
-    (!commitMessage.trim() && !isAmending && commitTarget === null) ||
+    commitRunning ||
+      (!commitMessage.trim() && !isAmending && commitTarget === null) ||
       isTrailerOnlyAmend ||
+      uneditedTemplate ||
       conflictedCount > 0 ||
       nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : isTrailerOnlyAmend
-        ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
-        : commitTarget
-          ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-          : isAmending && !commitMessage.trim()
-            ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-            : quickCommit
-              ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-              : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    commitRunning
+      ? "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : isTrailerOnlyAmend
+          ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
+        : uneditedTemplate
+          ? "Edit the commit template before you commit"
+          : commitTarget
+            ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            : isAmending && !commitMessage.trim()
+              ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+              : quickCommit
+                ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+                : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -207,6 +229,9 @@
     () => {
       includeUnstaged = false;
       skipHooks = false;
+      signOff = false;
+      signing = "git";
+      commitTemplate = null;
       coAuthorsOpen = false;
       repoStore.setCommitTarget(null);
       isGenerating = false;
@@ -225,6 +250,33 @@
       blastLoading = false;
     },
   );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    untrack(() => {
+      const epoch = tabScope.epoch;
+      repoStore.commitTemplate(repo).then(
+        (text) => {
+          noteTemplate(text);
+          if (tabScope.isCurrent(epoch)) commitTemplate = text;
+        },
+        // A template that can't be read must not stand in the way of a commit.
+        (err: unknown) => reportPanelError("commit", err),
+      );
+    });
+  });
+
+  // Runs when the template arrives and when the kind of commit changes, never
+  // on a keystroke: a box the person emptied stays empty.
+  $effect(() => {
+    const template = commitTemplate;
+    const startsNewMessage = !isAmending && commitTarget === null;
+    untrack(() => {
+      const next = templateDraft(template, commitMessage, startsNewMessage);
+      if (next !== null) commitDraft.set(next);
+    });
+  });
 
   async function generateMessage() {
     const path = $repoStore.currentPath;
@@ -262,29 +314,37 @@
     if (!outcome.ok) {
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+        shown: shownFindings(outcome.cause),
+      };
       return;
     }
-    commitDraft.set("");
+    commitDraft.set(commitTemplate ?? "");
     repoStore.setAmending(false);
     repoStore.setCommitTarget(null);
     skipHooks = false;
+    signing = "git";
     coAuthorsOpen = false;
     generation = null;
   }
 
   /**
-   * `allowSecrets` only from the "Commit anyway" button under a
+   * `shown` only from the "Commit anyway" button under a
    * `secret_scan_blocked` refusal: the person has read what the scan found
-   * (or could not read) and commits past it.
+   * (or could not read) and commits past that, and nothing found since.
    */
-  async function handleCommit(forceQuick = false, allowSecrets = false) {
+  async function handleCommit(forceQuick = false, shown: ShownFindings | null = null) {
+    // A second commit would be queued behind this one and run again.
+    if (commitRunning) return;
     const message = commitMessage.trim();
     const activeTarget = commitTarget;
     const useQuick = (forceQuick || includeUnstaged) && !isAmending && activeTarget === null;
     lastAttemptQuick = useQuick;
     if (!message && !isAmending && activeTarget === null) return;
     if (isAmending && isCoAuthorTrailerOnly(message)) return;
+    if (uneditedTemplate) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
@@ -296,13 +356,17 @@
         : { squashTarget: activeTarget.commitId }
       : undefined;
     const sessionContext = sessionAttribution.context;
+    const options = {
+      signoff: signOff,
+      sign: signing === "git" ? null : signing === "sign",
+    };
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)
+          ? await repoStore.quickCommit(message, shown, skipHooks, sessionContext, options)
           : activeTarget
-            ? await repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)
-            : await repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext),
+            ? await repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts, options)
+            : await repoStore.commit(message, isAmending, shown, skipHooks, sessionContext, null, options),
         epoch,
       );
     } finally {
@@ -320,6 +384,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (commitRunning) return;
     if (event.shiftKey && !isAmending && commitTarget === null) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -623,7 +688,12 @@
           data-size="sm"
           data-variant="danger"
           title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
+          onclick={() => {
+            // Read before the refusal is cleared.
+            const shown = commitError?.shown ?? null;
+            commitError = null;
+            void handleCommit(lastAttemptQuick, shown);
+          }}
         >
           Commit anyway
         </button>
@@ -718,6 +788,33 @@
           --no-verify
         </span>
       {/if}
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Add a Signed-off-by trailer with your Git name and email (--signoff). Stays on for this repository until you turn it off or switch."
+      >
+        <Checkbox
+          label="Sign off"
+          ariaLabel="Add a Signed-off-by trailer (--signoff)"
+          checked={signOff}
+          onchange={(next) => (signOff = next)}
+        />
+      </span>
+      <select
+        aria-label="Commit signing"
+        title="Whether to sign this commit with your Git signing key. Resets after commit."
+        data-testid="commit-signing"
+        class="gp-select min-w-0 max-w-full text-micro"
+        data-size="sm"
+        value={signing}
+        onchange={(e) => {
+          const next = e.currentTarget.value;
+          signing = next === "sign" || next === "unsigned" ? next : "git";
+        }}
+      >
+        <option value="git">Signing: Git default</option>
+        <option value="sign">Sign this commit</option>
+        <option value="unsigned">Don't sign this commit</option>
+      </select>
       <label
         class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background px-2 py-0.5 text-micro {sessionAttribution.ambiguous
           ? 'text-warn'

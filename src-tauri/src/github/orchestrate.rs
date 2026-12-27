@@ -23,12 +23,13 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::process::capture_command;
 use crate::github::ast_dedup::{self, AstMatchKind, DiffFingerprint, DEFAULT_TYPE3_THRESHOLD};
-use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRepoRef};
+use crate::github::forge::{discover_named_forge_remote, ForgeKind, ForgeRepoRef};
 use crate::github::pr_coordinator::PrCoordinator;
 use crate::github::pr_order::{
     compute_topological_order, PrConflictPair, PrDependencyEdge, PrSnapshotEntry,
     PrSnapshotOptions, MAX_ORCHESTRATION_ORDER_PRS,
 };
+use crate::github::GitHubRepoRef;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -431,6 +432,10 @@ pub struct PrDryRunPlan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrExecuteRequest {
     pub repo_path: String,
+    /// The repository to merge and close in; see
+    /// [`crate::github::unattended_write_target`].
+    #[serde(default)]
+    pub repository: Option<String>,
     pub plan_hash: String,
     pub approval_receipt: String,
     #[serde(default)]
@@ -569,6 +574,14 @@ impl RemotePrExecutor for GhRemotePrExecutor {
 /// Repository trust is not here: [`execute_plan_with`] checks it first, through
 /// `validate_repo`, before it plans or judges anything.
 pub trait PrMutationGates {
+    /// The repository every merge and close goes to, from what the caller
+    /// named. `Err` when it has to be named and was not, or may not be used.
+    fn target(
+        &mut self,
+        repo_path: &str,
+        named: Option<&str>,
+    ) -> Result<GitHubRepoRef, CommandError>;
+
     /// Judges the exact command line through the command gate. `Err` when a
     /// rule refuses it, or when the gate could not run.
     fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String>;
@@ -591,6 +604,14 @@ pub trait PrMutationGates {
 pub struct HarnessPrGates;
 
 impl PrMutationGates for HarnessPrGates {
+    fn target(
+        &mut self,
+        repo_path: &str,
+        named: Option<&str>,
+    ) -> Result<GitHubRepoRef, CommandError> {
+        crate::github::unattended_write_target(repo_path, named)?.require_default_for_merge()
+    }
+
     fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String> {
         crate::harness::guard_command(repo_path, argv).map(|_| ())
     }
@@ -670,15 +691,19 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
     } else {
         validate_repo(&req.repo_path)?
     };
+    let discovered = discover_named_forge_remote(&req.repo_path).ok().flatten();
     let remote_name = req
         .remote
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        // The remote the forge was read from, so the refs and the listing
+        // describe one repository.
+        .or(discovered.as_ref().map(|found| found.remote_name.as_str()))
         .unwrap_or("origin")
         .to_string();
 
-    let forge = discover_forge_remote(&req.repo_path).ok().flatten();
+    let forge = discovered.map(|found| found.repo);
 
     let mut warnings = Vec::new();
     let mut synced_prs = Vec::new();
@@ -1748,6 +1773,9 @@ where
         return Ok(refused_result(repo_str, req, refusal));
     }
 
+    let repo_flags =
+        crate::github::gh_repo_flags(&gates.target(&repo_str, req.repository.as_deref())?);
+
     // Every remote mutation, rendered once. The command gate judges each of
     // these, and the executor later runs exactly these.
     let mutations: Vec<(&PrPlanAction, Vec<String>)> = plan
@@ -1776,6 +1804,10 @@ where
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
             | PrPlanActionKind::SkipUnknown => None,
+        })
+        .map(|(action, mut argv)| {
+            argv.extend(repo_flags.iter().cloned());
+            (action, argv)
         })
         .collect();
 
@@ -2464,6 +2496,18 @@ mod tests {
     }
 
     impl PrMutationGates for FakeGates {
+        fn target(
+            &mut self,
+            _repo_path: &str,
+            _named: Option<&str>,
+        ) -> Result<GitHubRepoRef, CommandError> {
+            Ok(GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "app".into(),
+            })
+        }
+
         fn guard(&mut self, _repo_path: &str, argv: &[&str]) -> Result<(), String> {
             self.guarded
                 .push(argv.iter().map(|s| s.to_string()).collect());
@@ -2488,6 +2532,33 @@ mod tests {
                 None => Ok(()),
             }
         }
+    }
+
+    #[test]
+    fn a_plan_merges_only_in_a_repository_the_caller_can_be_held_to() {
+        let dir = init_repo();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("upstream", "https://github.com/acme/app.git"),
+        ] {
+            run_git(dir.path(), &["remote", "add", name, url]);
+        }
+        run_git(
+            dir.path(),
+            &["config", "remote.upstream.gh-resolved", "base"],
+        );
+        let root = dir.path().to_string_lossy().to_string();
+        let target = |named: Option<&str>| {
+            HarnessPrGates
+                .target(&root, named)
+                .map(|repo| repo.slug())
+                .map_err(CommandError::into_message)
+        };
+        let unnamed = target(None).unwrap_err();
+        assert!(unnamed.contains("its `origin` is me/app"), "{unnamed}");
+        assert_eq!(target(Some("acme/app")), Ok("acme/app".to_string()));
+        let fork = target(Some("me/app")).unwrap_err();
+        assert!(fork.contains("cannot merge one in me/app"), "{fork}");
     }
 
     /// A receipt that names `plan`, as a person approving it would write.
@@ -2810,6 +2881,10 @@ mod tests {
         assert_eq!(gates.guarded.len(), 2, "{:?}", gates.guarded);
         for argv in &ran {
             assert!(gates.guarded.contains(argv), "{argv:?} ran unjudged");
+            assert!(
+                argv.ends_with(&["--repo".to_string(), "acme/app".to_string()]),
+                "{argv:?} does not say where it goes"
+            );
         }
         assert!(gates
             .guarded
@@ -2873,6 +2948,9 @@ mod tests {
         // same refusal as a rule firing, never a pass.
         struct UnjudgedGates;
         impl PrMutationGates for UnjudgedGates {
+            fn target(&mut self, _: &str, _: Option<&str>) -> Result<GitHubRepoRef, CommandError> {
+                FakeGates::default().target("", None)
+            }
             fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
                 Err("The command gate could not run, so this was not checked".to_string())
             }

@@ -1317,4 +1317,59 @@ mod tests {
             reject_bypass_args(&["--".into(), "-s".into(), "danger-full-access".into()]).is_ok()
         );
     }
+
+    /// A `~` path reaches each sandbox as the absolute path, in the spelling it
+    /// matches: Seatbelt a plain path, Claude Code's rules a `//` one.
+    #[cfg(unix)]
+    #[test]
+    fn expanded_policy_paths_reach_the_os_sandbox_and_claude_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        // A file whose name says nothing: the rule for the file itself needs the
+        // expanded path, which is the one that can be looked at.
+        std::fs::write(home.join("corp-token"), "").unwrap();
+        let mut policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            deny_read: vec!["~/corp-token".into()],
+            deny_write: vec!["~/ro".into()],
+            writable_roots: vec!["~/work".into()],
+            ..Default::default()
+        };
+        crate::isolation::policy::expand_policy_paths(&mut policy, Some(&home)).unwrap();
+
+        let resolve = |provider: &str| {
+            resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                repo.path(),
+                None,
+                &policy,
+                Some(&home),
+            )
+            .unwrap()
+        };
+        let token = home.join("corp-token").to_string_lossy().into_owned();
+        let ro = home.join("ro").to_string_lossy().into_owned();
+        let work = home.join("work").to_string_lossy().into_owned();
+
+        let spec = resolve("grok").spawn_spec;
+        let profile = crate::isolation::os_sandbox::build_macos_sbpl_profile(&spec).unwrap();
+        for path in [&token, &ro, &work] {
+            assert!(profile.contains(&format!("(subpath \"{path}\")")), "{path}");
+        }
+        assert!(!profile.contains('~'), "{profile}");
+
+        let claude = resolve("claude");
+        let settings = claude.claude_settings_json.unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        let has = |list: &Value, item: &str| list.as_array().unwrap().iter().any(|v| v == item);
+        let files = &settings["sandbox"]["filesystem"];
+        assert!(has(&files["denyRead"], &token), "{files}");
+        assert!(has(&files["denyWrite"], &ro), "{files}");
+        assert!(has(&files["allowWrite"], &work), "{files}");
+        let deny = &settings["permissions"]["deny"];
+        assert!(has(deny, &format!("Read(/{token})")), "{deny}");
+        assert!(has(deny, &format!("Edit(/{ro}/**)")), "{deny}");
+    }
 }

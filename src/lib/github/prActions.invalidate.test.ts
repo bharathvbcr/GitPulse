@@ -13,7 +13,7 @@ vi.mock("../stores/harnessStore", () => ({
 }));
 
 import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
-import { confirmAndRunPrAction } from "./prActions";
+import { confirmAndRunPrAction, repositoryRef } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
 const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
@@ -83,5 +83,50 @@ describe("a sign-in, sign-out or token change", () => {
     target.dispatchEvent(new Event("focus"));
     await readGitHubContext("/repo");
     expect(contextReads()).toBe(2);
+  });
+});
+
+describe("the repository on screen", () => {
+  it("goes with the action, and is the one the confirmation names", async () => {
+    await confirmAndRunPrAction("/repo", merge, "acme/app", {});
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_action", {
+      repoPath: "/repo",
+      action: merge,
+      repository: "acme/app",
+    });
+  });
+
+  it("is named with its host only off github.com, as the host command compares it", () => {
+    expect(repositoryRef("github.com", "o", "r")).toBe("o/r");
+    expect(repositoryRef("GitHub.com", "o", "r")).toBe("o/r");
+    expect(repositoryRef("acme.ghe.com", "o", "r")).toBe("acme.ghe.com/o/r");
+  });
+});
+
+describe("a create that publishes its branch first", () => {
+  const create = { kind: "create", title: "t", body: "", base: "main", draft: false } as const;
+  const sent = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_pr_action").length;
+
+  it("pushes only after the confirmation, and before the pull request is sent", async () => {
+    let sentAtPush = -1;
+    const publish = vi.fn(async () => {
+      sentAtPush = sent();
+      return true;
+    });
+    await confirmAndRunPrAction("/repo", create, "o/r", { headBranch: "feat/x", publish });
+    expect(sentAtPush).toBe(0);
+    expect(sent()).toBe(1);
+
+    publish.mockClear();
+    confirmed.value = false;
+    await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish })).resolves.toBeNull();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("opens nothing when the push did not happen", async () => {
+    await expect(
+      confirmAndRunPrAction("/repo", create, "o/r", { publish: async () => false }),
+    ).resolves.toBeNull();
+    expect(sent()).toBe(0);
   });
 });

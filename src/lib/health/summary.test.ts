@@ -40,6 +40,8 @@ function cleanSecrets(overrides: Partial<SecretsReport> = {}): SecretsReport {
     duration_ms: 10,
     engine: "dc-redact 0.2.5",
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    history_scanned: false,
+    commits_scanned: 0,
     skipped_total: 0,
     skipped: [],
     ...overrides,

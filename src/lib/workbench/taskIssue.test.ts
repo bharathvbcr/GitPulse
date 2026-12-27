@@ -10,6 +10,7 @@ import {
   issueUrlFromOutput,
   linkedLabels,
   linkTaskToIssue,
+  locateTaskIssues,
   MAX_TASK_ISSUE_BODY_BYTES,
   MAX_TASK_ISSUE_TITLE,
   prepareTaskIssues,
@@ -276,6 +277,31 @@ describe("filing several tasks", () => {
     const text = taskIssuesConfirmation(ready, [{ title: "Linked", reason: "already linked to #4" }]);
     expect(text.startsWith("Create 1 issue on GitHub?")).toBe(true);
     expect(text).not.toContain("1 issues");
+  });
+
+  it("names the repository of a checkout that files somewhere other than origin", async () => {
+    const run = await prepared(["a", "b", "c"]);
+    const read = vi.fn(async (checkout: string) =>
+      checkout === "/w/gp"
+        ? { repository: "acme/gitpulse", apart_from_origin: true }
+        : { repository: "me/manvi", apart_from_origin: false });
+    const { ready, skipped } = await locateTaskIssues(run, read);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(skipped).toEqual([]);
+    expect(ready.map((r) => r.target.github?.repository)).toEqual(["acme/gitpulse", "me/manvi", "acme/gitpulse"]);
+    const text = taskIssuesConfirmation(ready, []);
+    expect(text).toContain("This goes to acme/gitpulse, not to origin.\n• Alpha");
+    expect(text).not.toContain("me/manvi");
+    expect(taskIssuesConfirmation([ready[0]], [])).toContain("This goes to acme/gitpulse, not to origin.");
+  });
+
+  it("files nothing for a checkout whose repository cannot be read", async () => {
+    const { ready, skipped } = await locateTaskIssues(await prepared(["a", "b"]), async (checkout) => {
+      if (checkout === "/w/manvi") throw new Error("No GitHub remote configured");
+      return { repository: "me/gp", apart_from_origin: false };
+    });
+    expect(ready.map((r) => r.task.id)).toEqual(["a"]);
+    expect(skipped).toEqual([{ title: "Beta", reason: expect.stringContaining("No GitHub remote configured") }]);
   });
 
   it("reads exactly like the single confirmation for a run of one", async () => {

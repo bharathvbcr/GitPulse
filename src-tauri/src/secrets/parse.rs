@@ -25,6 +25,9 @@ pub enum SecretLocation {
     GitMetadata,
     /// In the index. Committed already, or will be with the next commit.
     Tracked,
+    /// In a commit HEAD, a local branch or a tag reaches; `path` is then
+    /// `<commit>:<file>`. Asked-for history scans only.
+    History,
     /// Not in the index and not ignored: the next `git add -A` commits it.
     Untracked,
     /// Under a nested repository or submodule, which the outer repository's
@@ -197,6 +200,12 @@ pub struct SecretsReport {
     pub skipped: Vec<SecretSkip>,
     /// Kingfisher beside the in-process scan; see [`SecondOpinion`].
     pub second_opinion: SecondOpinion,
+    /// True when the scan was asked for commit history and read it, whole or
+    /// up to its bounds. False when it was not asked, or could not: a history
+    /// that could not be read is a row in `skipped`.
+    pub history_scanned: bool,
+    /// Commits whose changes were read; 0 when `history_scanned` is false.
+    pub commits_scanned: u64,
 }
 
 impl SecretsReport {
@@ -223,6 +232,8 @@ impl SecretsReport {
             skipped_total: 0,
             skipped: Vec::new(),
             second_opinion: SecondOpinion::NotRun,
+            history_scanned: false,
+            commits_scanned: 0,
         }
     }
 

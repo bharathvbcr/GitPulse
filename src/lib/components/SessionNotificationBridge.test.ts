@@ -61,6 +61,10 @@ describe("SessionNotificationBridge branding and compilation", () => {
     expect(source).toMatch(/aria-hidden="true"[^>]*><Logo\b/);
   });
 
+  it("lists the sessions a closed or reloaded popout let go", () => {
+    expect(source).toContain("void bindDetachedSessions(listen, unlisted, { familyOf:");
+  });
+
   it("renders nothing when no notice is active", () => {
     const { body } = render(SessionNotificationBridge);
     expect(body).not.toContain("session-activation");

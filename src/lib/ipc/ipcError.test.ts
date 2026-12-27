@@ -14,7 +14,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
-import { IPC_ERROR_KINDS, IpcError, invoke, ipcErrorKind, readIpcError } from "./invoke";
+import { IPC_ERROR_KINDS, IpcError, invoke, ipcErrorKind, readIpcError, shownFindings } from "./invoke";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
@@ -58,6 +58,27 @@ describe("every kind Rust serialises is read back by the guard", () => {
     const thrown = await rejectedWith(wire);
     expect(thrown).toBeInstanceOf(IpcError);
     expect(ipcErrorKind(thrown)).toBe(wire.kind);
+  });
+});
+
+describe("what a secret-scan refusal showed", () => {
+  it("is its own detail, which an override hands back, and is null for any other kind", () => {
+    for (const wire of WIRE_CASES) {
+      const shown = shownFindings(wire);
+      if (wire.kind !== "secret_scan_blocked") {
+        expect(shown, wire.kind).toBeNull();
+        continue;
+      }
+      expect(shown).toMatchObject({
+        hits: [{ rule: "github personal access token", path: "src/a.rs", line: 3 }],
+        hits_total: 1,
+        skipped: [],
+        skipped_total: 0,
+        failure: null,
+      });
+    }
+    // Refused with no detail: still an override to send, and one that shows nothing.
+    expect(shownFindings(new IpcError("secret_scan_blocked", "blocked"))).toEqual({});
   });
 });
 

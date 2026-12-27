@@ -29,6 +29,7 @@
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
+  import { sendTaskToMavi } from "../workbench/maviTaskHandoff";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
     PERMISSION_MODES,
@@ -422,6 +423,24 @@
       return;
     }
     await launch();
+  }
+
+  /**
+   * Opens Mavi's new-thread form with this saved task as its first message, in
+   * the checkout this form shows. Nothing is prepared, sent or recorded as a
+   * run: the person reads the message there and sends it. True once Mavi is
+   * open; a failure is said in this form.
+   */
+  export async function sendToMavi(): Promise<boolean> {
+    const path = normalizeCheckout(checkout);
+    error = ""; note = ""; refusedByPressure = false;
+    if (!path) { error = "Choose the working checkout this agent should run in."; return false; }
+    try {
+      return await sendTaskToMavi({ id: taskId, revision }, path, { newWorktree: useWorktree, wanted: () => !disposed });
+    } catch (cause) {
+      if (!disposed) error = explainError(cause);
+      return false;
+    }
   }
 
   /**

@@ -20,6 +20,15 @@ export default function PairAndDevicesScreen() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const handleRevoke = async (deviceId: string) => {
+    setError(null);
+    try {
+      await revokeDevice(deviceId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const handleParsedQr = (raw: string) => {
     setError(null);
     try {
@@ -113,13 +122,15 @@ export default function PairAndDevicesScreen() {
             <Pressable
               style={styles.confirmBtn}
               onPress={() => {
+                // Enrollment is not wired (see parsePairingQrPayload), so say so
+                // instead of reporting a pairing that did not happen.
                 setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
+                  `The code for host ${pendingPair.host_id} is valid, but this build cannot enroll a device yet. Nothing was paired.`,
                 );
                 setPendingPair(null);
               }}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnText}>Safety Code Matches</Text>
             </Pressable>
           </View>
         )}
@@ -150,7 +161,7 @@ export default function PairAndDevicesScreen() {
               {!device.revoked && (
                 <Pressable
                   style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
+                  onPress={() => void handleRevoke(device.device_id)}
                 >
                   <Text style={styles.revokeText}>Revoke</Text>
                 </Pressable>

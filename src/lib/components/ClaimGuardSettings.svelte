@@ -64,10 +64,7 @@
     busy = true;
     error = "";
     try {
-      settings = await saveClaimGuardSettings({
-        ...settings,
-        [field]: next,
-      });
+      settings = await saveClaimGuardSettings({ ...settings, [field]: next }, settings);
     } catch (cause) {
       error = explainError(cause);
     } finally {

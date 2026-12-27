@@ -36,12 +36,16 @@
  *   `role="menu"` popovers opt into `menuKeyboard` so `use:popover` owns
  *   initial focus, `ArrowDown` / `ArrowUp` / `Home` / `End` roving focus
  *   across enabled items, and `Escape` dismissal with focus restoration.
+ *   A `role="dialog"` panel opts into `dialogKeyboard` instead, which moves
+ *   focus in when it opens and keeps `Tab` inside. It never moves focus back:
+ *   the site's own `restoreFocusTo` stays the only thing that does.
  */
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
 import { renderedIn } from "../dom/portal";
 import { shouldDismissOverlay } from "./dismiss";
+import { cycleFocus, enumerateFocusables } from "./focusTrap";
 import { headerTransition } from "./headerMotion";
 
 /**
@@ -175,6 +179,14 @@ export interface PopoverMenuKeyboardOptions {
   onEscape?: () => void;
 }
 
+export interface PopoverDialogKeyboardOptions {
+  /**
+   * What focus lands on when the panel opens. Omitted, or answering nothing,
+   * it is the first thing in the panel that takes focus.
+   */
+  initialFocus?: (panel: HTMLElement) => HTMLElement | null | undefined;
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -201,6 +213,14 @@ export interface PopoverOptions {
    * focus on `Escape`.
    */
   menuKeyboard?: boolean | PopoverMenuKeyboardOptions;
+  /**
+   * Opt-in keyboard mode for `role="dialog"` popovers. A panel moved to
+   * `<body>` sits at the end of the tab order, so without this focus stays on
+   * its trigger and Tab goes through the rest of the page before reaching it.
+   * Focus moves in on open, and `Tab` / `Shift+Tab` go round inside the panel.
+   * Focus is not put back here; see `restoreFocusTo`.
+   */
+  dialogKeyboard?: boolean | PopoverDialogKeyboardOptions;
   onDismiss?: (reason: DismissReason) => void;
   /**
    * Re-measure and re-place when this value changes. Position already
@@ -326,16 +346,30 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     return Array.from(node.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR));
   };
 
+  /** What a dialog panel gives focus to first; null leaves it to the panel itself. */
+  const dialogFocusTarget = (): HTMLElement | null => {
+    const preferred =
+      typeof config.dialogKeyboard === "object" ? config.dialogKeyboard.initialFocus?.(node) : null;
+    return preferred ?? enumerateFocusables<HTMLElement>(node)[0] ?? null;
+  };
+
+  const focusIsInside = (): boolean => {
+    const activeEl = typeof document === "undefined" ? null : (document.activeElement as unknown);
+    return isNodeLike(activeEl) && node.contains(activeEl);
+  };
+
   const scheduleInitialFocus = () => {
     const mk = menuKeyboardOptions();
-    if (!mk || mk.focusOnOpen === false || didFocusInitial) return;
+    const movesFocus = mk ? mk.focusOnOpen !== false : Boolean(config.dialogKeyboard);
+    if (!movesFocus || didFocusInitial) return;
     didFocusInitial = true;
     focusTimer = window.setTimeout(() => {
       focusTimer = null;
       if (isInactive()) return;
-      const items = enabledMenuItems();
-      if (items.length > 0) {
-        items[0].focus();
+      if (!mk && focusIsInside()) return;
+      const first = mk ? enabledMenuItems()[0] : dialogFocusTarget();
+      if (first) {
+        first.focus();
         return;
       }
       if (typeof node.focus === "function") {
@@ -421,7 +455,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   const keyPhase = (): "capture" | "bubble" | "none" => {
     const configured = config.dismiss?.escape;
     if (configured && configured !== "none") return configured;
-    return config.menuKeyboard ? "capture" : "none";
+    return config.menuKeyboard || config.dialogKeyboard ? "capture" : "none";
   };
 
   const onKey = (event: KeyboardEvent) => {
@@ -444,8 +478,17 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       return;
     }
 
-    if (!mk) return;
     if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!mk) {
+      if (!config.dialogKeyboard || event.key !== "Tab") return;
+      // From the page itself too: a button that went disabled under focus drops it there.
+      const fromPage = typeof document !== "undefined" && event.target === document.body;
+      if (!fromPage && !(isNodeLike(event.target) && node.contains(event.target))) return;
+      event.preventDefault();
+      if (capture) event.stopPropagation();
+      cycleFocus(node, !event.shiftKey);
+      return;
+    }
     if (
       event.key !== "ArrowDown" &&
       event.key !== "ArrowUp" &&

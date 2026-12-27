@@ -37,9 +37,14 @@ import { enqueueTaskTerminal } from "./taskLaunches";
 import { LAUNCHERS, launcherLabel, type LauncherKind } from "./tabs";
 import { askConfirm } from "../stores/modalStore";
 import { replaceProtection } from "./protection";
+import { retryListing } from "./retryListing";
 
 import { DETACHED_STATUS, ENDING_STATUS } from "./sessionStatus";
+import { rememberListedRunnerSessions } from "./runnerSessions";
 export { DETACHED_STATUS, ENDING_STATUS };
+
+/** `desktop::SESSIONS_DETACHED_EVENT`: a popout closed or reloaded and let its sessions go. */
+export const SESSIONS_DETACHED_EVENT = "gitpulse-terminal-sessions-detached";
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive: boolean }) => Promise<boolean>;
@@ -68,15 +73,23 @@ export const detachedAdoptionFailed: Readable<boolean> = {
   subscribe: adoptionFailedStore.subscribe,
 };
 
+export interface AdoptedSessionInfo {
+  readonly sessionId: string;
+  readonly repoPath: string;
+  readonly launcher: LauncherKind;
+  readonly title?: string;
+}
+
 /**
- * Claims an adopted detached session directly into a split tab (releasing the
- * `detached:` placeholder slot and its exit watcher without queueing a second
- * task-terminal launch). Returns the adopted record's metadata when claimed.
+ * What `reclaimAdoptedSession` would claim, without claiming it: the record
+ * keeps its `detached:` slot and its exit watcher. For a caller that has to
+ * decide whether the session is its own before taking it; a session it then
+ * leaves alone stays listed in Sessions.
  */
-export function reclaimAdoptedSession(
+export function peekAdoptedSession(
   sessionId: string,
   registry: ReturnType<typeof createSessionRegistry> = terminalSessions,
-): { sessionId: string; repoPath: string; launcher: LauncherKind; title?: string } | null {
+): AdoptedSessionInfo | null {
   const adopted = get(registry).find(
     (record) =>
       isAdoptedSession(record) &&
@@ -85,8 +98,6 @@ export function reclaimAdoptedSession(
       !record.taskRunId,
   );
   if (!adopted || !adopted.sessionId) return null;
-  const drop = adoptedDrops.get(adopted.sessionId);
-  drop?.();
   const launcher = LAUNCHERS.find((l) => l.kind === adopted.launcher)?.kind ?? "shell";
   return {
     sessionId: adopted.sessionId,
@@ -94,6 +105,21 @@ export function reclaimAdoptedSession(
     launcher,
     ...(adopted.title ? { title: adopted.title } : {}),
   };
+}
+
+/**
+ * Claims an adopted detached session directly into a split tab (releasing the
+ * `detached:` placeholder slot and its exit watcher without queueing a second
+ * task-terminal launch). Returns the adopted record's metadata when claimed.
+ */
+export function reclaimAdoptedSession(
+  sessionId: string,
+  registry: ReturnType<typeof createSessionRegistry> = terminalSessions,
+): AdoptedSessionInfo | null {
+  const info = peekAdoptedSession(sessionId, registry);
+  if (!info) return null;
+  adoptedDrops.get(info.sessionId)?.();
+  return info;
 }
 
 /**
@@ -344,7 +370,10 @@ export async function adoptDetachedSessions(deps: {
     let adopted = 0;
     const listings = raw.map(parseListing);
     // The locks a reload would otherwise forget: protection lives on the ledger.
-    replaceProtection(listings.filter((row): row is TerminalListing => row !== null));
+    const rows = listings.filter((row): row is TerminalListing => row !== null);
+    replaceProtection(rows);
+    // Before any is listed: Sessions reopens one by its id alone.
+    rememberListedRunnerSessions(rows);
     for (const listing of listings) {
       if (!listing?.detached) continue;
       // Adopting twice must not list a session twice.
@@ -368,4 +397,20 @@ export async function adoptDetachedSessions(deps: {
     if (!deps.registry || deps.registry === terminalSessions) adoptionFailedStore.set(true);
     throw error;
   }
+}
+
+/**
+ * Adopts again each time a popout that closed or reloaded let its sessions go,
+ * so they are listed without waiting for this page to reload. A listing that
+ * keeps failing goes to `onError`.
+ */
+export function bindDetachedSessions(
+  listen: (event: string, handler: () => void) => Promise<() => void>,
+  onError: (error: unknown) => void,
+  deps: Parameters<typeof adoptDetachedSessions>[0] = {},
+  retry: typeof retryListing = retryListing,
+): Promise<() => void> {
+  return listen(SESSIONS_DETACHED_EVENT, () => {
+    void retry(() => adoptDetachedSessions(deps)).catch(onError);
+  });
 }

@@ -15,11 +15,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done for the pages:** the download links in `docs/README.md`, `docs/INSTALLATION.md` and `wiki/Installation.md` now come from the release record that `README.md` already used, so they change when that record does. `bun run check:docs` fails if one of those pages links to the unpublished release, and a test in `scripts/gen-docs.test.mjs` proves it for each page without the network.
 - **Done when:** the installers can be downloaded. Only then do the `platform.windows` and `platform.linux` cells change.
 
-### P2. Import opens repositories one at a time
+### P2. Import reads five tools
 
-- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. The window opens one repository per click and imports no groups or settings. Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code and Orca are not sources.
-- **Spec:** first, select several found repositories and open them together, keeping each source's groups as a saved workspace. Then add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
-- **Done when:** a preview of N repositories opens the chosen ones in one action, a missing folder is skipped and named, and nothing outside Waylode's own state is written.
+- **Done:** several found repositories open in one action, each source's groups become tab groups and saved workspaces, and a missing folder is skipped and named. The import grants no trust: a repository you have not approved opens as a tab that asks, and a group is saved once all its members are approved.
+- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code and Orca are not sources. No settings or sessions are imported.
+- **Spec:** add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
+- **Done when:** each source on that list is read, or the reason it is not is recorded here.
 
 ### P3. Some shortcuts cannot be changed
 
@@ -122,10 +123,11 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Spec:** show tracked patterns, add one from a file's menu, and list, take and release locks, with an override that needs confirmation.
 - **Done when:** a test against a local LFS server covers track, lock, a refused push by another user, and unlock.
 
-### G4. Interactive rebase cannot stop at a commit
+### G4. Interactive rebase could not stop at a commit
 
-- **Evidence:** the dialog reorders, squashes, fixes up, rewords and drops. It has no `edit` step.
-- **Done when:** a rebase stops at the chosen commit, the app shows it as paused, and continue and abort both work after an app restart.
+- **Status:** closed (2026-12-25), re-applying pull request #1930. The dialog has an `edit` step, and a rebase that meets a conflict stays paused.
+- **How:** Git's own `git rebase -i` runs the plan, so what is left of it is in the repository: continue and abort work after an app restart, and in a terminal.
+- **Left out on purpose:** `exec` steps. Waylode does not run a command that a rebase carries.
 
 ## Commit graph
 

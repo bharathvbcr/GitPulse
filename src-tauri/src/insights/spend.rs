@@ -94,159 +94,141 @@ pub struct ModelPricing {
     pub input_per_m_usd: f64,
     pub output_per_m_usd: f64,
     pub cache_read_per_m_usd: f64,
+    /// Five-minute cache writes; see [`ONE_HOUR_CACHE_WRITE_MULTIPLE`].
+    pub cache_write_per_m_usd: f64,
+    /// The rates of a response whose prompt was long, for a model that has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt: Option<LongPromptPricing>,
+    /// USD for one web search the provider ran.
+    #[serde(default)]
+    pub web_search_usd: f64,
+}
+
+/// The rates for every token of a response whose whole prompt, cached tokens
+/// included, is over `above_tokens`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LongPromptPricing {
+    pub above_tokens: u64,
+    pub input_per_m_usd: f64,
+    pub output_per_m_usd: f64,
+    pub cache_read_per_m_usd: f64,
     pub cache_write_per_m_usd: f64,
 }
 
+/// A one-hour cache write costs this many times the model's input rate, on
+/// every Claude model (the only ones whose transcripts report such writes).
+const ONE_HOUR_CACHE_WRITE_MULTIPLE: f64 = 2.0;
+
+fn listed(id: &str, provider: &str, [input, output, read, write]: [f64; 4]) -> ModelPricing {
+    ModelPricing {
+        model_id: id.into(),
+        provider: provider.into(),
+        input_per_m_usd: input,
+        output_per_m_usd: output,
+        cache_read_per_m_usd: read,
+        cache_write_per_m_usd: write,
+        long_prompt: None,
+        web_search_usd: 0.0,
+    }
+}
+
+/// Every Claude model writes the five-minute cache at 1.25 times its input rate
+/// and is charged $10 per 1,000 web searches.
+fn claude(id: &str, input: f64, output: f64, cache_read: f64) -> ModelPricing {
+    ModelPricing {
+        web_search_usd: 0.01,
+        ..listed(id, "anthropic", [input, output, cache_read, input * 1.25])
+    }
+}
+
+/// An OpenAI model charged at its long-context rates over 272,000 input tokens:
+/// 1.5 times the output rate and twice the others.
+fn openai_long(id: &str, rates: [f64; 4]) -> ModelPricing {
+    let [input, output, read, write] = rates;
+    ModelPricing {
+        long_prompt: Some(LongPromptPricing {
+            above_tokens: 272_000,
+            input_per_m_usd: input * 2.0,
+            output_per_m_usd: output * 1.5,
+            cache_read_per_m_usd: read * 2.0,
+            cache_write_per_m_usd: write * 2.0,
+        }),
+        ..listed(id, "openai", rates)
+    }
+}
+
 /// Embedded baseline `models.dev` pricing catalog (Claude / OpenAI / Gemini / Mavi).
+///
+/// A model's dated and suffixed names resolve to its entry by prefix, so a new
+/// version needs its own entry or it is priced as the one its name begins with.
 pub fn baseline_pricing_catalog() -> Vec<ModelPricing> {
     vec![
-        // Anthropic Claude
+        // Anthropic Claude (platform.claude.com/docs/en/about-claude/pricing)
+        claude("claude-fable-5-2", 8.0, 40.0, 0.2),
+        claude("claude-fable-5-1", 10.0, 50.0, 0.25),
+        claude("claude-fable-5", 10.0, 50.0, 1.0),
+        claude("claude-mythos-5-2", 8.0, 40.0, 0.2),
+        claude("claude-mythos-5-1", 10.0, 50.0, 0.25),
+        claude("claude-mythos-5", 10.0, 50.0, 1.0),
+        claude("claude-opus-5-6", 4.0, 20.0, 0.2),
+        claude("claude-opus-5-5", 4.0, 20.0, 0.2),
+        claude("claude-opus-5", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-8", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-7", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-6", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-5", 5.0, 25.0, 0.5),
+        claude("claude-opus-4", 15.0, 75.0, 1.5),
+        claude("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+        claude("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+        claude("claude-sonnet-5", 2.0, 10.0, 0.2),
+        claude("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+        claude("claude-sonnet-4", 3.0, 15.0, 0.3),
+        claude("claude-3-7-sonnet", 3.0, 15.0, 0.3),
+        claude("claude-3-5-sonnet", 3.0, 15.0, 0.3),
         ModelPricing {
-            model_id: "claude-opus-4-6".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
+            long_prompt: Some(LongPromptPricing {
+                above_tokens: 100_000,
+                input_per_m_usd: 0.5,
+                output_per_m_usd: 2.5,
+                cache_read_per_m_usd: 0.05,
+                cache_write_per_m_usd: 0.625,
+            }),
+            ..claude("claude-haiku-5-5", 0.1, 0.5, 0.01)
         },
-        ModelPricing {
-            model_id: "claude-opus-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4-6".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-7-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-haiku-4-5".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-haiku".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
-        // OpenAI / Codex
-        ModelPricing {
-            model_id: "gpt-5".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.4,
-            output_per_m_usd: 1.6,
-            cache_read_per_m_usd: 0.1,
-            cache_write_per_m_usd: 0.4,
-        },
-        ModelPricing {
-            model_id: "gpt-4o".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.5,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 1.25,
-            cache_write_per_m_usd: 2.5,
-        },
-        ModelPricing {
-            model_id: "gpt-4o-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.075,
-            cache_write_per_m_usd: 0.15,
-        },
-        ModelPricing {
-            model_id: "o3".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "o4-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.1,
-            output_per_m_usd: 4.4,
-            cache_read_per_m_usd: 0.275,
-            cache_write_per_m_usd: 1.1,
-        },
-        ModelPricing {
-            model_id: "codex-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.5,
-            output_per_m_usd: 6.0,
-            cache_read_per_m_usd: 0.375,
-            cache_write_per_m_usd: 1.5,
-        },
+        claude("claude-haiku-4-5", 1.0, 5.0, 0.1),
+        claude("claude-3-5-haiku", 0.8, 4.0, 0.08),
+        // OpenAI / Codex (developers.openai.com/api/docs/pricing)
+        openai_long("gpt-6.3-astra", [8.0, 40.0, 0.4, 10.0]),
+        openai_long("gpt-6.2-astra", [8.0, 40.0, 0.4, 10.0]),
+        openai_long("gpt-6.2-sol", [2.0, 10.0, 0.1, 2.5]),
+        openai_long("gpt-6.1-sol", [2.0, 10.0, 0.1, 2.5]),
+        openai_long("gpt-6.1-terra", [1.0, 5.0, 0.05, 1.25]),
+        openai_long("gpt-6-astra", [10.0, 50.0, 1.0, 12.5]),
+        openai_long("gpt-6-sol", [2.0, 10.0, 0.2, 2.5]),
+        openai_long("gpt-6-luna", [0.1, 0.5, 0.01, 0.125]),
+        // `gpt-5.6` is an alias of `gpt-5.6-sol`.
+        openai_long("gpt-5.6", [5.0, 30.0, 0.5, 6.25]),
+        openai_long("gpt-5.6-terra", [2.0, 12.0, 0.2, 2.5]),
+        openai_long("gpt-5.6-luna", [0.2, 1.2, 0.02, 0.25]),
+        openai_long("gpt-5.5", [5.0, 30.0, 0.5, 5.0]),
+        openai_long("gpt-5.4", [2.5, 15.0, 0.25, 2.5]),
+        listed("gpt-5.4-mini", "openai", [0.75, 4.5, 0.075, 0.75]),
+        listed("gpt-5.4-nano", "openai", [0.2, 1.25, 0.02, 0.2]),
+        listed("gpt-5.3-codex", "openai", [1.75, 14.0, 0.175, 1.75]),
+        listed("gpt-5.2", "openai", [1.75, 14.0, 0.175, 1.75]),
+        listed("gpt-5.1", "openai", [1.25, 10.0, 0.125, 1.25]),
+        listed("gpt-5", "openai", [1.25, 10.0, 0.125, 1.25]),
+        listed("gpt-5-mini", "openai", [0.25, 2.0, 0.025, 0.25]),
+        listed("gpt-4.1", "openai", [2.0, 8.0, 0.5, 2.0]),
+        listed("gpt-4.1-mini", "openai", [0.4, 1.6, 0.1, 0.4]),
+        listed("gpt-4o", "openai", [2.5, 10.0, 1.25, 2.5]),
+        listed("gpt-4o-mini", "openai", [0.15, 0.6, 0.075, 0.15]),
+        listed("o3", "openai", [2.0, 8.0, 0.5, 2.0]),
+        listed("o4-mini", "openai", [1.1, 4.4, 0.275, 1.1]),
+        listed("codex-mini", "openai", [1.5, 6.0, 0.375, 1.5]),
         // Google Gemini
-        ModelPricing {
-            model_id: "gemini-2.5-pro".into(),
-            provider: "google".into(),
-            input_per_m_usd: 1.25,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 0.31,
-            cache_write_per_m_usd: 1.25,
-        },
-        ModelPricing {
-            model_id: "gemini-2.5-flash".into(),
-            provider: "google".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.0375,
-            cache_write_per_m_usd: 0.15,
-        },
+        listed("gemini-2.5-pro", "google", [1.25, 10.0, 0.31, 1.25]),
+        listed("gemini-2.5-flash", "google", [0.15, 0.6, 0.0375, 0.15]),
     ]
 }
 
@@ -305,6 +287,18 @@ pub fn load_pricing_catalog(config_dir: Option<&Path>) -> (Vec<ModelPricing>, St
                 && m.cache_read_per_m_usd >= 0.0
                 && m.cache_write_per_m_usd.is_finite()
                 && m.cache_write_per_m_usd >= 0.0
+                && m.web_search_usd.is_finite()
+                && m.web_search_usd >= 0.0
+                && m.long_prompt.as_ref().is_none_or(|long| {
+                    [
+                        (long.input_per_m_usd, min_rate),
+                        (long.output_per_m_usd, min_rate),
+                        (long.cache_read_per_m_usd, 0.0),
+                        (long.cache_write_per_m_usd, 0.0),
+                    ]
+                    .iter()
+                    .all(|(rate, min)| rate.is_finite() && rate >= min)
+                })
         })
         .collect();
     if valid.is_empty() {
@@ -392,14 +386,43 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    /// The part of `cache_creation` written to the one-hour cache.
+    #[serde(default)]
+    pub cache_creation_1h: u64,
+    #[serde(default)]
+    pub web_search_requests: u64,
 }
 
-/// Computes exact cost in nanodollars (`USD * 1e9`) from token usage and `models.dev` pricing.
+/// Computes exact cost in nanodollars (`USD * 1e9`) of one response from its
+/// token usage and `models.dev` pricing. Never pass a sum of responses: which
+/// rates apply depends on the length of each one's prompt.
 pub fn compute_cost_nano_usd(usage: TokenUsage, pricing: &ModelPricing) -> u64 {
-    let usd = (usage.input as f64 / 1_000_000.0) * pricing.input_per_m_usd
-        + (usage.output as f64 / 1_000_000.0) * pricing.output_per_m_usd
-        + (usage.cache_read as f64 / 1_000_000.0) * pricing.cache_read_per_m_usd
-        + (usage.cache_creation as f64 / 1_000_000.0) * pricing.cache_write_per_m_usd;
+    let prompt = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_creation);
+    let [input, output, cache_read, cache_write] = match &pricing.long_prompt {
+        Some(long) if prompt > long.above_tokens => [
+            long.input_per_m_usd,
+            long.output_per_m_usd,
+            long.cache_read_per_m_usd,
+            long.cache_write_per_m_usd,
+        ],
+        _ => [
+            pricing.input_per_m_usd,
+            pricing.output_per_m_usd,
+            pricing.cache_read_per_m_usd,
+            pricing.cache_write_per_m_usd,
+        ],
+    };
+    let write_1h = usage.cache_creation_1h.min(usage.cache_creation);
+    let write_5m = usage.cache_creation - write_1h;
+    let usd = (usage.input as f64 / 1_000_000.0) * input
+        + (usage.output as f64 / 1_000_000.0) * output
+        + (usage.cache_read as f64 / 1_000_000.0) * cache_read
+        + (write_5m as f64 / 1_000_000.0) * cache_write
+        + (write_1h as f64 / 1_000_000.0) * input * ONE_HOUR_CACHE_WRITE_MULTIPLE
+        + usage.web_search_requests as f64 * pricing.web_search_usd;
     if !usd.is_finite() || usd <= 0.0 {
         return 0;
     }
@@ -491,6 +514,15 @@ pub struct SessionSpendRow {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// Timestamp of the session's newest usage row in the period.
+    #[serde(default)]
+    pub last_activity_ts: String,
+    /// Input plus cached tokens of the session's own newest usage row alone:
+    /// what its context window held on the latest turn, where the totals above
+    /// are cumulative. A subagent's rows are filed under this session but fill
+    /// another window, so they are skipped; 0 when the period has no own row.
+    #[serde(default)]
+    pub last_turn_context_tokens: u64,
     pub cost_usd: f64,
     pub cost_nano_usd: u64,
     pub tripped: bool,
@@ -515,6 +547,14 @@ pub struct SpendSummary {
     pub today_cost_nano_usd: u64,
     pub month_cost_usd: f64,
     pub month_cost_nano_usd: u64,
+    #[serde(default)]
+    pub today_input_tokens: u64,
+    #[serde(default)]
+    pub today_output_tokens: u64,
+    #[serde(default)]
+    pub today_cache_read_tokens: u64,
+    #[serde(default)]
+    pub today_cache_creation_tokens: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
@@ -593,6 +633,11 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         output: u.get("output").map(json_token_u64).unwrap_or(0),
         cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
         cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        cache_creation_1h: u.get("cache_creation_1h").map(json_token_u64).unwrap_or(0),
+        web_search_requests: u
+            .get("web_search_requests")
+            .map(json_token_u64)
+            .unwrap_or(0),
     };
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
         return None;
@@ -604,6 +649,14 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     Some((usage, model))
+}
+
+/// Whether the row is a subagent's: its transcript rows carry the parent's
+/// `session_id` and name the subagent in `detail.subagent_id`.
+fn is_subagent_detail(detail_json: Option<&str>) -> bool {
+    detail_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|val| val.get("subagent_id").is_some_and(|id| id.is_string()))
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -629,7 +682,7 @@ pub fn evaluate_breakers(
         .map(|cap| {
             sessions
                 .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
+                .filter(|s| s.tripped && cap > 0.0)
                 .map(|s| s.session_id.clone())
                 .collect()
         })
@@ -681,6 +734,10 @@ pub fn spend_summary_in_dir(
 
     let mut today_nano: u64 = 0;
     let mut month_nano: u64 = 0;
+    let mut today_input: u64 = 0;
+    let mut today_output: u64 = 0;
+    let mut today_cache_read: u64 = 0;
+    let mut today_cache_creation: u64 = 0;
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cache_read: u64 = 0;
@@ -692,6 +749,12 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        today_cost_nano: u64,
+        has_today_usage: bool,
+        last_activity_ts: String,
+        last_turn_ts: String,
+        last_turn_id: i64,
+        last_turn_context_tokens: u64,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -736,9 +799,14 @@ pub fn spend_summary_in_dir(
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
             let nano = compute_cost_nano_usd(usage, pricing);
 
+            let is_today = ev.ts_utc.starts_with(today_prefix);
             month_nano = month_nano.saturating_add(nano);
-            if ev.ts_utc.starts_with(today_prefix) {
+            if is_today {
                 today_nano = today_nano.saturating_add(nano);
+                today_input = today_input.saturating_add(usage.input);
+                today_output = today_output.saturating_add(usage.output);
+                today_cache_read = today_cache_read.saturating_add(usage.cache_read);
+                today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
             }
             total_input = total_input.saturating_add(usage.input);
             total_output = total_output.saturating_add(usage.output);
@@ -767,6 +835,22 @@ pub fn spend_summary_in_dir(
                 .cache_creation
                 .saturating_add(usage.cache_creation);
             entry.cost_nano = entry.cost_nano.saturating_add(nano);
+            if is_today {
+                entry.has_today_usage = true;
+                entry.today_cost_nano = entry.today_cost_nano.saturating_add(nano);
+            }
+            if ev.ts_utc > entry.last_activity_ts {
+                entry.last_activity_ts.clone_from(&ev.ts_utc);
+            }
+            let is_newer_turn = (&ev.ts_utc, ev.id) >= (&entry.last_turn_ts, entry.last_turn_id);
+            if is_newer_turn && !is_subagent_detail(ev.detail_json.as_deref()) {
+                entry.last_turn_ts.clone_from(&ev.ts_utc);
+                entry.last_turn_id = ev.id;
+                entry.last_turn_context_tokens = usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_creation);
+            }
         }
         if last_id <= after_id || (!page.more && !page.byte_capped) {
             break;
@@ -783,7 +867,9 @@ pub fn spend_summary_in_dir(
         .into_iter()
         .map(|(session_id, acc)| {
             let cost_usd = nano_to_usd(acc.cost_nano);
-            let tripped = session_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
+            let today_session_usd = nano_to_usd(acc.today_cost_nano);
+            let tripped = acc.has_today_usage
+                && session_cap.is_some_and(|cap| cap > 0.0 && today_session_usd >= cap);
             SessionSpendRow {
                 session_id,
                 agent_kind: acc.agent_kind,
@@ -792,6 +878,8 @@ pub fn spend_summary_in_dir(
                 output_tokens: acc.usage.output,
                 cache_read_tokens: acc.usage.cache_read,
                 cache_creation_tokens: acc.usage.cache_creation,
+                last_activity_ts: acc.last_activity_ts,
+                last_turn_context_tokens: acc.last_turn_context_tokens,
                 cost_usd,
                 cost_nano_usd: acc.cost_nano,
                 tripped,
@@ -815,6 +903,10 @@ pub fn spend_summary_in_dir(
         today_cost_nano_usd: today_nano,
         month_cost_usd: nano_to_usd(month_nano),
         month_cost_nano_usd: month_nano,
+        today_input_tokens: today_input,
+        today_output_tokens: today_output,
+        today_cache_read_tokens: today_cache_read,
+        today_cache_creation_tokens: today_cache_creation,
         total_input_tokens: total_input,
         total_output_tokens: total_output,
         total_cache_read_tokens: total_cache_read,
@@ -854,8 +946,14 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir(&repo_root, config_dir, None, None) {
+        Ok(summary) => summary,
+        Err(err) => {
+            return Some(format!(
+                "spend_breaker_unreadable: Could not read spend ledger while spend circuit breaker is enabled ({}). Repair the ledger or disable the solo spend circuit breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -949,7 +1047,7 @@ mod tests {
                 input: 1_000_000,
                 output: 1_000_000,
                 cache_read: 1_000_000,
-                cache_creation: 0,
+                ..TokenUsage::default()
             },
             sonnet,
         );
@@ -1008,6 +1106,154 @@ mod tests {
         assert_eq!(src, "models.dev_cache");
         let updated = resolve_model_pricing(&cached, Some("claude-sonnet-4-6"), "claude");
         assert_eq!(updated.input_per_m_usd, 2.0);
+    }
+
+    #[test]
+    fn a_response_costs_what_claude_code_reported_for_it() {
+        // Two results of one recorded session: Claude Code's own `costUSD`
+        // beside the counts it was worked out from.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/lib/mavi/__fixtures__/deny-interrupt.jsonl");
+        let raw = std::fs::read_to_string(fixture).unwrap();
+        let catalog = baseline_pricing_catalog();
+        let mut checked = 0;
+        for line in raw.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(models) = record["modelUsage"].as_object() else {
+                continue;
+            };
+            for (model, counts) in models {
+                let count = |key: &str| counts[key].as_u64().unwrap();
+                let usage = TokenUsage {
+                    input: count("inputTokens"),
+                    output: count("outputTokens"),
+                    cache_read: count("cacheReadInputTokens"),
+                    cache_creation: count("cacheCreationInputTokens"),
+                    cache_creation_1h: count("cacheCreationEphemeral1hInputTokens"),
+                    web_search_requests: count("webSearchRequests"),
+                };
+                let pricing = resolve_model_pricing(&catalog, Some(model), "claude");
+                assert_eq!(&pricing.model_id, model);
+                let cost = nano_to_usd(compute_cost_nano_usd(usage, pricing));
+                let billed = counts["costUSD"].as_f64().unwrap();
+                assert!((cost - billed).abs() < 1e-8, "{cost} for {billed}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn long_prompts_web_searches_and_model_names_are_priced_from_the_list() {
+        let catalog = baseline_pricing_catalog();
+        let cost = |model: &str, usage: TokenUsage| {
+            compute_cost_nano_usd(
+                usage,
+                resolve_model_pricing(&catalog, Some(model), "claude"),
+            )
+        };
+        // The threshold counts the whole prompt, cached tokens included, and
+        // moves every rate.
+        let prompt = |input: u64| TokenUsage {
+            input,
+            output: 10_000,
+            cache_read: 50_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("claude-haiku-5-5", prompt(50_000)), 10_500_000);
+        assert_eq!(cost("claude-haiku-5-5", prompt(50_001)), 52_500_500);
+        let sol = |input| TokenUsage {
+            input,
+            output: 1_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("gpt-5.6-sol", sol(272_000)), 1_390_000_000);
+        assert_eq!(cost("gpt-5.6-sol", sol(272_001)), 2_765_010_000);
+
+        let searches = TokenUsage {
+            web_search_requests: 3,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("claude-opus-5-5", searches), 30_000_000);
+
+        // A newer version must not be priced as the older one its name begins with.
+        for (name, id) in [
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-opus-4-5-20251101", "claude-opus-4-5"),
+            ("claude-opus-4-1-20250805", "claude-opus-4"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+            ("gpt-5.6-sol", "gpt-5.6"),
+            ("gpt-5.6-luna", "gpt-5.6-luna"),
+            ("gpt-5.2-codex", "gpt-5.2"),
+            ("gpt-5", "gpt-5"),
+            ("gpt-5-codex", "gpt-5"),
+            ("gpt-5-mini", "gpt-5-mini"),
+        ] {
+            assert_eq!(
+                resolve_model_pricing(&catalog, Some(name), "claude").model_id,
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn a_pricing_override_may_leave_out_or_must_validate_the_newer_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |extra: serde_json::Value| {
+            let mut model = serde_json::json!({
+                "model_id": "custom", "provider": "x",
+                "input_per_m_usd": 4.0, "output_per_m_usd": 20.0,
+                "cache_read_per_m_usd": 0.4, "cache_write_per_m_usd": 5.0,
+            });
+            model
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            std::fs::write(
+                dir.path().join(MODELS_PRICING_CACHE_FILE),
+                serde_json::json!({ "models": [model] }).to_string(),
+            )
+            .unwrap();
+            load_pricing_catalog(Some(dir.path()))
+        };
+        // A file written before these rates existed still loads.
+        let (catalog, source) = load(serde_json::json!({}));
+        assert_eq!(source, "models.dev_cache");
+        let custom = resolve_model_pricing(&catalog, Some("custom"), "claude");
+        assert_eq!(custom.long_prompt, None);
+        let hour = TokenUsage {
+            cache_creation: 1_000_000,
+            cache_creation_1h: 1_000_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(compute_cost_nano_usd(hour, custom), 8_000_000_000);
+
+        for bad in [
+            serde_json::json!({ "web_search_usd": -1.0 }),
+            serde_json::json!({ "long_prompt": {
+                "above_tokens": 1, "input_per_m_usd": -1.0, "output_per_m_usd": 1.0,
+                "cache_read_per_m_usd": 1.0, "cache_write_per_m_usd": 1.0,
+            }}),
+        ] {
+            assert_eq!(load(bad).1, "models.dev_baseline");
+        }
+    }
+
+    #[test]
+    fn a_recorded_model_prices_its_row_instead_of_the_agents_fallback() {
+        let detail = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "usage": {
+                "input": 8, "output": 706, "cache_read": 134_014, "cache_creation": 24_259,
+                "cache_creation_1h": 24_259, "web_search_requests": 1,
+            }
+        })
+        .to_string();
+        let (usage, model) = parse_usage_detail(Some(&detail)).unwrap();
+        let catalog = baseline_pricing_catalog();
+        let pricing = resolve_model_pricing(&catalog, model.as_deref(), "claude");
+        // $0.2350268 of tokens and $0.01 for the search.
+        assert_eq!(compute_cost_nano_usd(usage, pricing), 245_026_800);
     }
 
     #[test]
@@ -1166,7 +1412,146 @@ mod tests {
         assert_eq!(summary.sessions.len(), 4);
         assert_eq!(summary.total_input_tokens, 400_000);
         assert_eq!(summary.total_output_tokens, 40_000);
+        assert_eq!(summary.today_input_tokens, 400_000);
+        assert_eq!(summary.today_output_tokens, 40_000);
         assert!(summary.today_cost_nano_usd > 0);
+    }
+
+    #[test]
+    fn tracks_today_only_tokens_and_latest_turn_context_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // Six turns of one session, each holding about 30k tokens of context.
+        for turn in 0..6u64 {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: Some("sess-multi".into()),
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input": 20_000,
+                            "output": 2_000,
+                            "cache_read": 8_000,
+                            "cache_creation": 2_000 + turn
+                        }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // Read as today: the day's tokens equal the month's, and the latest-turn
+        // context is the sixth turn alone (20k + 8k + 2005), not the 180k sum.
+        let today_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert_eq!(today_summary.today_input_tokens, 120_000);
+        assert_eq!(today_summary.today_output_tokens, 12_000);
+        assert_eq!(today_summary.today_cache_read_tokens, 48_000);
+        assert_eq!(today_summary.today_cache_creation_tokens, 12_015);
+        assert_eq!(today_summary.total_input_tokens, 120_000);
+
+        let row = today_summary
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "sess-multi")
+            .expect("multi-turn session row");
+        assert!(!row.last_activity_ts.is_empty());
+        assert_eq!(row.last_turn_context_tokens, 30_005);
+
+        // Read as another day of the same month: the month's totals stand and
+        // the day's are zero.
+        let other_day = if today.ends_with("-01") {
+            format!("{period}-02")
+        } else {
+            format!("{period}-01")
+        };
+        let other_day_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&other_day), Some(&period))
+                .unwrap();
+        assert_eq!(other_day_summary.today_cost_nano_usd, 0);
+        assert_eq!(other_day_summary.today_input_tokens, 0);
+        assert_eq!(other_day_summary.today_output_tokens, 0);
+        assert_eq!(other_day_summary.today_cache_read_tokens, 0);
+        assert_eq!(other_day_summary.today_cache_creation_tokens, 0);
+        assert_eq!(other_day_summary.total_input_tokens, 120_000);
+        assert!(other_day_summary.month_cost_nano_usd > 0);
+    }
+
+    #[test]
+    fn a_newer_subagent_row_counts_in_totals_but_not_in_latest_turn_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+        let add = |session: &str, cache_read: u64, subagent: Option<&str>| {
+            let mut detail = serde_json::json!({
+                "model": "claude-sonnet-4-6",
+                "usage": {
+                    "input": 1_000,
+                    "output": 500,
+                    "cache_read": cache_read,
+                    "cache_creation": 0
+                }
+            });
+            if let Some(id) = subagent {
+                detail["subagent_id"] = id.into();
+            }
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: Some(session.into()),
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(detail.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        add("sess-parent", 179_000, None);
+        add("sess-parent", 19_000, Some("a1b2c3"));
+        add("sess-only-sub", 19_000, Some("d4e5f6"));
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        let row = |id: &str| {
+            summary
+                .sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .expect("session row")
+        };
+        let parent = row("sess-parent");
+        assert_eq!(parent.last_turn_context_tokens, 180_000);
+        assert_eq!(parent.input_tokens, 2_000);
+        assert_eq!(parent.cache_read_tokens, 198_000);
+        let only_sub = row("sess-only-sub");
+        assert_eq!(only_sub.last_turn_context_tokens, 0);
+        assert!(!only_sub.last_activity_ts.is_empty());
     }
 
     #[test]
@@ -1195,5 +1580,108 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn historical_session_spend_from_earlier_day_does_not_latch_breaker_next_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(10.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+
+        // Record $6.00 of spend on claude-sonnet-4-6 (2M input tokens = $6.00).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-day1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 2_000_000,
+                        "output": 0,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (day1, period) = utc_today_and_period();
+        // On day 1 (the day the usage occurred), the $5 session cap trips.
+        let same_day =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&day1), Some(&period)).unwrap();
+        assert!(same_day.breaker_status.tripped);
+        assert_eq!(same_day.breaker_status.tripped_sessions, vec!["sess-day1"]);
+        assert!((same_day.month_cost_usd - 6.0).abs() < 1e-6);
+
+        // On another day of the same month, historical day-1 spend must NOT latch the breaker,
+        // while preserving month_cost_usd for monthly reporting.
+        let day2 = if day1.ends_with("-01") {
+            format!("{period}-02")
+        } else {
+            format!("{period}-01")
+        };
+        let next_day =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&day2), Some(&period)).unwrap();
+        assert!(!next_day.breaker_status.tripped);
+        assert!(next_day.breaker_status.tripped_sessions.is_empty());
+        assert!(next_day.sessions.iter().all(|s| !s.tripped));
+        assert!((next_day.month_cost_usd - 6.0).abs() < 1e-6);
+        assert_eq!(next_day.today_cost_nano_usd, 0);
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_when_breaker_enabled_and_ledger_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: Some(2.0),
+            },
+        )
+        .unwrap();
+
+        let ledger = crate::ledger::ledger_path(&repo_str);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, b"not a valid sqlite database").unwrap();
+
+        let refusal = hook_refusal_in_dir(&repo_str, "sess-unreadable", Some(dir.path()))
+            .expect("armed spend breaker must fail closed when ledger is unreadable");
+        assert!(refusal.contains("spend_breaker_unreadable"), "{refusal}");
     }
 }

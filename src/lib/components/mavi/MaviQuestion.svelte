@@ -16,6 +16,7 @@
   import MessageCircleQuestion from "@lucide/svelte/icons/message-circle-question";
   import Check from "@lucide/svelte/icons/check";
   import X from "@lucide/svelte/icons/x";
+  import { UNANSWERABLE } from "../../mavi/answerHandle";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 
@@ -32,6 +33,7 @@
 
   let questions = $derived(parseQuestions(tool.input) ?? []);
   let open = $derived(tool.approval?.state === "open" && onSubmit !== undefined);
+  let unanswerable = $derived(tool.approval?.ask === undefined);
   let picks = $state<Pick[]>([]);
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -90,7 +92,7 @@
   </header>
 
   {#each questions as q, i (q.question)}
-    <fieldset class="mt-2 mavi-q" disabled={!open || busy}>
+    <fieldset class="mt-2 mavi-q" disabled={!open || busy || unanswerable}>
       <legend class="text-sm text-textPrimary select-text">
         {#if q.header}<span class="mavi-q-head text-meta text-textMuted">{q.header}</span>{/if}
         {q.question}
@@ -133,6 +135,8 @@
     {:else if !given && tool.result}
       <p class="mt-1 text-xs text-textMuted whitespace-pre-wrap select-text">{tool.result}</p>
     {/if}
+  {:else if unanswerable}
+    <p class="mt-2 text-meta text-warn" role="note" data-unanswerable>{UNANSWERABLE}</p>
   {:else}
     <footer class="flex items-center gap-2 mt-2">
       <button

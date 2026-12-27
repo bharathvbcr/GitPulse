@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { parseWorkflowYaml } from "./check-workflows.mjs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import nodePath from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildsOnly, parseWorkflowYaml } from "./check-workflows.mjs";
 import { REQUIRED_WORKFLOW_JOBS } from "./release-state.mjs";
 
 /**
@@ -32,6 +35,113 @@ const SHARDED_OSES = [
   { key: "windows", label: "Windows" },
   { key: "macos", label: "macOS" },
 ] as const;
+
+const BUILD_SCRIPT = "bash scripts/ci-linux-rust-build.sh";
+
+/** A node of the workflow reader, as far as this rule walks it. */
+type Node = { kind: string; value?: string } | Map<string, unknown> | unknown[] | undefined;
+const field = (node: unknown, key: string): Node => (node instanceof Map ? (node.get(key) as Node) : undefined);
+const text = (node: Node): string => (node && !Array.isArray(node) && !(node instanceof Map) ? (node.value ?? "") : "");
+/** A folder as a workflow spells it, when it is src-tauri itself. */
+const SRC_TAURI = /^(\.\/|\$\{\{ github\.workspace \}\}\/|\$GITHUB_WORKSPACE\/)?src-tauri\/?$/;
+const workingDirectory = (node: unknown): string => text(field(node, "working-directory"));
+
+/**
+ * A step's commands, one at a time, each with whether it runs from src-tauri:
+ * by `working-directory`, or after a `cd` there on its line or an earlier one.
+ * A `cd` inside a parenthesis ends with its line. Leaving again is not followed,
+ * so the rule can only ask for more than a step needs.
+ */
+function stepCommands(script: string, startsThere: boolean): { command: string; inSrcTauri: boolean }[] {
+  const commands: { command: string; inSrcTauri: boolean }[] = [];
+  let there = startsThere;
+  for (const line of script.replace(/\\\n\s*/g, " ").split("\n")) {
+    const code = line.replace(/(^|\s)#.*$/, "");
+    let onLine = there;
+    for (const command of code.split(/&&|\|\||;|\|/)) {
+      const to = /(?:^|\(|\bthen\s|\bdo\s)\s*(?:cd|pushd)\s+["']?([^"'\s)]+)/.exec(command)?.[1];
+      if (to && SRC_TAURI.test(to)) {
+        onLine = true;
+        if (!code.trim().startsWith("(")) there = true;
+      }
+      commands.push({ command, inSrcTauri: onLine });
+    }
+  }
+  return commands;
+}
+
+const envOf = (node: unknown): Map<string, string> => {
+  const env = field(node, "env");
+  return new Map(env instanceof Map ? [...env].map(([key, value]) => [key, text(value as Node)]) : []);
+};
+
+/**
+ * Which of src-tauri's test builds a command makes: the library's unit tests
+ * alone ("lib"), more test programs than that ("suite"), or neither. A build of
+ * one named test, example, binary or bench, and a doctest run, are neither: none
+ * of them compiles the library's test harness beside the library.
+ * `inSrcTauri` says the command runs from that folder, where cargo needs no
+ * `--manifest-path` to mean that package.
+ */
+function testBuild(command: string, inSrcTauri: boolean): "lib" | "suite" | null {
+  const cargo = /\bcargo (?:\+\S+ )?(test|nextest (?:run|list|archive)|llvm-cov)\b(.*)$/.exec(command);
+  if (!cargo) return null;
+  const manifest = /--manifest-path[ =](\S+)/.exec(cargo[2])?.[1];
+  if (manifest ? !/^(\.\/)?src-tauri\/Cargo\.toml$/.test(manifest) && !(inSrcTauri && manifest === "Cargo.toml") : !inSrcTauri) return null;
+  if (cargo[1] === "llvm-cov" && /^\s+(clean|report|show-env)\b/.test(cargo[2])) return null;
+  const args = cargo[2].split(" -- ")[0];
+  if (/--archive-file\b/.test(args) && cargo[1] === "nextest run") return null;
+  if (/--(doc|test|example|bin|bench)\b/.test(args)) return null;
+  return /--lib\b/.test(args) ? "lib" : "suite";
+}
+
+/**
+ * A Linux runner comes with too little memory for the library's test build, and
+ * much too little for it beside the library. So a Linux job that makes that
+ * build goes through scripts/ci-linux-rust-build.sh first (it adds swap), and a
+ * job that builds more of the suite builds the unit tests on their own before,
+ * in the same environment, so that the later step does not build them again.
+ */
+export function linuxBuildProblems(workflows: Record<string, string>): string[] {
+  const problems: string[] = [];
+  for (const [file, yaml] of Object.entries(workflows)) {
+    const root = parseWorkflowYaml(yaml);
+    const jobs = field(root, "jobs");
+    if (!(jobs instanceof Map)) continue;
+    for (const [id, job] of jobs as Map<string, unknown>) {
+      const runsOn = text(field(job, "runs-on"));
+      const linux = runsOn.includes("ubuntu") || (runsOn.includes("matrix.") && /\bubuntu-/.test(jobText(yaml, id)));
+      const steps = field(job, "steps");
+      if (!linux || !Array.isArray(steps)) continue;
+      let room = false;
+      let libFirst: Map<string, string> | null = null;
+      for (const step of steps) {
+        const where = `${file} ${id}, step "${text(field(step, "name"))}"`;
+        const condition = text(field(step, "if")).replace(/\s+/g, " ").trim();
+        // A preparing step counts only when nothing can switch it off on Linux.
+        const always = ["", "${{ !cancelled() }}", "${{ !cancelled() && runner.os == 'Linux' }}"].includes(condition);
+        const env = envOf(step);
+        const directory =
+          workingDirectory(step) || workingDirectory(field(field(job, "defaults"), "run")) || workingDirectory(field(field(root, "defaults"), "run"));
+        for (const { command, inSrcTauri } of stepCommands(text(field(step, "run")), SRC_TAURI.test(directory))) {
+          const scripted = command.includes(BUILD_SCRIPT);
+          if (scripted && always) room = true;
+          const build = testBuild(command, inSrcTauri);
+          if (!build) continue;
+          if (!room) problems.push(`${where}: builds src-tauri's tests on Linux without ${BUILD_SCRIPT} before it`);
+          if (build === "lib") {
+            if (scripted && always) libFirst ??= env;
+          } else if (!libFirst) {
+            problems.push(`${where}: builds the suite before the library's unit tests were built on their own (--lib)`);
+          } else if ([...env].some(([key, value]) => libFirst?.get(key) !== value)) {
+            problems.push(`${where}: its env is not that of the unit test build before it, which would then be built again`);
+          }
+        }
+      }
+    }
+  }
+  return problems;
+}
 
 /** What ci.yml says about the shards, or why it says nothing usable. */
 export function shardProblems(ci: string, nextest: string): string[] {
@@ -99,8 +209,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
   if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
-  // A `--no-run` line only builds, so it has no test threads to bound.
-  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
+  // A line that only builds has no test threads to bound.
+  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !buildsOnly(l))) {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
   }
 
@@ -363,5 +473,153 @@ describe("ci shards contract", () => {
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");
     });
+  });
+});
+
+describe("Linux builds of src-tauri's tests", () => {
+  const dir = new URL("../.github/workflows/", import.meta.url);
+  const workflows = Object.fromEntries(
+    readdirSync(dir)
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => [name, readFileSync(new URL(name, dir), "utf8")]),
+  );
+
+  it("make room in memory first and build the library's unit tests on their own", () => {
+    expect(linuxBuildProblems(workflows)).toEqual([]);
+  });
+
+  const broken = (file: string, from: string | RegExp, to: string) => {
+    const mutated = workflows[file].replace(from, to);
+    expect(mutated, `the mutation ${String(from)} matched nothing`).not.toBe(workflows[file]);
+    return linuxBuildProblems({ [file]: mutated });
+  };
+  const has = (problems: string[], part: string) => expect(problems).toEqual(expect.arrayContaining([expect.stringContaining(part)]));
+  const libStep = /\n      - name: Build the library's unit tests first\n(?:        .*\n)+/;
+
+  it("rejects a job that lost the step, on every workflow that has it", () => {
+    for (const file of ["ci.yml", "release.yml", "test-parallel.yml", "manvi-compat.yml"]) {
+      has(broken(file, libStep, "\n"), "before the library's unit tests");
+    }
+  });
+  it("rejects a new Linux job with a full test build", () => {
+    const added = (run: string) =>
+      linuxBuildProblems({
+        "new.yml": `jobs:\n  fresh:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Test\n        run: ${run}\n`,
+      });
+    for (const run of [
+      "cargo test --manifest-path src-tauri/Cargo.toml --locked",
+      "xvfb-run -a cargo nextest run --manifest-path src-tauri/Cargo.toml --locked",
+      "cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml",
+      "cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run",
+    ]) {
+      has(added(run), "without bash scripts/ci-linux-rust-build.sh");
+      has(added(run), "before the library's unit tests");
+    }
+    has(added("cargo test --manifest-path src-tauri/Cargo.toml --lib"), "without bash scripts/ci-linux-rust-build.sh");
+    expect(added("cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime")).toEqual([]);
+  });
+  it("sees a build run from inside src-tauri, and each command of a line", () => {
+    const job = (step: string, top = "") =>
+      linuxBuildProblems({ "new.yml": `jobs:\n  fresh:\n    runs-on: ubuntu-latest\n${top}    steps:\n      - name: Test\n${step}\n` });
+    const unprepared = "without bash scripts/ci-linux-rust-build.sh";
+    has(job("        run: cd src-tauri && cargo test --locked"), unprepared);
+    has(job("        run: (cd ./src-tauri && cargo nextest run)"), unprepared);
+    has(job("        run: |\n          cd src-tauri\n          cargo test"), unprepared);
+    has(job("        working-directory: src-tauri\n        run: cargo test"), unprepared);
+    has(job("        run: cargo test", "    defaults:\n      run:\n        working-directory: src-tauri\n"), unprepared);
+    has(job("        run: cd src-tauri && cargo +nightly test --manifest-path Cargo.toml"), unprepared);
+    // A second command does not hide behind a narrower first one, nor behind a comment.
+    has(job("        run: cargo test --manifest-path src-tauri/Cargo.toml --test one && cargo test --manifest-path src-tauri/Cargo.toml"), unprepared);
+    has(job("        run: cargo test --manifest-path src-tauri/Cargo.toml # --test one"), unprepared);
+    for (const other of [
+      "        run: cd src-tauri/crates && cargo test",
+      "        working-directory: src-tauri/crates/waylode-protocol\n        run: cargo test",
+      "        run: |\n          (cd src-tauri && cargo llvm-cov clean --workspace)\n          cargo test --manifest-path crates/waylode-term/Cargo.toml",
+      "        run: |\n          (cd src-tauri && true)\n          cargo test",
+    ]) {
+      expect(job(other), other).toEqual([]);
+    }
+  });
+  it("rejects a unit test build in another environment than the run", () => {
+    has(
+      broken("release.yml", /(Build the library's unit tests first\n        shell: bash\n)        env:\n.*\n/, "$1"),
+      "would then be built again",
+    );
+  });
+  it("rejects a preparing step that a condition can switch off", () => {
+    has(broken("deep-checks.yml", "if: ${{ !cancelled() }}\n        shell: bash\n        run: bash scripts/ci-linux-rust-build.sh", "if: ${{ false }}\n        shell: bash\n        run: bash scripts/ci-linux-rust-build.sh"), "without bash scripts/ci-linux-rust-build.sh");
+  });
+  it("rejects coverage without its swap", () => {
+    has(broken("coverage.yml", /\n      - name: Make Room in Memory for the Library's Test Build\n        run: [^\n]*\n/, "\n").concat(
+      broken("coverage.yml", /bash scripts\/ci-linux-rust-build\.sh (?=cargo llvm-cov)/, ""),
+    ), "before the library's unit tests");
+  });
+});
+
+const BUILD_SCRIPT_FILE = fileURLToPath(new URL("./ci-linux-rust-build.sh", import.meta.url));
+const made: string[] = [];
+afterEach(() => made.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+/**
+ * Runs the script with the root tools replaced by stubs that only record what
+ * they were asked for: the swap file is listed once `swapon` has been asked for,
+ * unless the stub is told to do nothing.
+ */
+function runBuild(args: string[], { freeGiB = 70, swapComesUp = true, alreadyOn = false } = {}) {
+  const dir = mkdtempSync(nodePath.join(tmpdir(), "ci-linux-build-"));
+  made.push(dir);
+  const on = nodePath.join(dir, "swaps");
+  const calls = nodePath.join(dir, "calls");
+  writeFileSync(on, "Filename Type Size Used Priority\n/mnt/swapfile file 4194300 0 -2\n" + (alreadyOn ? "/swap-ci file 10485756 0 -3\n" : ""));
+  const stub = (name: string, body: string) => {
+    writeFileSync(nodePath.join(dir, name), `#!/usr/bin/env bash\n${body}\n`);
+    chmodSync(nodePath.join(dir, name), 0o755);
+  };
+  stub("sudo", `echo "$*" >>"${calls}"\n${swapComesUp ? `[ "$1" = swapon ] && echo "$2 file 10485756 0 -3" >>"${on}"` : ""}\nexit 0`);
+  stub("df", `echo "Filesystem 1024-blocks Used Available Capacity Mounted"; echo "/dev/root 1 1 ${freeGiB * 1024 * 1024} 1% /"`);
+  stub("free", "echo stub-free");
+  writeFileSync(nodePath.join(dir, "meminfo"), "MemTotal: 16384000 kB\nMemAvailable: 4096000 kB\nSwapTotal: 2048000 kB\nSwapFree: 1024000 kB\n");
+  const result = spawnSync("bash", [BUILD_SCRIPT_FILE, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CI_MEMINFO: nodePath.join(dir, "meminfo"), CI_SWAPS: on },
+    timeout: 30_000,
+  });
+  return { status: result.status, out: result.stdout, err: result.stderr, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
+}
+
+describe.skipIf(process.platform === "win32")("ci-linux-rust-build.sh", () => {
+  it("adds the swap, runs the build and reports the peak", () => {
+    const done = runBuild(["echo", "built"]);
+    expect(done.status, done.err).toBe(0);
+    expect(done.calls).toContain("swapon /swap-ci");
+    expect(done.out).toBe("built\n");
+    expect(done.err).toContain("::notice title=Linux build memory::exit 0; peak sampled: 12000 MiB of memory in use, 1000 MiB of swap in use");
+  });
+
+  it("hands on the build's exit status, with the report", () => {
+    const done = runBuild(["bash", "-c", "exit 101"]);
+    expect(done.status).toBe(101);
+    expect(done.err).toContain("::notice title=Linux build memory::exit 101;");
+  });
+
+  it("fails before the build when the swap does not come up", () => {
+    const done = runBuild(["bash", "-c", "echo built"], { swapComesUp: false });
+    expect(done.status).toBe(1);
+    expect(done.out).toBe("");
+    expect(done.err).toContain("::error title=Linux build memory::/swap-ci is not listed as swap after swapon");
+  });
+
+  it("fails before touching the disk when the swap file would not fit", () => {
+    const done = runBuild(["bash", "-c", "echo built"], { freeGiB: 15 });
+    expect(done.status).toBe(1);
+    expect(done.out).toBe("");
+    expect(done.calls).toBe("");
+    expect(done.err).toContain("not enough disk for a 10 GiB swap file: 15 GiB free, 20 GiB needed");
+  });
+
+  it("leaves a swap file that is already on alone", () => {
+    const done = runBuild([], { alreadyOn: true });
+    expect(done.status, done.err).toBe(0);
+    expect(done.calls).toBe("");
   });
 });

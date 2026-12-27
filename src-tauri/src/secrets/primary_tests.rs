@@ -5,11 +5,12 @@
 //! Kingfisher as a second opinion only on an explicit scan, and a scan with
 //! holes never clean.
 
-use super::primary::{merge_second_opinion, scan_primary, scan_working_tree_with};
+use super::primary::{add_history, merge_second_opinion, scan_primary, scan_working_tree_with};
 use super::run::failed_report;
 use super::{
     ScanCompleteness, SecondOpinion, SecretFinding, SecretLocation, SecretsReport, MAX_FINDINGS,
 };
+use crate::leak_scan::range::RangeLimits;
 use crate::leak_scan::worktree::WorktreeLimits;
 use crate::leak_scan::{ENGINE, MAX_REPORTED_HITS};
 use crate::test_support::{git_in, git_repo, write};
@@ -86,7 +87,7 @@ fn repo_with_plants() -> TempDir {
 #[test]
 fn without_kingfisher_the_scan_still_completes_with_the_in_house_engine() {
     let dir = repo_with_plants();
-    let report = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let report = scan_working_tree_with(&path_of(&dir), false, false, || None).expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.error, None);
     assert_eq!(report.engine, ENGINE);
@@ -117,7 +118,7 @@ fn an_automatic_scan_never_starts_kingfisher_but_reports_that_it_is_installed() 
     let dir = repo_with_plants();
     let bin = TempDir::new().unwrap();
     let kingfisher = stub(bin.path());
-    let report = scan_working_tree_with(&path_of(&dir), false, || Some(kingfisher.clone()))
+    let report = scan_working_tree_with(&path_of(&dir), false, false, || Some(kingfisher.clone()))
         .expect("scan runs");
     assert_eq!(report.engine, ENGINE);
     assert!(report.kingfisher_present);
@@ -164,7 +165,7 @@ fn an_explicit_scan_runs_kingfisher_after_the_in_process_scan_and_keeps_both() {
     let dir = repo_with_plants();
     let bin = TempDir::new().unwrap();
     let kingfisher = stub(bin.path());
-    let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
+    let report = scan_working_tree_with(&path_of(&dir), true, false, || Some(kingfisher.clone()))
         .expect("scan runs");
     assert!(
         bin.path().join("ran").exists(),
@@ -204,7 +205,7 @@ fn kingfisher_rows_are_the_union_and_a_shared_path_and_line_is_one_row() {
     ]
     .join(",");
     let kingfisher = stub_with(bin.path(), &rows, "exit 200");
-    let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
+    let report = scan_working_tree_with(&path_of(&dir), true, false, || Some(kingfisher.clone()))
         .expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.findings_total, 4, "{report:?}");
@@ -240,15 +241,16 @@ fn kingfisher_rows_are_the_union_and_a_shared_path_and_line_is_one_row() {
 fn a_failed_kingfisher_never_changes_the_primary_result() {
     let _turn = kingfisher_turn();
     let dir = repo_with_plants();
-    let clean = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let clean = scan_working_tree_with(&path_of(&dir), false, false, || None).expect("scan runs");
     // Exit 1 is not a success exit; a signal death and a missing envelope are
     // the other shapes of a Kingfisher that did not finish.
     for ending in ["exit 1", "kill -9 $$", "exit 0"] {
         let bin = TempDir::new().unwrap();
         let findings = if ending == "exit 0" { "not json" } else { "" };
         let kingfisher = stub_with(bin.path(), findings, ending);
-        let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-            .expect("scan runs");
+        let report =
+            scan_working_tree_with(&path_of(&dir), true, false, || Some(kingfisher.clone()))
+                .expect("scan runs");
         assert!(bin.path().join("ran").exists(), "{ending}: stub never ran");
         assert!(report.ok, "{ending}: {report:?}");
         assert_eq!(report.error, None, "{ending}");
@@ -267,7 +269,7 @@ fn a_failed_kingfisher_never_changes_the_primary_result() {
 #[test]
 fn every_way_kingfisher_can_fail_leaves_the_primary_findings_alone() {
     let dir = repo_with_plants();
-    let base = scan_working_tree_with(&path_of(&dir), false, || None).expect("scan runs");
+    let base = scan_working_tree_with(&path_of(&dir), false, false, || None).expect("scan runs");
     for reason in [
         "kingfisher did not finish within 300s",
         "kingfisher output was truncated",
@@ -292,7 +294,7 @@ fn every_way_kingfisher_can_fail_leaves_the_primary_findings_alone() {
 #[test]
 fn an_explicit_scan_without_kingfisher_is_the_primary_result_and_not_installed() {
     let dir = repo_with_plants();
-    let report = scan_working_tree_with(&path_of(&dir), true, || None).expect("scan runs");
+    let report = scan_working_tree_with(&path_of(&dir), true, false, || None).expect("scan runs");
     assert!(report.ok, "{report:?}");
     assert_eq!(report.engine, ENGINE);
     assert_eq!(report.findings_total, 2);
@@ -452,8 +454,9 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
             text.replacen("ROOT=", &format!("T={secret}\nROOT="), 1),
         )
         .unwrap();
-        let report = scan_working_tree_with(&path_of(&dir), true, || Some(kingfisher.clone()))
-            .expect("scan runs");
+        let report =
+            scan_working_tree_with(&path_of(&dir), true, false, || Some(kingfisher.clone()))
+                .expect("scan runs");
         let SecondOpinion::Unavailable { reason } = &report.second_opinion else {
             panic!("{label}: {:?}", report.second_opinion);
         };
@@ -462,4 +465,67 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
         let wire = serde_json::to_string(&report).unwrap();
         assert!(!wire.contains(&secret[..12]), "{label}: {wire}");
     }
+}
+
+/// A repository whose tree is clean and whose first commit held a token.
+fn repo_with_a_deleted_token() -> TempDir {
+    let dir = git_repo();
+    git_in(dir.path(), &["config", "user.name", "Secrets Test"]);
+    git_in(dir.path(), &["config", "user.email", "t@example.com"]);
+    git_in(dir.path(), &["config", "commit.gpgsign", "false"]);
+    write(dir.path(), "old.env", &format!("T={}\n", token()));
+    git_in(dir.path(), &["add", "old.env"]);
+    git_in(dir.path(), &["commit", "-q", "-m", "add"]);
+    git_in(dir.path(), &["rm", "-q", "old.env"]);
+    git_in(dir.path(), &["commit", "-q", "-m", "remove"]);
+    dir
+}
+
+#[test]
+fn a_token_only_in_history_is_found_only_when_history_is_asked_for() {
+    let dir = repo_with_a_deleted_token();
+    let tree = scan_working_tree_with(&path_of(&dir), false, false, || None).expect("scan runs");
+    assert_eq!(tree.findings_total, 0);
+    assert!(!tree.history_scanned);
+    assert_eq!(tree.commits_scanned, 0);
+
+    write(dir.path(), "notes.txt", &format!("{}\n", token()));
+    let report = scan_working_tree_with(&path_of(&dir), false, true, || None).expect("scan runs");
+    assert!(report.ok);
+    assert!(report.history_scanned);
+    assert_eq!(report.commits_scanned, 2);
+    assert_eq!(report.completeness, ScanCompleteness::Complete);
+    assert_eq!(report.findings_total, 2);
+    // Already committed, so it comes before the untracked file.
+    assert_eq!(report.findings[0].location, SecretLocation::History);
+    assert!(report.findings[0].path.ends_with(":old.env"));
+    assert_eq!(report.findings[1].location, SecretLocation::Untracked);
+    let wire = serde_json::to_string(&report).unwrap();
+    assert!(!wire.contains(&token()), "the report carries the token");
+}
+
+#[test]
+fn a_history_read_in_part_or_not_at_all_makes_the_scan_partial() {
+    let dir = repo_with_a_deleted_token();
+    let repo = std::fs::canonicalize(dir.path()).unwrap();
+    let mut report = scan_primary(&repo, WorktreeLimits::DEFAULT, false);
+    let limits = RangeLimits {
+        commits: 1,
+        ..RangeLimits::DEFAULT
+    };
+    add_history(&mut report, &repo, limits);
+    assert!(report.history_scanned);
+    assert_eq!(report.commits_scanned, 1);
+    assert_eq!(report.completeness, ScanCompleteness::Partial);
+    assert_eq!(report.skipped_total, 1);
+    assert_eq!(report.skipped[0].reason, "past the scan's commit limit");
+
+    // Git that cannot answer: the tree's report stands, and says what is missing.
+    let not_a_repo = TempDir::new().unwrap();
+    let mut report = scan_primary(&repo, WorktreeLimits::DEFAULT, false);
+    add_history(&mut report, not_a_repo.path(), RangeLimits::DEFAULT);
+    assert!(report.ok);
+    assert!(!report.history_scanned);
+    assert_eq!(report.completeness, ScanCompleteness::Partial);
+    assert_eq!(report.skipped[0].path, "commit history");
 }

@@ -304,8 +304,10 @@
             class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2"
             data-permission-id={entry.id}
           >
+            <!-- The text keeps an 18rem basis so the action buttons wrap below it
+                 instead of squeezing it to one word per line; a zero basis never wraps. -->
             <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0 flex-1">
+              <div class="min-w-0 grow basis-72">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-meta font-medium text-textPrimary">{entry.title}</span>
                   <span class="gp-pill">{entry.required ? "Required" : "Optional"}</span>
@@ -326,7 +328,7 @@
                 {/if}
               </div>
 
-              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0 max-w-full">
                 {#if entry.id === "notifications" && entry.can_request_in_app}
                   <button
                     type="button"

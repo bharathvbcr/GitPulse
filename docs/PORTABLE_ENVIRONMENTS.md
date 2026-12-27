@@ -56,8 +56,8 @@ yourself. It is refused inside an agent session.
 
 ## The suite in the bundle
 
-By default `pack` carries the binaries installed on this machine, so a bundle made on
-an x86_64 host runs on x86_64. Binaries built with `bootstrap.sh --from-source` also
+By default `pack` carries the binaries installed on this machine, and says that they are
+unverified. A bundle made on an x86_64 host runs on x86_64. Binaries built with `bootstrap.sh --from-source` also
 need a target whose C library is at least as new as this machine's. `up` starts them
 before it installs them, and installs nothing if one fails.
 
@@ -76,6 +76,18 @@ the same folder; otherwise `pack` says it is unverified. The signature beside it
 suite taken from a machine needs `--allow-unsigned-suite`. No release has published
 these archives yet, so for now build the suite with
 `scripts/cloud/bootstrap.sh --from-source`.
+
+## Which programs it uses
+
+`pack` and `up` use programs from absolute `PATH` entries only, and none that lies in the
+repository they are about, in one of its worktrees, or in the repository you run them
+from. A link that leads there counts as lying there, and a folder in which one of the
+basic tools is such a link is passed over. If a program they need is only there, they stop
+and name it. `up` holds its own program folder, `~/.local/bin` or `/usr/local/bin`, to the
+same rule; a folder you pass yourself with `--bin-dir` is used as it is.
+
+If your home folder is itself a Git repository, run them from another folder: everything
+in it, `~/.local/bin` included, belongs to the repository you run them from.
 
 ## What `up` needs and does
 

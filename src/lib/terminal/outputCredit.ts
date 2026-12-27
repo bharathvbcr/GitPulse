@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { sessionIsGone } from "./inputQueue";
+
 /**
  * Frontend half of the PTY output window.
  *
@@ -211,6 +213,39 @@ export const frameAckScheduler: AckScheduler = (flush) => {
   };
 };
 
+/** Sends again after a refusal the backend said was momentary, at most this many times in a row per session. */
+export const ACK_RETRY_MAX_ATTEMPTS = 4;
+/** Wait before the first such send; it doubles each time, up to `ACK_RETRY_MAX_MS`. */
+export const ACK_RETRY_BASE_MS = 100;
+export const ACK_RETRY_MAX_MS = 1_000;
+
+/**
+ * What `Executor::submit` (`terminal/executor.rs`) says when a pool's queue is
+ * full, pinned to that text by `outputCredit.test.ts`. The acknowledgement
+ * never ran, so sending it again cannot repay the same credit twice. Every
+ * other failure is not sent again: one that may have been applied (a call
+ * that never answered) would be refused as more than is owed.
+ */
+export const ACK_REFUSED_UNRUN = "queue is full";
+
+function refusedUnrun(error: unknown): boolean {
+  return String(error).includes(ACK_REFUSED_UNRUN);
+}
+
+/** Runs `retry` after `delayMs`; returns a cancel. */
+export type AckRetryScheduler = (retry: () => void, delayMs: number) => () => void;
+
+const timerAckRetry: AckRetryScheduler = (retry, delayMs) => {
+  const timer = setTimeout(retry, delayMs);
+  return () => clearTimeout(timer);
+};
+
+export interface AckCoalescerOptions {
+  /** An acknowledgement failed for good: not one worth sending again, or sent again too often. Never for a session that is gone. */
+  onError?: (sessionId: string, error: unknown) => void;
+  scheduleRetry?: AckRetryScheduler;
+}
+
 /**
  * Coalesces `cmd_terminal_ack` calls.
  *
@@ -221,24 +256,116 @@ export const frameAckScheduler: AckScheduler = (flush) => {
  * Owed credit is sent at once when any session reaches
  * `ACK_FLUSH_THRESHOLD`, and `flush()` sends everything synchronously — the
  * view's teardown calls it so no credit is left behind with the view.
+ *
+ * A `send` that returns a promise is watched. One refused before it ran
+ * (`ACK_REFUSED_UNRUN`) is owed again and sent after a backoff, up to
+ * `ACK_RETRY_MAX_ATTEMPTS` times in a row; any other failure goes to
+ * `onError`, except for a session that is gone, which owes nothing.
  */
 export function createAckCoalescer(
-  send: (sessionId: string, bytes: number) => void,
+  send: (sessionId: string, bytes: number) => unknown,
   schedule: AckScheduler = frameAckScheduler,
+  options: AckCoalescerOptions = {},
 ) {
+  const scheduleRetry = options.scheduleRetry ?? timerAckRetry;
   const owed = new Map<string, number>();
+  /** Sessions with a refused acknowledgement: failures in a row, and the backoff being waited out. */
+  const retries = new Map<string, { attempts: number; cancel: (() => void) | null }>();
+  /** How often each session was dropped: an answer from before a drop owes nothing. */
+  const drops = new Map<string, number>();
+  let inFlight = 0;
+  let idle: Array<() => void> = [];
   let cancel: (() => void) | null = null;
 
-  function flush() {
+  function cancelFrame() {
     if (cancel) {
       const stop = cancel;
       cancel = null;
       stop();
     }
-    if (owed.size === 0) return;
+  }
+
+  function waiting(): boolean {
+    for (const retry of retries.values()) if (retry.cancel) return true;
+    return false;
+  }
+
+  function noteIdle() {
+    if (inFlight > 0 || waiting() || idle.length === 0) return;
+    const resolve = idle;
+    idle = [];
+    for (const done of resolve) done();
+  }
+
+  function dispatch(sessionId: string, bytes: number) {
+    const result = send(sessionId, bytes);
+    if (!result || typeof (result as PromiseLike<unknown>).then !== "function") return;
+    const dropped = drops.get(sessionId) ?? 0;
+    inFlight += 1;
+    void Promise.resolve(result).then(
+      () => {
+        inFlight -= 1;
+        const retry = retries.get(sessionId);
+        if (retry && !retry.cancel) retries.delete(sessionId);
+        noteIdle();
+      },
+      (error: unknown) => {
+        inFlight -= 1;
+        if ((drops.get(sessionId) ?? 0) !== dropped) noteIdle();
+        else if (sessionIsGone(error)) drop(sessionId);
+        else {
+          const retry = retries.get(sessionId) ?? { attempts: 0, cancel: null };
+          if (refusedUnrun(error) && (retry.cancel || retry.attempts < ACK_RETRY_MAX_ATTEMPTS)) {
+            owed.set(sessionId, (owed.get(sessionId) ?? 0) + bytes);
+            if (!retry.cancel) {
+              retry.attempts += 1;
+              retry.cancel = scheduleRetry(() => {
+                retry.cancel = null;
+                const again = owed.get(sessionId);
+                owed.delete(sessionId);
+                if (again) dispatch(sessionId, again);
+                noteIdle();
+              }, Math.min(ACK_RETRY_MAX_MS, ACK_RETRY_BASE_MS * 2 ** (retry.attempts - 1)));
+            }
+            retries.set(sessionId, retry);
+          } else {
+            if (!retry.cancel) retries.delete(sessionId);
+            options.onError?.(sessionId, error);
+          }
+          noteIdle();
+        }
+      },
+    );
+  }
+
+  /** The frame's send: everything owed except to a session waiting out a backoff. */
+  function flushReady() {
+    cancelFrame();
+    const rows = [...owed].filter(([sessionId]) => !retries.get(sessionId)?.cancel);
+    for (const [sessionId] of rows) owed.delete(sessionId);
+    for (const [sessionId, bytes] of rows) dispatch(sessionId, bytes);
+  }
+
+  function flush() {
+    cancelFrame();
+    for (const retry of retries.values()) {
+      const stop = retry.cancel;
+      retry.cancel = null;
+      stop?.();
+    }
     const rows = [...owed];
     owed.clear();
-    for (const [sessionId, bytes] of rows) send(sessionId, bytes);
+    for (const [sessionId, bytes] of rows) dispatch(sessionId, bytes);
+    noteIdle();
+  }
+
+  function drop(sessionId: string) {
+    owed.delete(sessionId);
+    drops.set(sessionId, (drops.get(sessionId) ?? 0) + 1);
+    const stop = retries.get(sessionId)?.cancel;
+    retries.delete(sessionId);
+    stop?.();
+    noteIdle();
   }
 
   return {
@@ -247,11 +374,19 @@ export function createAckCoalescer(
       if (!(bytes > 0)) return;
       const total = (owed.get(sessionId) ?? 0) + bytes;
       owed.set(sessionId, total);
-      if (total >= ACK_FLUSH_THRESHOLD) flush();
-      else if (!cancel) cancel = schedule(flush);
+      if (retries.get(sessionId)?.cancel) return;
+      if (total >= ACK_FLUSH_THRESHOLD) flushReady();
+      else if (!cancel) cancel = schedule(flushReady);
     },
-    /** Send everything owed now. */
+    /** Send everything owed now, backoffs included. */
     flush,
+    /** The session is gone: forget what it is owed and stop sending it again. */
+    drop,
+    /** Settles when every acknowledgement sent so far has been answered and none is waiting to be sent again. */
+    answered(): Promise<void> {
+      if (inFlight === 0 && !waiting()) return Promise.resolve();
+      return new Promise((resolve) => idle.push(resolve));
+    },
     /** Bytes owed and not yet sent. */
     owed(): number {
       let total = 0;

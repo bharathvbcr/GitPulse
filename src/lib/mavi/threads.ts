@@ -11,8 +11,8 @@
  * agent's view of the person's files, and Claude Code keeps the real
  * transcript. A resumed thread says so instead of pretending to remember.
  */
-import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/agentDefaults";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -25,6 +25,8 @@ export interface ThreadRecord {
   readonly target: MaviTarget;
   mode: string;
   model: string | null;
+  /** The reasoning effort it starts with; absent for the agent's own default. */
+  effort?: EffortLevel;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -37,6 +39,44 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Which agent runs it. Absent on records from before there was a choice: Claude Code ({@link backendOf}). */
+  readonly backend?: MaviBackend;
+  /** The custom launcher profile an ACP thread runs; sent again on every start. */
+  readonly launcherId?: string | null;
+  /** The thread that delegated this one, and the host's id for that delegation. */
+  readonly parentKey?: string | null;
+  readonly delegationId?: string | null;
+  /** The other side of "Continue with another agent": where this came from, and where it went on. */
+  readonly handedOffFrom?: string | null;
+  handedOffTo?: string | null;
+}
+
+/** The agent a record's thread runs. */
+export function backendOf(record: Pick<ThreadRecord, "backend">): MaviBackend {
+  return record.backend ?? "claude";
+}
+
+/**
+ * The provider fields worth storing. `null` for a backend this build does not
+ * know: resuming such a thread as Claude Code would be a different agent.
+ */
+function parseProvider(r: Record<string, unknown>): Pick<ThreadRecord, "backend" | "launcherId"> | null {
+  if (r.backend === undefined || r.backend === null || r.backend === "claude") return {};
+  if (r.backend === "codex") return { backend: "codex" };
+  if (r.backend === "acp") {
+    return { backend: "acp", launcherId: typeof r.launcherId === "string" && r.launcherId ? r.launcherId.slice(0, 64) : null };
+  }
+  return null;
+}
+
+/** Links to other threads; a missing one is simply absent, as on older records. */
+function parseLinks(r: Record<string, unknown>): Partial<ThreadRecord> {
+  const out: Record<string, string> = {};
+  for (const field of ["parentKey", "delegationId", "handedOffFrom", "handedOffTo"] as const) {
+    const value = r[field];
+    if (typeof value === "string" && value && value.length <= 200) out[field] = value;
+  }
+  return out;
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -83,6 +123,8 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       if (!item || typeof item !== "object") continue;
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
+      const provider = parseProvider(r);
+      if (!provider) continue;
       const workSummary = parseWorkSummary(r.workSummary);
       out.push({
         key: r.key,
@@ -94,12 +136,15 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         target: r.target,
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
+        ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
         conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...provider,
+        ...parseLinks(r),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }
@@ -109,11 +154,42 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
   }
 }
 
+/**
+ * The records worth keeping, newest first. A thread and the threads it
+ * delegated are kept or dropped together, dated by the newest of them: a
+ * parent that is kept never loses its children to the bound, and children do
+ * not push out the parent that explains them. Only a family larger than the
+ * whole bound is trimmed, oldest children first.
+ */
+export function boundedRecords(records: readonly ThreadRecord[], max = MAX_THREAD_RECORDS): ThreadRecord[] {
+  if (records.length <= max) return [...records].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+  const keys = new Set(records.map((r) => r.key));
+  const families = new Map<string, ThreadRecord[]>();
+  for (const record of records) {
+    // Delegation is one level deep, so the parent is the family's root.
+    const root = record.parentKey && keys.has(record.parentKey) ? record.parentKey : record.key;
+    const family = families.get(root) ?? [];
+    family.push(record);
+    families.set(root, family);
+  }
+  const newest = (family: readonly ThreadRecord[]) => Math.max(...family.map((r) => r.lastActivityAt));
+  const kept: ThreadRecord[] = [];
+  for (const [root, family] of [...families].sort((a, b) => newest(b[1]) - newest(a[1]))) {
+    const room = max - kept.length;
+    if (room <= 0) break;
+    if (family.length <= room) kept.push(...family);
+    else if (kept.length === 0) {
+      const ordered = [...family].sort((a, b) => Number(b.key === root) - Number(a.key === root) || b.lastActivityAt - a.lastActivityAt);
+      kept.push(...ordered.slice(0, max));
+    }
+  }
+  return kept.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+}
+
 export function writeThreadRecords(storage: StorageLike | null, records: readonly ThreadRecord[]): void {
   if (!storage) return;
   try {
-    const kept = [...records].sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, MAX_THREAD_RECORDS);
-    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(kept));
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(boundedRecords(records)));
   } catch {
     /* storage full or disabled: the rail still works for this run */
   }
@@ -174,7 +250,10 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  /** Terminal tabs the thread's agent started that wait on the person. */
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";

@@ -824,6 +824,7 @@ import { adoptOutput } from "./tauriMocks";
       await tick();
       byLabel("New Claude session").click();
       await wait(() => spawns.length === spawnsBeforeAgent + 1, "an agent session");
+      const agentSession = spawns.at(-1);
       // Back to Browser: the checks below open browser sessions with "+".
       byLabel("New session type").click();
       await wait(() => byText("[role=option]", "Browser"), "the session-type menu again");
@@ -848,6 +849,10 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => terminalWrites.length > writesBeforeSend, "send to agent write");
       await wait(() => !document.querySelector('[data-testid="browser-pick-overlay"]'), "picker closed after send");
       const sentPayload = terminalWrites.slice(writesBeforeSend).map((w) => w.data).join("");
+      check("Send to agent writes to the new agent's terminal and to no other", () =>
+        terminalWrites.slice(writesBeforeSend).every((w) => w.sessionId === agentSession),
+        () => JSON.stringify({ agentSession, wrote: terminalWrites.slice(writesBeforeSend).map((w) => w.sessionId) }),
+      );
       check("Send to agent emits a single-line reference (no CR/LF) and closes picker", () =>
         sentPayload.includes("button#deploy") &&
         sentPayload.includes("Fix button padding") &&

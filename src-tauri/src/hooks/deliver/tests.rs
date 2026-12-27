@@ -1016,3 +1016,68 @@ fn trusted_bus_root_prefers_prov_repo_root_for_cross_repo_hydration_and_ack() {
         .unwrap();
     assert_eq!(updated.record.turn_state, "working");
 }
+
+/// [`run_in`] waits on its own, so a rule tested through it says nothing about
+/// the wait the hook really does. These go through [`run_in_pool`].
+#[test]
+fn the_real_wait_leaves_messages_that_may_not_wake_an_idle_session() {
+    let at_the_hop_limit = EnvelopeProvenance::PeerAgent {
+        msg_id: "no-wake".into(),
+        from_peer: "agy:peer-a".into(),
+        provider: "agy".into(),
+        branch: "feat/a2a".into(),
+        thread_key: "thread-1".into(),
+        hop: 6,
+        max_hops: 6,
+        truncated_in_bus: false,
+        repo_root: String::new(),
+    };
+    let from_the_steward = EnvelopeProvenance::SystemSteward {
+        msg_id: "no-wake".into(),
+        model: "claude-sonnet-4-6".into(),
+        mode: "cloud".into(),
+        tier: "severe".into(),
+        binding: "memory_pressure".into(),
+        repo_root: String::new(),
+        bus_seq: 1,
+    };
+    let teammate = |allow_auto_wake| EnvelopeProvenance::TeammatePeerAgent {
+        msg_id: "no-wake".into(),
+        space_id: "sp-1".into(),
+        from_member: "alice".into(),
+        from_device: "dev-1".into(),
+        from_peer: "claude:alice".into(),
+        provider: "claude".into(),
+        branch: "feat/x".into(),
+        thread_key: "thread-1".into(),
+        hop: 1,
+        max_hops: 6,
+        handoff_id: "handoff-1".into(),
+        allow_auto_wake,
+        repo_root: String::new(),
+    };
+    for (what, provenance, wakes) in [
+        ("a peer at the hop limit", at_the_hop_limit, false),
+        ("a steward notice", from_the_steward, false),
+        ("a teammate not allowed to wake", teammate(false), false),
+        ("a teammate allowed to wake", teammate(true), true),
+    ] {
+        let (_dir, mailbox) = mailbox();
+        mailbox
+            .deposit_with_provenance(SESSION, "no-wake", "hello", provenance, SystemTime::now())
+            .unwrap();
+        let out = run_in_pool(
+            &mailbox,
+            &stop(SESSION),
+            Duration::from_millis(50),
+            WaitPool::Hosted,
+            None,
+        );
+        assert_eq!(
+            matches!(out, Err(HookError::Wake(_))),
+            wakes,
+            "{what}: {out:?}"
+        );
+        assert_eq!(mailbox.pending(SESSION), usize::from(!wakes), "{what}");
+    }
+}

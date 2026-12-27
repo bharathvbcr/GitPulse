@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent_bus;
+pub mod asset_read;
 pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;
@@ -13,6 +14,9 @@ pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
 pub mod discard;
+pub mod discard_lines;
+pub mod file_commits;
+pub mod file_save;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
@@ -40,6 +44,7 @@ pub mod post_land_restack;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
+pub(crate) mod remote_error;
 pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]
@@ -102,14 +107,15 @@ pub use git_reader::{
 };
 pub use git_writer::{
     CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
-    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseOutcome,
+    RebaseOutcomeStatus, RebaseStep, ResetMode,
 };
 pub use provenance::{
     hydrate_trailer_session_notes, write_session_note, ProvenanceFreshness, SessionEpisodeNote,
     TrailerHydrationReport, VerificationNote,
 };
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
-pub use repo_op::{OperationAction, OperationKind, RepoOperation};
+pub use repo_op::{OperationAction, OperationKind, PauseReason, RepoOperation};
 pub use stash::{StashAction, StashEntry};
 pub use submodules::{SubmoduleChange, SubmoduleInfo, SubmoduleList, SubmoduleState};
 pub use worktree::{

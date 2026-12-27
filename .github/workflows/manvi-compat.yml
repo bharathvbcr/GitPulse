@@ -53,7 +53,12 @@ jobs:
   manvi-compat:
     name: Manvi integration compatibility (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The test programs are built from the whole suite: 19 minutes cold on a
+    # shard runner (2026-12-26), before a test runs.
+    timeout-minutes: 60
+    # No debug info, as in ci.yml: less memory and disk for the same tests.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -87,12 +92,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -199,6 +204,17 @@ jobs:
           echo "$root/bin" >> "$GITHUB_PATH"
           echo "GITPULSE_MANVI_BIN=$bin" >> "$GITHUB_ENV"
           "$bin" --version
+
+      # One after the other, each with its own step and time stamps: built in
+      # one go, rustc compiled the library and its test harness side by side and
+      # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the library's unit tests first
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+
+      - name: Build the rest of the test suite
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run
 
       - name: Run Manvi integration tests
         shell: bash

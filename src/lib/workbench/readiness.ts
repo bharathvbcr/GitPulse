@@ -119,3 +119,20 @@ export async function checkTasksReadiness(
   }
   return results;
 }
+
+/** Whether two readiness reads say the same about every card; a board keeps the one it shows when they do. */
+export function sameReadiness(a: ReadonlyMap<string, ReadinessCheck>, b: ReadonlyMap<string, ReadinessCheck>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, next] of b) {
+    // Plain records built field by field by `parseReadiness`, so their JSON compares them whole.
+    if (JSON.stringify(a.get(id)) !== JSON.stringify(next)) return false;
+  }
+  return true;
+}
+
+/** Why some tasks in a batch have no readiness, with how many when it is not all of them; null when every one was read. */
+export function readinessFailureMessage(read: ReadonlyMap<string, ReadinessCheck>): string | null {
+  const errors = [...read.values()].flatMap((check) => (check.ok ? [] : [check.error]));
+  if (errors.length === 0) return null;
+  return errors.length === read.size ? errors[0] : `${errors[0]} (${errors.length} of ${read.size} tasks)`;
+}

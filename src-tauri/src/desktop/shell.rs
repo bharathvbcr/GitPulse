@@ -236,7 +236,7 @@ fn prepare_open(
 async fn on_blocking_pool<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(work)
+    crate::logging::on_blocking_pool(work)
         .await
         .map_err(|error| format!("The request stopped unexpectedly: {error}"))?
 }

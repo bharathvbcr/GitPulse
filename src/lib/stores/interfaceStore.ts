@@ -42,6 +42,7 @@ import {
 import {
   clampTerminalDockHeight,
   TERMINAL_DOCK_DEFAULT_HEIGHT,
+  terminalDockWidthPref,
 } from "../terminal/dockMetrics";
 import { clampPaneHeight, COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
 import { DEFAULT_ACCENT, isAccentId, type AccentId } from "../ui/accents";
@@ -63,7 +64,7 @@ import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLog
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
 import { createLazyCustomWallpaper, installLazyWallpaperMotion } from "../ui/appearance/lazyWallpaper";
-import { hostLoadPulseArrivals, startHostLoad } from "./hostLoadStore";
+import { hostLoadTicks, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
 import { isAgentFilter, type AgentFilter } from "../agents/plane";
@@ -373,6 +374,8 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   /** Dock height in CSS pixels, clamped on read; the user drags to resize. */
   terminalDockHeight: number;
+  /** Width of a dock at the right, in CSS pixels; null until the user resizes it. */
+  terminalDockWidth: number | null;
   /** Commit details pane height in CSS pixels, clamped on read; the user drags to resize. */
   commitPaneHeight: number;
   terminalFontSize: number;
@@ -740,6 +743,7 @@ const DEFAULTS: InterfacePrefs = {
   taskQuickAddAssist: false,
   taskHandoff: defaultHandoff(),
   terminalDockHeight: TERMINAL_DOCK_DEFAULT_HEIGHT,
+  terminalDockWidth: null,
   commitPaneHeight: COMMIT_PANE_BOUNDS.fallback,
   terminalFontSize: TERMINAL_FONT_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
@@ -775,6 +779,9 @@ const DEFAULTS: InterfacePrefs = {
   activeProfileId: null,
   savedProfiles: [],
 };
+
+/** The defaults, to compare a preference against. Never hand them out to be changed. */
+export const DEFAULT_INTERFACE_PREFS: Readonly<InterfacePrefs> = DEFAULTS;
 
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
@@ -1035,6 +1042,7 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.terminalDockHeight === "number"
           ? clampTerminalDockHeight(parsed.terminalDockHeight)
           : DEFAULTS.terminalDockHeight,
+      terminalDockWidth: terminalDockWidthPref(parsed.terminalDockWidth),
       // Same rule as the dock height: validated on read as well as on write.
       commitPaneHeight:
         typeof parsed.commitPaneHeight === "number"
@@ -1424,6 +1432,8 @@ function createInterfaceStore() {
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
+    setTerminalDockWidth: (px: number) =>
+      patch({ terminalDockWidth: terminalDockWidthPref(px) }),
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
     setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),
@@ -1546,8 +1556,7 @@ installLazyWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
   custom: lazyCustomWallpaper,
-  // Every arrival: the motion gate counts quiet pulses and expires missing ones.
-  pulse: hostLoadPulseArrivals,
+  pulse: hostLoadTicks,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);

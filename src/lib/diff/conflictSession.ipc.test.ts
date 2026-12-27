@@ -88,6 +88,7 @@ describe("stored draft validation", () => {
     ["a non-boolean ours flag", (d) => { d.snapshot.document.segments[0]!.Conflict.ours_crlf![0] = 1; }],
     ["a non-boolean theirs flag", (d) => { d.snapshot.document.segments[0]!.Conflict.theirs_crlf![0] = 1; }],
     ["a non-boolean base flag", (d) => { d.snapshot.document.segments[0]!.Conflict.base_crlf![0] = 1; }],
+    ["an ancestor that is not text", (d) => { d.snapshot.document.segments[0]!.Conflict.stage_base = [1]; }],
     ["a redo state for a different number of conflicts", (d) => { d.redo[0]!.choices = []; }],
   ])("warns and loads nothing when storage holds %s", (_name, damage) => {
     vi.useFakeTimers();

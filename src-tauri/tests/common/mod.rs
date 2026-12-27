@@ -29,6 +29,15 @@ use waylode_lib::procguard::LockedSpawn;
 pub mod env;
 use std::process::Command;
 
+/// Copies the program `from` to `to`, for a test that then runs the copy.
+///
+/// No other thread starts a process meanwhile: it would hold a copy of the file
+/// being written until its exec, and Linux refuses to run a program somebody
+/// has open for writing ("Text file busy").
+pub fn copy_program(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<u64> {
+    waylode_lib::procguard::with_inheritance_lock(|| std::fs::copy(from, to))
+}
+
 /// Waits until a session's output, as `terminal-output` events brought it, is `done`.
 ///
 /// Call it after the session's exit, before looking at the output. Tauri hands an

@@ -475,7 +475,9 @@ mod tests {
         sorted.dedup();
         assert_eq!(ports, sorted, "ports must be sorted and deduplicated");
 
+        let lo_addr = lo.local_addr().unwrap();
         drop(lo);
+        crate::test_support::wait_refused(lo_addr);
         let after_drop = listening_loopback_ports_for_root_pid(std::process::id());
         assert!(
             !after_drop.contains(&lo_port),

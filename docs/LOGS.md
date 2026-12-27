@@ -38,6 +38,8 @@ One log per Waylode program, named after its binary:
 | `waylode-mcp` | The MCP server agents talk to |
 | `waylode-hook` | The agent hook |
 | `waylode-ptyd` | The terminal host |
+| `waylode-worktree` | The worktree command line |
+| `wl` | The command line |
 
 For each binary there is:
 

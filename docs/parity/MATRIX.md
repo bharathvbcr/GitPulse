@@ -43,7 +43,7 @@
 | Worktree management | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ |
 | Stacked branches | ✅ | ✅ | ✅ | ✅ | ? | ? | ✅ |
 | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
-| Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
+| Submodules and Git LFS | ◐† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 
 ### Commit graph: Git clients
@@ -73,11 +73,11 @@
 | Isolated checkout per agent | ✅ | ✅ | ◐ | ? | ? | ? | ? |
 | Agents from several vendors | ✅ | ✅ | ◐ | ◐ | ? | ? | ? |
 | Agents message each other | ✅ | ? | ❌ | ? | ? | ? | ? |
-| Warn before edits collide | ✅ | ? | ? | ? | ? | ? | ? |
+| Warn before edits collide | ◐ | ? | ? | ? | ? | ? | ? |
 | Task board | ✅ | ✅ | ❌ | ? | ? | ? | ? |
 | Agents file follow-up tasks | ✅ | ? | ❌ | ? | ? | ? | ? |
 | Run with the computer off | ◐† | ? | ❌ | ? | ? | ? | ? |
-| Launch gate on machine load | ✅ | ? | ❌ | ? | ? | ? | ? |
+| Launch gate on machine load | ◐ | ? | ❌ | ? | ? | ? | ? |
 | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? |
 | Finds agents it did not start | ✅ | ✅ | ? | ? | ? | ? | ? |
 | Command and policy guard | ◐ | ◐ | ❌ | ? | ? | ? | ? |
@@ -102,14 +102,14 @@
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Built-in terminal | ✅ | ✅ | ? | ? | ? | ? | n/a |
 | Tabs and split panes | ✅ | ◐ | ? | ? | ? | ? | n/a |
-| Survives an app restart | ✅ | ? | ? | ? | ? | ? | n/a |
+| Survives an app restart | ◐ | ? | ? | ? | ? | ? | n/a |
 | Browser pane | ✅ | ? | ? | ? | ? | ? | ❌ |
 
 ### Code intelligence: Git clients
 
 | Capability | Waylode | GitKraken Desktop | Tower | Fork | Sublime Merge | GitHub Desktop | lazygit |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Call graph or impact queries | ✅ | ? | ? | ? | ? | ? | ? |
+| Call graph or impact queries | ◐ | ? | ? | ? | ? | ? | ? |
 | Search the repository | ✅ | ? | ? | ? | ◐ | ? | ? |
 | Edit files | ✅ | ✅ | ? | ? | ◐ | ? | ? |
 | Serves its data over MCP | ✅ | ? | ? | ? | ? | ? | ? |
@@ -138,11 +138,11 @@
 
 | Capability | Waylode | GitKraken Desktop | Tower | Fork | Sublime Merge | GitHub Desktop | lazygit |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ? | ? | ? | ? |
-| Import from other tools | ◐† | ? | ? | ? | ? | ? | ? |
+| Import from other tools | ✅† | ? | ? | ? | ? | ? | ? |
 
 ### Pricing, licensing and privacy: Git clients
 
@@ -167,7 +167,7 @@
 | Worktree management | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ |
 | Stacked branches | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
 | Blame and file history | ✅ | ? | ◐ | ? | ◐ | ? | ? | ? | ? |
-| Submodules and Git LFS | ✅† | ◐ | ? | ? | ? | ? | ? | ? | ? |
+| Submodules and Git LFS | ◐† | ◐ | ? | ? | ? | ? | ? | ? | ? |
 | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ### Commit graph: agent workbenches
@@ -197,11 +197,11 @@
 | Isolated checkout per agent | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Agents from several vendors | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
 | Agents message each other | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ✅ |
-| Warn before edits collide | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
+| Warn before edits collide | ◐ | ? | ? | ? | ? | ? | ? | ? | ? |
 | Task board | ✅ | ? | ✅ | ◐ | ✅ | ◐ | ? | ✅ | ? |
 | Agents file follow-up tasks | ✅ | ◐ | ✅ | ? | ✅ | ◐ | ? | ✅ | ? |
 | Run with the computer off | ◐† | ◐ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
-| Launch gate on machine load | ✅ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
+| Launch gate on machine load | ◐ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
 | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? | ? | ? |
 | Finds agents it did not start | ✅ | ◐ | ◐ | ◐ | ? | ✅ | ◐ | ? | ? |
 | Command and policy guard | ◐ | ◐ | ◐ | ◐ | ✅ | ✅ | ✅ | ◐ | ◐ |
@@ -226,14 +226,14 @@
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Built-in terminal | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tabs and split panes | ✅ | ✅ | ✅ | ◐ | ◐ | ◐ | ◐ | ? | ✅ |
-| Survives an app restart | ✅ | ◐ | ✅ | ◐ | ◐ | ? | ? | ? | ◐ |
+| Survives an app restart | ◐ | ◐ | ✅ | ◐ | ◐ | ? | ? | ? | ◐ |
 | Browser pane | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? |
 
 ### Code intelligence: agent workbenches
 
 | Capability | Waylode | T3 Code | Orca | Conductor | Cursor (now Grok Build Desktop) | Claude Code Desktop | Codex app (ChatGPT desktop app) | Vibe Kanban | Warp |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Call graph or impact queries | ✅ | ? | ◐ | ? | ? | ? | ? | ? | ◐ |
+| Call graph or impact queries | ◐ | ? | ◐ | ? | ? | ? | ? | ? | ◐ |
 | Search the repository | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ |
 | Edit files | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 | Serves its data over MCP | ✅ | ✅ | ? | ✅ | ? | ? | ? | ✅ | ◐ |
@@ -262,11 +262,11 @@
 
 | Capability | Waylode | T3 Code | Orca | Conductor | Cursor (now Grok Build Desktop) | Claude Code Desktop | Codex app (ChatGPT desktop app) | Vibe Kanban | Warp |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
 | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
-| Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 
 ### Pricing, licensing and privacy: agent workbenches
 
@@ -291,7 +291,7 @@
 | Worktree management | ✅ | ✅ | ✅ |
 | Stacked branches | ✅ | ◐ | ? |
 | Blame and file history | ✅ | ✅ | ✅ |
-| Submodules and Git LFS | ✅† | ◐ | ? |
+| Submodules and Git LFS | ◐† | ◐ | ? |
 | Several repositories in one window | ✅ | ✅ | ✅ |
 
 ### Commit graph: code editors
@@ -321,11 +321,11 @@
 | Isolated checkout per agent | ✅ | ✅ | ✅ |
 | Agents from several vendors | ✅ | ✅ | ✅ |
 | Agents message each other | ✅ | ✅ | ? |
-| Warn before edits collide | ✅ | ? | ? |
+| Warn before edits collide | ◐ | ? | ? |
 | Task board | ✅ | ◐ | ? |
 | Agents file follow-up tasks | ✅ | ? | ? |
 | Run with the computer off | ◐† | ✅ | ? |
-| Launch gate on machine load | ✅ | ◐ | ? |
+| Launch gate on machine load | ◐ | ◐ | ? |
 | Land several branches together | ✅† | ? | ? |
 | Finds agents it did not start | ✅ | ◐ | ◐ |
 | Command and policy guard | ◐ | ◐ | ◐ |
@@ -350,14 +350,14 @@
 | --- | :---: | :---: | :---: |
 | Built-in terminal | ✅ | ✅ | ✅ |
 | Tabs and split panes | ✅ | ✅ | ✅ |
-| Survives an app restart | ✅ | ◐ | ◐ |
+| Survives an app restart | ◐ | ◐ | ◐ |
 | Browser pane | ✅ | ✅ | ? |
 
 ### Code intelligence: code editors
 
 | Capability | Waylode | VS Code | Zed |
 | --- | :---: | :---: | :---: |
-| Call graph or impact queries | ✅ | ✅ | ✅ |
+| Call graph or impact queries | ◐ | ✅ | ✅ |
 | Search the repository | ✅ | ✅ | ✅ |
 | Edit files | ✅ | ✅ | ✅ |
 | Serves its data over MCP | ✅ | ? | ? |
@@ -386,11 +386,11 @@
 
 | Capability | Waylode | VS Code | Zed |
 | --- | :---: | :---: | :---: |
-| macOS | ✅ | ✅ | ✅ |
+| macOS | ◐ | ✅ | ✅ |
 | Windows | ❌ | ✅ | ✅ |
 | Linux | ❌ | ✅ | ✅ |
 | Settings sync | ◐† | ✅ | ? |
-| Import from other tools | ◐† | ✅ | ✅ |
+| Import from other tools | ✅† | ✅ | ✅ |
 
 ### Pricing, licensing and privacy: code editors
 
@@ -413,13 +413,13 @@ One table per product. Unverified cells are listed by name under it.
 | Capability | | Evidence | Source, date checked |
 | --- | :---: | --- | --- |
 | Stage hunks and lines | ✅ | The diff view stages and unstages single hunks and selected lines, by button or key. | [Diff view: staging, comments, LFS](../../src/lib/components/DiffViewer.svelte) 2026-12-25<br>[Staging commands](../../src-tauri/src/commands/staging.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Interactive rebase | ✅ | A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit. | [Rebase planner dialog](../../src/lib/components/RebaseModal.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
+| Interactive rebase | ✅ | A dialog reorders, squashes, fixes up, rewords and drops commits, and can stop at one to amend it; a conflict leaves the rebase paused, to continue or abort. Both stops are on main, not in a published release. | [Rebase planner dialog](../../src/lib/components/RebaseModal.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Built-in conflict editor | ✅ | An editor shows both sides per conflict and accepts either, both or custom text; very large or binary files need a whole-side choice. | [Conflict editor](../../src/lib/components/ConflictEditor.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Undo Git operations | ◐ | A user can reset to an earlier HEAD position after a commit, merge or reset, and restore a just-deleted branch from its notice; there is no single undo command, and the app records operation snapshots for only a few of its own Git actions. | [HEAD moves and operation snapshots](../../src/lib/components/ReflogViewer.svelte) 2026-12-25<br>[Undo for deleted branches](../../src/lib/repos/branchUndo.ts) 2026-12-25<br>[Commit actions menu](../../src/lib/components/CommitActionsMenu.svelte) 2026-12-25<br>[Git write engine](../../src-tauri/src/engine/git_writer.rs) 2026-12-25 |
 | Worktree management | ✅ | A panel creates, opens, locks, moves, repairs and removes worktrees. | [Worktrees panel and Land Queue](../../src/lib/components/WorktreesPanel.svelte) 2026-12-25<br>[Worktree commands](../../src-tauri/src/commands/worktrees.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Stacked branches | ✅ | Shows dependent branches as a tree and restacks them; restacking needs Git 2.53. Restacking is on main, not in a published release. | [Branch stack viewer](../../src/lib/components/CodeStackViewer.svelte) 2026-12-25<br>[Stack restack engine](../../src-tauri/src/engine/stack_restack.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Blame and file history | ✅ | Line blame and a per-file history menu; the menu lists the newest 20 commits, does not follow renames, and cannot list a path containing spaces. | [Blame viewer](../../src/lib/components/BlameViewer.svelte) 2026-12-25<br>[File history menu](../../src/lib/components/files/FileHistoryMenu.svelte) 2026-12-25<br>[File history read and its limits](../../src/lib/files/fileHistory.ts) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Submodules and Git LFS | ✅† | Submodules can be updated, synced and deinitialised; LFS covers previewing objects and pulling them, with no controls for tracking patterns or locks. | [Repository panel: submodules](../../src/lib/components/RepoPanel.svelte) 2026-12-25<br>[Git LFS engine](../../src-tauri/src/engine/lfs.rs) 2026-12-25<br>[Diff view: staging, comments, LFS](../../src/lib/components/DiffViewer.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
+| Submodules and Git LFS | ◐† | Submodules can be updated, synced and deinitialised; LFS covers previewing objects and pulling them, with no controls for tracking patterns or locks. | [Repository panel: submodules](../../src/lib/components/RepoPanel.svelte) 2026-12-25<br>[Git LFS engine](../../src-tauri/src/engine/lfs.rs) 2026-12-25<br>[Diff view: staging, comments, LFS](../../src/lib/components/DiffViewer.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Several repositories in one window | ✅ | Repositories open as tabs in one window, and switching tabs leaves the others open; one repository is shown at a time in the main views. | [Repository tab strip](../../src/lib/components/RepoTabBar.svelte) 2026-12-25<br>[Open repository tabs model](../../src/lib/repos/tabModel.ts) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Multi-branch commit graph | ✅ | Branches and merges are drawn as lanes beside the commit rows. | [Commit graph table](../../src/lib/components/CommitTable.svelte) 2026-12-25<br>[Lane solver](../../src-tauri/src/graph/lane_solver.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Search or filter commits | ✅ | Commits can be filtered by message, author, path, or added and removed text, with regular expressions. | [History view and commit filter](../../src/lib/components/HistoryView.svelte) 2026-12-25<br>[Commit graph table](../../src/lib/components/CommitTable.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
@@ -434,11 +434,11 @@ One table per product. Unverified cells are listed by name under it.
 | Isolated checkout per agent | ✅ | An agent can be given its own worktree made by the app; this is a choice, and a plain launch uses the current checkout. | [Worktrees for agent runs](../../src-tauri/src/workbench/agent_worktree.rs) 2026-12-25<br>[Task and dock agent launch](../../src-tauri/src/workbench/terminal_launch.rs) 2026-12-25<br>[Mavi new-worktree start](../../src/lib/mavi/worktreeStart.ts) 2026-12-25 |
 | Agents from several vendors | ✅ | Launches Claude Code, Codex, Grok, Antigravity and Manvi as terminal sessions; the structured chat view starts Claude Code only. | [Terminal launchers and session types](../../src/lib/terminal/tabs.ts) 2026-12-25<br>[Task and dock agent launch](../../src-tauri/src/workbench/terminal_launch.rs) 2026-12-25 |
 | Agents message each other | ✅ | Sessions register and send each other messages through the app's MCP tools; delivery without polling depends on the vendor's hooks. | [Agent messaging MCP tools](../../src-tauri/src/mcp/a2a.rs) 2026-12-25<br>[Agent hooks, including the edit guard](../../src-tauri/src/hooks/mod.rs) 2026-12-25<br>[MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25 |
-| Warn before edits collide | ✅ | The Work view lists files changed in more than one worktree, and Claude Code sessions with the hook installed are asked before such an edit; other agents get no prompt. | [Work overview with overlap banner](../../src/lib/components/WorkView.svelte) 2026-12-25<br>[Collision updates on file changes](../../src-tauri/src/insights/collision_push.rs) 2026-12-25<br>[Agent hooks, including the edit guard](../../src-tauri/src/hooks/mod.rs) 2026-12-25 |
+| Warn before edits collide | ◐ | The Work view lists files changed in more than one worktree, and Claude Code sessions with the hook installed are asked before such an edit; other agents get no prompt. | [Work overview with overlap banner](../../src/lib/components/WorkView.svelte) 2026-12-25<br>[Collision updates on file changes](../../src-tauri/src/insights/collision_push.rs) 2026-12-25<br>[Agent hooks, including the edit guard](../../src-tauri/src/hooks/mod.rs) 2026-12-25 |
 | Task board | ✅ | A five-column board starts tracked agent runs from its cards. | [Task board](../../src/lib/components/TaskBoard.svelte) 2026-12-25<br>[Task agent panel](../../src/lib/components/TaskAgentPanel.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Agents file follow-up tasks | ✅ | An agent connected to the app's MCP server can add a card to the shared task board; the repository has to be trusted first, and a likely duplicate is refused until reviewed. | [MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25<br>[Task board intake for agents](../../src-tauri/src/workbench/intake.rs) 2026-12-25<br>[Task board](../../src/lib/components/TaskBoard.svelte) 2026-12-25 |
 | Run with the computer off | ◐† | Claude Code or Codex can keep running in a persistent session on an SSH host the user owns; the vendor offers no hosted machines, and the AWS option needs a helper program that is not in this repository. | [SSH runners panel](../../src/lib/components/runners/RunnersPanel.svelte) 2026-12-25<br>[Runner service](../../src-tauri/src/runner/service.rs) 2026-12-25<br>[AWS adapter for runners](../../src-tauri/src/runner/cloud.rs) 2026-12-25 |
-| Launch gate on machine load | ✅ | Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release. | [Load governor](../../src-tauri/src/sysload/governor.rs) 2026-12-25<br>[Task and dock agent launch](../../src-tauri/src/workbench/terminal_launch.rs) 2026-12-25<br>[Terminal host commands](../../src-tauri/src/terminal/mod.rs) 2026-12-25<br>[Tool settings and defaults](../../src-tauri/src/tool_config.rs) 2026-12-25 |
+| Launch gate on machine load | ◐ | Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release. | [Load governor](../../src-tauri/src/sysload/governor.rs) 2026-12-25<br>[Task and dock agent launch](../../src-tauri/src/workbench/terminal_launch.rs) 2026-12-25<br>[Terminal host commands](../../src-tauri/src/terminal/mod.rs) 2026-12-25<br>[Tool settings and defaults](../../src-tauri/src/tool_config.rs) 2026-12-25 |
 | Land several branches together | ✅† | Selected worktree branches are merged locally as one batch, with CI steps run on the combined result by default. | [Worktrees panel and Land Queue](../../src/lib/components/WorktreesPanel.svelte) 2026-12-25<br>[Worktree commands](../../src-tauri/src/commands/worktrees.rs) 2026-12-25<br>[Land queue engine](../../src-tauri/src/engine/land_queue.rs) 2026-12-25 |
 | Finds agents it did not start | ✅ | The Health view lists running Claude Code, Codex, Antigravity, DevCouncil and Manvi processes and marks those started elsewhere; it recognises known programs only and shows them without taking them over. | [Host load section in Health](../../src/lib/components/health/HostLoadSection.svelte) 2026-12-25<br>[Agent process scan](../../src-tauri/src/sysload/procscan.rs) 2026-12-25<br>[MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25 |
 | Command and policy guard | ◐ | Only Claude Code sessions with the app's plugin installed are covered. Hard rules, such as force push or a path outside the checkout, refuse the command; unless the checkout is bound to a task scope, any other command outside the allowlist, `rm -rf /` included, runs with no notice. Most rules need the Manvi program and are skipped with a notice when it is missing, and Claude Code's bypass mode turns most refusals into reports. An optional sandbox level for launched agents, off by default, is on main and not in a published release. | [Agent hooks, including the edit guard](../../src-tauri/src/hooks/mod.rs) 2026-12-25<br>[Claude Code plugin hooks](../../plugins/waylode/hooks/hooks.json) 2026-12-25<br>[Policy verdicts from Manvi](../../src-tauri/src/harness/policy.rs) 2026-12-25<br>[Sandbox levels for launched agents](../../src-tauri/src/isolation/policy.rs) 2026-12-25 |
@@ -453,9 +453,9 @@ One table per product. Unverified cells are listed by name under it.
 | Follow from a phone or browser | ❌ | The remote relay in this build always refuses to start and says hosted relay mode is not included. | [Remote relay entry point](../../src-tauri/src/remote/mod.rs) 2026-12-25 |
 | Built-in terminal | ✅ | An interactive terminal dock sits below every view. | [Terminal dock panel](../../src/lib/components/TerminalPanel.svelte) 2026-12-25<br>[Terminal host commands](../../src-tauri/src/terminal/mod.rs) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Tabs and split panes | ✅ | Tabs and nested row and column splits, with a limit on visible panes. | [Terminal dock panel](../../src/lib/components/TerminalPanel.svelte) 2026-12-25<br>[Terminal split tree](../../src/lib/terminal/splitTree.ts) 2026-12-25 |
-| Survives an app restart | ✅ | Shells and terminal agents keep running in a separate host process after the app quits, on macOS and Linux code paths; on Windows they end with the app. | [Terminal host process](../../src-tauri/src/bin/waylode-ptyd.rs) 2026-12-25<br>[Terminal host commands](../../src-tauri/src/terminal/mod.rs) 2026-12-25<br>[Setting that states what survives quit](../../src/lib/components/KeepTerminalsSetting.svelte) 2026-12-25 |
+| Survives an app restart | ◐ | Shells and terminal agents keep running in a separate host process after the app quits, on macOS and Linux code paths; on Windows they end with the app. | [Terminal host process](../../src-tauri/src/bin/waylode-ptyd.rs) 2026-12-25<br>[Terminal host commands](../../src-tauri/src/terminal/mod.rs) 2026-12-25<br>[Setting that states what survives quit](../../src/lib/components/KeepTerminalsSetting.svelte) 2026-12-25 |
 | Browser pane | ✅ | A browser pane opens in the dock on macOS only; other systems return an unsupported error. | [Browser session commands](../../src-tauri/src/browser/commands.rs) 2026-12-25<br>[Browser pane](../../src/lib/components/BrowserSession.svelte) 2026-12-25<br>[Terminal dock panel](../../src/lib/components/TerminalPanel.svelte) 2026-12-25 |
-| Call graph or impact queries | ✅ | Shows callers and the effect of a change to people and to agents; the index must first be built by the separately installed devmap tool. | [Blast radius panel](../../src/lib/components/BlastRadiusPanel.svelte) 2026-12-25<br>[In-process code graph queries](../../src-tauri/src/codeintel/mod.rs) 2026-12-25<br>[MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25 |
+| Call graph or impact queries | ◐ | Shows callers and the effect of a change to people and to agents; the index must first be built by the separately installed devmap tool. | [Blast radius panel](../../src/lib/components/BlastRadiusPanel.svelte) 2026-12-25<br>[In-process code graph queries](../../src-tauri/src/codeintel/mod.rs) 2026-12-25<br>[MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25 |
 | Search the repository | ✅ | Searches file contents across the repository and says when results were cut. | [Content search panel](../../src/lib/components/ContentSearch.svelte) 2026-12-25<br>[Content search engine](../../src-tauri/src/engine/content_search.rs) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Edit files | ✅ | A plain text editor saves repository files; it has no completion or language server. | [Code viewer and editor](../../src/lib/components/files/CodeViewer.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Serves its data over MCP | ✅ | A bundled MCP server exposes repository, session, task and code-graph tools to other agents, for repositories the user has trusted. | [MCP server](../../src-tauri/src/mcp/mod.rs) 2026-12-25 |
@@ -468,11 +468,11 @@ One table per product. Unverified cells are listed by name under it.
 | Command palette | ✅ | A searchable command list opens with Cmd or Ctrl and K. | [Command palette](../../src/lib/components/CommandPalette.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Rebind shortcuts | ◐† | Catalogued actions can be rebound in settings or a file; menu, repository tab and some diff shortcuts are fixed. | [Shortcut catalogue and rebinding rules](../../src/lib/keyboard/keymap.ts) 2026-12-25<br>[Keyboard settings](../../src/lib/components/KeybindingsSettings.svelte) 2026-12-25<br>[Shortcuts window with fixed entries](../../src/lib/components/ShortcutsModal.svelte) 2026-12-25 |
 | Contrast, colour or motion options | ✅ | A reduce-motion setting, plus styles that follow the system's higher-contrast preference; there is no colour-blind theme. | [Appearance settings](../../src/lib/components/AppearanceSettings.svelte) 2026-12-25<br>[App styles with contrast and motion rules](../../src/app.css) 2026-12-25 |
-| macOS | ✅ | The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
+| macOS | ◐ | The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Windows | ❌ | The published release holds macOS files only; Windows installers are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Linux | ❌ | The published release holds macOS files only; Linux packages are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Settings sync | ◐† | Settings move between machines only by manually exporting and importing JSON. | [Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
-| Import from other tools | ◐† | Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
+| Import from other tools | ✅† | Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
 | Usable at no cost | ✅ | Free, with no paid tier needed for the desktop app; agent plans are paid for separately. | [Licence file](../../LICENSE) 2026-12-25<br>[Package manifest with licence and version](../../package.json) 2026-12-25 |
 | Free for commercial and private repositories | ✅ | The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories. | [Licence file](../../LICENSE) 2026-12-25 |
 | Works without an account | ✅ | The desktop app opens and works without a vendor account; GitHub features use the user's own gh sign-in. | [README release status](../../README.md) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
@@ -1087,7 +1087,7 @@ One table per product. Unverified cells are listed by name under it.
 
 | Capability | | Evidence | Source, date checked |
 | --- | :---: | --- | --- |
-| Worktree management | ◐ | A menu item creates and opens a worktree; removing one is documented only as a Git command. | [Tab Configs](https://docs.warp.dev/terminal/windows/tab-configs.md) 2026-12-25 |
+| Worktree management | ◐ | A menu item makes a Tab Config for a new worktree; the page does not describe removing one. | [Tab Configs](https://docs.warp.dev/terminal/windows/tab-configs.md) 2026-12-25 |
 | Several repositories in one window | ✅ | Tabs and panes in one window can each sit in a different repository, and a sidebar shows the folder and branch of each. | [Warp changelog 2026](https://docs.warp.dev/changelog/2026.md) 2026-12-25<br>[Vertical Tabs](https://docs.warp.dev/terminal/windows/vertical-tabs.md) 2026-12-25 |
 | Compare two commits | ◐ | The current branch can be compared with any other branch, not two chosen commits. | [Code Review panel](https://docs.warp.dev/code/code-review.md) 2026-12-25 |
 | Create a pull request | ✅ | The Code Review panel commits, pushes and creates pull requests. | [Feature support over SSH](https://docs.warp.dev/code/ssh-feature-support.md) 2026-12-25 |
@@ -1210,7 +1210,7 @@ One table per product. Unverified cells are listed by name under it.
 | Several repositories in one window | ✅ | Several projects, each with its own Git state, stay open in one window's sidebar. | [Windows & Projects, Zed docs](https://zed.dev/docs/windows-and-projects) 2026-12-25 |
 | Multi-branch commit graph | ✅ | The Git Graph draws commits on coloured lanes with connecting lines, next to branch and tag labels. | [Zed 1.33.0 source: git_graph.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/git_graph.rs) 2026-12-25<br>[Zed 1.24.2 release notes](https://zed.dev/releases/stable/1.24.2) 2026-12-25 |
 | Search or filter commits | ✅ | The Git Graph search matches commit messages and hashes; searching by author or changed text was not found. | [Zed 1.9.0 release notes](https://zed.dev/releases/stable/1.9.0) 2026-12-25<br>[Zed 1.33.0 source: repository.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git/src/repository.rs) 2026-12-25 |
-| Act from the graph | ◐ | The commit menu can create a tag; other Git actions, such as checking out a branch, are there only as custom commands the user has defined. | [Tasks, Zed docs](https://zed.dev/docs/tasks) 2026-12-25<br>[Zed 1.24.2 release notes](https://zed.dev/releases/stable/1.24.2) 2026-12-25 |
+| Act from the graph | ◐ | The commit menu can create a tag; other Git actions, such as checking out a branch, are there only as custom commands the user has defined. | [Tasks, Zed docs](https://zed.dev/docs/tasks) 2026-12-25<br>[Zed 1.24.2 release notes](https://zed.dev/releases/stable/1.24.2) 2026-12-25<br>[Zed 1.33.0 source: commit_context_menu.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/commit_context_menu.rs) 2026-12-25 |
 | Compare two commits | ◐ | The current branch can be compared with any other branch; comparing two chosen commits was not found. | [Zed 1.6.3 release notes](https://zed.dev/releases/stable/1.6.3) 2026-12-25 |
 | Create a pull request | ◐ | The command builds the host's new pull request address and opens it in the browser. | [Zed 1.33.0 source: git_panel.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/git_panel.rs) 2026-12-25 |
 | More than one host | ◐ | For GitLab, Bitbucket, Azure DevOps and Forgejo, including Codeberg, as for GitHub, the app only opens the host's page for creating the request. | [Zed 1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) 2026-12-25<br>[Zed 1.33.0 source: gitlab.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/gitlab.rs) 2026-12-25<br>[Zed 1.33.0 source: bitbucket.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/bitbucket.rs) 2026-12-25<br>[Zed 1.33.0 source: azure.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/azure.rs) 2026-12-25 |

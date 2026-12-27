@@ -98,10 +98,10 @@ public final class WaylodeCryptoModule: Module {
             guard
                 let remoteCertJson = params["remote_cert_json"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
-                let nowSec = params["now_sec"] as? Int64,
+                let minRevVersion = (params["min_revocation_version"] as? NSNumber)?.intValue,
+                let nowSec = (params["now_sec"] as? NSNumber)?.int64Value,
                 let streamId = params["stream_id"] as? String,
-                let hostEpoch = params["host_epoch"] as? Int
+                let hostEpoch = (params["host_epoch"] as? NSNumber)?.intValue
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1004, userInfo: [
                     NSLocalizedDescriptionKey: "Malformed tunnelInitiatorNew params",
@@ -208,7 +208,7 @@ public final class WaylodeCryptoModule: Module {
                 let hostId = request["host_id"] as? String,
                 let ticketId = request["ticket_id"] as? String,
                 let inputSha256 = request["input_sha256"] as? String,
-                let expiresAt = request["expires_at"] as? Int64
+                let expiresAt = (request["expires_at"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1003, userInfo: [
                     NSLocalizedDescriptionKey: "Opus M1: signDenyDecision accepts ONLY deny or deny_and_interrupt.",
@@ -249,8 +249,8 @@ public final class WaylodeCryptoModule: Module {
                 let expectedTicketId = params["expected_ticket_id"] as? String,
                 let expectedInputSha256 = params["expected_input_sha256"] as? String,
                 let revocationsJson = params["revocations_json"] as? String,
-                let minRevVersion = params["min_revocation_version"] as? Int,
-                let nowSec = params["now_sec"] as? Int64
+                let minRevVersion = (params["min_revocation_version"] as? NSNumber)?.intValue,
+                let nowSec = (params["now_sec"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1007)
             }

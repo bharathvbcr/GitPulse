@@ -7,6 +7,8 @@
    * Reads through `verifications.status` (the store, so it works with the
    * sidecar down) and polls while a verification is running.
    */
+  import { elsewhereNotice, readWriteTarget } from "../github/prActions";
+  import type { GitHubWriteTarget } from "../github/types";
   import { onMount } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { explainError } from "../workbench/client";
@@ -82,11 +84,20 @@
     const targetTask = taskId;
     const comment = withComment;
     posted = ""; error = "";
-    if (!(await askConfirm({ ...postConfirm(comment) }))) return;
+    let target: GitHubWriteTarget;
+    try {
+      target = await readWriteTarget(targetRepo);
+    } catch (e) {
+      if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);
+      return;
+    }
+    const question = postConfirm(comment);
+    const elsewhere = elsewhereNotice(target);
+    if (!(await askConfirm({ ...question, message: elsewhere ? `${question.message}\n\n${elsewhere}` : question.message }))) return;
     if (targetRepo !== repositoryPath || targetTask !== taskId || !availability.allowed) return;
     posting = true;
     try {
-      const result = await postVerifyResult(targetRepo, targetTask, { comment });
+      const result = await postVerifyResult(targetRepo, targetTask, target.repository, { comment });
       if (targetRepo === repositoryPath && targetTask === taskId) posted = postedSummary(result);
     } catch (e) {
       if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);

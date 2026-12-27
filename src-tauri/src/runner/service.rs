@@ -12,7 +12,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError,
+    RunnerQuarantineAccepted, RunnerQuarantineEntry, SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -25,6 +26,7 @@ use super::registry::{
     SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::{sibling_ssh_tool, supervisor::auth_backoff_delay};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
@@ -34,6 +36,7 @@ use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
@@ -50,6 +53,14 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_IDENTITY_TIMEOUT: Duration = Duration::from_secs(4);
 /// How many hosts the list reads at once.
 const LIST_IDENTITY_FANOUT: usize = 4;
+/// How many runners the session list and the tick talk to at once. Above the
+/// few that are usually off, so those do not hold up the ones that answer.
+const RUNNER_FANOUT: usize = 8;
+/// How long `ssh-add -l` may take to say what the agent holds.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often, a second apart, a stop asked for while the first tab opened is
+/// tried at once; the tick carries on after that.
+const STOP_AFTER_OPEN_TRIES: u32 = 5;
 
 /// Where "use my Mac's sign-in" stands for a host. Three states, so a host that
 /// could not be checked is not folded into either of the others.
@@ -226,6 +237,49 @@ pub struct StartRequest<'a> {
     pub signin_account: Option<&'a str>,
 }
 
+/// When the tick may log in again to a runner that turned a login down.
+struct RetryGate {
+    refusals: u32,
+    /// Unix milliseconds.
+    not_before: i64,
+}
+
+/// Whether `code` is a login the runner (or its host key) turned down. Asking
+/// again soon changes nothing, and repeated failed logins get this machine's
+/// address banned there, which would block a later stop too.
+fn is_login_refusal(code: Code) -> bool {
+    matches!(
+        code,
+        Code::SshAuthFailed | Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm
+    )
+}
+
+/// Runs `ask` for each of `items` on at most `limit` threads, each taking the
+/// next item as it finishes one, so a slow answer holds up only itself. The
+/// answers come back in input order.
+fn fan_out<T: Sync, R: Send>(items: &[T], limit: usize, ask: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let answers = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..limit.min(items.len()) {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(at) else {
+                    break;
+                };
+                let answer = ask(item);
+                answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((at, answer));
+            });
+        }
+    });
+    let mut answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    answers.sort_by_key(|(at, _)| *at);
+    answers.into_iter().map(|(_, answer)| answer).collect()
+}
+
 struct Shared {
     deps: Deps,
     lock: Mutex<()>,
@@ -247,11 +301,21 @@ struct Shared {
     ptyd_connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Cached remote `$HOME` per runner id for `waylode-ptyd` spawn paths.
     remote_homes: Mutex<HashMap<String, String>>,
+    /// The runners that turned a login down, by id ([`RetryGate`]).
+    retry_gates: Mutex<HashMap<String, RetryGate>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
     #[cfg(test)]
     platform_forced_off: std::sync::atomic::AtomicBool,
+}
+
+/// Why a runner is being asked. Only a person's request, or a stop still owed to
+/// one, may end another computer's connection to a `waylode-ptyd` runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    ForPerson,
+    Refresh,
 }
 
 #[derive(Clone)]
@@ -322,6 +386,7 @@ impl From<LocalBundleError> for RunnerError {
             LocalBundleError::SnapshotRefused(message) => {
                 Self::Refused(refuse(Code::SnapshotRefused, message))
             }
+            LocalBundleError::Declined(message) => Self::Refused(refuse(Code::Declined, message)),
             LocalBundleError::Command(command) => Self::Command(command),
         }
     }
@@ -518,7 +583,28 @@ impl Drop for InFlight<'_> {
 enum StopFound {
     Stopped,
     NotRunning,
-    Unreachable(String),
+    Unreachable(RunnerRefusal),
+}
+
+/// The live sessions a runner listed, by id, with how many terminals are
+/// attached to each when the listing says.
+type LiveSessions = BTreeMap<String, Option<u32>>;
+
+/// What asking a runner for its sessions gave.
+enum Look {
+    /// No tool paths are recorded, so there was nothing to ask with.
+    NotAsked,
+    Listed(LiveSessions),
+    Failed(RunnerRefusal),
+}
+
+impl Look {
+    fn listed(self) -> Option<LiveSessions> {
+        match self {
+            Self::Listed(live) => Some(live),
+            Self::NotAsked | Self::Failed(_) => None,
+        }
+    }
 }
 
 /// What the kill-switch tick did.
@@ -584,6 +670,7 @@ impl RunnerService {
                 ptyd_clients: Mutex::new(HashMap::new()),
                 ptyd_connect_locks: Mutex::new(HashMap::new()),
                 remote_homes: Mutex::new(HashMap::new()),
+                retry_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -852,6 +939,62 @@ impl RunnerService {
         }
     }
 
+    // ------------------------------------------------------------ retry gates
+
+    /// Counts a login `runner_id` turned down and holds the tick off it for the
+    /// next step of the ladder (2, 5, then 10 minutes). Any other failure (a
+    /// network drop) changes nothing: the kill switch keeps trying those.
+    fn note_refusal(&self, runner_id: &str, code: Code) {
+        if !is_login_refusal(code) {
+            return;
+        }
+        let now = self.now_ms();
+        let mut gates = self
+            .shared
+            .retry_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gate = gates.entry(runner_id.to_string()).or_insert(RetryGate {
+            refusals: 0,
+            not_before: now,
+        });
+        let wait = i64::try_from(auth_backoff_delay(gate.refusals).as_millis()).unwrap_or(i64::MAX);
+        gate.refusals = gate.refusals.saturating_add(1);
+        gate.not_before = now.saturating_add(wait);
+    }
+
+    /// The runner answered, or the person asked for it again: no more waiting.
+    fn clear_retry_gate(&self, runner_id: &str) {
+        self.shared
+            .retry_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+    }
+
+    /// The person asked for something on `runner` now: no more waiting, and a
+    /// runner another Waylode took over may be taken back.
+    fn person_asked(&self, runner: &Runner) {
+        self.clear_retry_gate(&runner.id);
+        #[cfg(unix)]
+        if let Some(path) = runner
+            .tools
+            .as_ref()
+            .and_then(|t| t.waylode_ptyd.as_deref())
+        {
+            ptyd::forget_taken_over(&runner.alias, path);
+        }
+    }
+
+    fn retry_due(&self, runner_id: &str, now: i64) -> bool {
+        self.shared
+            .retry_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(runner_id)
+            .is_none_or(|gate| now >= gate.not_before)
+    }
+
     // ------------------------------------------------------------ ssh helpers
 
     /// Runs a fixed script on the runner: the script on stdin to `sh -s -- <args>`.
@@ -936,6 +1079,7 @@ impl RunnerService {
         &self,
         runner: &Runner,
         waylode_ptyd: &str,
+        asked: Asked,
     ) -> Result<Arc<RemotePtydClient>, RunnerRefusal> {
         let connect_lock = {
             let mut locks = self
@@ -949,16 +1093,20 @@ impl RunnerService {
                 .clone()
         };
         let _guard = connect_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        {
-            let clients = self
-                .shared
-                .ptyd_clients
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = clients.get(&runner.id) {
-                if existing.is_alive() && existing.matches(&runner.alias, waylode_ptyd) {
-                    return Ok(Arc::clone(existing));
-                }
+        let existing = self
+            .shared
+            .ptyd_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned();
+        if let Some(existing) = existing {
+            // A person is not made to wait until ssh notices a dead link.
+            if existing.is_alive()
+                && existing.matches(&runner.alias, waylode_ptyd)
+                && (asked == Asked::Refresh || existing.answers())
+            {
+                return Ok(existing);
             }
         }
         let stale = self
@@ -970,9 +1118,10 @@ impl RunnerService {
         if let Some(old) = stale {
             old.close();
         }
+        let take_over = asked == Asked::ForPerson;
         let client = if let Some(via) = self.exec_route(runner)? {
-            let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
-            let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
+            let remote = ssh::ptyd_connect_command(waylode_ptyd, take_over)?;
+            let spec = via.build_stream_command(&["/bin/sh".into(), "-c".into(), remote])?;
             Arc::new(RemotePtydClient::connect_transport(
                 &spec,
                 &runner.alias,
@@ -984,6 +1133,7 @@ impl RunnerService {
                 &env,
                 &runner.alias,
                 waylode_ptyd,
+                take_over,
             )?)
         };
         self.shared
@@ -1062,13 +1212,28 @@ impl RunnerService {
         &self,
         runner: &Runner,
         tools: &Tools,
-    ) -> Result<BTreeSet<String>, RunnerRefusal> {
+        asked: Asked,
+    ) -> Result<LiveSessions, RunnerRefusal> {
+        let listed = self.ask_sessions(runner, tools, asked);
+        match &listed {
+            Ok(_) => self.clear_retry_gate(&runner.id),
+            Err(refusal) => self.note_refusal(&runner.id, refusal.code),
+        }
+        listed
+    }
+
+    fn ask_sessions(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+        asked: Asked,
+    ) -> Result<LiveSessions, RunnerRefusal> {
         match ptyd::select_transport(tools)? {
             SessionTransport::Tmux(_) => self.list_tmux(runner, tools),
             SessionTransport::WaylodePtyd(ptyd_path) => {
                 #[cfg(unix)]
                 {
-                    let client = self.ptyd_client(runner, ptyd_path)?;
+                    let client = self.ptyd_client(runner, ptyd_path, asked)?;
                     match client.list() {
                         Ok(listings) => Ok(listings
                             .into_iter()
@@ -1076,7 +1241,8 @@ impl RunnerService {
                             .filter_map(|item| {
                                 wire::sid_of_tmux_session(&item.id)
                                     .filter(|sid| is_session_id(sid))
-                                    .map(str::to_string)
+                                    // The listing does not say who is attached.
+                                    .map(|sid| (sid.to_string(), None))
                             })
                             .collect()),
                         Err(err) => {
@@ -1089,7 +1255,7 @@ impl RunnerService {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = ptyd_path;
+                    let _ = (ptyd_path, asked);
                     Err(refuse(
                         Code::PlatformUnsupported,
                         "waylode-ptyd remote transport is only supported on Unix.",
@@ -1099,22 +1265,27 @@ impl RunnerService {
         }
     }
 
-    /// The tmux session names (`wl-<sid>` without the prefix) the runner holds.
-    fn list_tmux(&self, runner: &Runner, tools: &Tools) -> Result<BTreeSet<String>, RunnerRefusal> {
+    /// The tmux session names (`wl-<sid>` without the prefix) the runner holds,
+    /// each with how many terminals are attached to it.
+    fn list_tmux(&self, runner: &Runner, tools: &Tools) -> Result<LiveSessions, RunnerRefusal> {
+        const FORMAT: &str = "#{session_name}:#{session_attached}";
         let run = if let Some(via) = self.exec_route(runner)? {
             let spec = via.build_pipe_command(&[
                 tools.tmux.clone(),
                 "-L".to_string(),
                 wire::TMUX_SOCKET.to_string(),
                 "list-sessions".to_string(),
+                "-F".to_string(),
+                FORMAT.to_string(),
             ])?;
             ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
         } else {
             let env = self.env_for(runner);
             let remote = format!(
-                "{} -L {} list-sessions",
+                "{} -L {} list-sessions -F {}",
                 sh_quote(&tools.tmux)?,
-                wire::TMUX_SOCKET
+                wire::TMUX_SOCKET,
+                sh_quote(FORMAT)?
             );
             let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
             ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
@@ -1122,12 +1293,14 @@ impl RunnerService {
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
-                .filter_map(|line| line.split(':').next())
-                .filter_map(wire::sid_of_tmux_session)
-                .filter(|sid| is_session_id(sid))
-                .map(str::to_string)
+                .filter_map(|line| {
+                    let mut parts = line.split(':');
+                    let sid = wire::sid_of_tmux_session(parts.next()?)?;
+                    let attached = parts.next().and_then(|count| count.trim().parse().ok());
+                    is_session_id(sid).then(|| (sid.to_string(), attached))
+                })
                 .collect()),
-            1 if no_tmux_server(&run.stderr) => Ok(BTreeSet::new()),
+            1 if no_tmux_server(&run.stderr) => Ok(LiveSessions::new()),
             _ => Err(run
                 .check("Listing tmux sessions")
                 .err()
@@ -1157,7 +1330,7 @@ impl RunnerService {
                     ])?;
                     match ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
                         Ok(run) => run,
-                        Err(error) => return Ok(StopFound::Unreachable(error.message)),
+                        Err(error) => return Ok(StopFound::Unreachable(error)),
                     }
                 } else {
                     let env = self.env_for(runner);
@@ -1171,14 +1344,12 @@ impl RunnerService {
                     match ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
                         Ok(run) => run,
                         // ssh could not run or timed out: the runner was not reached.
-                        Err(error) => return Ok(StopFound::Unreachable(error.message)),
+                        Err(error) => return Ok(StopFound::Unreachable(error)),
                     }
                 };
                 match run.status {
                     0 => Ok(StopFound::Stopped),
-                    255 => Ok(StopFound::Unreachable(
-                        ssh::classify_failure(&run.stderr).message,
-                    )),
+                    255 => Ok(StopFound::Unreachable(ssh::classify_failure(&run.stderr))),
                     1 if no_tmux_server(&run.stderr)
                         || run
                             .stderr
@@ -1198,10 +1369,10 @@ impl RunnerService {
             SessionTransport::WaylodePtyd(ptyd_path) => {
                 #[cfg(unix)]
                 {
-                    let client = match self.ptyd_client(runner, ptyd_path) {
+                    let client = match self.ptyd_client(runner, ptyd_path, Asked::ForPerson) {
                         Ok(client) => client,
                         Err(err) if err.code == Code::RunnerNotReady => return Err(err),
-                        Err(err) => return Ok(StopFound::Unreachable(err.message)),
+                        Err(err) => return Ok(StopFound::Unreachable(err)),
                     };
                     let remote_id = wire::tmux_session(sid);
                     let listings = match client.list() {
@@ -1210,7 +1381,7 @@ impl RunnerService {
                             if !client.is_alive() {
                                 self.evict_ptyd_client(&runner.id);
                             }
-                            return Ok(StopFound::Unreachable(err.message));
+                            return Ok(StopFound::Unreachable(err));
                         }
                     };
                     let running = listings
@@ -1225,7 +1396,7 @@ impl RunnerService {
                             if !client.is_alive() {
                                 self.evict_ptyd_client(&runner.id);
                             }
-                            Ok(StopFound::Unreachable(err.message))
+                            Ok(StopFound::Unreachable(err))
                         }
                         Err(ptyd::CallError::Remote(msg)) => {
                             if msg.to_ascii_lowercase().contains("not found") {
@@ -1433,7 +1604,12 @@ impl RunnerService {
         }
     }
 
-    fn session_view(runner: &Runner, session: &Session, liveness: &str) -> RunnerSession {
+    fn session_view(
+        runner: &Runner,
+        session: &Session,
+        liveness: &str,
+        attached: Option<u32>,
+    ) -> RunnerSession {
         RunnerSession {
             id: session.id.clone(),
             runner_id: runner.id.clone(),
@@ -1448,6 +1624,7 @@ impl RunnerService {
             brought_back: session.brought_back_tree.is_some(),
             ungated: true,
             run_id: session.run_id.clone(),
+            attached,
         }
     }
 
@@ -1480,6 +1657,7 @@ impl RunnerService {
             brought_back: false,
             ungated: true,
             run_id: None,
+            attached: None,
         }
     }
 
@@ -1537,6 +1715,115 @@ impl RunnerService {
             return Ok(probe::evaluate(&facts, iso(self.now_ms())));
         }
         self.probe_via(&self.env_for(runner), &runner.alias)
+    }
+
+    /// `refusal` with a sentence on which agent ssh asked, when it is an
+    /// authentication failure: an app opened from the Dock does not have the
+    /// agent a terminal has, and "load the key" does not say so. Says how many
+    /// keys the agent holds, never which.
+    pub(super) fn with_agent_note(
+        env: &SshEnv,
+        config_stdout: &[u8],
+        mut refusal: RunnerRefusal,
+    ) -> RunnerRefusal {
+        if refusal.code != Code::SshAuthFailed {
+            return refusal;
+        }
+        let values = ssh::config_values(config_stdout);
+        let note = agent_sentence(
+            values.get("identityagent").map(String::as_str),
+            &|name| std::env::var(name).ok().filter(|value| !value.is_empty()),
+            &|| {
+                let mut tool = env.clone();
+                tool.ssh = sibling_ssh_tool(&env.ssh, "ssh-add");
+                match ssh::run(&tool, &["-l".into()], None, AGENT_TIMEOUT, ssh::MAX_OUTPUT) {
+                    Ok(run) if run.status == 0 => AgentAnswer::Keys(
+                        String::from_utf8_lossy(&run.stdout)
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .count(),
+                    ),
+                    Ok(run) if run.status == 1 => AgentAnswer::NoKeys,
+                    Ok(run) if run.status == 2 => AgentAnswer::NoAgent,
+                    _ => AgentAnswer::NotAsked,
+                }
+            },
+        );
+        refusal.message = format!("{} {note}", refusal.message);
+        refusal
+    }
+
+    /// A runner's label: the text given, or the host alias when it is blank.
+    fn clean_label(label: Option<&str>, alias: &str) -> Result<String, RunnerRefusal> {
+        match label.map(str::trim).filter(|l| !l.is_empty()) {
+            Some(label) if label.len() <= 80 && !label.chars().any(char::is_control) => {
+                Ok(label.to_string())
+            }
+            Some(_) => Err(refuse(
+                Code::RunnerNotReady,
+                "That label is too long or has control characters.",
+            )),
+            None => Ok(alias.to_string()),
+        }
+    }
+
+    /// Changes only the label a runner is shown under: its id, host key,
+    /// sessions and approvals stay. A local write; the host is not asked.
+    pub fn rename(&self, runner_id: &str, label: &str) -> Result<RunnerView, RunnerError> {
+        self.gate_features(false)?;
+        let renamed = self.update(|file| {
+            let runner = file
+                .runners
+                .iter_mut()
+                .find(|r| r.id == runner_id)
+                .ok_or_else(|| refuse(Code::UnknownRunner, "No runner has that id."))?;
+            runner.label = Self::clean_label(Some(label), &runner.alias)?;
+            Ok(runner.clone())
+        })?;
+        let mut view = Self::view(&renamed);
+        if let Some(probe) = view.last_probe.as_mut() {
+            Self::label_signin(probe, self.signin_state_of(&renamed));
+        }
+        Ok(view)
+    }
+
+    /// Pins the key ssh just verified this host with from the person's own
+    /// `known_hosts`: approvals are bound to a runner's pinned keys, so a runner
+    /// without a pin could never be approved. Which key ssh used is not said, so
+    /// each candidate is proved by probing with it alone. `None` when the files
+    /// name no single key that passes; the runner then stays unpinned.
+    #[allow(clippy::too_many_arguments)]
+    fn pin_recorded_key(
+        &self,
+        env: &SshEnv,
+        config_stdout: &[u8],
+        alias: &str,
+        host: &str,
+        port: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<(super::hostkey::ScannedKey, PathBuf, probe::Evaluated)>, RunnerRefusal>
+    {
+        for key in super::hostkey::recorded_keys(env, config_stdout, host, port, name) {
+            let line = super::hostkey::named_key_line(name, &key.key_type, &key.key_b64);
+            let path = self.write_pinned_known_hosts(id, &line)?;
+            let mut pinned = env.clone();
+            pinned.known_hosts_file = Some(path.clone());
+            match self.probe_via(&pinned, alias) {
+                Ok(evaluated) => return Ok(Some((key, path, evaluated))),
+                Err(refusal) => {
+                    let _ = std::fs::remove_file(&path);
+                    let not_this_key = matches!(
+                        refusal.code,
+                        Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm
+                    );
+                    if !not_this_key {
+                        return Err(refusal);
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Writes `line` (one `known_hosts` line from [`super::hostkey`]: a pinned
@@ -1600,10 +1887,32 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn current_period_ym(&self) -> String {
+        provision::utc_period_ym_from_ms(self.now_ms())
+    }
+
+    /// The lifetime a VM made for `req` gets, and so the hours its budget
+    /// reservation covers: the request's, else the configured one, else
+    /// [`provision::DEFAULT_MAX_LIFETIME_S`].
+    fn effective_max_lifetime_s(
+        &self,
+        req: &provision::ProvisionRequest,
+    ) -> Result<u64, RunnerError> {
+        if let Some(secs) = req.max_lifetime_s {
+            return Ok(secs);
+        }
+        let dir = self.cloud_vms_config_dir()?;
+        let cfg = provision::load_cloud_vms_config_in_dir(&dir)
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
+        Ok(cfg
+            .and_then(|cfg| cfg.max_lifetime_s)
+            .unwrap_or(provision::DEFAULT_MAX_LIFETIME_S))
+    }
+
+    fn budget_view(file: &RunnersFile, period_ym: &str) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
-        let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
+        let current_spend_cents = cap.map_or(0, |c| c.effective_spend_cents(period_ym));
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
         let vms = file
@@ -1624,6 +1933,7 @@ impl RunnerService {
                     size: rec.size.clone(),
                     hourly_cost_cents,
                     hourly_cost_usd: Self::format_hourly_usd(hourly_cost_cents),
+                    reserved_cents: rec.reserved_cents.unwrap_or(hourly_cost_cents),
                     idle_destroy_after_s: rec.idle_destroy_after_s,
                     live_sessions: act.live_sessions,
                     not_brought_back: act.not_brought_back,
@@ -1636,15 +1946,31 @@ impl RunnerService {
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
+            period_ym: period_ym.to_string(),
             vms,
         }
     }
 
-    /// Reads the Cloud VM monthly budget status and provisioned VM list.
+    /// Reads the Cloud VM monthly budget status and provisioned VM list,
+    /// starting the spend over in the file when the UTC month has changed.
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
+        let period_ym = self.current_period_ym();
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        let stale = file
+            .provision_budget
+            .as_ref()
+            .is_some_and(|b| b.period_ym.as_deref() != Some(period_ym.as_str()));
+        if !stale {
+            return Ok(Self::budget_view(&file, &period_ym));
+        }
+        let view = self.update(|file| {
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+            }
+            Ok(Self::budget_view(file, &period_ym))
+        })?;
+        Ok(view)
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1685,15 +2011,17 @@ impl RunnerService {
         let saved = provision::save_cloud_vms_config_in_dir(&dir, &input)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         let cap = saved.monthly_budget_cap_cents;
+        let period_ym = self.current_period_ym();
         self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents: cap,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
             Ok(())
         })?;
@@ -1713,17 +2041,19 @@ impl RunnerService {
             )
             .into());
         }
+        let period_ym = self.current_period_ym();
         let view = self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
-            Ok(Self::budget_view(file))
+            Ok(Self::budget_view(file, &period_ym))
         })?;
         Ok(view)
     }
@@ -1735,7 +2065,7 @@ impl RunnerService {
     /// own (BYOK) cloud account.
     pub fn provision_vm(
         &self,
-        req: provision::ProvisionRequest,
+        mut req: provision::ProvisionRequest,
     ) -> Result<RunnerView, RunnerError> {
         // A VM made here could never be used (or even registered: its pinned
         // files would be backslash paths), and it would bill until torn down.
@@ -1750,6 +2080,10 @@ impl RunnerService {
             .provisioner()
             .hourly_cents(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
+        // Passed on in the request, so the adapter asks for the same lifetime
+        // the budget reserves.
+        let max_lifetime_s = self.effective_max_lifetime_s(&req)?;
+        req.max_lifetime_s = Some(max_lifetime_s);
         {
             let file = self.load()?;
             if file.runners.iter().any(|r| r.alias == req.alias) {
@@ -1769,6 +2103,8 @@ impl RunnerService {
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 hourly_cents,
+                max_lifetime_s,
+                &self.current_period_ym(),
             ) {
                 let code = if file
                     .provision_budget
@@ -1871,6 +2207,9 @@ impl RunnerService {
             };
 
         let now = self.now_ms();
+        let period_ym = provision::utc_period_ym_from_ms(now);
+        let reserved_cents =
+            provision::calculate_reserved_cents(outcome.hourly_cost_cents, max_lifetime_s);
         let runner = Runner {
             id: id.clone(),
             alias: outcome.registration.alias.clone(),
@@ -1886,6 +2225,7 @@ impl RunnerService {
                 created_at: now,
                 idle_destroy_after_s: req.idle_destroy_after_s,
                 hourly_cost_cents: Some(outcome.hourly_cost_cents),
+                reserved_cents: Some(reserved_cents),
                 region: Some(req.region.trim().to_string()),
                 size: Some(req.size.trim().to_string()),
             }),
@@ -1910,9 +2250,14 @@ impl RunnerService {
                     "There are too many runners; remove or teardown one first.",
                 ));
             }
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+            }
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 outcome.hourly_cost_cents,
+                max_lifetime_s,
+                &period_ym,
             ) {
                 let code = if file
                     .provision_budget
@@ -1926,9 +2271,8 @@ impl RunnerService {
                 return Err(refuse(code, msg));
             }
             if let Some(budget) = file.provision_budget.as_mut() {
-                budget.current_spend_cents = budget
-                    .current_spend_cents
-                    .saturating_add(outcome.hourly_cost_cents);
+                budget.current_spend_cents =
+                    budget.current_spend_cents.saturating_add(reserved_cents);
             }
             file.runners.push(runner);
             Ok(())
@@ -2003,14 +2347,41 @@ impl RunnerService {
             }
         };
 
-        let (known_hosts_to_clean, ssh_config_to_clean) = self.update(|file| {
+        let now_ms = self.now_ms();
+        let period_ym = provision::utc_period_ym_from_ms(now_ms);
+        let (known_hosts_to_clean, ssh_config_to_clean, refunded_cents) = self.update(|file| {
             let Some(pos) = file.runners.iter().position(|r| r.id == runner_id) else {
                 return Err(refuse(Code::UnknownRunner, "No runner has that id."));
             };
             let removed = file.runners.remove(pos);
-            Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
+            let mut refunded_cents = 0;
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+                // A reservation made in another month is not in this month's
+                // spend, so there is nothing of it to give back.
+                if provision::utc_period_ym_from_ms(record.created_at) == period_ym {
+                    if let (Some(reserved), Some(hourly)) =
+                        (record.reserved_cents, record.hourly_cost_cents)
+                    {
+                        refunded_cents = provision::calculate_teardown_refund_cents(
+                            reserved,
+                            hourly,
+                            record.created_at,
+                            now_ms,
+                        );
+                        budget.current_spend_cents =
+                            budget.current_spend_cents.saturating_sub(refunded_cents);
+                    }
+                }
+            }
+            Ok((
+                removed.ssh.known_hosts_file,
+                removed.ssh.config_file,
+                refunded_cents,
+            ))
         })?;
         self.forget_approvals(runner_id);
+        self.clear_retry_gate(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
         }
@@ -2018,11 +2389,18 @@ impl RunnerService {
             self.remove_owned_ssh_config(&path);
         }
 
+        let mut detail = format!("Cloud VM {} is {result}.", plain(&runner.label, 80));
+        if refunded_cents > 0 {
+            detail.push_str(&format!(
+                " Refunded ${:.2} unused reservation to the monthly budget.",
+                (refunded_cents as f64) / 100.0
+            ));
+        }
         Ok(TeardownOutcome {
             runner_id: runner.id,
             resource_id: record.resource_id,
             result: result.to_string(),
-            detail: format!("Cloud VM {} is {result}.", plain(&runner.label, 80)),
+            detail,
         })
     }
 
@@ -2070,19 +2448,7 @@ impl RunnerService {
             .into());
         }
         ssh::validate_alias(alias)?;
-        let label = match label.map(str::trim).filter(|l| !l.is_empty()) {
-            Some(label) if label.len() <= 80 && !label.chars().any(char::is_control) => {
-                label.to_string()
-            }
-            Some(_) => {
-                return Err(refuse(
-                    Code::RunnerNotReady,
-                    "That label is too long or has control characters.",
-                )
-                .into())
-            }
-            None => alias.to_string(),
-        };
+        let label = Self::clean_label(label, alias)?;
         let pinned_key = match host_public_key {
             Some(raw) => Some(super::hostkey::parse_pasted_key(raw)?),
             None => None,
@@ -2105,6 +2471,10 @@ impl RunnerService {
             }
         }
         let mut env = self.deps().ssh.clone();
+        // A shared connection that is already open answers without checking any
+        // host key, so it would "verify" a pin nothing looked at. Every
+        // connection made here is its own.
+        env.control_dir = None;
         let config = ssh::run(
             &env,
             &ssh::config_argv(&env, alias)?,
@@ -2114,14 +2484,18 @@ impl RunnerService {
         )?
         .check("Reading the ssh configuration")?;
         let (target, host, port) = resolved_target_parts(&config.stdout)?;
+        // The name ssh looks the key up under. One that cannot be written is a
+        // refusal only where a pin is asked for.
+        let known_name = super::hostkey::known_hosts_name(&config.stdout, &host, &port);
 
         let host_ca = match host_ca_line {
             Some(line) => {
-                let names = [
+                let mut names = vec![
                     super::hostkey::host_entry(&host, &port),
                     host.clone(),
                     alias.to_string(),
                 ];
+                names.extend(known_name.clone().ok());
                 Some(super::hostkey::parse_host_ca(line, &names)?)
             }
             None => None,
@@ -2129,7 +2503,8 @@ impl RunnerService {
         // What the person supplied is confirmed with its fingerprint before any
         // connection is made with it.
         if let Some(key) = &pinned_key {
-            let message = super::hostkey::supplied_key_message(alias, &host, &port, key);
+            let name = known_name.clone()?;
+            let message = super::hostkey::supplied_key_message(alias, &host, &port, &name, key);
             if !(self.deps().confirm)("Trust this host key?", &message) {
                 return Err(refuse(
                     Code::Declined,
@@ -2151,9 +2526,8 @@ impl RunnerService {
 
         let id = format!("r-{}", random_hex(6)?);
         let pin_line = match (&pinned_key, &host_ca) {
-            (Some(key), _) => Some(super::hostkey::host_key_line(
-                &host,
-                &port,
+            (Some(key), _) => Some(super::hostkey::named_key_line(
+                &known_name.clone()?,
                 &key.key_type,
                 &key.key_b64,
             )),
@@ -2182,6 +2556,7 @@ impl RunnerService {
         if pinned_path.is_none()
             && matches!(&attempt, Err(refusal) if refusal.code == Code::HostKeyUnknown)
         {
+            let name = known_name.clone()?;
             let recorded: Vec<PathBuf> = self
                 .load()?
                 .runners
@@ -2194,23 +2569,53 @@ impl RunnerService {
                 alias,
                 &host,
                 &port,
+                &name,
                 &recorded,
                 &*self.deps().confirm,
             )?;
             let path = self.write_pinned_known_hosts(
                 &id,
-                &super::hostkey::host_key_line(&host, &port, &key.key_type, &key.key_b64),
+                &super::hostkey::named_key_line(&name, &key.key_type, &key.key_b64),
             )?;
             env.known_hosts_file = Some(path.clone());
             pinned_path = Some(path);
             attempt = self.probe_via(&env, alias);
+        }
+        // ssh knew the host already: pin the key it verified for this runner.
+        let mut key_note = String::new();
+        if pinned_path.is_none() && attempt.is_ok() {
+            let pinned = match &known_name {
+                Ok(name) => {
+                    self.pin_recorded_key(&env, &config.stdout, alias, &host, &port, name, &id)
+                }
+                Err(_) => Ok(None),
+            };
+            match pinned {
+                Ok(Some((key, path, evaluated))) => {
+                    key_note = format!(
+                        "Its host key, from your known_hosts, is pinned for this runner:\n\
+                         {}\n{}\n\n",
+                        key.key_type, key.fingerprint
+                    );
+                    pinned_path = Some(path);
+                    attempt = Ok(evaluated);
+                }
+                Ok(None) => {
+                    key_note = "Waylode did not find one key for this host in your known_hosts, \
+                                so none is pinned for this runner. Sessions work, but approving \
+                                the host (and using your Mac's sign-in there) needs a pinned \
+                                key: add the runner with its host key pasted for that.\n\n"
+                        .to_string();
+                }
+                Err(refusal) => attempt = Err(refusal),
+            }
         }
 
         let evaluated = match attempt {
             Ok(eval) => eval,
             Err(err) => {
                 cleanup_pinned(&pinned_path);
-                return Err(err.into());
+                return Err(Self::with_agent_note(&env, &config.stdout, err).into());
             }
         };
 
@@ -2237,7 +2642,7 @@ impl RunnerService {
             )
         };
         let message = format!(
-            "Add '{label}' ({alias}) as a runner?\n\nSSH resolves it to {target}.\n\n{verdict}\n\n\
+            "Add '{label}' ({alias}) as a runner?\n\nSSH resolves it to {target}.\n\n{key_note}{verdict}\n\n\
              Sessions on a runner run UNGATED: Waylode's command gate, collision guard and \
              notifications do not run on {label}. Only the agent's own permission mode applies. \
              Starting a session copies this repository's unpublished work (checked for secrets \
@@ -2310,7 +2715,24 @@ impl RunnerService {
         if runner.transport.uses_ssh() {
             self.gate_ssh()?;
         }
-        let evaluated = self.probe_runner(&runner)?;
+        self.clear_retry_gate(runner_id);
+        let evaluated = match self.probe_runner(&runner) {
+            Ok(evaluated) => evaluated,
+            Err(refusal) => {
+                self.note_refusal(runner_id, refusal.code);
+                if refusal.code == Code::SshAuthFailed && runner.transport.uses_ssh() {
+                    let env = self.env_for(&runner);
+                    let config = ssh::config_argv(&env, &runner.alias).and_then(|argv| {
+                        ssh::run(&env, &argv, None, LIST_IDENTITY_TIMEOUT, ssh::MAX_OUTPUT)?
+                            .check("Reading the ssh configuration")
+                    });
+                    if let Ok(config) = config {
+                        return Err(Self::with_agent_note(&env, &config.stdout, refusal).into());
+                    }
+                }
+                return Err(refusal.into());
+            }
+        };
         let mut stored = evaluated.probe.clone();
         // Only the answer carries the label: what is stored is what the host
         // said, and the label follows the switch, which can change at any time.
@@ -2337,14 +2759,13 @@ impl RunnerService {
     }
 
     /// Asks the runner which tmux sessions it holds and records what that says
-    /// about each open session ([`record_miss`], [`record_seen`]). The listing
-    /// when the runner was asked; `None` when it could not be. A runner with no
-    /// open session is not asked and lists nothing.
-    fn refresh_liveness(&self, runner_id: &str) -> Result<Option<BTreeSet<String>>, RunnerRefusal> {
+    /// about each open session ([`record_miss`], [`record_seen`]). A runner with
+    /// no open session is not asked and lists nothing.
+    fn refresh_liveness(&self, runner_id: &str) -> Result<Look, RunnerRefusal> {
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
         let Some(tools) = runner.tools.clone() else {
-            return Ok(None);
+            return Ok(Look::NotAsked);
         };
         // An ended session is asked about again only when it was ended by
         // misses (its count says so): a check that wrongly said "gone" is undone
@@ -2354,18 +2775,18 @@ impl RunnerService {
             .iter()
             .any(|s| s.state != SessionState::Ended || ended_by_misses(s));
         if !open {
-            return Ok(Some(BTreeSet::new()));
+            return Ok(Look::Listed(LiveSessions::new()));
         }
-        let live = match self.list_sessions(&runner, &tools) {
+        let live = match self.list_sessions(&runner, &tools, Asked::Refresh) {
             Ok(live) => live,
-            Err(_) => return Ok(None),
+            Err(refusal) => return Ok(Look::Failed(refusal)),
         };
         let now = self.now_ms();
         self.update(|file| {
             if let Some(runner) = file.runners.iter_mut().find(|r| r.id == runner_id) {
                 for session in &mut runner.sessions {
                     let being_started = holds(&self.shared.starting, &session.id);
-                    if live.contains(&session.id) {
+                    if live.contains_key(&session.id) {
                         let revived = ended_by_misses(session);
                         record_seen(session);
                         if revived {
@@ -2391,7 +2812,7 @@ impl RunnerService {
             }
             Ok(())
         })?;
-        Ok(Some(live))
+        Ok(Look::Listed(live))
     }
 
     /// Forgets a runner after a native confirmation. Refused while a session of
@@ -2409,7 +2830,7 @@ impl RunnerService {
         }
         let asked = runner.tools.is_some()
             && self.ssh_usable()
-            && self.refresh_liveness(runner_id)?.is_some();
+            && self.refresh_liveness(runner_id)?.listed().is_some();
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
         let open: Vec<&Session> = runner
@@ -2467,6 +2888,7 @@ impl RunnerService {
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
         self.forget_approvals(runner_id);
+        self.clear_retry_gate(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
         }
@@ -2604,7 +3026,7 @@ impl RunnerService {
                 })
             }
             SessionTransport::WaylodePtyd(ptyd_path) => {
-                let client = self.ptyd_client(runner, ptyd_path)?;
+                let client = self.ptyd_client(runner, ptyd_path, Asked::ForPerson)?;
                 let (remote_worktree, remote_start_script, create) = match tab {
                     TabKind::First => {
                         let home = self.remote_home(runner)?;
@@ -3469,6 +3891,7 @@ impl RunnerService {
         let file = self.load()?;
         let runner = Self::runner_in(&file, request.runner_id)?.clone();
         let tools = Self::ready_tools(&runner, request.launcher)?;
+        self.person_asked(&runner);
         if runner.sessions.len() >= registry::MAX_SESSIONS_PER_RUNNER {
             return Err(refuse(
                 Code::RunnerNotReady,
@@ -3664,10 +4087,17 @@ impl RunnerService {
                         "That runner was removed while the session started.",
                     )
                 })?;
-            if !runner.sessions.iter().any(|s| s.id == sid) {
+            let Some(stored) = runner.sessions.iter().find(|s| s.id == sid) else {
                 return Err(refuse(
                     Code::UnknownSession,
                     "The session's record was removed while it started.",
+                ));
+            };
+            // A stop while the work was on its way: the agent must never run.
+            if stored.state != SessionState::Starting {
+                return Err(refuse(
+                    Code::UnknownSession,
+                    "That session was stopped while it was starting, so its agent was not started.",
                 ));
             }
             runner.last_used_at = Some(now);
@@ -3695,6 +4125,10 @@ impl RunnerService {
                 ),
             ))
         })?;
+        // A stop can still land between the check above and the tab.
+        if let Some(refusal) = self.stopped_while_opening(&runner, &tools, &sid) {
+            return Err(refusal.into());
+        }
         // The agent's pane is now waiting on the token pipe: hand the Mac's
         // sign-in over, once, to it alone. A failure closes the pipe (the agent
         // never starts signed out) and says so; the tab it opened shows it.
@@ -3743,13 +4177,66 @@ impl RunnerService {
                 error.message
             );
         }
+        if let Some(refusal) = self.stopped_while_opening(&runner, &tools, &sid) {
+            return Err(refusal.into());
+        }
         let mut shown = session.clone();
         shown.state = SessionState::Active;
         shown.active_since = Some(opened);
         Ok(RunnerStarted {
-            session: Self::session_view(&runner, &shown, "live"),
+            session: Self::session_view(&runner, &shown, "live", None),
             terminal,
         })
+    }
+
+    /// Whether the session was stopped while its first tab was opening, as the
+    /// refusal to answer the start with. A stop that is still pending is carried
+    /// out here and now, before the agent gets anywhere: the tab may not have
+    /// made the session yet, so it is tried a few times before it is left to the
+    /// tick.
+    fn stopped_while_opening(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+        sid: &str,
+    ) -> Option<RunnerRefusal> {
+        let state = || self.session_state(sid).ok().flatten();
+        let mut tries = 0;
+        while state() == Some(SessionState::StopPending) && tries < STOP_AFTER_OPEN_TRIES {
+            if tries > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            tries += 1;
+            let found = match self.stop_one(runner, tools, sid) {
+                Ok(found) => found,
+                Err(error) => {
+                    log::warn!(target: "runner", "stopping {sid} as it opened failed: {}", error.message);
+                    break;
+                }
+            };
+            let unreachable = matches!(found, StopFound::Unreachable(_));
+            if let Err(error) = self.apply_stop(runner, sid, found) {
+                log::warn!(target: "runner", "recording the stop of {sid} failed: {}", error.message());
+            }
+            if unreachable {
+                break;
+            }
+        }
+        let rest = match state()? {
+            SessionState::Ended => "",
+            SessionState::StopPending => {
+                " It may still be running; Waylode keeps trying to stop it while it runs."
+            }
+            SessionState::Starting | SessionState::Active => return None,
+        };
+        Some(refuse(
+            Code::UnknownSession,
+            format!(
+                "The session {sid} was stopped while it was starting.{rest} Its files are still on \
+                 {}; clean it up from Runners.",
+                plain(&runner.label, 80)
+            ),
+        ))
     }
 
     /// Records `session` as `Starting` on runner `runner_id`, before its
@@ -3988,18 +4475,21 @@ impl RunnerService {
             Some(path) => Some(validate_repo(path)?),
             None => None,
         };
+        let mut listings: HashMap<String, LiveSessions> = HashMap::new();
+        if self.ssh_usable() {
+            let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
+            let looks = fan_out(&ids, RUNNER_FANOUT, |id| {
+                self.refresh_liveness(id).ok().and_then(Look::listed)
+            });
+            listings = ids
+                .into_iter()
+                .zip(looks)
+                .filter_map(|(id, listed)| Some((id, listed?)))
+                .collect();
+        }
         let mut views = Vec::new();
-        let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
-        for id in ids {
-            let listed = if self.ssh_usable() {
-                self.refresh_liveness(&id).unwrap_or(None)
-            } else {
-                None
-            };
-            let file = self.load()?;
-            let Ok(runner) = Self::runner_in(&file, &id) else {
-                continue;
-            };
+        for runner in &self.load()?.runners {
+            let listed = listings.get(&runner.id);
             for session in &runner.sessions {
                 if let Some(wanted) = &filter {
                     if Path::new(&session.repo_path) != wanted.as_path() {
@@ -4008,13 +4498,14 @@ impl RunnerService {
                 }
                 // What the runner said, never more: a session it did not list
                 // is `unknown` until enough misses have recorded it ended.
-                let liveness = match &listed {
-                    Some(live) if live.contains(&session.id) => "live",
+                let liveness = match listed {
+                    Some(live) if live.contains_key(&session.id) => "live",
                     Some(_) if session.state == SessionState::Ended => "ended",
                     Some(_) => "unknown",
                     None => "unknown",
                 };
-                views.push(Self::session_view(runner, session, liveness));
+                let attached = listed.and_then(|live| live.get(&session.id).copied().flatten());
+                views.push(Self::session_view(runner, session, liveness, attached));
             }
             // Records another build wrote that this one cannot read: shown, so
             // they are not silently lost, and never acted on.
@@ -4068,22 +4559,25 @@ impl RunnerService {
             }
             SessionState::Active => {}
         }
+        self.person_asked(&runner);
         // The runner must say the session lives. When it cannot be asked the
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
-        let live = self.list_sessions(&runner, &tools).map_err(|error| {
-            if error.code == Code::RunnerNotReady {
-                return error;
-            }
-            refuse(
-                Code::RunnerUnreachable,
-                format!(
-                    "Could not check whether that session still runs, so no tab was opened: {}",
-                    error.message
-                ),
-            )
-        })?;
-        if !live.contains(&session.id) {
+        let live = self
+            .list_sessions(&runner, &tools, Asked::ForPerson)
+            .map_err(|error| {
+                if error.code == Code::RunnerNotReady {
+                    return error;
+                }
+                refuse(
+                    Code::RunnerUnreachable,
+                    format!(
+                        "Could not check whether that session still runs, so no tab was opened: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        if !live.contains_key(&session.id) {
             // One miss, counted like any other: the session is ended only once
             // enough of them say so.
             let sid = session.id.clone();
@@ -4154,6 +4648,7 @@ impl RunnerService {
                 "No tool paths are recorded for this runner; probe it again.",
             )
         })?;
+        self.person_asked(&runner);
         let outcome = self.stop_one(&runner, &tools, &session.id)?;
         self.apply_stop(&runner, &session.id, outcome)
     }
@@ -4164,6 +4659,10 @@ impl RunnerService {
         sid: &str,
         outcome: StopFound,
     ) -> Result<StopOutcome, RunnerError> {
+        match &outcome {
+            StopFound::Unreachable(why) => self.note_refusal(&runner.id, why.code),
+            StopFound::Stopped | StopFound::NotRunning => self.clear_retry_gate(&runner.id),
+        }
         Ok(match outcome {
             StopFound::Stopped => {
                 self.record_stop(&runner.id, sid, SessionState::Ended)?;
@@ -4213,8 +4712,9 @@ impl RunnerService {
                     result: "unreachable".into(),
                     detail: format!(
                         "{} could not be reached, so the session may still be running. Waylode \
-                         will retry while it runs. {why}",
-                        plain(&runner.label, 80)
+                         will retry while it runs. {}",
+                        plain(&runner.label, 80),
+                        why.message
                     ),
                 }
             }
@@ -4246,58 +4746,110 @@ impl RunnerService {
         };
         self.set_tick_problem(None);
         let now = self.now_ms();
-        for runner in &file.runners {
-            let Some(tools) = &runner.tools else {
-                continue;
-            };
-            // A start that died (the app quit, a crash) leaves its record
-            // `Starting` with no start here to finish it, and its attempt held.
-            // Only the runner can say whether its tab made the session, so the
-            // tick asks once the grace is over, and the misses end it.
-            let orphaned = runner.sessions.iter().any(|s| {
-                s.state == SessionState::Starting
-                    && !holds(&self.shared.starting, &s.id)
-                    && now.saturating_sub(s.created_at) >= STARTUP_GRACE_MS
-            });
-            if orphaned && self.ssh_usable() {
-                if let Err(error) = self.refresh_liveness(&runner.id) {
-                    log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
-                }
-            }
-            for session in &runner.sessions {
-                let wanted = matches!(session.state, SessionState::StopPending);
-                if !wanted || (runner.transport.uses_ssh() && !self.ssh_usable()) {
-                    continue;
-                }
-                let outcome = match self.stop_one(runner, tools, &session.id) {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        log::warn!(target: "runner", "stopping a runner session failed: {}", error.message);
-                        report.pending += 1;
-                        continue;
-                    }
-                };
-                match self.apply_stop(runner, &session.id, outcome) {
-                    // Stopped only once it is recorded over: an unreachable
-                    // runner, or a kill that found nothing yet, is pending.
-                    Ok(_) => match self.session_state(&session.id) {
-                        Ok(Some(SessionState::Ended) | None) => report.stopped += 1,
-                        _ => report.pending += 1,
-                    },
-                    Err(error) => {
-                        log::warn!(target: "runner", "recording a runner session stop failed: {}", error.message());
-                        report.pending += 1;
-                    }
-                }
-            }
+        let work: Vec<(&Runner, &Tools)> = file
+            .runners
+            .iter()
+            .filter(|runner| {
+                self.has_orphaned_start(runner, now)
+                    || runner
+                        .sessions
+                        .iter()
+                        .any(|s| s.state == SessionState::StopPending)
+            })
+            .filter_map(|runner| Some((runner, runner.tools.as_ref()?)))
+            .collect();
+        for (stopped, pending) in fan_out(&work, RUNNER_FANOUT, |(runner, tools)| {
+            self.tick_runner(runner, tools, now)
+        }) {
+            report.stopped += stopped;
+            report.pending += pending;
         }
         report
     }
 
+    /// Whether `runner` has a start that died (the app quit, a crash): its record
+    /// is `Starting` past the grace with no start here to finish it, and its
+    /// attempt is held.
+    fn has_orphaned_start(&self, runner: &Runner, now: i64) -> bool {
+        runner.sessions.iter().any(|s| {
+            s.state == SessionState::Starting
+                && !holds(&self.shared.starting, &s.id)
+                && now.saturating_sub(s.created_at) >= STARTUP_GRACE_MS
+        })
+    }
+
+    /// The tick's work on one runner: how many sessions it stopped, and how many
+    /// stops are still pending. A runner that turned a login down is left alone
+    /// until its next try is due, and one that could not be reached is not asked
+    /// again for its other sessions in the same pass.
+    fn tick_runner(&self, runner: &Runner, tools: &Tools, now: i64) -> (usize, usize) {
+        let waiting: Vec<&Session> = runner
+            .sessions
+            .iter()
+            .filter(|s| s.state == SessionState::StopPending)
+            .collect();
+        if !self.retry_due(&runner.id, now) {
+            return (0, waiting.len());
+        }
+        #[cfg(unix)]
+        if let (false, Some(path)) = (waiting.is_empty(), tools.waylode_ptyd.as_deref()) {
+            ptyd::forget_old_take_over(&runner.alias, path);
+        }
+        // Only the runner can say whether a dead start's tab made the session,
+        // so the tick asks once the grace is over, and the misses end it.
+        if self.has_orphaned_start(runner, now) && self.ssh_usable() {
+            match self.refresh_liveness(&runner.id) {
+                Ok(Look::Failed(why))
+                    if !matches!(why.code, Code::RemoteFailed | Code::RunnerNotReady) =>
+                {
+                    return (0, waiting.len());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
+                }
+            }
+        }
+        if runner.transport.uses_ssh() && !self.ssh_usable() {
+            return (0, 0);
+        }
+        let (mut stopped, mut pending) = (0, 0);
+        for (at, session) in waiting.iter().enumerate() {
+            let outcome = match self.stop_one(runner, tools, &session.id) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    log::warn!(target: "runner", "stopping a runner session failed: {}", error.message);
+                    pending += 1;
+                    continue;
+                }
+            };
+            let unreachable = matches!(outcome, StopFound::Unreachable(_));
+            match self.apply_stop(runner, &session.id, outcome) {
+                // Stopped only once it is recorded over: an unreachable
+                // runner, or a kill that found nothing yet, is pending.
+                Ok(_) => match self.session_state(&session.id) {
+                    Ok(Some(SessionState::Ended) | None) => stopped += 1,
+                    _ => pending += 1,
+                },
+                Err(error) => {
+                    log::warn!(target: "runner", "recording a runner session stop failed: {}", error.message());
+                    pending += 1;
+                }
+            }
+            if unreachable {
+                pending += waiting.len() - at - 1;
+                break;
+            }
+        }
+        (stopped, pending)
+    }
+
     // ------------------------------------------------------------ bring back, clean up
 
-    /// Brings the session's work back into the repository's quarantine, to be
-    /// reviewed and accepted by the person as any snapshot is.
+    /// Brings the session's work back into the repository's quarantine, where the
+    /// person reviews it and then accepts or discards it. An agent that amended or
+    /// rebased the commit the session started from is not refused: the review then
+    /// compares with the newest commit both histories have, and says so.
     pub fn bring_back(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
         self.gate(true)?;
         let file = self.load()?;
@@ -4408,37 +4960,48 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        // The start itself when the work builds on it. Any other answer is one of
+        // its ancestors, so it is on a ref here as the start is.
+        let base = git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
                 &bare,
                 "merge-base",
-                "--is-ancestor",
                 &session.head,
                 &fetched.tip,
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
-        {
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|oid| is_hex_oid(oid))
+        .ok_or_else(|| {
+            refuse(
+                Code::SnapshotRefused,
+                "No commit was found that what the runner holds shares with the commit the \
+                 session started from, so it was not brought back.",
+            )
+        })?;
+        if base == fetched.tip {
             return Err(refuse(
                 Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+                "The runner went back to a commit from before the session and added nothing to \
+                 it, so there is nothing to bring back.",
             )
             .into());
         }
+        let diverged = base != session.head;
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle, diverged)?;
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
@@ -4450,6 +5013,52 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    // These four work on refs of a repository here and reach no runner, so what
+    // was brought back stays in reach where ssh or the platform is missing.
+
+    /// The brought-back work in `repo_path` that waits for a review.
+    pub fn quarantine_list(
+        &self,
+        repo_path: &str,
+    ) -> Result<Vec<RunnerQuarantineEntry>, RunnerError> {
+        Ok(local_bundle::quarantine_list(repo_path)?)
+    }
+
+    pub fn quarantine_review(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        Ok(local_bundle::quarantine_review(repo_path, id)?)
+    }
+
+    /// Asks natively, then puts `branch` at the entry's work. `judge` is the
+    /// write gate; see [`local_bundle::quarantine_accept`].
+    pub fn quarantine_accept<V>(
+        &self,
+        repo_path: &str,
+        id: &str,
+        branch: &str,
+        judge: &mut dyn FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    ) -> Result<(Option<V>, RunnerQuarantineAccepted), RunnerError> {
+        Ok(local_bundle::quarantine_accept(
+            repo_path,
+            id,
+            branch,
+            &*self.deps().confirm,
+            judge,
+        )?)
+    }
+
+    /// Asks natively, then deletes the entry.
+    pub fn quarantine_reject(&self, repo_path: &str, id: &str) -> Result<(), RunnerError> {
+        Ok(local_bundle::quarantine_reject(
+            repo_path,
+            id,
+            &*self.deps().confirm,
+        )?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
@@ -4472,9 +5081,10 @@ impl RunnerService {
             )
             .into());
         }
+        self.person_asked(&runner);
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_sessions(&runner, &tools)?;
-        if live.contains(&session.id) {
+        let live = self.list_sessions(&runner, &tools, Asked::ForPerson)?;
+        if live.contains_key(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,
                 "That session is still running. Stop it first.",
@@ -4538,6 +5148,92 @@ impl RunnerService {
     }
 }
 
+/// Whether the tick has anything to look at. A record this build cannot read may
+/// be a session that still runs, so its runner is not idle; the tick itself acts
+/// only on the records it can read.
+pub(crate) fn tick_is_busy(file: &RunnersFile) -> bool {
+    file.runners.iter().any(|r| {
+        !r.unsupported.is_empty() || r.sessions.iter().any(|s| s.state != SessionState::Ended)
+    })
+}
+
+/// What `ssh-add -l` said about the agent at `SSH_AUTH_SOCK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentAnswer {
+    Keys(usize),
+    NoKeys,
+    NoAgent,
+    /// `ssh-add` could not be run or did not finish.
+    NotAsked,
+}
+
+/// One sentence or two on the agent ssh used, from `IdentityAgent` as `ssh -G`
+/// printed it, else `SSH_AUTH_SOCK`. Only the agent at `SSH_AUTH_SOCK` is asked
+/// (`ask`) what it holds; one named by a path is only looked for, because
+/// `ssh-add` would need another environment to reach it.
+pub(crate) fn agent_sentence(
+    identity_agent: Option<&str>,
+    var: &dyn Fn(&str) -> Option<String>,
+    ask: &dyn Fn() -> AgentAnswer,
+) -> String {
+    let setting = identity_agent.map(str::trim).filter(|s| !s.is_empty());
+    match setting {
+        Some(none) if none.eq_ignore_ascii_case("none") => {
+            return "Your ssh configuration sets IdentityAgent none for this host, so ssh asked no \
+                    agent."
+                .to_string();
+        }
+        Some(setting) if setting != "SSH_AUTH_SOCK" && setting != "$SSH_AUTH_SOCK" => {
+            let shown = plain(setting, 200);
+            let path = if let Some(name) = setting.strip_prefix('$') {
+                match var(name.trim_start_matches('{').trim_end_matches('}')) {
+                    Some(path) => path,
+                    None => {
+                        return format!(
+                            "IdentityAgent in your ssh configuration is {shown}, which is not set \
+                             in Waylode's environment. Write the socket's path there instead."
+                        );
+                    }
+                }
+            } else if let (Some(rest), Some(home)) = (setting.strip_prefix("~/"), var("HOME")) {
+                format!("{home}/{rest}")
+            } else {
+                setting.to_string()
+            };
+            // A `%` token is ssh's to expand, so that path is not looked for.
+            return if path.contains('%') || Path::new(&path).exists() {
+                format!(
+                    "ssh uses the agent at IdentityAgent {shown}; check that it is unlocked and \
+                     holds this host's key."
+                )
+            } else {
+                format!(
+                    "ssh uses the agent at IdentityAgent {shown}, but there is no socket at that \
+                     path, so that agent is not running."
+                )
+            };
+        }
+        _ => {}
+    }
+    const LASTING: &str = "If your keys are in another agent, name its socket with IdentityAgent \
+                           in ~/.ssh/config.";
+    if var("SSH_AUTH_SOCK").is_none() {
+        return format!(
+            "ssh has no agent to ask: SSH_AUTH_SOCK is not set for Waylode, which does not read \
+             your shell's startup files. {LASTING}"
+        );
+    }
+    match ask() {
+        AgentAnswer::Keys(1) => format!("The agent at SSH_AUTH_SOCK holds 1 key. {LASTING}"),
+        AgentAnswer::Keys(n) => format!("The agent at SSH_AUTH_SOCK holds {n} keys. {LASTING}"),
+        AgentAnswer::NoKeys => format!("The agent at SSH_AUTH_SOCK holds no keys. {LASTING}"),
+        AgentAnswer::NoAgent => format!("No agent answers at SSH_AUTH_SOCK. {LASTING}"),
+        AgentAnswer::NotAsked => {
+            format!("The agent at SSH_AUTH_SOCK could not be asked what it holds. {LASTING}")
+        }
+    }
+}
+
 /// Starts the kill-switch tick on a supervised thread: a panicking tick is
 /// recorded as a degraded subsystem and the loop carries on. While no session is
 /// tracked it reads one small file and nothing else (not even the service is
@@ -4546,10 +5242,7 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::supervisor::spawn_loop("gitpulse-runner-killswitch", TICK_INTERVAL, || {
         let path = registry::default_path();
         let busy = match registry::load(path.as_deref()) {
-            Ok(file) => !file
-                .runners
-                .iter()
-                .all(|r| r.sessions.iter().all(|s| s.state == SessionState::Ended)),
+            Ok(file) => tick_is_busy(&file),
             // An unreadable file is not an idle one: the sessions it holds
             // cannot be named, so they cannot be stopped. The tick runs on the
             // service, which records and logs that.
@@ -4608,7 +5301,10 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
     let lower = message.to_ascii_lowercase();
     if lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
+        || lower.contains("no matching host key")
         || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
         || lower.contains("could not resolve hostname")
         || lower.contains("connection timed out")
         || lower.contains("connection refused")
@@ -4624,4 +5320,41 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_transfer_is_classified_by_what_openssh_said() {
+        let cases = [
+            (
+                "Unable to negotiate with 10.0.0.2 port 22: no matching host key type found.",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Received disconnect from 10.0.0.2: Too many authentication failures",
+                Code::SshAuthFailed,
+            ),
+            ("git@host: Authentication failed.", Code::SshAuthFailed),
+            (
+                "git@host: Permission denied (publickey).",
+                Code::SshAuthFailed,
+            ),
+            ("Host key verification failed.", Code::HostKeyUnknown),
+            (
+                "ssh: connect to host devbox port 22: Connection refused",
+                Code::RunnerUnreachable,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            let refusal = classify_git_transport(stderr);
+            assert_eq!(refusal.code, expected, "{stderr}: {}", refusal.message);
+            assert!(refusal.message.contains(stderr), "{}", refusal.message);
+        }
+        // What is not ssh's failure stays a failed transfer.
+        let other = classify_git_transport("fatal: repository '/tmp/missing' does not exist");
+        assert_eq!(other.code, Code::RemoteFailed);
+    }
 }

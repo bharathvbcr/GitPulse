@@ -97,6 +97,23 @@ pub async fn cmd_rename_branch(
     .await
 }
 
+/// Makes a local branch track `upstream`, a full `refs/remotes/…` ref, or stop
+/// tracking anything when it is absent.
+#[tauri::command(async)]
+pub async fn cmd_set_upstream(
+    repo_path: String,
+    branch_name: String,
+    upstream: Option<String>,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::set_upstream_argv(&branch_name, upstream.as_deref())?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::set_upstream(&repo_path, &branch_name, upstream.as_deref())?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// Force-moves an unchecked-out local branch to `target` (`git branch -f`) and
 /// returns its previous tip SHA so the UI can offer an undo action.
 #[tauri::command(async)]
@@ -266,19 +283,61 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
     .await
 }
 
+/// Pushes one existing tag to `remote`. The commits it would send are scanned
+/// for credentials first; `shown_findings` is what the person read before
+/// "Push anyway", after that scan refused (see `secret_policy`).
+#[tauri::command(async)]
+pub async fn cmd_push_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::push_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::push_tag_with_policy(
+            &repo_path,
+            &remote,
+            &tag_name,
+            super::staging::secret_policy(shown_findings),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Deletes one tag on `remote`. The local tag stays.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::delete_remote_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_tag(&repo_path, &remote, &tag_name)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates (or resumes) an annotated release tag and pushes exactly that tag.
 /// Both commands are policy-checked before the first mutation, so a refusal
 /// cannot strand a tag created by a previously unchecked second step.
 ///
-/// The commits the tag would send are scanned for credentials before the
-/// push. A refusal leaves the tag local and comes back as the secret scan's
-/// own typed error; `allow_secrets` is the person's "Publish anyway".
+/// The tag's message is scanned for credentials before the tag is created, and
+/// the commits the tag would send before the push. A refusal of the message
+/// creates nothing, a refusal of the push leaves the tag local, and either
+/// comes back as the secret scan's own typed error; `shown_findings` is what
+/// the person read there before "Publish anyway".
 #[tauri::command(async)]
 pub async fn cmd_publish_release(
     repo_path: String,
     tag: String,
     message: String,
-    allow_secrets: Option<bool>,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
     sign: Option<bool>,
     signing_key: Option<String>,
 ) -> Result<Guarded<ReleasePublishResult>, IpcError> {
@@ -300,21 +359,23 @@ pub async fn cmd_publish_release(
         let push_argv = GitWriter::push_tag_argv(&plan.remote, &plan.tag)?;
         let push_policy = guard(&repo_path, &GitWriter::argv_refs(&push_argv))?;
 
+        let secrets = super::staging::secret_policy(shown_findings);
         if plan.create_tag {
-            GitWriter::create_tag(
+            GitWriter::create_tag_with_policy(
                 &repo_path,
                 &plan.tag,
                 Some(plan.head.as_str()),
                 Some(&plan.message),
                 sign,
                 signing_key.as_deref(),
+                secrets.clone(),
             )?;
         }
         let output = GitWriter::push_tag_with_policy(
             &repo_path,
             &plan.remote,
             &plan.tag,
-            super::staging::secret_policy(allow_secrets),
+            secrets,
         )
         .map_err(|error| {
             if error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked {

@@ -72,6 +72,65 @@ export interface CodeintelDeadSymbol {
   confidence: number;
   is_exempt: boolean;
   exemption_reason?: string | null;
+  /** Unresolved call sites naming the symbol: the row may be live code. Omitted when none was recorded. */
+  evidence?: DeadEvidence;
+  /** `tested_only`: tests still reach it, so deleting it breaks them. */
+  test_reachability?: TestReachability;
+  test_caller_count?: number;
+}
+
+export interface DeadEvidence {
+  sites: number;
+  first_path?: string;
+  first_byte?: number;
+  first_line?: number;
+}
+
+export type TestReachability = "unreferenced" | "tested_only";
+
+/** A group of symbols that reference only each other. `size` is the real count; `members` is capped. */
+export interface DeadClusterReport {
+  cluster_id: number;
+  members: string[];
+  size: number;
+  confidence: number;
+  reason: string;
+  test_reachability?: TestReachability;
+  test_caller_count?: number;
+}
+
+/** The uncalled symbols a dead-code answer did not list. */
+export interface ExcludedPopulation {
+  not_examined: number;
+  exempt: number;
+  languages: ExcludedLanguage[];
+}
+
+export interface ExcludedLanguage {
+  language: string;
+  not_examined: number;
+  exempt: number;
+  by_reason: Record<string, number>;
+}
+
+/** Call sites that name an impact target and could not be bound to it: candidates, not callers. */
+export interface UnresolvedNamesakes {
+  generation_id: number;
+  names: string[];
+  names_not_checked?: number;
+  sites: UnresolvedSite[];
+  sites_omitted?: number;
+  other_language_sites?: number;
+  truncated: boolean;
+}
+
+export interface UnresolvedSite {
+  source_file: string;
+  source_symbol: string;
+  callee_name: string;
+  receiver?: string;
+  classification: string;
+  withheld?: string;
 }
 
 export interface CodeintelRungHistogram {
@@ -115,12 +174,37 @@ export interface CodeintelResponse<T> {
   truncated: boolean;
   /** Producer stopped early — distinct from budget truncation. Omitted when absent. */
   walk_incomplete?: string;
+  /** What a reader of a complete answer should still know. Not a partial-answer flag. Omitted when absent. */
+  note?: string;
   /** What the uncommitted-worktree overlay contributed or could not (fallback-scan symbols, an unreadable overlay, a failed or capped live change list). Present means the answer is not a plain index read; it is not an early stop. Omitted when absent. */
   overlay_note?: string;
   /** Population across the resolution ladder before any min_rung filter. Omitted when absent. */
   rungs?: CodeintelRungHistogram;
+  /** Dead symbols only. Empty: the scan found none; omitted: it did not run (see `dead_clusters_incomplete`). */
+  dead_clusters?: DeadClusterReport[];
+  /** Clusters found and not listed. */
+  dead_clusters_truncated?: number;
+  dead_clusters_incomplete?: string;
+  /** Dead symbols only: what the list leaves out, so a short one does not read as clean. */
+  excluded?: ExcludedPopulation;
+  /** Impact only: call sites that may be callers. */
+  unresolved_namesakes?: UnresolvedNamesakes;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
+}
+
+/** Files the indexed generation could not read, or read only in part, counted by kind. */
+export interface CodeintelCoverageGaps {
+  discovery_refused: number;
+  parse_failed: number;
+  pattern_recovered: number;
+  call_blind: number;
+  import_blind: number;
+  not_parsed: number;
+  partial_parse: number;
+  resolution_budget: number;
+  over_limit: number;
+  excluded_by_policy: number;
 }
 
 export interface CodeintelStatus {
@@ -142,6 +226,10 @@ export interface CodeintelStatus {
   index_state?: string | null;
   /** What rebuilds it; absent when a rebuild is not the remedy (a newer map). */
   recovery_command?: string | null;
+  /** Null when no generation was read, which is not the same as no gaps. */
+  coverage_gaps?: CodeintelCoverageGaps | null;
+  /** Changed files the indexer has given up retrying. */
+  quarantined_count?: number | null;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -318,6 +406,7 @@ export function parseCodeintelResponse<T>(
     throw new Error(`${command} returned a corrupt walk_incomplete`);
   }
   const foldedWalk = typeof walk === "string" ? foldWalkIncomplete(walk) : undefined;
+  const disclosed = parseDisclosures(value, command);
   return {
     source_freshness: parseSourceFreshness(value.source_freshness, command),
     available: value.available,
@@ -334,7 +423,53 @@ export function parseCodeintelResponse<T>(
     ...(foldedWalk !== undefined ? { walk_incomplete: foldedWalk } : {}),
     ...(histogram ? { rungs: histogram } : {}),
     ...(scope ? { scope } : {}),
+    ...disclosed,
   };
+}
+
+type Disclosures = Pick<
+  CodeintelResponse<never>,
+  | "note"
+  | "dead_clusters"
+  | "dead_clusters_truncated"
+  | "dead_clusters_incomplete"
+  | "excluded"
+  | "unresolved_namesakes"
+>;
+
+/** What the answer says it left out. A malformed one is refused: dropping it would read as nothing left out. */
+function parseDisclosures(value: Record<string, unknown>, command: string): Disclosures {
+  const corrupt = (field: string) => new Error(`${command} returned a corrupt ${field}`);
+  const out: Disclosures = {};
+  for (const field of ["note", "dead_clusters_incomplete"] as const) {
+    const text = value[field];
+    if (text === undefined || text === null) continue;
+    if (typeof text !== "string") throw corrupt(field);
+    out[field] = boundText(text, WALK_INCOMPLETE_MAX_CHARS);
+  }
+  const clusters = value.dead_clusters;
+  if (clusters !== undefined && clusters !== null) {
+    if (!Array.isArray(clusters)) throw corrupt("dead_clusters");
+    out.dead_clusters = clusters as DeadClusterReport[];
+  }
+  const more = value.dead_clusters_truncated;
+  if (more !== undefined && more !== null) {
+    if (typeof more !== "number" || !Number.isFinite(more)) throw corrupt("dead_clusters_truncated");
+    out.dead_clusters_truncated = more;
+  }
+  const excluded = value.excluded;
+  if (excluded !== undefined && excluded !== null) {
+    if (!isRecord(excluded) || !Array.isArray(excluded.languages)) throw corrupt("excluded");
+    out.excluded = excluded as unknown as ExcludedPopulation;
+  }
+  const namesakes = value.unresolved_namesakes;
+  if (namesakes !== undefined && namesakes !== null) {
+    if (!isRecord(namesakes) || !Array.isArray(namesakes.sites)) {
+      throw corrupt("unresolved_namesakes");
+    }
+    out.unresolved_namesakes = namesakes as unknown as UnresolvedNamesakes;
+  }
+  return out;
 }
 
 /** Validates the optional `scope` field field by field; absent or null stays absent. */
@@ -429,6 +564,30 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function optionalCoverageGaps(value: unknown): CodeintelCoverageGaps | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) throw new Error("Code map: expected coverage gaps to be an object");
+  // A missing kind is refused rather than read as zero: zero says none were lost.
+  const count = (kind: keyof CodeintelCoverageGaps): number => {
+    const files = optionalFiniteNumber(value[kind]);
+    if (typeof files !== "number") throw new Error(`Code map: coverage gaps omitted ${kind}`);
+    return files;
+  };
+  return {
+    discovery_refused: count("discovery_refused"),
+    parse_failed: count("parse_failed"),
+    pattern_recovered: count("pattern_recovered"),
+    call_blind: count("call_blind"),
+    import_blind: count("import_blind"),
+    not_parsed: count("not_parsed"),
+    partial_parse: count("partial_parse"),
+    resolution_budget: count("resolution_budget"),
+    over_limit: count("over_limit"),
+    excluded_by_policy: count("excluded_by_policy"),
+  };
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -465,6 +624,8 @@ export function parseCodeintelStatus(
     reason: boundReason(optionalString(value.reason)),
     index_state: optionalString(value.index_state),
     recovery_command: optionalString(value.recovery_command),
+    coverage_gaps: optionalCoverageGaps(value.coverage_gaps),
+    quarantined_count: optionalFiniteNumber(value.quarantined_count),
   };
 }
 

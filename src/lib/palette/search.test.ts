@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptySearch, scheduleSearch, SEARCH_DELAY_MS, SEARCH_TIMEOUT_MS, workspaceRoot, type SearchRequest, type SearchResult, searchDependencies } from "./search";
+import type { ContentSearchReport } from "../search/types";
 import type { CodeintelResponse, CodeintelSymbolHit, WorkspaceSearchResult } from "../codeintel/types";
 
 function deferred<T>() {
@@ -13,12 +14,14 @@ function deferred<T>() {
 }
 const symbols = (name: string): CodeintelResponse<CodeintelSymbolHit> => ({ source_freshness: { fresh: true }, available: true, items: [{ symbol_name: name, file_path: "test.ts", kind: "Function", span_start_line: 1, span_end_line: 2, source_span: "function test() {}", score: 1 }], shown: 1, total: 1, truncated: false });
 
+const found = (extra: Partial<ContentSearchReport> = {}): ContentSearchReport => ({ matches: [{ path: "a.ts", line: 3, column: 5, text: "todo", text_clipped: false }], files: 1, truncated: false, truncated_reason: null, revision: null, ...extra });
 const request: SearchRequest = { mode: "symbols", repoPath: "/repo", text: "test", semantic: false };
 const workspace: WorkspaceSearchResult = { items: [], repos_queried: 1, unavailable: [], total: 0, shown: 0, hidden: 0, truncated: false, semantic: false };
 function dependencies() {
   return {
     symbols: vi.fn<typeof searchDependencies.symbols>().mockResolvedValue(symbols("test")),
-    files: vi.fn<typeof searchDependencies.files>().mockResolvedValue(["README.md"]),
+    text: vi.fn<typeof searchDependencies.text>().mockResolvedValue(found()),
+    cancel: vi.fn<typeof searchDependencies.cancel>(),
     workspace: vi.fn<typeof searchDependencies.workspace>().mockResolvedValue(workspace),
     repos: vi.fn<typeof searchDependencies.repos>().mockResolvedValue({ version: 1, registry_root: "/repo", registry_path: "/repo/workspace.json", repos: [], skipped_untrusted: [], skipped_unavailable: [] }),
   };
@@ -75,14 +78,26 @@ describe("palette search lifecycle", () => {
     scheduleSearch(request, publish, deps); await vi.runAllTimersAsync();
     expect(publish.mock.lastCall?.[0]).toEqual(emptySearch());
   });
-  it("loads files through their existing bounded IPC owner and reports errors", async () => {
+  it("searches text, says when the answer is partial, and stops the search when it is left", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
-    scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
-    expect(deps.files).toHaveBeenCalledWith("/repo");
-    expect(publish.mock.lastCall?.[0].files).toEqual(["README.md"]);
-    deps.files.mockRejectedValueOnce(Error("File count limit"));
-    scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
-    expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: true, files: [], note: "Couldn't search: File count limit" });
+    const text = { ...request, mode: "text" as const, limit: 5 };
+    scheduleSearch(text, publish, deps); await vi.runAllTimersAsync();
+    expect(deps.text).toHaveBeenCalledWith("/repo", "test", 5, expect.any(String));
+    expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: false, note: null, text: [{ path: "a.ts" }] });
+    expect(deps.cancel).not.toHaveBeenCalled();
+    deps.text.mockResolvedValueOnce(found({ truncated: true, truncated_reason: "match_limit" }));
+    scheduleSearch(text, publish, deps); await vi.runAllTimersAsync();
+    expect(publish.mock.lastCall?.[0].note).toContain("first 1 matches");
+    deps.text.mockResolvedValueOnce(found({ truncated: true, truncated_reason: "output_cap" }));
+    scheduleSearch(text, publish, deps); await vi.runAllTimersAsync();
+    expect(publish.mock.lastCall?.[0].note).toContain("output cap");
+    deps.text.mockReturnValue(new Promise(() => {}));
+    const stop = scheduleSearch(text, publish, deps); await vi.advanceTimersByTimeAsync(SEARCH_DELAY_MS);
+    stop(); stop();
+    expect(deps.cancel).toHaveBeenCalledExactlyOnceWith(deps.text.mock.lastCall?.[3]);
+    scheduleSearch(text, publish, deps); await vi.advanceTimersByTimeAsync(SEARCH_DELAY_MS + SEARCH_TIMEOUT_MS);
+    expect(deps.cancel).toHaveBeenCalledTimes(2);
+    expect(publish.mock.lastCall?.[0].note).toContain("timed out");
   });
   it("retains workspace partial coverage and TF-IDF semantics even with no hits", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
@@ -144,14 +159,5 @@ describe("palette search lifecycle", () => {
     expect(workspaceRoot("GitPulse", [repo])).toBeNull();
     expect(workspaceRoot("apps/gitpulse", [repo])).toBeNull();
     expect(workspaceRoot(repo.name, [repo, { ...repo, root: "/source/two" }])).toBeNull();
-  });
-});
-
-describe("the default file provider", () => {
-  it("lists the files of the repository being searched", async () => {
-    const listing = await import("../files/repoListing");
-    const list = vi.spyOn(listing, "listRepoFiles").mockResolvedValue({ files: [] } as never);
-    await searchDependencies.files("/repo/a");
-    expect(list).toHaveBeenCalledExactlyOnceWith("/repo/a");
   });
 });

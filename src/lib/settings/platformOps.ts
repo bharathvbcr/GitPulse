@@ -20,6 +20,8 @@ export interface ImportedRepoEntry {
   name: string;
   source: string;
   group: string | null;
+  /** The file that defines the group. Two files can use one name. */
+  group_id: string | null;
   exists: boolean;
 }
 

@@ -19,6 +19,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -27,7 +28,7 @@ pub mod state;
 pub mod terminate;
 mod tray;
 pub mod updater;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod webcrash;
 pub mod webview_perf;
 
@@ -54,6 +55,7 @@ pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
 pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const SESSIONS_DETACHED_EVENT: &str = "gitpulse-terminal-sessions-detached";
 
 #[derive(Default)]
 pub struct DesktopState {
@@ -173,6 +175,9 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
         }
         crate::emit_catchup_host_load_pulse(window.app_handle());
     }
+    if matches!(event, WindowEvent::Destroyed) {
+        forget_window_sessions(window.app_handle(), window.label());
+    }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
         if let Some(desktop) = app.try_state::<DesktopState>() {
@@ -200,10 +205,82 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
+    if matches!(event, WindowEvent::Destroyed) && window.label() != "main" {
+        detach_window(window.app_handle(), window.label(), "closed");
+    }
     if let WindowEvent::CloseRequested { api, .. } = event {
         if request_window_close(window) {
             api.prevent_close();
         }
+    }
+}
+
+/// A window other than the main one closed or is reloading. Its terminal
+/// sessions keep running, but nothing shows them: they are let go, or no view
+/// could take them over, and the main window is told to list them.
+pub fn detach_window<R: Runtime>(app: &AppHandle<R>, label: &str, why: &str) {
+    let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+        return;
+    };
+    let detached = crate::terminal::detach_window_sessions(&sessions, label);
+    if !detached.is_empty() {
+        log::info!(target: "terminal", "window {label} {why}; {} terminal session(s) detached and still running", detached.len());
+        tell_main_of_detached(app, detached);
+    }
+}
+
+/// Records which terminal sessions the window `label` shows and which it holds
+/// in hidden tabs, and batches harder the ones no window shows.
+pub fn report_window_sessions<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    visible: Vec<String>,
+    background: Vec<String>,
+) {
+    crate::alerts::window_sessions::report(label, visible, background, |hidden| {
+        batch_hidden_sessions(app, hidden);
+    });
+    // Closed while the report was on its way: nothing would drop it later.
+    if label != "main" && app.get_webview_window(label).is_none() {
+        forget_window_sessions(app, label);
+    }
+}
+
+/// The window `label` closed or its page is being replaced: what it last said
+/// it shows no longer holds.
+fn forget_window_sessions<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    crate::alerts::window_sessions::forget(label, |hidden| batch_hidden_sessions(app, hidden));
+}
+
+fn batch_hidden_sessions<R: Runtime>(app: &AppHandle<R>, hidden: &[String]) {
+    if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
+        crate::terminal::set_background_sessions(&sessions, hidden);
+    }
+}
+
+/// Detaches a session just handed to a view in window `label` if that window
+/// has closed meanwhile: while the terminal was still starting, the close found
+/// nothing the host could detach.
+pub fn detach_if_window_gone<R: Runtime>(app: &AppHandle<R>, label: &str, session: &str) {
+    if label == "main" || app.get_webview_window(label).is_some() {
+        return;
+    }
+    let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() else {
+        return;
+    };
+    match crate::terminal::detach_session(&sessions, session) {
+        Ok(true) => tell_main_of_detached(app, vec![session.to_owned()]),
+        // It has already ended.
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!(target: "terminal", "a terminal whose window closed as it started could not be detached: {error}");
+        }
+    }
+}
+
+fn tell_main_of_detached<R: Runtime>(app: &AppHandle<R>, sessions: Vec<String>) {
+    if let Err(error) = deliver_to_main(app, SESSIONS_DETACHED_EVENT, sessions, false) {
+        log::warn!(target: "terminal", "the main window could not be told of detached sessions: {error}");
     }
 }
 
@@ -328,9 +405,12 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+        return;
+    }
+    forget_window_sessions(webview.app_handle(), webview.label());
+    if webview.label() != "main" {
+        detach_window(webview.app_handle(), webview.label(), "reloaded");
         return;
     }
     if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
@@ -547,6 +627,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::CollisionScan { .. }
         | instance::Request::InsightsRead { .. }
         | instance::Request::TerminalOrchestrate { .. }
+        | instance::Request::MaviOrchestrate { .. }
         | instance::Request::AgentDeliver { .. }
         | instance::Request::RecordGitOp { .. }
         | instance::Request::RecordTurnCheckpoint { .. }
@@ -782,11 +863,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
-        wb.request(
-            "runs.stop_managed",
-            &serde_json::json!({ "id": run_id }).to_string(),
-        )
-        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        crate::workbench::managed_run::stop_in_repository(&wb, repo, run_id)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         return Ok(serde_json::json!({
             "ok": true,
             "run_id": run_id,
@@ -891,12 +969,14 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 .collect();
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let run_id_clone = run_id.clone();
+            let requesting_repo = repo.clone();
             let _ = crate::supervisor::spawn_one_of_many(
                 "agent-deliver-managed",
                 "agent-deliver",
                 move || {
                     let res = crate::workbench::managed_run::deliver_peer_follow_up(
                         &wb,
+                        &requesting_repo,
                         &run_id_clone,
                         &req_id,
                         &formatted,
@@ -1159,6 +1239,7 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .unwrap_or(repo)
                 .to_string();
             let launch_id = run_id.clone();
+            let requesting_repo = repo.to_owned();
             let kickoff_prompt = prompt
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1187,7 +1268,11 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                     if let Some(note) = kickoff_prompt {
                         let req_id = format!("kickoff_ctx_{launch_id}");
                         let _ = crate::workbench::managed_run::deliver_peer_follow_up(
-                            &wb, &launch_id, &req_id, &note,
+                            &wb,
+                            &requesting_repo,
+                            &launch_id,
+                            &req_id,
+                            &note,
                         );
                     }
                 },
@@ -1907,7 +1992,7 @@ pub async fn cmd_set_recent_menu(app: AppHandle, paths: Vec<String>) -> Result<(
 /// not as sync code on an async runtime worker.
 #[tauri::command(async)]
 pub async fn cmd_resolve_git_root(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::logging::on_blocking_pool(move || {
         find_git_root(Path::new(&path))
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| format!("Not a Git repository: {path}"))
@@ -2048,6 +2133,31 @@ mod tests {
         assert!(!allow_main("data:text/html,<h1>x</h1>"));
         assert!(!allow_popover("about:srcdoc"));
         assert!(!allow_popover("about:srcdoc#section-1"));
+    }
+
+    #[test]
+    fn what_a_window_reports_goes_with_the_window() {
+        use crate::alerts::window_sessions::windows_showing;
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        const LABEL: &str = "waylode-popout-terminal-reports";
+        let popout = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let shown = || vec!["term-window-reports".to_string()];
+
+        report_window_sessions(app.handle(), LABEL, shown(), Vec::new());
+        assert_eq!(windows_showing(&shown()[0]), [LABEL]);
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+        assert!(windows_showing(&shown()[0]).is_empty());
+
+        // A report that lands after its window closed is not kept.
+        const CLOSED: &str = "waylode-popout-terminal-closed";
+        report_window_sessions(app.handle(), CLOSED, shown(), Vec::new());
+        assert!(windows_showing(&shown()[0]).is_empty());
     }
 
     #[test]

@@ -202,6 +202,8 @@ function secretsScan(overrides: Partial<SecretsReport> = {}): SecretsReport {
     findings: [], findings_total: 0, findings_unreadable: 0, findings_truncated: false,
     git_status_known: true, max_file_size_mb: 256, scanned_at_ms: 1, duration_ms: 1, engine: "dc-redact 0.2.5", skipped_total: 0, skipped: [],
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    history_scanned: false,
+    commits_scanned: 0,
     ...overrides,
   };
 }
@@ -231,6 +233,13 @@ describe("formatSecretsAgentPrompt with the scan Health is showing", () => {
     expect(prompt).toContain("Verdict: 2 findings");
     expect(prompt).toMatch(/Never print, echo, log, paste or commit a secret value/);
     expectLaunchable(prompt);
+  });
+
+  it("says whether commit history was read", () => {
+    expect(formatSecretsAgentPrompt("/repo", secretsScan())).toContain("Commit history: not scanned");
+    expect(formatSecretsAgentPrompt("/repo", secretsScan({ history_scanned: true, commits_scanned: 7 }))).toContain(
+      "Commit history: 7 commits read",
+    );
   });
 
   it("carries a partial or capped scan's own verdict, so it never reads as complete", () => {

@@ -9,6 +9,7 @@ import {
   isolationStore,
   loadEgressAuditLog,
   loadIsolationState,
+  loadSigningAuditLog,
   probeIsolationBackends,
   reconcileContainerLanes,
   resetIsolationStore,
@@ -22,6 +23,7 @@ import type {
   DevcontainerAudit,
   EgressAuditEntry,
   EnforcedIsolationPolicy,
+  SigningAuditEntry,
 } from "../isolation/types";
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -235,5 +237,79 @@ describe("isolationStore", () => {
     invokeMock.mockResolvedValueOnce(logs);
     expect(await loadEgressAuditLog(25)).toEqual(logs);
     expect(get(isolationStore).egressLog).toEqual(logs);
+  });
+
+  /** Answers the first load; `floor` and `probe` stand in for the two reads that can fail. */
+  const answerLoad = (floor: () => unknown, probe: () => unknown = () => []) =>
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_isolation_get_policy") return DEFAULT_ISOLATION_POLICY;
+      if (cmd === "cmd_isolation_enforce_floor") return floor();
+      if (cmd === "cmd_isolation_probe_backends") return probe();
+      throw new Error(`unexpected command: ${cmd}`);
+    });
+  const readable = (): EnforcedIsolationPolicy => ({
+    saved_policy: DEFAULT_ISOLATION_POLICY,
+    policy: { ...DEFAULT_ISOLATION_POLICY, posture: "contained" },
+    violations: [],
+    trust_level: "none",
+  });
+
+  it("marks the policy unknown when its floor cannot be read, and saves nothing over it", async () => {
+    answerLoad(() => {
+      throw new Error("invalid enterprise isolation pubkey");
+    });
+    await loadIsolationState();
+    expect(get(isolationStore)).toMatchObject({
+      loaded: false,
+      loading: false,
+      loadError: "invalid enterprise isolation pubkey",
+    });
+
+    // The saved policy is a default nobody chose; writing it would lose the real one.
+    invokeMock.mockClear();
+    expect(await setContainerRuntime("podman")).toBeUndefined();
+    expect(await setIsolationPosture("container")).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(get(isolationStore).error).toContain("nothing was changed");
+
+    answerLoad(readable);
+    await loadIsolationState();
+    expect(get(isolationStore)).toMatchObject({ loaded: true, loadError: null, error: null });
+    expect(get(isolationStore).policy.posture).toBe("contained");
+  });
+
+  it("still shows the policy when only the runtime probe failed", async () => {
+    answerLoad(readable, () => {
+      throw new Error("probe timeout");
+    });
+    await loadIsolationState();
+    expect(get(isolationStore)).toMatchObject({ loaded: true, loadError: null, error: "probe timeout" });
+    expect(get(isolationStore).policy.posture).toBe("contained");
+  });
+
+  it("loads the signing log, and tells an unread log from an empty one", async () => {
+    const entries: SigningAuditEntry[] = [
+      {
+        timestamp_secs: 1700000000,
+        lane_id: "lane-1",
+        repo_root: "/repo",
+        object_kind: "commit",
+        format: "ssh",
+        decision: "signed",
+        detail: "",
+      },
+    ];
+    invokeMock.mockResolvedValueOnce(entries);
+    expect(await loadSigningAuditLog(25)).toEqual(entries);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_isolation_signing_log", { limit: 25 });
+    expect(get(isolationStore).signingLog).toEqual(entries);
+
+    invokeMock.mockRejectedValueOnce(new Error("broker stopped"));
+    expect(await loadSigningAuditLog()).toEqual([]);
+    expect(get(isolationStore)).toMatchObject({ signingLog: [], signingLogError: "broker stopped" });
+
+    invokeMock.mockRejectedValueOnce(new Error("proxy stopped"));
+    await loadEgressAuditLog();
+    expect(get(isolationStore).egressLogError).toBe("proxy stopped");
   });
 });

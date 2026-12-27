@@ -1077,7 +1077,10 @@ mod tests {
                 "waylode_pr_review",
                 "waylode_pr_merge",
                 "waylode_pr_sync",
-                "waylode_pr_execute_plan"
+                "waylode_pr_execute_plan",
+                "waylode_thread_delegate",
+                "waylode_thread_message",
+                "waylode_thread_stop"
             ])
         );
         assert_eq!(

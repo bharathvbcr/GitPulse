@@ -22,6 +22,9 @@ default = []
 # benchmark the GPUI shell + direct bridge cleanly.
 # macOS (WKWebView) and Windows (WebView2) always compile wry unconditionally.
 native-webview = ["dep:wry", "dep:gpui_platform"]
+# Opens a plain GPUI window on Linux for `--explorer`: X11 and Wayland, without
+# WebKit. Off by default for the same reason; macOS and Windows need no feature.
+native-window = ["dep:gpui_platform", "gpui_platform/x11", "gpui_platform/wayland"]
 
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false }

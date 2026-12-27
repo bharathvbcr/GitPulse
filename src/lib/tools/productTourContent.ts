@@ -215,9 +215,9 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
   return [
     {
       id: "palette",
-      title: "Command Palette (8 modes)",
+      title: "Command Palette (10 modes)",
       keys: shortcutTextLabel("⌘K", os),
-      detail: "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
+      detail: "Just type to search everything, or use a prefix: > commands, / files, \" text, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
     },
     {
       id: "nav-chords",

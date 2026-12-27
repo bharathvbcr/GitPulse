@@ -8,8 +8,15 @@
 # benches, tools — goes through `procguard::LockedSpawn`, which takes the
 # same lock. These three methods are the only ways to create a child from a
 # `Command`, so banning them leaves no unlocked fork the compiler cannot see.
+#
+# Text is redacted through `ledger::redact`, where each caller picks the rules
+# by what the text is. `dc_redact`'s redactors alone miss context-shaped
+# credentials, such as a short bearer token in an `Authorization` header; its
+# detectors (`find_secret`, `contains_secret`) stay allowed.
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "spawn under the inheritance lock: procguard::spawn, or LockedSpawn::spawn_locked" },
     { path = "std::process::Command::output", reason = "spawn under the inheritance lock: LockedSpawn::output_locked" },
     { path = "std::process::Command::status", reason = "spawn under the inheritance lock: LockedSpawn::status_locked" },
+    { path = "dc_redact::redact_secrets", reason = "redact through crate::ledger::redact: full_text for output and logs, vendor_text for diffs and prose" },
+    { path = "dc_redact::redact_secrets_report", reason = "redact through crate::ledger::redact: full_report for output and logs, vendor_report for diffs and prose" },
 ]

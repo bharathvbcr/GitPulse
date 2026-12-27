@@ -68,7 +68,7 @@ pub struct IdleTrimReport {
 }
 
 /// Runs the non-Tauri portion of the idle memory trim pass: evicts cold
-/// in-process caches (`engine::ref_cache`, `docs::vault_cache`), evicts idle
+/// in-process caches (`engine::ref_cache`, `docs::vault_cache`, the palette's file indexes), evicts idle
 /// pooled `devmap mcp` clients, trims already-open idle SQLite stores
 /// (`churn_store`, `ledger`, plus an optional `WorkbenchState`), and asks the
 /// OS allocator to release unused heap pages.
@@ -77,6 +77,8 @@ pub fn run_idle_trim_core(workbench: Option<&crate::workbench::WorkbenchState>) 
     let _ = crate::engine::gix_pool::trim_idle();
     let _ = crate::engine::worktree::diff_stamp_trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
+    // A hidden app has no palette open; the next one lists again.
+    crate::palette::release();
     let mut sqlite_trimmed = 0usize;
     if let Some(wb) = workbench {
         if wb.trim_idle() {

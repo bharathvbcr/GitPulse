@@ -31,7 +31,8 @@ const BARS: ReadonlyArray<readonly [file: string, anchors: readonly string[]]> =
   ]],
   ["../components/files/ExplorerOpenTarget.svelte", ["data-explorer-open-target"]],
   ["../components/ContentSearch.svelte", ["data-content-search", "gp-section-edge flex flex-col gap-1.5 shrink-0"]],
-  ["../components/FileViewer.svelte", ["data-file-path-strip"]],
+  ["../components/files/EditorGroup.svelte", ["data-file-path-strip"]],
+  ["../components/files/EditorDiffPane.svelte", ["data-editor-diff-bar"]],
   ["../components/files/CodeViewer.svelte", [
     "relative shrink-0 gp-section-edge select-none",
     "gp-section-edge text-micro font-mono",

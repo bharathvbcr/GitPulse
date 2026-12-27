@@ -10,7 +10,9 @@ mod common;
 use common::{run_git, trust_repo};
 use std::path::Path;
 use waylode_lib::engine::{remotes, GitReader};
-use waylode_lib::graph::{list_ref_decorations, LaneSolver, RefKind, RefScope};
+use waylode_lib::graph::{
+    list_ref_decorations, simplify_history, LaneSolver, RefKind, RefScope, UNKNOWN_PARENT,
+};
 
 fn repo() -> tempfile::TempDir {
     common::unmetered_spawns();
@@ -207,4 +209,36 @@ fn a_shallow_boundary_is_dangling_not_root() {
     .expect("full history");
     let rows = LaneSolver::new(12).solve(full.to_vec());
     assert!(rows.last().unwrap().is_root);
+}
+
+/// A filter that drops the boundary commit of a shallow clone leaves its child
+/// as a stub: the history goes on past the cut, it does not start there.
+#[test]
+fn a_filtered_out_shallow_boundary_leaves_no_fake_root() {
+    let source = repo();
+    for message in ["boundary", "kept"] {
+        run_git(
+            source.path(),
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
+    }
+    let clone = tempfile::tempdir().expect("tempdir");
+    let url = format!("file://{}", source.path().display());
+    run_git(
+        clone.path(),
+        &["clone", "-q", "--depth", "2", &url, "shallow"],
+    );
+    let shallow = clone.path().join("shallow");
+    trust_repo(&shallow);
+
+    let commits =
+        GitReader::read_commit_history_paged(path(&shallow), 0, 50, None, None, RefScope::Named)
+            .expect("history");
+    assert_eq!(commits.len(), 2, "a depth-2 clone holds two commits");
+    let filtered = simplify_history(&commits, &[true, false]);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].parent_ids, [UNKNOWN_PARENT]);
+    let rows = LaneSolver::new(12).solve(filtered);
+    assert!(!rows[0].is_root, "the filtered row was drawn as a root");
+    assert!(rows[0].connections.iter().any(|c| c.is_dangling));
 }

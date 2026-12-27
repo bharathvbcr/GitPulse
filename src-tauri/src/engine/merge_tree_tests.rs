@@ -6,7 +6,7 @@
 //! never ends up with HEAD, index and files disagreeing.
 
 use crate::engine::git_cli::git_text;
-use crate::engine::merge_tree::HeldReason;
+use crate::engine::merge_tree::{HeldReason, MISSING_DIRECTORY};
 use crate::engine::worktree::merge_and_teardown_requiring;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, MergeTeardownError, MergeTeardownResult,
@@ -334,6 +334,7 @@ fn prepare_with_message_records_custom_commit_message() {
         &branch_sha,
         true,
         Some("Custom squash landing message"),
+        &mut None,
         &mut allow_all,
     )
     .unwrap();
@@ -341,6 +342,37 @@ fn prepare_with_message_records_custom_commit_message() {
         git(repo, &["log", "-1", "--format=%s", &candidate]),
         "Custom squash landing message"
     );
+}
+
+#[test]
+fn prepare_refuses_a_branch_that_adds_a_credential() {
+    let (dir, lane) = lane_fixture();
+    let repo = dir.path();
+    let key = crate::leak_scan::tests::aws_key_id();
+    std::fs::write(lane.path().join("aws.env"), format!("KEY={key}\n")).unwrap();
+    git(lane.path(), &["add", "aws.env"]);
+    git(lane.path(), &["commit", "-q", "-m", "adds a key"]);
+    let target_sha = git(repo, &["rev-parse", "refs/heads/main"]);
+    let branch_sha = git(repo, &["rev-parse", "refs/heads/feature-x"]);
+    for squash in [false, true] {
+        let refused = crate::engine::merge_tree::prepare(
+            repo,
+            "feature-x",
+            "main",
+            &target_sha,
+            &branch_sha,
+            squash,
+            &mut None,
+            &mut allow_all,
+        )
+        .unwrap_err();
+        let crate::engine::merge_tree::IntegrateFailure::Refused { message } = refused else {
+            panic!("squash {squash}: {refused:?}");
+        };
+        assert!(message.contains("Landing blocked by the secret scan"));
+        assert!(message.contains("aws.env:1"));
+        assert!(!message.contains(&key), "the refusal repeats the value");
+    }
 }
 
 /// A sibling whose directory is gone cannot be shown clean, so it refuses.
@@ -351,10 +383,17 @@ fn a_sibling_checkout_that_cannot_be_read_refuses() {
     let before = git(dir.path(), &["rev-parse", "refs/heads/integ"]);
     let refused = merge(dir.path(), &lane, "integ", false, &mut allow_all).unwrap_err();
     drop(sibling_dir);
-    let MergeTeardownError::Held { reason, .. } = refused else {
+    let MergeTeardownError::Held {
+        reason, message, ..
+    } = refused
+    else {
         panic!("{refused:?}");
     };
     assert_eq!(reason, HeldReason::CheckoutUnreadable);
+    assert!(message.contains(MISSING_DIRECTORY), "{message}");
+    let said = |what: &str| message.find(what);
+    let repair = said("git worktree repair <its new path>");
+    assert!(repair.is_some() && repair < said("git worktree prune"));
     assert_eq!(git(dir.path(), &["rev-parse", "refs/heads/integ"]), before);
     assert!(lane.exists() && branch_exists(dir.path(), "feature-y"));
 }
@@ -748,6 +787,7 @@ fn land_advances_green_ref_after_verify_in_scratch_and_stays_nonfatal_on_rewind(
         &target_sha,
         &branch_sha,
         false,
+        &mut None,
         &mut allow_all,
     )
     .unwrap();
@@ -806,6 +846,7 @@ fn land_advances_green_ref_after_verify_in_scratch_and_stays_nonfatal_on_rewind(
         &target_sha2,
         &branch_sha2,
         false,
+        &mut None,
         &mut allow_all,
     )
     .unwrap();

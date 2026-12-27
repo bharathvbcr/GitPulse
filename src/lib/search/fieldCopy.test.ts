@@ -10,7 +10,7 @@ import {
   paletteFieldCopy,
 } from "./fieldCopy";
 
-const LONG = "Search this repository: commands, / files, @ branches, # commits";
+const LONG = "Search this repository: commands, files, branches, text";
 
 describe("paletteFieldCopy", () => {
   it("says the whole hint before the field has been measured", () => {
@@ -23,7 +23,7 @@ describe("paletteFieldCopy", () => {
 
   it("names the repository on the host-wide surfaces", () => {
     const copy = paletteFieldCopy({ subject: "gitpulse", width: null });
-    expect(copy.placeholder).toBe("Search gitpulse: commands, / files, @ branches, # commits");
+    expect(copy.placeholder).toBe("Search gitpulse: commands, files, branches, text");
     expect(copy.label).toBe("Search gitpulse");
   });
 

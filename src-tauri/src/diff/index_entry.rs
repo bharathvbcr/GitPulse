@@ -17,6 +17,14 @@ const EMPTY_BLOB: [&str; 2] = [
     "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
 ];
 
+/// Whether `id`, as a diff's `index` line gives it and so usually shortened,
+/// names the blob `full`. One that is too short to say so does not.
+pub fn names_blob(id: &str, full: &str) -> bool {
+    id.len() >= SHORTEST_ID
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && full.starts_with(&id.to_ascii_lowercase())
+}
+
 /// The index entry a diff showed: its path, and the id on the diff's `index`
 /// line, usually shortened, all zeros when there was no entry.
 #[derive(Debug, Clone, PartialEq, Eq)]

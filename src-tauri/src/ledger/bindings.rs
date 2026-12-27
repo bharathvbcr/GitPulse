@@ -1170,6 +1170,7 @@ mod tests {
                     from,
                     to,
                     fingerprint: None,
+                    parser_state: None,
                     drafts: vec![note(&path)],
                 };
                 crate::ledger::advance_transcripts(&path, &lane, vec![advance]).unwrap()
@@ -2077,6 +2078,7 @@ mod tests {
                 from,
                 to: 1,
                 fingerprint: None,
+                parser_state: None,
                 drafts: vec![transcript_draft(repo, key)],
             }],
         )

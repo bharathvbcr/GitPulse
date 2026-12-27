@@ -1,0 +1,84 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
+/* The app's own colours (src/app.css), following the browser's theme. */
+:root {
+  color-scheme: light dark;
+  --bg: rgb(243 244 250);
+  --surface: rgb(255 255 255);
+  --hover: rgb(236 238 248);
+  --edge: rgb(96 104 136 / 0.35);
+  --accent: rgb(48 64 175);
+  --on-accent: rgb(255 255 255);
+  --text: rgb(34 40 62);
+  --muted: rgb(99 108 134);
+  --ok: rgb(0 113 49);
+  --warn: rgb(126 84 0);
+  --danger: rgb(157 52 59);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: rgb(11 14 23);
+    --surface: rgb(20 26 41);
+    --hover: rgb(31 39 58);
+    --edge: rgb(148 161 190 / 0.35);
+    --accent: rgb(128 158 255);
+    --on-accent: rgb(3 3 6);
+    --text: rgb(233 237 248);
+    --muted: rgb(148 161 190);
+    --ok: rgb(103 210 131);
+    --warn: rgb(239 168 49);
+    --danger: rgb(255 148 149);
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+header, main { max-width: 1240px; margin: 0 auto; padding: 0 24px; }
+header { padding-top: 24px; }
+main { padding-bottom: 48px; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 17px; margin: 0; }
+h3 { font-size: 14px; margin: 0; }
+p { margin: 4px 0 12px; }
+.muted { color: var(--muted); }
+.ok { color: var(--ok); }
+.warn { color: var(--warn); }
+.danger { color: var(--danger); }
+code, pre, .mono { font-family: ui-monospace, monospace; font-size: 12.5px; overflow-wrap: anywhere; }
+[role="tablist"] { display: flex; gap: 4px; border-bottom: 1px solid var(--edge); margin: 12px 0 20px; }
+[role="tab"] { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 8px 12px; }
+[role="tab"][aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+button, select, input { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--edge); border-radius: 8px; padding: 5px 10px; }
+button { cursor: pointer; }
+button:hover:enabled, select:hover { background: var(--hover); }
+button:disabled { opacity: 0.55; cursor: default; }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.actions { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+#result { position: sticky; top: 16px; }
+fieldset, .card { border: 1px solid var(--edge); border-radius: 12px; background: var(--surface); padding: 12px 16px; margin: 0 0 16px; min-width: 0; }
+legend { font-weight: 600; padding: 0 6px; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 230px); gap: 12px; align-items: center; padding: 6px 0; }
+.field + .field { border-top: 1px solid var(--edge); }
+.field small { display: block; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 4px 12px; }
+.checks input { margin-right: 6px; }
+.note, #check > div, #changes > div { border: 1px solid var(--edge); border-radius: 12px; padding: 8px 12px; margin: 0 0 12px; background: var(--surface); }
+.note.danger, .danger-edge { border-color: var(--danger) !important; }
+.warn-edge { border-color: var(--warn) !important; }
+ul { margin: 4px 0; padding-left: 20px; }
+li { overflow-wrap: anywhere; }
+pre { background: var(--surface); border: 1px solid var(--edge); border-radius: 12px; padding: 12px; margin: 0 0 16px; max-height: 44vh; overflow: auto; white-space: pre-wrap; }
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; background: var(--surface); }
+th, td { text-align: left; vertical-align: top; padding: 6px 10px; border-bottom: 1px solid var(--edge); overflow-wrap: anywhere; }
+th { color: var(--muted); font-weight: 500; }
+td.time { white-space: nowrap; }
+@media (max-width: 860px) {
+  .columns { grid-template-columns: minmax(0, 1fr); }
+  #result { position: static; }
+}

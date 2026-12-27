@@ -220,6 +220,15 @@ describe("terminal pill copy", () => {
     });
   });
 
+  it("names a saved launcher's session by its label, and never calls it an idle shell", () => {
+    const sessions: PillSession[] = [
+      { key: "c", repoPath: "/r", label: "Aider", launcher: "shell", customLauncher: true, status: "running", canReveal: true },
+    ];
+    const activity = { c: { process: "aider", busy: false, jobs: false, cwd: null, repo_dir: null } };
+    const view = terminalPillView(sessions, { open: true, repoPath: "/r", activity });
+    expect(view.sessions[0]).toMatchObject({ agentLabel: "Aider", launcherKind: "shell", phrase: null });
+  });
+
   it("never mislabels agent CLIs as Unix shell Background job or Idle, and collapses generic default OSC titles", () => {
     const ctx = (process: string, busyFlag: boolean, jobsFlag: boolean): TerminalContext => ({
       process,
@@ -237,6 +246,9 @@ describe("terminal pill copy", () => {
     expect(activityPhrase("running", ctx("claude", false, true))).toBeNull();
     expect(activityPhrase("running", ctx("claude", false, false))).toBeNull();
     // Genuine Unix shell background job and foreground subcommands remain distinct
+    // A launcher saved in Settings is the root process of a `shell` session.
+    expect(activityPhrase("running", ctx("aider", false, false), "shell", true)).toBeNull();
+    expect(activityPhrase("running", ctx("aider", false, true), "shell", true)).toBeNull();
     expect(activityPhrase("running", ctx("zsh", false, true), "shell")).toBe("Background job");
     expect(activityPhrase("running", ctx("claude", true, true), "shell")).toBe("claude");
     expect(activityPhrase("running", ctx("cargo", true, true), "claude")).toBe("cargo");

@@ -699,6 +699,41 @@ fn host_uid() -> u32 {
     0
 }
 
+/// The folders where Waylode's own sockets are, the terminal host's and the
+/// daemon's among them. A peer with the same uid is served there, so a contained
+/// session that reached one could ask the host for a shell that is not contained.
+///
+/// Under `/run/user/<uid>` only while `XDG_RUNTIME_DIR` says so: without it they
+/// are in the state folder, and `WAYLODE_RUNTIME_DIR` or `WAYLODE_HOME` puts them
+/// anywhere. `path_layout::lock_dir` is where a host started without
+/// `XDG_RUNTIME_DIR` has them when this process has it set.
+///
+/// A folder that a writable root is in is left out: masked, it would hide the
+/// checkout. The terminal host's own folder is named besides, so it still counts.
+#[cfg(unix)]
+fn own_socket_dirs(writable: &[PathBuf]) -> Vec<PathBuf> {
+    use crate::path_layout::{lock_dir, runtime_dir};
+    use crate::terminal::host::{default_dir, earlier_dirs};
+    let earlier = earlier_dirs();
+    let mut dirs: Vec<PathBuf> = [runtime_dir(), lock_dir(), default_dir()]
+        .into_iter()
+        .flatten()
+        .chain(earlier.dirs)
+        .chain(earlier.unusable.into_iter().map(|(dir, _)| dir))
+        .collect();
+    dirs.retain(|dir| {
+        let dir = canonicalize_for_sandbox(dir);
+        !writable.iter().any(|root| root.starts_with(&dir))
+    });
+    dirs
+}
+
+/// Windows has no bwrap and no terminal host.
+#[cfg(not(unix))]
+fn own_socket_dirs(_writable: &[PathBuf]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// bwrap arguments hiding the host's credential-broker sockets under `root`
 /// (`/` in production; a fixture tree in tests).
 ///
@@ -709,16 +744,17 @@ fn host_uid() -> u32 {
 /// stay connectable. So: an empty tmpfs over `/run/user/<uid>` and `/run/dbus`
 /// (`/run/user` itself stays), and `/dev/null` over each Docker socket path,
 /// resolved through symlinks first (`/var/run` is `../run`) so one socket is
-/// masked once. A path that does not exist is skipped: bwrap cannot create a
-/// mount point under the read-only root and would abort the launch.
-fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
+/// masked once. `own` ([`own_socket_dirs`]) gets an empty tmpfs too. A path that
+/// does not exist is skipped: bwrap cannot create a mount point under the
+/// read-only root and would abort the launch.
+fn host_broker_mask_args(root: &Path, uid: u32, own: &[PathBuf]) -> Vec<String> {
     let at = |rel: &str| root.join(rel.trim_start_matches('/'));
     let dirs = [at(&format!("run/user/{uid}")), at("run/dbus")];
     let sockets = [at("var/run/docker.sock"), at("run/docker.sock")];
     let mut seen = BTreeSet::new();
     let mut args = Vec::new();
-    for dir in dirs {
-        let canon = canonicalize_for_sandbox(&dir);
+    for dir in dirs.iter().chain(own) {
+        let canon = canonicalize_for_sandbox(dir);
         if canon.is_dir() && seen.insert(canon.clone()) {
             args.extend(["--tmpfs".to_owned(), canon.to_string_lossy().into_owned()]);
         }
@@ -957,7 +993,11 @@ where
         bwrap.extend([how.to_owned(), s.clone(), s]);
     }
 
-    bwrap.extend(host_broker_mask_args(Path::new("/"), host_uid()));
+    bwrap.extend(host_broker_mask_args(
+        Path::new("/"),
+        host_uid(),
+        &own_socket_dirs(&writable),
+    ));
 
     // Mask protected home directories (`~/.ssh`, `~/.aws`, ...) and regular secret files,
     // skipping nonexistent paths so bwrap never aborts on absent optional dotfiles.
@@ -2673,7 +2713,7 @@ mod tests {
         std::fs::create_dir_all(root.join("var")).unwrap();
         std::os::unix::fs::symlink("../run", root.join("var/run")).unwrap();
 
-        let args = host_broker_mask_args(&root, 1234);
+        let args = host_broker_mask_args(&root, 1234, &[]);
         let run_user = root.join("run/user/1234").to_string_lossy().into_owned();
         let dbus = root.join("run/dbus").to_string_lossy().into_owned();
         let docker = root.join("run/docker.sock").to_string_lossy().into_owned();
@@ -2691,7 +2731,83 @@ mod tests {
             .any(|a| a.ends_with("/run/user") || a.ends_with("/4321")));
 
         let empty = tempfile::tempdir().unwrap();
-        assert!(host_broker_mask_args(empty.path(), 1234).is_empty());
+        assert!(host_broker_mask_args(empty.path(), 1234, &[]).is_empty());
+    }
+
+    /// The terminal host serves any peer with the same uid, so its socket must not
+    /// be there for a contained session wherever the environment puts it. Only
+    /// `/run/user/<uid>` was masked, which is not where it is without
+    /// `XDG_RUNTIME_DIR` or with a folder of the person's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_masks_waylodes_own_sockets_wherever_the_environment_puts_them() {
+        use crate::path_layout::{
+            WAYLODE_CONFIG_DIR_ENV, WAYLODE_HOME_ENV, WAYLODE_RUNTIME_DIR_ENV,
+            WAYLODE_STATE_DIR_ENV,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bind = || {
+            crate::test_support::env::bind_env(&serial)
+                .remove(WAYLODE_HOME_ENV)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .remove("XDG_RUNTIME_DIR")
+                .set("HOME", &root)
+                .set("XDG_CONFIG_HOME", root.join("settings"))
+                .set("XDG_STATE_HOME", root.join("state"))
+        };
+        let masks = |checkout: &Path| -> Vec<PathBuf> {
+            let mut spec = sample_spec(checkout, &checkout.join(".git"), &root.join("ssh"));
+            spec.egress.mode = EgressMode::Open;
+            build_linux_bwrap_args("/bin/sh", &[], &spec)
+                .unwrap()
+                .windows(2)
+                .filter(|w| w[0] == "--tmpfs")
+                .map(|w| PathBuf::from(&w[1]))
+                .collect()
+        };
+
+        // No runtime folder from the session: they are in the state folder. The
+        // hosts of earlier versions are in the settings folders.
+        let state_run = root.join("state/waylode/run");
+        let earlier = root.join("settings/waylode/pty-host");
+        let legacy = root.join("settings/gitpulse/pty-host");
+        {
+            let _env = bind();
+            assert_eq!(crate::path_layout::runtime_dir(), Some(state_run.clone()));
+            for dir in [&state_run, &earlier, &legacy] {
+                assert!(!masks(&repo).contains(dir), "{dir:?} is not there yet");
+                std::fs::create_dir_all(dir).unwrap();
+                assert!(masks(&repo).contains(dir), "{dir:?}: {:?}", masks(&repo));
+            }
+        }
+
+        // One this process has, and a host started without it does not.
+        let session = root.join("session/waylode");
+        std::fs::create_dir_all(&session).unwrap();
+        {
+            let _env = bind().set("XDG_RUNTIME_DIR", root.join("session"));
+            let masked = masks(&repo);
+            assert!(masked.contains(&session), "{masked:?}");
+            assert!(masked.contains(&state_run), "{masked:?}");
+        }
+
+        // One the person named. A checkout inside it stays, the sockets do not.
+        let own = root.join("own");
+        let hosts = own.join("pty-host");
+        let inside = own.join("repo");
+        std::fs::create_dir_all(&hosts).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let _env = bind().set(WAYLODE_RUNTIME_DIR_ENV, &own);
+        assert!(masks(&repo).contains(&own), "{:?}", masks(&repo));
+        let masked = masks(&inside);
+        assert!(!masked.contains(&own), "{masked:?}");
+        assert!(masked.contains(&hosts), "{masked:?}");
     }
 
     /// Only `.git/hooks` and `.git/config` were mounted, so `mv .git old && git

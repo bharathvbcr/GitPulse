@@ -59,18 +59,21 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { toastStore } from "../stores/toastStore";
   import { formatError } from "../ui/formatError";
-  import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "../files/explorerFolder";
-  import { listFolderFiles } from "../files/repoListing";
+  import { openFileInCode, openFolderInCode, showExplorerPage } from "../files/openInCode";
   import { worktreeSetupNotices } from "../branches/types";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import {
     TERMINAL_DOCK_BOUNDS,
     TERMINAL_DOCK_MAX_HEIGHT,
     TERMINAL_DOCK_MIN_HEIGHT,
+    TERMINAL_DOCK_MIN_WIDTH,
     TERMINAL_DOCK_RESIZE_STEP,
+    TERMINAL_DOCK_WIDTH_BOUNDS,
     clampTerminalDockHeight,
     fitTerminalDockHeight,
     renderedTerminalDockCssHeight,
+    renderedTerminalDockCssWidth,
+    terminalDockWidthCeiling,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -78,10 +81,9 @@
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-  import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
-  import { nudgedPaneHeight, startPaneDrag } from "../ui/paneHeight";
+  import { nudgedPaneHeight, nudgedPaneWidth, startPaneDrag } from "../ui/paneHeight";
   import { panelModes } from "../ui/panelMode";
   import { LAYERS } from "../ui/layers";
   import { floatingPanelDismiss, isWindowDragDoubleClick, pageDoubleClickHidesPanel } from "../ui/panelDismiss";
@@ -340,11 +342,9 @@
     onDismiss: () => onClose(),
   });
 
-  function openInCodeView(path: string, line: number | null) {
-    clearExplorerBrowseFolder();
-    requestReveal(path, line, null);
-    repoStore.selectFilePath(path);
-    repoStore.setActiveTab("code");
+  async function openInCodeView(path: string, line: number | null, column: number | null = null, keep = false) {
+    const root = get(currentRepoPath);
+    if (root) await openExternalInCodeView(root, path, line, false, column, keep);
   }
 
   /**
@@ -357,40 +357,16 @@
     filePath: string,
     line: number | null,
     folderMode: boolean,
+    column: number | null = null,
+    keep = false,
   ): Promise<void> {
     if (!rootPath || !filePath) return;
-    if (folderMode) {
-      try {
-        const listing = await listFolderFiles(rootPath);
-        repoStore.selectFilePath(null);
-        setExplorerBrowseFolder({
-          folderPath: listing.folderPath,
-          sourceRepoPath: $currentRepoPath,
-          truncated: listing.truncated,
-        });
-        if (line !== null) requestReveal(filePath, line, null);
-        repoStore.selectFilePath(filePath);
-        repoStore.setActiveTab("code", "explorer");
-      } catch (err: unknown) {
-        toastStore.error(formatError(err));
-      }
-      return;
+    try {
+      if (folderMode) await openFolderInCode(rootPath, filePath, line);
+      else await openFileInCode({ root: rootPath, path: filePath, line, column, keep });
+    } catch (err: unknown) {
+      toastStore.error(formatError(err));
     }
-    const opened = await repoStore.openRepo(rootPath);
-    if (!opened) return;
-    const activePath = get(currentRepoPath);
-    if (!activePath || !sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })) {
-      return;
-    }
-    clearExplorerBrowseFolder();
-    if (line !== null) requestReveal(filePath, line, null);
-    repoStore.selectFilePath(filePath);
-    repoStore.setActiveTab("code", "explorer");
-  }
-
-  /** The docked Explorer's way to the full Explorer page. */
-  function openExplorerPage() {
-    repoStore.setActiveTab("code", "explorer");
   }
 
   async function addAgentWorktree(
@@ -428,8 +404,9 @@
 
   let host: HTMLDivElement | undefined = $state();
   let dragging = $state(false);
-  /** Height of the column the dock shares with the view, for the ceiling. */
+  /** Size of the column (or row) the dock shares with the view, for the ceiling. */
   let containerHeight = $state(0);
+  let containerWidth = $state(0);
   /**
    * The height a pointer drag is asking for, held locally until the drag ends.
    *
@@ -440,6 +417,12 @@
    * Null whenever no drag is in flight; the keyboard path never uses it.
    */
   let dragHeight = $state<number | null>(null);
+  /** The same for a dock at the right, which is resized by its left edge. */
+  let dragWidth = $state<number | null>(null);
+  /** The box's width as laid out: the automatic one is a share of the window. */
+  let renderedWidth = $state(0);
+  // A floating dock covers the bottom of the view whichever side is chosen.
+  let atSide = $derived(!overlay && $interfaceStore.terminalDockPosition === "right");
 
   // The stored height is a request; what renders also respects the room the
   // window actually has, so a dock sized on a large display cannot swallow
@@ -459,6 +442,9 @@
   // the layout pass, so a window resize moves its height with its width (one fit).
   let cssHeight = $derived(
     renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
+  );
+  let cssWidth = $derived(
+    renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth),
   );
 
   /*
@@ -489,10 +475,21 @@
     if (!parent || typeof ResizeObserver === "undefined") return;
     return observeResize(parent, ([entry]) => {
       containerHeight = entry.contentRect.height;
+      containerWidth = entry.contentRect.width;
+    });
+  });
+
+  // Only the separator's reported value needs this; the box is sized by CSS.
+  $effect(() => {
+    const el = host;
+    if (!el || !atSide || typeof ResizeObserver === "undefined") return;
+    return observeResize(el, () => {
+      if (el.offsetWidth > 0) renderedWidth = el.offsetWidth;
     });
   });
 
   function startDrag(event: PointerEvent) {
+    if (atSide) return startSideDrag(event);
     const startHeight = height;
     // The capture, the inverted delta and the clamp are ui/paneHeight's, shared
     // with the commit details pane; the release commits what the drag showed.
@@ -511,6 +508,28 @@
     dragging = true;
   }
 
+  /** `startDrag` for a dock at the right, from the width on screen. */
+  function startSideDrag(event: PointerEvent) {
+    const startWidth = host?.offsetWidth ?? 0;
+    const started = startPaneDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {
+      onHeight: (px) => (dragWidth = px),
+      onEnd: () => {
+        commitDragWidth();
+        dragging = false;
+      },
+    }, "left");
+    if (!started) return;
+    dragWidth = expanded ? startWidth : null;
+    expanded = false;
+    dragging = true;
+  }
+
+  function commitDragWidth() {
+    if (dragWidth === null) return;
+    interfaceStore.setTerminalDockWidth(dragWidth);
+    dragWidth = null;
+  }
+
   /** One store write per drag, not one per pointermove. */
   function commitDragHeight() {
     if (dragHeight === null) return;
@@ -519,6 +538,14 @@
   }
 
   function handleSeparatorKey(event: KeyboardEvent) {
+    if (atSide) {
+      const nextWidth = nudgedPaneWidth(event.key, host?.offsetWidth ?? 0, TERMINAL_DOCK_RESIZE_STEP);
+      if (nextWidth === null) return;
+      if (expanded) expanded = false;
+      event.preventDefault();
+      interfaceStore.setTerminalDockWidth(nextWidth);
+      return;
+    }
     const currentHeight = height;
     const next = nudgedPaneHeight(event.key, currentHeight, TERMINAL_DOCK_RESIZE_STEP);
     if (next === null) return;
@@ -529,8 +556,9 @@
 
   onDestroy(() => {
     if (leaveTimer) clearTimeout(leaveTimer);
-    // A dock torn down mid-drag still keeps the height the reader chose.
+    // A dock torn down mid-drag still keeps the size the reader chose.
     commitDragHeight();
+    commitDragWidth();
     dragging = false;
   });
 </script>
@@ -546,10 +574,10 @@
     bind:this={host}
     use:popover={dockDismissOptions}
     class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
-    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
-    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class:h-full={atSide}
+    class:gp-pane={atSide}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{atSide ? `width: ${cssWidth}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock
@@ -558,7 +586,7 @@
   >
   <div
     bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
+    class="gp-dock-motion flex {atSide ? 'flex-row' : 'flex-col'} flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
     style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
     data-dock-sheet
     data-phase={phase}
@@ -572,20 +600,21 @@
          as non-interactive. -->
     <div
       role="separator"
-      aria-orientation="horizontal"
+      aria-orientation={atSide ? "vertical" : "horizontal"}
       aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
-      title="Drag to resize · ↑/↓ to nudge"
+      aria-valuenow={atSide ? renderedWidth : height}
+      aria-valuemin={atSide ? TERMINAL_DOCK_MIN_WIDTH : TERMINAL_DOCK_MIN_HEIGHT}
+      aria-valuemax={atSide ? terminalDockWidthCeiling(containerWidth, expanded) : heightCeiling}
+      title={atSide ? "Drag to resize · ←/→ to nudge" : "Drag to resize · ↑/↓ to nudge"}
       tabindex="0"
       onpointerdown={startDrag}
       onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+      class="{atSide ? 'w-1.5 cursor-col-resize' : 'h-1.5 cursor-row-resize'} shrink-0 hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
         ? 'bg-accent/50'
         : ''}"
     ></div>
 
+    <div class="flex flex-col flex-1 min-w-0 min-h-0">
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
       <PanelBottom size={12} class="text-accent shrink-0" />
@@ -627,7 +656,7 @@
               onGoToSession: goToSession,
               onOpenInCodeView: openInCodeView,
               onOpenExternalInCodeView: openExternalInCodeView,
-              onOpenExplorerPage: openExplorerPage,
+              onOpenExplorerPage: showExplorerPage,
               onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
                 addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
               checkouts: $repoStore.openTabs,
@@ -635,6 +664,7 @@
           />
         </div>
       {/each}
+    </div>
     </div>
   </div>
   </div>

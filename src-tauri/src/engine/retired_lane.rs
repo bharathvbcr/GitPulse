@@ -44,7 +44,7 @@ use crate::engine::repo_op::parked_in;
 use crate::engine::turn_checkpoint::commit_tree_and_parent;
 use crate::engine::worktree::{
     files_set_aside, find_own_worktree_record, is_runtime_state_artifact_path,
-    remove_worktree_after_look, remove_worktree_argv, still_listed,
+    remove_worktree_after_look, remove_worktree_argv, run_pre_remove_hook, still_listed,
     user_changed_paths_before_removal, WorktreeRemoval,
 };
 use crate::harness::GateArgv;
@@ -1051,6 +1051,9 @@ fn save_and_remove_worktree_with(
         |why: String| format!("This lane stays, because its work could not be saved: {why}");
     // Why the last round has to be repeated.
     let mut again = String::new();
+    // What the repository's `pre_remove` hook left to say. It runs in one round
+    // only: what it changes in the lane is saved in the next.
+    let mut hook = None;
     for _ in 0..MAX_ROUNDS {
         refuse_set_aside(repo, lane)?;
         wait_until_free(Path::new(lane.worktree_path), working_in, wait)?;
@@ -1067,6 +1070,10 @@ fn save_and_remove_worktree_with(
         }
         gate(&remove_worktree_argv(lane.worktree_path, force).args())
             .map_err(CommandError::into_message)?;
+        if hook.is_none() {
+            let ran = run_pre_remove_hook(repo, lane.worktree_path, force, &mut |_| Ok(()));
+            hook = Some(ran.map_err(CommandError::into_message)?);
+        }
         again.clear();
         let removed = remove_worktree_after_look(repo_path, lane.worktree_path, force, &mut |at| {
             // No waiting here: the repository is locked.
@@ -1086,7 +1093,13 @@ fn save_and_remove_worktree_with(
             }
         });
         let why = match removed {
-            Ok(removal) => return Ok(removal),
+            Ok(mut removal) => {
+                if let Some(said) = hook {
+                    removal.hook_error = said.error;
+                    removal.hook_notice = said.notice;
+                }
+                return Ok(removal);
+            }
             Err(e) => e.into_message(),
         };
         // Not put back: nothing may be made of what is at the path now.
@@ -1176,6 +1189,8 @@ pub(crate) fn retire_lane(
             retired.worktree_removed = true;
             retired.errors.extend(left.cleanup_error);
             retired.errors.extend(left.sweep_problems);
+            retired.errors.extend(left.hook_error);
+            retired.errors.extend(left.hook_notice);
             let unsaved = &mut retired.unsaved;
             match delete_lane_branch(&repo, lane, unsaved, gate, &mut |argv| {
                 git_captured(&repo, argv)

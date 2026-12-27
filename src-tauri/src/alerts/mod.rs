@@ -38,6 +38,7 @@ mod limits;
 pub mod policy;
 pub mod scan;
 pub mod text;
+pub mod window_sessions;
 
 pub use intake::Offer;
 use intake::{Intake, LowGate};
@@ -600,12 +601,6 @@ struct Hub {
     intake: Intake,
     counters: Arc<Counters>,
     running: Arc<std::sync::atomic::AtomicBool>,
-    /// The sessions the renderer last reported as on screen — plural, because
-    /// a split terminal shows two at once and silencing only one of them would
-    /// be arbitrary. An empty list means "nothing reported", which is treated
-    /// as unattended: failing toward a banner is the safe direction when the
-    /// renderer is the thing that has gone quiet.
-    visible: Arc<Mutex<Vec<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
     /// What every session stands asking for, as the worker last decided it.
     /// Announcements are events, and an event emitted while no page was
@@ -626,7 +621,6 @@ pub fn start(host: Arc<dyn Host>) {
     let (intake, receiver) = Intake::channel(counters.clone());
     let intake = intake.guarded_by(host.clone());
     let bells = intake.bells();
-    let visible = Arc::new(Mutex::new(Vec::new()));
     let last_error = Arc::new(Mutex::new(None));
     let standing = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -634,7 +628,6 @@ pub fn start(host: Arc<dyn Host>) {
         intake,
         counters: counters.clone(),
         running: running.clone(),
-        visible,
         last_error: last_error.clone(),
         standing: standing.clone(),
     };
@@ -765,29 +758,6 @@ pub fn record_scan_drops(count: u64) {
             .dropped_scan
             .fetch_add(count, Ordering::Relaxed);
     }
-}
-
-/// How many on-screen sessions are tracked. A split terminal shows two; the
-/// cap is a bound on an IPC-supplied list, not a product limit.
-const MAX_VISIBLE: usize = 8;
-
-/// Reports which sessions the user can actually see.
-pub fn set_visible_sessions(keys: Vec<String>) {
-    let Some(hub) = hub() else { return };
-    if let Ok(mut slot) = hub.visible.lock() {
-        *slot = keys
-            .into_iter()
-            .filter(|key| !key.is_empty() && key.len() <= 128)
-            .take(MAX_VISIBLE)
-            .collect();
-    }
-}
-
-/// Whether the renderer says this session is on screen.
-pub fn session_is_visible(key: &str) -> bool {
-    hub()
-        .and_then(|hub| hub.visible.lock().ok())
-        .is_some_and(|visible| visible.iter().any(|seen| seen == key))
 }
 
 /// The hook's record of replies it stopped waiting for, read beside the socket

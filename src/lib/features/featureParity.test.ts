@@ -63,6 +63,7 @@ function rustIds(name: string): string[] | null {
 describe.each([
   ["KNOWN_SURFACE_FEATURES", SURFACE_FEATURES],
   ["KNOWN_HIDE_FEATURES", HIDE_FEATURES],
+  ["KNOWN_VIEW_FEATURES", FEATURE_CATALOG.filter(({ kind }) => kind === "view" || kind === "section")],
 ] as [string, readonly NamedFeature[]][])("%s parity with Rust", (name, catalog) => {
   it("lists exactly the TS catalog's ids", () => {
     const rust = rustIds(name);

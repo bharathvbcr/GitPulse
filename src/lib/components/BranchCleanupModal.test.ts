@@ -98,3 +98,18 @@ describe("BranchCleanupModal selection", () => {
     expect(source).toContain("cleanedToast(res.deleted.length, branchesToClean.length)");
   });
 });
+
+describe("BranchCleanupModal scan warnings", () => {
+  it("shows what the scan could not check above the branch list", () => {
+    // A skipped squash check leaves branches "Unmerged"; unsaid, that reads
+    // as a finding rather than a check that never ran.
+    const start = source.indexOf("{#if scanResult && scanResult.warnings.length > 0}");
+    expect(start).toBeGreaterThan(-1);
+    const notice = source.slice(start, source.indexOf("<!-- Branch Table / List -->"));
+    expect(notice).toContain("{#each scanResult.warnings as warning");
+    expect(notice).toContain("{warning}");
+    expect(notice).toContain('role="status"');
+    // It belongs to the scan tab, not to the backups list.
+    expect(start).toBeGreaterThan(source.indexOf('{#if activeTab === "clean"}'));
+  });
+});

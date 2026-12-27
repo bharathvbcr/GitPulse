@@ -18,17 +18,17 @@ interface RepoFacts {
   stashFailed: boolean;
   fetchedAt: number | null;
 }
-const { repo, plane } = await vi.hoisted(async () => {
+const { repo, plane, tabs, branches } = await vi.hoisted(async () => {
   const { writable } = await import("svelte/store");
   const facts: RepoFacts = {
     currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null,
   };
   const probes: { probes: unknown[]; scanning: boolean; readAt: number | null } = { probes: [], scanning: false, readAt: null };
-  return { repo: writable(facts), plane: writable(probes) };
+  return { repo: writable(facts), plane: writable(probes), tabs: writable<unknown[]>([]), branches: writable<unknown[]>([]) };
 });
 
 vi.mock("../stores/repoStore", () => ({
-  repoStore: { subscribe: repo.subscribe, setActiveTab: vi.fn(), fetch: vi.fn() },
+  repoStore: { subscribe: repo.subscribe, openTabs: { subscribe: tabs.subscribe }, branches: { subscribe: branches.subscribe }, fetch: vi.fn() },
 }));
 vi.mock("../agents/store", () => ({ agentPlaneStore: { subscribe: plane.subscribe } }));
 
@@ -91,7 +91,17 @@ describe("ViewBarGlance", () => {
     expect(glance()).not.toContain('data-glance="pull-request"');
     repo.update((s) => ({ ...s, currentBranch: "feat/cache", currentPath: "/r/elsewhere" }));
     expect(glance()).not.toContain('data-glance="pull-request"');
-    expect(source).toContain('repoStore.setActiveTab("work", "remote")');
+  });
+
+  it("opens the pull request it names, and carries its hover card", () => {
+    notePullRequests("/r/glance", context([{
+      number: 9, title: "t", state: "OPEN", head_ref: "feat/cache", base_ref: "main", url: "u", is_draft: false,
+      ci_status: "success", created_at: "", updated_at: "", review_decision: "", first_review_at: "",
+    }]));
+    const tag = chip(glance(), "pull-request");
+    expect(tag).toContain('data-tip-pr="9"');
+    expect(tag).toContain('data-tip-pr-repo="/r/glance"');
+    expect(source).toContain("openPullRequest(branchPr.number, { repoPath, url: branchPr.url })");
   });
 
   it("shows overlapping files from the snapshot the Agents sweep already took, dated by that sweep, opening Agents", () => {

@@ -683,7 +683,7 @@ describe("[Tier 1] [R3] F5 — Overview Direct Conflicts & Resolve Visibility", 
     const paneHtml = render(WorkOverviewPane, {
       props: { loadConflict: () => new Promise<never>(() => {}) },
     }).body;
-    expect(paneHtml).toContain('aria-label="Overview"');
+    expect(paneHtml).toContain('aria-label="Dashboard"');
     expect(paneHtml).toContain(`data-overview-layout="overview"`);
 
     const editorHtml = render(ConflictEditor).body;

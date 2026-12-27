@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+import { pullRequestFixture } from "../github/pullRequestFixture";
 import { interfaceStore } from "../stores/interfaceStore";
 
 const row: VisualCommitRow = {
@@ -32,6 +33,15 @@ const mergeTarget: VisualCommitRow = {
 };
 
 describe("GraphNodeTooltip", () => {
+  it("names the commit's pull request in one line, with nothing to click", () => {
+    const pr = pullRequestFixture();
+    const { body } = render(GraphNodeTooltip, {
+      props: { row, pullRequest: { number: pr.number, pr, isHead: true } },
+    });
+    expect(body).toContain("Head of pull request #12: Add search (checks passed)");
+    expect(body).not.toMatch(/<(a|button)\b/);
+  });
+
   it("shows the commit details and refs needed to identify a branch node", () => {
     const { body } = render(GraphNodeTooltip, {
       props: {

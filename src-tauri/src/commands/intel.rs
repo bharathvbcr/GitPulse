@@ -515,6 +515,40 @@ pub async fn cmd_fleet_record_metrics(
     .await
 }
 
+/// Post a note/comment on a GitLab MR or Bitbucket PR. `repo` is the target the
+/// person chose, which can be another repository than the open one; `repo_path`
+/// is the open one, whose policy judges the write and whose ledger records it.
+#[tauri::command(async)]
+pub async fn cmd_forge_post_note(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    body: String,
+) -> Result<Guarded<crate::github::forge::ForgeNoteReceipt>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, forge_post_note_argv, gitlab::GitLabProvider,
+            validate_forge_note_body, ForgeKind, ForgeProvider,
+        };
+        validate_forge_note_body(&body)?;
+        let argv_owned = forge_post_note_argv(&repo, pr_number)?;
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        validate_repo(&repo_path)?;
+        let policy = guard(&repo_path, &refs)?;
+        let output = match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body)?,
+            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body)?,
+            ForgeKind::GitHub => {
+                return Err(CommandError::plain(
+                    "Use GitHub CLI actions for GitHub pull requests.",
+                ))
+            }
+        };
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod payload_cap_tests {
     use super::*;
@@ -653,28 +687,6 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
-#[tauri::command(async)]
-pub async fn cmd_forge_post_note(
-    repo: crate::github::forge::ForgeRepoRef,
-    pr_number: u64,
-    body: String,
-) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
-    off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
-    })
-    .await
-}
-
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(
@@ -704,4 +716,38 @@ pub async fn cmd_tracker_import_jira(
         )
     })
     .await
+}
+
+/// Where a forge or tracker token would come from now. Never returns the token.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_status(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::credentials::token_status(provider, site.as_deref()))
+        .await
+}
+
+/// Saves a forge or tracker token in the OS credential store.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_save(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+    token: String,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    let token = zeroize::Zeroizing::new(token);
+    off_thread(move || {
+        crate::github::forge::credentials::save_token(provider, site.as_deref(), &token)
+    })
+    .await
+}
+
+/// Removes a saved forge or tracker token from the OS credential store.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_delete(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::credentials::delete_token(provider, site.as_deref()))
+        .await
 }

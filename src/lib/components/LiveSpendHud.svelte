@@ -10,6 +10,7 @@
     fetchSpendSummaryWhenReady,
     formatCompactTokens,
     formatUsd,
+    SPEND_BREAKERS_UPDATED_EVENT,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
@@ -21,11 +22,14 @@
   let {
     variant = "statusbar",
     repoPath = null,
+    sessionIds = undefined,
     runTokens = null,
     model = null,
   }: {
     variant?: "statusbar" | "terminal" | "run";
     repoPath?: string | null;
+    /** The `run` variant counts only these sessions of the summary. */
+    sessionIds?: readonly string[];
     runTokens?: TokenTotals | null;
     model?: string | null;
   } = $props();
@@ -52,12 +56,18 @@
       summary = null;
       return;
     }
+    // Caps saved in Settings change the verdict without any new spend.
+    const onBreakersUpdated = () => {
+      void refreshSpend(repo);
+    };
+    window.addEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     if (isMainReady()) {
       untrack(() => {
         void refreshSpend(repo);
       });
       return () => {
         ++fetchSeq;
+        window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
       };
     }
     const cancelIdle = deferUntilMainReadyIdle(() => {
@@ -66,6 +76,7 @@
     return () => {
       ++fetchSeq;
       cancelIdle();
+      window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     };
   });
 
@@ -73,6 +84,8 @@
 
   const hud = $derived(
     computeLiveSpendHud({
+      variant,
+      sessionIds,
       summary,
       maviSummaries,
       runTokens,

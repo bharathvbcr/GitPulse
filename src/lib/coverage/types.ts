@@ -39,6 +39,8 @@ export interface CoverageArtifact {
   unresolved_files?: number;
   /** Hit lines past the end of their source file, dropped. Absent on older reports. */
   lines_past_eof?: number;
+  /** When the report file was last written, in Unix epoch milliseconds. Absent when unknown. */
+  modified_at_ms?: number;
 }
 
 export interface FileCoverageSummary {
@@ -86,6 +88,42 @@ export interface CoverageScanLimit {
   total: number;
 }
 
+/**
+ * `stale`: edited after the report that measured it was written.
+ * `unmeasured`: no report measured any of the changed lines.
+ */
+export type DiffCoverageVerdict = "verified" | "partial" | "stale" | "unmeasured";
+
+/** One tracked file with uncommitted edits. Mirrors the Rust `ChangedFileCoverage`. */
+export interface ChangedFileCoverage {
+  path: string;
+  language: string;
+  color_hex: string;
+  verdict: DiffCoverageVerdict;
+  /** Added and modified lines, instrumented or not. */
+  changed_lines_total: number;
+  /** Those a report measured. */
+  changed_lines_found: number;
+  changed_lines_hit: number;
+  changed_percentage: number;
+  /** A bounded prefix of the changed line numbers. */
+  changed_lines?: number[];
+  /** Whole-file totals of the report a stale file has outlived. */
+  baseline?: CoverageTotals;
+}
+
+export interface DiffCoverageSummary {
+  files: ChangedFileCoverage[];
+  changed_lines_found: number;
+  changed_lines_hit: number;
+  percentage: number;
+  verified_files: number;
+  partial_files: number;
+  stale_files: number;
+  unmeasured_files: number;
+  truncated: boolean;
+}
+
 export interface CoverageReport {
   families: CoverageFamilyStatus[];
   languages: CoverageLanguageSplit[];
@@ -106,4 +144,9 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /**
+   * Coverage of uncommitted edits to tracked files. Absent when the diff could
+   * not be read, which is not "nothing was edited".
+   */
+  diff_coverage?: DiffCoverageSummary;
 }

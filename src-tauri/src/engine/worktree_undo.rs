@@ -22,7 +22,7 @@
 
 use super::git_cli::{git_captured_inner, git_text};
 use super::process::MAX_OUTPUT_BYTES;
-use super::worktree::{remove_worktree, remove_worktree_argv, WorktreeRemoval};
+use super::worktree::{remove_worktree_after_check, remove_worktree_argv, WorktreeRemoval};
 use crate::harness::HostCommand;
 use crate::ipc_error::CommandError;
 use std::path::Path;
@@ -235,16 +235,21 @@ pub(crate) fn undo_new_worktree(
     }
     gate(&remove_worktree_argv(&made.path, false))
         .map_err(|why| CommandError::plain(format!("removing it was refused: {why}")))?;
-    let foreign = made.foreign_ignored().map_err(|error| {
-        error.wrap(|why| format!("its ignored files could not be listed: {why}"))
-    })?;
-    if !foreign.is_empty() {
-        return Err(CommandError::plain(format!(
+    let refuse_foreign = || -> Result<(), CommandError> {
+        let foreign = made.foreign_ignored().map_err(|error| {
+            error.wrap(|why| format!("its ignored files could not be listed: {why}"))
+        })?;
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        Err(CommandError::plain(format!(
             "it holds ignored files Waylode did not put there: {}",
             named(&foreign)
-        )));
-    }
-    let removal = remove_worktree(repo, &made.path, false)?;
+        )))
+    };
+    refuse_foreign()?;
+    // And again last: a `pre_remove` hook can run for minutes in between.
+    let removal = remove_worktree_after_check(repo, &made.path, false, &mut |_| refuse_foreign())?;
     if made.found_dir {
         let _ = std::fs::create_dir(&made.path);
     }

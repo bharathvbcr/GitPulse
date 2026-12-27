@@ -244,7 +244,9 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
             is_detached: false,
             is_main: false,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: None,
             diff_stat: None,
             main_divergence: None,
@@ -664,6 +666,15 @@ fn merge_with_streams(
             #[cfg(test)]
             note_merge_tree_execution();
             let verdict = stream.merge_candidate_until(pairs[pair].0, pairs[pair].1, overall);
+            // Where each merge is a process of its own the refusal comes here, not
+            // at the opening. Going on would spend the other pairs on more of them.
+            if let MergeCandidate::Unknown { reason } = &verdict {
+                if crate::engine::process::is_deferred_under_load(reason) {
+                    let mut refusal = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    refusal.get_or_insert_with(|| reason.clone());
+                    return;
+                }
+            }
             merged.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(verdict);
             held = (!stream.is_spent()).then_some(stream);
         }
@@ -1950,7 +1961,9 @@ mod stream_tests {
             is_detached: false,
             is_main: true,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: Some(0),
             diff_stat: None,
             main_divergence: None,
@@ -1989,7 +2002,9 @@ mod stream_tests {
                 is_detached: false,
                 is_main: false,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: Some(usize::from(i < 5)),
                 diff_stat: None,
                 main_divergence: None,
@@ -2055,7 +2070,9 @@ mod stream_tests {
                 is_detached: false,
                 is_main: false,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: Some(0),
                 diff_stat: None,
                 main_divergence: None,
@@ -2097,7 +2114,9 @@ mod stream_tests {
             is_detached: false,
             is_main,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: Some(0),
             diff_stat: None,
             main_divergence: None,
@@ -2493,7 +2512,9 @@ mod stream_tests {
                 is_detached: false,
                 is_main: false,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: Some(0),
                 diff_stat: None,
                 main_divergence: None,
@@ -2512,7 +2533,9 @@ mod stream_tests {
             is_detached: false,
             is_main: true,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: Some(0),
             diff_stat: None,
             main_divergence: None,
@@ -2564,7 +2587,9 @@ mod stream_tests {
             is_detached: false,
             is_main: true,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: Some(0),
             diff_stat: None,
             main_divergence: None,
@@ -2604,7 +2629,9 @@ mod stream_tests {
                 is_detached: false,
                 is_main: false,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: Some(0),
                 diff_stat: None,
                 main_divergence: None,
@@ -2625,6 +2652,30 @@ mod stream_tests {
 
     #[test]
     fn merge_conflicts_within_discovers_pr_refs_and_memoizes_unchanged_pairs() {
+        // Its own process: the counter below also counts the merges of every
+        // other test that runs meanwhile.
+        const CHILD: &str = "GITPULSE_MERGE_MEMO_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "insights::merge_conflicts::stream_tests::merge_conflicts_within_discovers_pr_refs_and_memoizes_unchanged_pairs",
+            );
+            command.env(CHILD, "1");
+            let run = crate::engine::process::run_bounded_capped(
+                command,
+                "merge memo fixture",
+                Duration::from_secs(180),
+                None,
+                256 * 1024,
+            )
+            .expect("run fixture");
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.success && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
         let main = git_repo();
         let root = main.path().canonicalize().unwrap();
         write(&root, "seed.txt", "base\n");

@@ -206,6 +206,46 @@ fn a_sparse_worktree_marks_its_own_commands_and_not_the_checkout() {
     }
 }
 
+/// The command line's worktree gets every file `.worktreeinclude` names, a
+/// delegated thread's all but agents' settings.
+#[test]
+fn only_a_delegated_worktree_goes_without_agents_settings() {
+    let serial = test_serial();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+    let devmap = DevmapMode::None;
+    let seeded = |share_caches| Contents::Seeded {
+        share_caches,
+        devmap,
+    };
+    for (contents, with_settings) in [
+        (seeded(true), true),
+        (seeded(false), true),
+        (Contents::Delegated { devmap }, false),
+    ] {
+        let (_folder, repo) = repository();
+        let anchor = Path::new(&repo);
+        std::fs::write(anchor.join(".gitignore"), ".env\n.mcp.json\n").unwrap();
+        git_in(anchor, &["add", ".gitignore"]);
+        git_in(anchor, &["commit", "-q", "-m", "ignore rules"]);
+        std::fs::write(anchor.join(".worktreeinclude"), ".env\n.mcp.json\n").unwrap();
+        std::fs::write(anchor.join(".env"), "A=1").unwrap();
+        std::fs::write(anchor.join(".mcp.json"), "{}").unwrap();
+        let made = create_worktree(&NewWorktree {
+            contents,
+            ..asked(&repo)
+        })
+        .unwrap();
+        let made = Path::new(&made.path);
+        assert!(made.join(".env").is_file(), "{contents:?}");
+        assert_eq!(
+            made.join(".mcp.json").exists(),
+            with_settings,
+            "{contents:?}"
+        );
+    }
+}
+
 #[test]
 fn an_unapproved_repository_and_a_bad_branch_never_reach_the_gate() {
     let serial = test_serial();

@@ -12,6 +12,7 @@
  */
 
 import { invoke } from "../ipc/invoke";
+import { validateRemoteUrl } from "./remotes";
 
 /** Mirrors the Rust `SubmoduleState`. */
 export type SubmoduleState =
@@ -33,7 +34,8 @@ export interface SubmoduleInfo {
 
 /** Mirrors the Rust `SubmoduleChange`, an internally tagged enum. */
 export type SubmoduleChange =
-  | { kind: "update"; path: string | null; recursive: boolean }
+  | { kind: "add"; url: string; path: string; branch: string | null }
+  | { kind: "update"; path: string | null; recursive: boolean; remote?: boolean }
   | { kind: "sync"; path: string | null; recursive: boolean }
   | { kind: "deinit"; path: string; force: boolean };
 
@@ -164,9 +166,31 @@ export function blockedInitializeReason(sub: SubmoduleInfo): string | null {
   return null;
 }
 
-/** True for changes that discard a checked-out submodule's contents. */
+/**
+ * True for changes that take a submodule's checkout away from what is there: a
+ * deinit empties it, and a remote update leaves behind a commit made in it that
+ * no branch holds.
+ */
 export function isDestructiveSubmoduleChange(change: SubmoduleChange): boolean {
-  return change.kind === "deinit";
+  return change.kind === "deinit" || (change.kind === "update" && change.remote === true);
+}
+
+/** Why a submodule cannot be added as typed, or null. The backend checks again, and more. */
+export function submoduleAddProblem(url: string, path: string): string | null {
+  if (!url.trim()) return "Enter a URL for the submodule.";
+  const badUrl = validateRemoteUrl(url);
+  if (badUrl) return badUrl;
+  const target = path.trim();
+  if (!target) return "Enter a folder for the submodule.";
+  if (target.startsWith("-")) return "The folder cannot start with '-'.";
+  if (/^([/\\]|[a-zA-Z]:)/.test(target)) return "The folder must be relative to the repository.";
+  if (target.split(/[/\\]/).includes("..")) return "The folder must be inside the repository.";
+  return null;
+}
+
+/** Whether there is a checkout to move and a URL to fetch its newer commits from. */
+export function canUpdateFromRemote(sub: SubmoduleInfo): boolean {
+  return canSync(sub) && (sub.state === "UpToDate" || sub.state === "CommitDiffers");
 }
 
 /**
@@ -189,7 +213,13 @@ export function canSync(sub: SubmoduleInfo): boolean {
 
 export function submoduleChangeConsequence(change: SubmoduleChange): string {
   switch (change.kind) {
+    case "add":
+      return `Clones ${change.url} into '${change.path}' and stages it with its .gitmodules entry.`;
     case "update":
+      if (change.remote) {
+        const what = change.path ? `'${change.path}'` : "every submodule";
+        return `Fetches ${what} and checks out the newest commit of the branch it follows. This repository then shows it as moved until you commit. A commit made inside it that is on no branch is left behind.`;
+      }
       return change.path
         ? "Clones and checks out this submodule at the commit this repository records."
         : "Clones and checks out every submodule at the commits this repository records.";

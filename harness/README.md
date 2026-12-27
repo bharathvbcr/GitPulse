@@ -214,6 +214,17 @@ must not open storage, and Manvi must observe a native task revision change and
 refuse a stale generation before provider resolution. It does not launch the
 installed desktop app or evaluate a live model.
 
+## The Code page's editor
+
+`editor-groups.html` drives editor groups and tabs: splitting, dragging, closing
+and reopening, diff tabs, one draft shown in two groups, and the files list's
+"Open changes" and "Open to the side". `editor-margin.html` drives what stands
+around the open file: change marks and blame beside the code, the overview,
+the language checks and their fixes, and the file's own history with old
+versions read in place. Both use a mocked host: the language rules and `git`
+are checked by the Rust tests, not here. Open `editor-margin.html#shot` to look at
+the page without running the checks.
+
 ## Blame and its code-age timeline
 
 Run `bun run test:browser -- --harness blame`, or
@@ -607,6 +618,22 @@ One idle on-screen pane and five docks, on the real pool and hold of the chosen 
 loss the engine forced, with the pane it hit, and the idle pane's final renderer. Check the machine's load first
 (under 30), and run it with the page otherwise idle and with steady output into the shown dock. `--phases 2:16`
 is a smoke run.
+
+## Mavi: delegating and handing over
+
+`harness/mavi.html` draws the real Mavi view over a simulated host
+(`maviFixture.ts`); `?scenario=` picks what it shows. `?check=1` runs
+`maviChecks.ts` over the "delegations" scenario: where the keyboard lands after
+`/delegate`, `/continue` and `/end`, which agents can be chosen, that "Delegate
+anyway" sends only what was refused, what Remove, End and Continue say while
+delegated threads run or their list cannot be read, and that a hand-over ends
+one agent and starts the other with a recap that is not sent. The Agents window
+part mounts only its Mavi table, not the whole window.
+
+```bash
+node scripts/browser-regressions.mjs --harness mavi
+```
+
 ## Host load: Settings and Health
 
 `harness/settings.html` and `harness/health.html` render the governor's UI

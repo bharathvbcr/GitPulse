@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { parsePullRequestNumber } from "../github/pullRequestRefs";
+
 /** Minimal attribute surface shared by real Elements and test fixtures. */
 export interface TipHost {
   getAttribute(qualifiedName: string): string | null;
@@ -14,7 +16,7 @@ export interface TipHost {
  * renderer and the resolver cannot drift onto different selectors — a guide
  * card that the hover never finds is a labelled tab that still looks empty.
  */
-export const TOOLTIP_ANCHOR_SELECTOR = "[title], [data-tip-text], [data-tip-guide]";
+export const TOOLTIP_ANCHOR_SELECTOR = "[title], [data-tip-text], [data-tip-guide], [data-tip-pr]";
 
 /** Pointer/focus target that can resolve a global-tooltip anchor. */
 export interface TooltipPointerTarget extends TipHost {
@@ -83,6 +85,23 @@ export function tipGuideOf(el: TipHost): string | null {
   if (key === null) return null;
   const trimmed = key.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+/** A pull request named by an anchor: `data-tip-pr` and the checkout it speaks about. */
+export interface TipPullRequest {
+  readonly repoPath: string;
+  readonly number: number;
+}
+
+/**
+ * The pull request an anchor names, or null. Both attributes are needed: a
+ * number alone would be read against whichever repository is on screen, where
+ * it is another pull request.
+ */
+export function tipPullRequestOf(el: Pick<TipHost, "getAttribute">): TipPullRequest | null {
+  const number = parsePullRequestNumber(el.getAttribute("data-tip-pr"));
+  const repoPath = el.getAttribute("data-tip-pr-repo");
+  return number !== null && repoPath ? { repoPath, number } : null;
 }
 
 /**
@@ -171,13 +190,15 @@ function isSelfTitled(el: TooltipPointerTarget): boolean {
     return (
       el.hasAttribute("title") ||
       el.hasAttribute("data-tip-text") ||
-      el.hasAttribute("data-tip-guide")
+      el.hasAttribute("data-tip-guide") ||
+      el.hasAttribute("data-tip-pr")
     );
   }
   return (
     el.getAttribute("title") !== null ||
     el.getAttribute("data-tip-text") !== null ||
-    el.getAttribute("data-tip-guide") !== null
+    el.getAttribute("data-tip-guide") !== null ||
+    el.getAttribute("data-tip-pr") !== null
   );
 }
 
@@ -221,5 +242,8 @@ export function tooltipAnchorFromTarget(target: unknown): TipHost | null {
     suppressNativeTitle(el);
     return el;
   }
-  return tipTextOf(el).trim().length > 0 ? el : null;
+  // A pull-request anchor may carry a `title` as its plain fallback, for a
+  // number the last read does not list; it is migrated like any other.
+  const text = tipTextOf(el).trim();
+  return text.length > 0 || tipPullRequestOf(el) ? el : null;
 }

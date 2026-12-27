@@ -70,15 +70,6 @@ const LEASE_NET_INTERVAL: Duration = Duration::from_secs(10);
 /// in-memory ring buffer for on-demand Health / popover reads.
 pub const MAX_PULSE_HISTORY: usize = 60;
 
-/// How long an on-screen page may go without a pulse when nothing it displays
-/// changed. The moving wallpaper reads silence as "load unknown" after 10 s
-/// (`PULSE_EXPIRY_MS` in `wallpaperMotion.ts`), so [`should_emit_pulse`] alone
-/// would stop it on exactly the machines that are quiet. The longest silence is
-/// a tick held back just under this long, then one calm sleep, when active work
-/// ends at that tick.
-pub const PULSE_HEARTBEAT: Duration = Duration::from_secs(3);
-const _: () = assert!(PULSE_HEARTBEAT.as_millis() + (CALM_ACTIVE_CADENCE_MS as u128) < 10_000);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
     Normal,
@@ -1034,11 +1025,29 @@ fn disk_severity_bucket(free: Option<u64>, total: Option<u64>) -> u8 {
     }
 }
 
+/// The longest a window on screen goes without a `host-load-pulse`, however
+/// steady the host. The page counts pulses and takes `PULSE_EXPIRY_MS` of
+/// silence for a sensor that stopped (`wallpaperMotion.ts`). A pulse goes on a
+/// tick, so the longest silence is one held back just under this long and then
+/// one calm sleep; a contract test keeps that sum under the page's limit.
+pub const PULSE_RESEND_AFTER: Duration = Duration::from_millis(3_000);
+
+/// Whether a window on screen is sent `next`: it shows something `prev`, the
+/// last pulse sent, did not, or `since_sent` has reached
+/// [`PULSE_RESEND_AFTER`]. With nothing known to have been sent, it is sent.
+pub fn should_send_pulse(
+    prev: Option<&HostLoadPulse>,
+    next: &HostLoadPulse,
+    since_sent: Option<Duration>,
+) -> bool {
+    since_sent.is_none_or(|since| since >= PULSE_RESEND_AFTER) || should_emit_pulse(prev, next)
+}
+
 /// Returns `true` when `next` changes any status-bar display metric, sensor
 /// visibility/pressure state, or governor refusal / notice state relative to
-/// `prev`, so steady-state ticks emit zero redundant `host-load-pulse` IPC
-/// broadcasts while never dropping refusal notices or forced-visibility changes.
-/// The caller still repeats an unchanged pulse every [`PULSE_HEARTBEAT`].
+/// `prev`, so a change, a refusal notice or forced visibility goes at once.
+/// A tick that changes none of them is not silent for good:
+/// [`should_send_pulse`] still sends it once [`PULSE_RESEND_AFTER`] has passed.
 pub fn should_emit_pulse(prev: Option<&HostLoadPulse>, next: &HostLoadPulse) -> bool {
     let Some(prev) = prev else {
         return true;
@@ -1536,7 +1545,7 @@ fn reader_status(
         platform: Platform::current(),
         role,
         pressure: PressureInput::of(&sensor),
-        governor: governor::report(),
+        governor: governor::report_beside(&sensor, snap.as_ref()),
         profile: current_profile(choice),
         sensor,
         snapshot_path: Some(path.to_string_lossy().into_owned()),
@@ -3350,6 +3359,37 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately() {
+        // The wake signal is process-wide: each one sent by a test beside this
+        // one would end the hibernated sleep and add a tick to those counted.
+        const CHILD: &str = "GITPULSE_TEST_SAMPLER_NAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("sysload::sampler::tests::real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let hibernated = Arc::new(AtomicBool::new(false));
         let active_work = Arc::new(AtomicBool::new(false));
@@ -3386,6 +3426,7 @@ mod tests {
         options.hibernated = Box::new(move || hib_read.load(Ordering::Acquire));
         let active_read = active_work.clone();
         options.active_work = Box::new(move |_| active_read.load(Ordering::Acquire));
+        options.awake_active = Box::new(|| false);
         options.begin_activity = Box::new(counting_begin(&begun, &live));
         options.sensor_factory = Some(Box::new(|_| {
             Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
@@ -3428,6 +3469,17 @@ mod tests {
         // Enter hibernation while idle: App Nap activity token must be released
         // and the sampler enters the stretched 6 s sleep, publishing its real
         // cadence_ms in the snapshot.
+        //
+        // The wake signal is process-wide and tests running beside this one
+        // send it too, each good for one tick. Counted from before this test's
+        // own signal, so with no other sender the allowance is one tick.
+        let signals = || {
+            *wake_signal()
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let signals_before = signals();
         hibernated.store(true, Ordering::Release);
         notify_wake();
         wait_for("activity release on hibernation", &|| {
@@ -3440,9 +3492,10 @@ mod tests {
         let ticks_at_hibernate = sampler.status().unwrap().tick.ticks;
         std::thread::sleep(Duration::from_millis(400));
         let ticks_while_hibernated = sampler.status().unwrap().tick.ticks;
+        let signalled = signals() - signals_before;
         assert!(
-            ticks_while_hibernated <= ticks_at_hibernate + 1,
-            "hibernated sampler kept ticking fast: {ticks_at_hibernate} -> {ticks_while_hibernated}"
+            ticks_while_hibernated <= ticks_at_hibernate + signalled,
+            "hibernated sampler kept ticking fast: {ticks_at_hibernate} -> {ticks_while_hibernated} for {signalled} signals"
         );
 
         // Wake from hibernation: must wake immediately (well before 6 s) and
@@ -4467,6 +4520,31 @@ mod tests {
         push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         push_pulse_history(&mut reader_ring, &mut reader_seq, dead);
         assert_eq!(reader_ring.len(), 2);
+    }
+
+    #[test]
+    fn an_unchanged_pulse_is_sent_again_once_the_limit_has_passed() {
+        let pulse = pulse_of(&status());
+        let under = PULSE_RESEND_AFTER - Duration::from_millis(1);
+        assert!(should_send_pulse(None, &pulse, None));
+        assert!(!should_send_pulse(
+            Some(&pulse),
+            &pulse,
+            Some(Duration::ZERO)
+        ));
+        assert!(!should_send_pulse(Some(&pulse), &pulse, Some(under)));
+        assert!(should_send_pulse(
+            Some(&pulse),
+            &pulse,
+            Some(PULSE_RESEND_AFTER)
+        ));
+        let mut changed = pulse;
+        changed.enabled = !changed.enabled;
+        assert!(should_send_pulse(
+            Some(&pulse),
+            &changed,
+            Some(Duration::ZERO)
+        ));
     }
 
     #[test]

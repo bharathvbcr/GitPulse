@@ -19,6 +19,7 @@
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
+  import { replaceEndedTab } from "../terminal/runnerReconnect";
   import {
     forgetRecipients,
     chooseRecipient,
@@ -31,7 +32,6 @@
     type RecipientCandidate,
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
-  import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { createSplitPublisher, messageSplitAgent, splitPublishPayload, startSplitPeersPolling } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
@@ -95,11 +95,12 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import { broadcastRecipients } from "../terminal/broadcastPanes";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutOrReport } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -143,11 +144,12 @@
     nextSplitChildGrids,
     SplitSeqBook,
   } from "../terminal/splitChildGrid";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
+  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, peekAdoptedSession, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
     composeWorkspaceWithStrip,
+    leafKeepsTab,
     leafMetaForTab,
     mergeRestoredTabs,
     restoreStep,
@@ -171,8 +173,14 @@
     sessionLedgerStore,
     subscribeSessionLedger,
   } from "../terminal/sessionLedger";
-  import { formatDroppedPathsForSession, relativeToRepo } from "../terminal/dropFormatting";
-  import { classifyDropRegion, terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
+  import { relativeToRepo } from "../terminal/dropFormatting";
+  import { terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
+  import { fileDropZone, type FileDropZoneSpec } from "../terminal/fileDropZone";
+  import { describeFileDrop, locateSoleFile, planFileDrop, type FileDropPlan } from "../terminal/fileDropPlan";
+  import { absoluteIn, startFileDrag } from "../files/fileDrag";
+  import { isAtOrUnder, remapPath } from "../files/fileOps";
+  import { hasDraft } from "../files/openDocuments";
+  import { pathMoved } from "../files/pathMoves";
   import {
     agentEvents,
     consumePendingChildSpawns,
@@ -245,6 +253,7 @@
     type TabDropZone,
     type TabStripDropMode,
   } from "../terminal/splitTree";
+  import { terminalLaunchers } from "../terminal/customLaunchers";
   import ScrollCue from "./ScrollCue.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -252,6 +261,12 @@
     activateTab,
     childTabsForParent,
     dockTabTypesFor,
+    launchChoiceKey,
+    setTabCustomLauncher,
+    tabLauncherLabel,
+    withCustomLaunchers,
+    type CustomLauncherRef,
+    type LaunchChoice,
     offeredDockTabKind,
     sessionTypesFor,
     canOpenTab,
@@ -335,6 +350,7 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    detached = false,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -355,7 +371,7 @@
      * panel deliberately cannot see — see `goToSession`.
      */
     onGoToSession?: (session: TerminalSessionRecord) => Promise<FocusOutcome>;
-    onOpenInCodeView?: (path: string, line: number | null) => void;
+    onOpenInCodeView?: (path: string, line: number | null, column?: number | null, keep?: boolean) => void;
     /**
      * Opens a cross-repo or read-only browse-folder file in the main Code view.
      * Supplied by the dock so this panel stays decoupled from repository state.
@@ -365,6 +381,8 @@
       filePath: string,
       line: number | null,
       folderMode: boolean,
+      column?: number | null,
+      keep?: boolean,
     ) => void | Promise<void>;
     /**
      * Shows the full Explorer page in the main window. The docked Explorer's
@@ -390,6 +408,8 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** Shown in its own window, which may not open another. */
+    detached?: boolean;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -461,6 +481,7 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
+    void terminalLaunchers.refresh();
     const adoptionFallbackTimer = isTauri()
       ? setTimeout(() => {
           adoptionTimedOut = true;
@@ -627,14 +648,21 @@
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  /** The height the dock gives the pane area, 0 until measured; a hidden dock keeps the last one. */
+  let paneAreaHeight = $state(0);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
-  const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  const dockTabTypes = $derived(withCustomLaunchers(dockTabTypesFor($hostPlatform.browser_sessions), $terminalLaunchers));
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
-  const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
+  /** The saved launcher chosen last, by id, while Settings still has it. Kept for this page only. */
+  let chosenCustomId = $state<string | null>(null);
+  const nextCustom = $derived($terminalLaunchers.find((entry) => entry.id === chosenCustomId) ?? null);
+  const nextLauncher = $derived(nextCustom ? "shell" : offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
+  const nextChoiceKey = $derived(nextCustom ? launchChoiceKey({ kind: "shell", label: nextCustom.label, customLauncher: nextCustom }) : nextLauncher);
+  const nextLauncherLabel = $derived(nextCustom?.label ?? launcherLabel(nextLauncher));
   const activeLauncher = $derived(tabState.tabs.find((tab) => tab.id === activeId)?.launcher ?? null);
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
@@ -660,7 +688,10 @@
     splitDropzone?: boolean;
     mode: TabStripDropMode;
   } | null>(null);
-  let fileDropHint = $state<{ paneId: string; region: DropRegion } | null>(null);
+  let fileDropHint = $state<{ paneId: string; region: DropRegion; label: string } | null>(null);
+  /** The tab a dragged file is held over, and the part of the dock that would open it. */
+  let fileDropTabId = $state<string | null>(null);
+  let dockFileDrop = $state<"strip" | "empty" | null>(null);
   let tabContextMenu = $state<{ tabId: string; x: number; y: number } | null>(null);
   let tabContextMenuOpener: HTMLElement | null = null;
   let splitContextMenu = $state<{
@@ -720,6 +751,29 @@
       if (!holdsCheckout(move.checkout)) return;
       railPin = move.checkout;
       railPinnedFor = tabState.activeId;
+      // The tree is beside the panes, so Agents or Console must not be over them.
+      showShell();
+      oweExplorerFocus();
+    });
+  });
+  // A file the explorer renamed or moved: its panes follow it to its new place.
+  // One with unsaved edits stays: they are kept under the old path, and would vanish from the pane.
+  $effect(() => {
+    const move = $pathMoved;
+    untrack(() => {
+      if (!move || !repoPath) return;
+      const follows = (tab: TerminalTab) =>
+        tab.launcher === "file" &&
+        Boolean(tab.filePath && isAtOrUnder(tab.filePath, move.from)) &&
+        !hasDraft(tab.checkout ?? repoPath ?? "", tab.filePath ?? "") &&
+        sameRepo(tab.checkout ?? repoPath ?? "", move.checkout, pathOpts);
+      if (!tabState.tabs.some(follows)) return;
+      tabState = {
+        ...tabState,
+        tabs: tabState.tabs.map((tab) =>
+          follows(tab) ? { ...tab, filePath: remapPath(tab.filePath ?? "", move.from, move.to), fallbackPath: undefined } : tab,
+        ),
+      };
     });
   });
   // Tell the Explorer page which checkout this dock's rail shows, while it is
@@ -827,6 +881,9 @@
       return;
     }
     terminalExplorerSidebar.setOpen(true);
+    oweExplorerFocus();
+  }
+  function oweExplorerFocus() {
     if (!visible) return;
     explorerFocusOwed = true;
     void tick().then(() => {
@@ -835,7 +892,8 @@
       settleExplorerFocus();
     });
   }
-  let selectedExplorerFile = $state<string | null>(null);
+  /** The file last picked in the dock's tree, and the checkout it is in: the tree can show another one next. */
+  let selectedExplorerFile = $state<{ checkout: string; path: string } | null>(null);
   let lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
   /** Where the docked explorer's last click sent a file, for its double-click. */
   let lastExplorerOpen: {
@@ -880,7 +938,7 @@
     });
   });
   const splitIds = $derived(splitRoot ? visibleIds : null);
-  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
+  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId, paneAreaHeight));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
   /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
   const broadcastEligible = $derived(
@@ -892,6 +950,20 @@
       : [],
   );
   const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  /**
+   * The targets that wait for an answer right now, skipped until they have one.
+   * Both sources are asked: an agent's own "working" status must not hide a
+   * permission prompt its hooks announced.
+   */
+  const broadcastWaiting = $derived.by(() => {
+    const activity = $sessionActivity;
+    return new Set(broadcastTargets.filter((id) => {
+      if (tabStatuses[id] === "exited") return false;
+      if (tabAgentStatuses[id]?.state === "blocked") return true;
+      const backendId = backendSessionIdByTabId[id];
+      return Boolean(backendId) && activityToAgentStatus(activity.get(backendId))?.state === "blocked";
+    }));
+  });
 
   // Broadcast turns off once fewer than two panes could receive it. The effect
   // never reads `broadcastInput` (it writes it, so a tracked read would make it
@@ -906,8 +978,7 @@
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }
@@ -943,7 +1014,7 @@
         sessionError = capacityTitleFor(kind);
         break;
       }
-      const createdId = newTab(kind);
+      const createdId = spec.customLauncher ? newCustomTab(spec.customLauncher) : newTab(kind);
       if (!createdId) break;
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
       if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
@@ -1024,7 +1095,21 @@
       (tab) => tab.launcher === "file" && (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
     ),
   );
-  const activeExplorerFile = $derived(selectedExplorerFile ?? visibleFileTab?.filePath ?? null);
+  const visibleFile = $derived(
+    visibleFileTab?.filePath
+      ? { checkout: visibleFileTab.checkout ?? repoPath ?? "", path: visibleFileTab.filePath }
+      : null,
+  );
+  // A file coming into view outranks an older pick in the tree.
+  $effect(() => {
+    void visibleFile?.path;
+    void visibleFile?.checkout;
+    untrack(() => (selectedExplorerFile = null));
+  });
+  const activeExplorerFile = $derived.by(() => {
+    const file = selectedExplorerFile ?? visibleFile;
+    return file && dockTreeCheckout && sameRepo(file.checkout, dockTreeCheckout, pathOpts) ? file.path : null;
+  });
   const stripPairDropTargetId = $derived.by(() => {
     if (!draggedTabId || tabState.tabs.length < 2 || leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) {
       return null;
@@ -1149,6 +1234,15 @@
     let next = state;
     const current = next.tabs.find((tab) => tab.id === tabId);
     if (!current) return next;
+    // Only the tab that took that very process back: any other shell tab would
+    // start the saved launcher where the reader has a login shell.
+    const { customLauncher } = meta;
+    if (customLauncher && current.launcher === "shell" && current.attachSessionId && current.attachSessionId === meta.backendSessionId) {
+      next = {
+        ...next,
+        tabs: next.tabs.map((tab) => (tab.id === tabId ? { ...tab, customLauncher } : tab)),
+      };
+    }
     if (meta.launchName && !current.launchName) {
       next = {
         ...next,
@@ -1251,8 +1345,8 @@
           splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
           maxTabs: MAX_STRIP_TABS,
         });
-        if (plan.tabs.length > 0) {
-          const built = buildRestoredStrip(plan);
+        const built = plan.tabs.length > 0 ? buildRestoredStrip(plan) : null;
+        if (built && built.state.tabs.length > 0) {
           let next = built.state;
           for (const entry of plan.tabs) {
             const id = built.idMap.get(entry.oldId);
@@ -1267,7 +1361,13 @@
           }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
-          tabState = mergeRestoredTabs(next, tabState, fallbackShellId, MAX_STRIP_TABS);
+          // File tabs alone (every session ended) still get the fresh shell a dock
+          // with nothing to restore gets, behind them: a dock comes back with a terminal.
+          const freshShell =
+            tabState.tabs.length === 0 && !requestWillOpenFirstTab() && next.tabs.every((tab) => tab.launcher === "file")
+              ? initialState()
+              : null;
+          tabState = mergeRestoredTabs(next, freshShell ?? tabState, freshShell?.activeId ?? fallbackShellId, MAX_STRIP_TABS);
           restoredIdMap = built.idMap;
           deferredTabs = built.deferred;
           restored = true;
@@ -1377,7 +1477,14 @@
         // tab-N ids are fresh, so identity would pair a leaf with whatever
         // tab happens to carry the same number.
         if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);
-        else for (const id of ids) paneIdMap.set(id, id);
+        else {
+          // Nothing was restored, yet the ids still start over: a leaf that saved a
+          // session keeps its number only if that tab holds that very session.
+          for (const tab of tabState.tabs) {
+            const backendId = backendSessionIdByTabId[tab.id] || tab.attachSessionId;
+            if (leafKeepsTab(parsed.leaves[tab.id], backendId)) paneIdMap.set(tab.id, tab.id);
+          }
+        }
         let nextState = tabState;
         const usedCurrentTabs = new Set<string>();
         const allPersistedLeaves = parsed.groups.flatMap((group) => leafPaneIds(group.tree));
@@ -1437,13 +1544,22 @@
             continue;
           }
           if (meta.backendSessionId) {
-            const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
-            if (reclaimed && repoPath && sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
+            // Looked at before it is claimed: claiming drops the record that keeps
+            // the session listed, so a session that is not this dock's must not be.
+            const candidate = peekAdoptedSession(meta.backendSessionId);
+            const ownedHere =
+              candidate !== null &&
+              Boolean(repoPath) &&
+              (sameRepo(candidate.repoPath, repoPath as string, pathOpts) ||
+                (meta.checkout !== undefined && sameRepo(candidate.repoPath, meta.checkout, pathOpts)));
+            const reclaimed = ownedHere ? reclaimAdoptedSession(meta.backendSessionId) : null;
+            if (reclaimed) {
               const attached = openAttachedChildTab(nextState, {
                 sessionId: reclaimed.sessionId,
                 parentSessionId: meta.parentSessionId,
                 launcher: reclaimed.launcher,
                 title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
+                checkout: meta.checkout,
                 focus: false,
               });
               if (attached.id) {
@@ -1458,11 +1574,14 @@
               }
             }
           }
-          // After a restore a session leaf whose session is gone has no tab; pairing
-          // it with any other tab of its launcher would split the wrong session.
-          if (restoredIdMap && meta.backendSessionId) continue;
+          // A session leaf whose session is gone (or is not this dock's) has no tab;
+          // pairing it with any other tab of its launcher would split the wrong session.
+          if (meta.backendSessionId) continue;
           const fallbackExisting = nextState.tabs.find(
-            (tab) => !usedCurrentTabs.has(tab.id) && tab.launcher === meta.launcher,
+            (tab) =>
+              !usedCurrentTabs.has(tab.id) &&
+              tab.launcher === meta.launcher &&
+              tab.customLauncher?.id === meta.customLauncher?.id,
           );
           if (fallbackExisting) {
             nextState = applyPersistedLeafMeta(nextState, fallbackExisting.id, meta);
@@ -1640,7 +1759,8 @@
   /** The loose tab a plain Split re-pairs with the active one, if any. */
   const splitPartner = $derived(
     chooseSplitPartner(
-      tabState.tabs,
+      // A saved launcher's tab is a `shell` by kind, but only pairs with a request for that same launcher.
+      tabState.tabs.filter((tab) => tab.id === activeId || tab.customLauncher?.id === nextCustom?.id),
       splitGroups,
       activeId,
       nextLauncher,
@@ -1654,7 +1774,7 @@
   const splitWithLabel = $derived(
     splitPartnerTab
       ? tabLabel(splitPartnerTab)
-      : `new ${nextLauncher === "file" ? "Files tab" : launcherLabel(nextLauncher)}`,
+      : `new ${nextLauncher === "file" ? "Files tab" : nextLauncherLabel}`,
   );
   const canPlainSplit = $derived(
     Boolean(activeId) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES && (Boolean(splitPartner) || canCreateKind(nextLauncher)),
@@ -2024,6 +2144,8 @@
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
+  /** The tab selected by focus moving into its pane, until its reveal has run. */
+  let focusArrivalId: string | null = null;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -2189,6 +2311,7 @@
     const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
     const point = resolveContextMenuPoint(event, opener);
     closeChrome();
+    void terminalLaunchers.refresh();
     splitContextMenuOpener = opener;
     splitContextMenu = {
       x: point.x,
@@ -2317,16 +2440,19 @@
 
   function openLauncherMenu() {
     launcherQuery = "";
-    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
+    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launchChoiceKey(launcher) === nextChoiceKey));
     closeChrome();
     launcherMenuOpen = true;
+    // Another window's Settings may have changed the saved launchers.
+    void terminalLaunchers.refresh();
     void tick().then(() => launcherSearchInput?.focus());
   }
 
-  function chooseLauncher(kind: TabKind) {
-    chosenLauncher = kind;
-    if (kind !== "file") {
-      interfaceStore.setTerminalLauncher(kind);
+  function chooseLauncher({ kind, customLauncher }: LaunchChoice) {
+    chosenCustomId = customLauncher?.id ?? null;
+    if (!customLauncher) {
+      chosenLauncher = kind;
+      if (kind !== "file") interfaceStore.setTerminalLauncher(kind);
     }
     launcherMenuOpen = false;
   }
@@ -2635,7 +2761,7 @@
     if (event.key === "Enter") {
       event.preventDefault();
       const launcher = filteredLaunchers[launcherHighlight] ?? filteredLaunchers[0];
-      if (launcher) chooseLauncher(launcher.kind);
+      if (launcher) chooseLauncher(launcher);
     }
   }
 
@@ -2873,6 +2999,13 @@
     return created.id;
   }
 
+  /** A tab running a saved launcher, at the repository root like any agent CLI. */
+  function newCustomTab(customLauncher: CustomLauncherRef): string | null {
+    const createdId = newTab("shell");
+    if (createdId) tabState = setTabCustomLauncher(tabState, createdId, customLauncher);
+    return createdId;
+  }
+
   /**
    * A new tab from the toolbar, the chord, or a split. A shell opens where the
    * shell beside it is working, as every terminal does — but only inside this
@@ -2995,8 +3128,8 @@
     if (tab.launcher === "browser") return true;
     if (tab.launcher === "file") return (await filePanes[id]?.confirmClose()) ?? true;
     const status = tabStatuses[id];
-    const agent = tab.launcher === "shell" ? null : {
-      name: launcherLabel(tab.launcher),
+    const agent = tab.launcher === "shell" && !tab.customLauncher ? null : {
+      name: tabLauncherLabel(tab),
       // A restored tab not yet shown has no mounted session to report a status,
       // but its process is running by definition: ask as for a running agent.
       running: status === "starting" || status === "running" || deferredTabs.has(id),
@@ -3019,7 +3152,15 @@
       showShell();
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
+        if (claimed.referencePaths) {
+          claimed.complete(sendPathsToPreferredSession(claimed.referencePaths, claimed.referenceCheckout || null));
+          return;
+        }
         const reference = claimedReference(claimed);
+        if (reference?.untrusted) {
+          claimed.complete(sendPageTextToAgent(reference.text, reference.checkout || null)?.why);
+          return;
+        }
         claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
         return;
       }
@@ -3048,6 +3189,21 @@
       }
       // A session that is already running (a remote runner's): shown, not started.
       if (claimed.attachTerminal) {
+        // A reconnected runner session takes its ended tab's place, and that tab goes only once this one is in.
+        const replaced = claimed.replacesTabId
+          ? replaceEndedTab(tabState, splitGroups, claimed.replacesTabId, claimed.attachTerminal, {
+              launcher: claimed.launcher,
+              title: claimed.name ?? null,
+              focus: true,
+            })
+          : null;
+        if (replaced && claimed.replacesTabId) {
+          tabState = replaced.state;
+          splitGroups = replaced.groups;
+          dropTab(claimed.replacesTabId);
+          claimed.complete();
+          return;
+        }
         const attached = openAttachedChildTab(tabState, {
           sessionId: claimed.attachTerminal.id,
           spawned: claimed.attachTerminal,
@@ -3071,6 +3227,7 @@
         claimed.purpose,
         claimed.permissionMode,
       );
+      if (createdId && claimed.customLauncher) tabState = setTabCustomLauncher(tabState, createdId, claimed.customLauncher);
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
       // Coverage's "View agent session" reads.
@@ -3201,8 +3358,9 @@
     tabState = activateTab(tabState, id);
   }
 
-  function selectTab(id: string, keepStripFocus = false) {
+  function selectTab(id: string, keepStripFocus = false, byFocus = false) {
     focusTabStrip = keepStripFocus;
+    focusArrivalId = byFocus ? id : null;
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -3671,10 +3829,20 @@
   });
   $effect(() => {
     const canvas = panesContainerEl;
-    if (!canvas || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    if (!canvas) return;
+    const area = canvas.parentElement;
+    const measureArea = () => {
+      const height = area?.clientHeight ?? 0;
+      if (height > 0) paneAreaHeight = height;
+    };
+    measureArea();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      measureArea();
+      scheduleSplitGridReport();
+    });
     observer.observe(canvas);
-    if (canvas.parentElement) observer.observe(canvas.parentElement);
+    if (area) observer.observe(area);
     return () => observer.disconnect();
   });
 
@@ -3725,12 +3893,18 @@
   }
 
   function handleAgentOpenFile(payload: TerminalOpenFileRequestPayload) {
-    if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
-    const anchorId = tabIdForBackendSession(payload.caller_session_id) ?? tabState.activeId ?? undefined;
+    if (!repoPath) return;
+    const callerId = tabIdForBackendSession(payload.caller_session_id);
+    // An agent in a worktree names files of that worktree, not of this repository.
+    const hosted = tabState.tabs.find((tab) => tab.id === callerId)?.checkout;
+    const checkout = hosted && sameRepo(payload.repo_path, hosted, pathOpts) ? hosted : undefined;
+    if (!checkout && !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+    const anchorId = callerId ?? tabState.activeId ?? undefined;
     showShell();
     const err = openFileSplitFor(payload.path, payload.line, payload.column, {
       focus: false,
       anchorId,
+      checkout,
     });
     if (err) sessionError = err;
   }
@@ -3826,107 +4000,185 @@
     if (pane) adoptFollowPaneById(pane);
   }
 
-  function handleFileDropOnPane(
-    paneId: string,
-    paths: string[],
-    region: DropRegion,
-    filesOnly = true,
-  ): boolean {
+  /** The checkouts a dropped file may be in, `first` leading: this panel's repository and every worktree its tabs or its tree are in. */
+  function dropCheckouts(first?: string | null): string[] {
+    const known = [first, repoPath, dockTreeCheckout, ...tabState.tabs.map((tab) => (tab.folderMode ? null : tab.checkout))];
+    return [...new Set(known.filter((path): path is string => Boolean(path)))];
+  }
+
+  /** A checkout as a tab spells it: "" for this panel's own repository. */
+  function asTabCheckout(checkout: string): string {
+    return repoPath && sameRepo(checkout, repoPath, pathOpts) ? "" : checkout;
+  }
+
+  function planPaneDrop(tab: TerminalTab, paths: readonly string[], region: DropRegion, filesOnly: boolean): FileDropPlan {
+    return planFileDrop({
+      launcher: tab.launcher,
+      paths,
+      filesOnly,
+      region,
+      checkouts: dropCheckouts(tab.checkout ?? repoPath),
+    });
+  }
+
+  /** Drops files on a pane or on its tab: opens the file, or types the paths into its session. */
+  function handleFileDropOnPane(paneId: string, paths: string[], region: DropRegion, filesOnly: boolean): boolean {
     if (!repoPath || paths.length === 0) return false;
     const tab = tabState.tabs.find((candidate) => candidate.id === paneId);
-    const paneRepo = tab?.checkout ?? repoPath;
-    if (filesOnly && region !== "center" && paths.length === 1) {
-      const rel = relativeToRepo(paths[0], paneRepo);
-      if (rel && rel !== ".") {
-        const direction: SplitDirection = region === "left" || region === "right" ? "row" : "col";
-        const position: "before" | "after" = region === "left" || region === "top" ? "before" : "after";
-        const err = openFileSplitFor(rel, 1, null, {
+    if (!tab) return false;
+    const plan = planPaneDrop(tab, paths, region, filesOnly);
+    switch (plan.kind) {
+      case "split": {
+        const err = openFileSplitFor(plan.path, null, null, {
           focus: true,
           anchorId: paneId,
-          checkout: tab?.checkout,
-          direction,
-          position,
+          checkout: asTabCheckout(plan.checkout),
+          direction: plan.direction,
+          position: plan.position,
+          // The edge asked for a pane of its own; another file's pane is not it.
+          reuseSameFileOnly: true,
         });
         if (err) sessionError = err;
         return true;
       }
-    }
-
-    if (!tab) return false;
-    if (tab.launcher === "file") {
-      const rel = filesOnly && paths.length === 1 ? relativeToRepo(paths[0], paneRepo) : null;
-      if (rel && rel !== ".") {
-        tabState = setTabFile(tabState, tab.id, rel, 1, null);
-        selectTab(tab.id);
-      } else {
-        sendPathsToPreferredSession(paths);
+      case "open": {
+        const ownCheckout = tab.checkout ?? repoPath;
+        if (!sameRepo(plan.checkout, ownCheckout, pathOpts)) {
+          if (canRepointFileTab(tab, plan.path)) {
+            const moved = setTabFile(tabState, tab.id, plan.path, null, null, { checkout: asTabCheckout(plan.checkout) });
+            tabState = activateTab(moved, tab.id);
+            return true;
+          }
+          const err = openFileTabFor(plan.path, null, null, { focus: true, checkout: asTabCheckout(plan.checkout) });
+          if (err) sessionError = err;
+          return true;
+        }
+        const before = tabState.tabs.length;
+        selectInFilePane(tab, plan.path, null, null);
+        if (tabState.tabs.length === before && canRepointFileTab(tab, plan.path)) selectTab(tab.id);
+        return true;
       }
-      return true;
+      case "send":
+        sendPathsToPreferredSession(paths);
+        return true;
+      case "insert":
+        insertPathsInto(tab, paths);
+        return true;
     }
-    if (tab.launcher === "browser") {
+  }
+
+  /** Types dropped paths into a tab's session, as that program reads them from the folder it is in. Returns why it could not. */
+  function insertPathsInto(tab: TerminalTab, paths: readonly string[]): string | undefined {
+    if (tab.launcher === "file" || tab.launcher === "browser") return undefined;
+    const session = sessions[tab.id];
+    selectTab(tab.id);
+    const formatted = session?.formatPaths(paths);
+    const refusal = !session
+      ? "This terminal session is no longer running."
+      : formatted
+        ? session.insertChecked(formatted, { focus: true })
+        : "That name cannot be typed safely into this shell.";
+    if (refusal !== null) sessionError = refusal;
+    return refusal ?? undefined;
+  }
+
+  /** Files dropped on the dock but on no session: each opens in a Files tab; anything else goes to a session. */
+  function dropFilesOnDock(paths: string[], filesOnly: boolean): boolean {
+    if (!repoPath) return false;
+    const checkouts = dropCheckouts();
+    const located = paths.map((path) => locateSoleFile([path], filesOnly, checkouts));
+    if (located.some((file) => file === null)) {
       sendPathsToPreferredSession(paths);
       return true;
     }
-    const formatted = formatDroppedPathsForSession(paths, {
-      launcher: tab.launcher,
-      repoPath: paneRepo,
-    });
-    if (!formatted) return false;
-    selectTab(tab.id);
-    const session = sessions[tab.id];
-    const refusal = session
-      ? session.insertChecked(formatted, { focus: true })
-      : "This terminal session is no longer running.";
-    if (refusal !== null) sessionError = refusal;
+    for (const file of located) {
+      if (!file) continue;
+      const err = openFileTabFor(file.path, null, null, {
+        focus: true,
+        checkout: asTabCheckout(file.checkout),
+        // Several each keep a tab of their own; one is a preview, as a click is.
+        keep: located.length > 1,
+      });
+      if (err) {
+        sessionError = err;
+        break;
+      }
+    }
     return true;
   }
 
-  function canEdgeSplitDrop(paths: readonly string[], paneId?: string): boolean {
-    if (!repoPath || paths.length !== 1 || leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) {
-      return false;
-    }
-    const paneTab = paneId ? tabState.tabs.find((candidate) => candidate.id === paneId) : undefined;
-    const rel = relativeToRepo(paths[0], paneTab?.checkout ?? repoPath);
-    return rel !== null && rel !== ".";
+  /** A tab being moved is not a file being dropped, even when the tab shows one. */
+  const takesFiles = () => Boolean(visible && mode === "shell" && repoPath && !draggedTabId && !draggedGroupId);
+
+  function paneDropZone(id: string): FileDropZoneSpec {
+    return {
+      id,
+      isVisible: () => takesFiles() && (splitIds ? splitIds.includes(id) : activeId === id),
+      canSplitEdges: (paths, filesOnly) => {
+        const tab = tabState.tabs.find((candidate) => candidate.id === id);
+        return (
+          leafPaneIds(splitRoot).length < MAX_SPLIT_PANES &&
+          locateSoleFile(paths, filesOnly, dropCheckouts(tab?.checkout ?? repoPath)) !== null
+        );
+      },
+      onHover: (region, paths, filesOnly) => {
+        const tab = tabState.tabs.find((candidate) => candidate.id === id);
+        if (region && tab) {
+          const plan = planPaneDrop(tab, paths, region, filesOnly);
+          fileDropHint = {
+            paneId: id,
+            region,
+            label: describeFileDrop(plan, paths.length, { launcher: tab.launcher, label: tabLauncherLabel(tab) }),
+          };
+        } else if (fileDropHint?.paneId === id) {
+          fileDropHint = null;
+        }
+      },
+      onDrop: (paths, region, filesOnly) => handleFileDropOnPane(id, paths, region, filesOnly),
+    };
   }
 
-  function paneDropZone(node: HTMLElement, initialPaneId: string) {
-    let currentId = initialPaneId;
-    let unregister = registerFor(currentId);
+  /** Held over a tab this long, a drag brings that tab forward so a place in its pane can be picked. */
+  const TAB_SPRING_MS = 500;
+  let tabSpring: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (tabSpring) clearTimeout(tabSpring);
+  });
 
-    function registerFor(id: string) {
-      return terminalDropZones.register({
-        id,
-        getRect: () => node.getBoundingClientRect(),
-        isVisible: () =>
-          Boolean(
-            visible &&
-              mode === "shell" &&
-              (splitIds ? splitIds.includes(id) : activeId === id),
-          ),
-        canSplitEdges: (paths) => canEdgeSplitDrop(paths, id),
-        onHover: (region) => {
-          if (region) {
-            fileDropHint = { paneId: id, region };
-          } else if (fileDropHint?.paneId === id) {
-            fileDropHint = null;
-          }
-        },
-        onDrop: (paths, region) => handleFileDropOnPane(id, paths, region),
-      });
-    }
-
+  function tabFileDropZone(id: string): FileDropZoneSpec {
     return {
-      update(nextId: string) {
-        if (nextId === currentId) return;
-        unregister();
-        currentId = nextId;
-        unregister = registerFor(currentId);
+      id: `tab:${id}`,
+      isVisible: takesFiles,
+      onHover: (region) => {
+        if (tabSpring) clearTimeout(tabSpring);
+        tabSpring = region ? setTimeout(() => selectTab(id), TAB_SPRING_MS) : null;
+        fileDropTabId = region ? id : null;
       },
-      destroy() {
-        unregister();
-      },
+      onDrop: (paths, _region, filesOnly) => handleFileDropOnPane(id, paths, "center", filesOnly),
     };
+  }
+
+  /** The strip's empty space, and the dock while it has no session. */
+  function dockFileDropZone(part: "strip" | "empty"): FileDropZoneSpec {
+    return {
+      id: `dock-${part}:${repoPath ?? ""}`,
+      isVisible: () => takesFiles() && (part === "strip" || tabState.tabs.length === 0),
+      onHover: (region) => {
+        dockFileDrop = region ? part : null;
+      },
+      onDrop: (paths, _region, filesOnly) => dropFilesOnDock(paths, filesOnly),
+    };
+  }
+
+  /** A tab leaves as a tab; a Files tab leaves as its file too, for the page, a chat or another app's field. */
+  function startTabDrag(event: DragEvent, tab: TerminalTab) {
+    draggedGroupId = null;
+    draggedTabId = tab.id;
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    if (tab.launcher === "file" && tab.filePath && !tab.snippet && repoPath) {
+      startFileDrag(event.dataTransfer, terminalDropZones, tab.checkout ?? repoPath, [{ path: tab.filePath, kind: "file" }], "dock");
+    }
+    event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
   }
 
   function openFileTabFor(
@@ -3949,7 +4201,8 @@
     if (!repoPath) return "Open a repository first";
     const shouldFocus = options?.focus ?? true;
     const activateRepointed = options?.activateRepointed ?? shouldFocus;
-    const checkout = options?.checkout;
+    // "" is this panel's repository: left out, `setTabFile` keeps the pane where it was, in another worktree too.
+    const checkout = options?.checkout?.trim() ?? "";
     // A kept pane keeps its file: the new one opens in a tab of its own.
     const visibleFile =
       tabState.tabs.find(
@@ -3958,7 +4211,7 @@
           !tab.snippet &&
           canRepointFileTab(tab, filePath) &&
           (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId) &&
-          (tab.checkout || undefined) === (checkout?.trim() || undefined),
+          (tab.checkout || undefined) === (checkout || undefined),
       ) ??
       tabState.tabs.find(
         (tab) =>
@@ -4006,20 +4259,26 @@
     }
   }
 
+  /**
+   * Shows a Files tab's file in the tree of its checkout: the sidebar's when
+   * that is the one on screen, else the dock's. The tab stays where it is, in a
+   * split too; only an empty one, which was nothing but a tree, gives way.
+   */
   function dockFileTabToSidebar(id: string) {
     const targetTab = tabState.tabs.find((candidate) => candidate.id === id);
-    if (targetTab?.filePath) {
-      selectedExplorerFile = targetTab.filePath;
+    if (!targetTab || targetTab.launcher !== "file" || !repoPath) return;
+    const checkout = targetTab.checkout ?? repoPath;
+    const inSidebar = Boolean($sidebarExplorerRepo && sameRepo(checkout, $sidebarExplorerRepo, pathOpts));
+    if (!inSidebar) {
+      railPin = checkout;
+      railPinnedFor = tabState.activeId;
+      terminalExplorerSidebar.setOpen(true);
+      showShell();
+      if (targetTab.filePath) selectedExplorerFile = { checkout, path: targetTab.filePath };
     }
-    terminalExplorerSidebar.setOpen(true);
-    if (!targetTab || targetTab.launcher !== "file") return;
-    if (!targetTab.filePath && !targetTab.snippet && tabState.tabs.length > 1) {
-      void requestClose(id);
-      return;
-    }
-    if (findGroupForPane(splitGroups, id)) {
-      removePaneFromSplit(id);
-    }
+    if (targetTab.filePath) requestTreeReveal(targetTab.filePath);
+    if (inSidebar) requestSidebarExplorerFocus();
+    if (!targetTab.filePath && !targetTab.snippet && tabState.tabs.length > 1) void requestClose(id);
   }
 
   function focusFirstContextMenuItem(node: HTMLElement) {
@@ -4075,7 +4334,7 @@
     if (!filePath || !repoPath) return;
     const mods = lastExplorerMod;
     lastExplorerMod = { altKey: false, metaOrCtrlKey: false };
-    selectedExplorerFile = filePath;
+    selectedExplorerFile = dockTreeCheckout ? { checkout: dockTreeCheckout, path: filePath } : null;
     // The checkout the rail shows, which a moved tree pins (`railPin`).
     const checkout = railTabCheckout;
     // The click is inside the dock, so the terminal is the active surface: under
@@ -4095,9 +4354,12 @@
     lastExplorerOpen = { path: filePath, action, at: now };
 
     if (action === "code" && onOpenInCodeView) {
-      // Code owns its tabs: ask it to keep this one rather than preview it.
-      if (keep) requestPin(repoPath, filePath);
-      onOpenInCodeView(filePath, line);
+      if (checkout && onOpenExternalInCodeView) {
+        // Another worktree's file: the page has to show that worktree first.
+        void onOpenExternalInCodeView(checkout, filePath, line, false, column, keep);
+      } else {
+        onOpenInCodeView(filePath, line, column, keep);
+      }
       return;
     }
     if (action === "split") {
@@ -4230,17 +4492,17 @@
   }
 
   /**
-   * Text picked from a web page, unsubmitted, to an agent's session: the
-   * person's pick, or the usual suggestion when they have made none. The
-   * session refuses it again itself.
+   * Text strangers wrote (picked from a web page, or read from GitHub), unsubmitted,
+   * to an agent's session: the person's pick, or the usual suggestion when they
+   * have made none, one in `checkout` first. The session refuses it again itself.
    */
-  function sendPageTextToAgent(text: string): PageTextRefusal | undefined {
+  function sendPageTextToAgent(text: string, checkout: string | null = null): PageTextRefusal | undefined {
     const target = pickPageTextRecipient(
       recipientCandidates().map((candidate) => {
         const tab = tabState.tabs.find((entry) => entry.id === candidate.id);
         return tab ? { ...candidate, name: tabLabel(tab) } : candidate;
       }),
-      { checkout: null, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
+      { checkout, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
     );
     if ("refusal" in target) return target.refusal;
     selectTab(target.recipient.id);
@@ -4252,20 +4514,13 @@
   }
 
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
-  function sendPathsToPreferredSession(paths: readonly string[]) {
-    const preferred = preferredRecipientSessionTab();
+  function sendPathsToPreferredSession(paths: readonly string[], checkout: string | null = null): string | undefined {
+    const preferred = preferredRecipientSessionTab(checkout);
     if (!preferred || preferred.launcher === "browser" || preferred.launcher === "file" || !repoPath) {
       sessionError = "Open an agent or shell session first to send a reference.";
-      return;
+      return sessionError;
     }
-    const formatted = formatDroppedPathsForSession(paths, {
-      launcher: preferred.launcher,
-      repoPath: preferred.checkout ?? repoPath,
-    });
-    if (!formatted) return;
-    selectTab(preferred.id);
-    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
-    if (refusal !== null) sessionError = refusal;
+    return insertPathsInto(preferred, paths);
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
@@ -4341,7 +4596,7 @@
       ) {
         if (zoomedPaneId) zoomedPaneId = null;
         const dir = splitAction.slice("focus-".length) as "left" | "right" | "up" | "down";
-        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir) : null;
+        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir, paneAreaHeight) : null;
         if (neighbor) selectTab(neighbor);
       }
       return true;
@@ -4431,11 +4686,13 @@
     void tick().then(() => {
       paneRevealPending = false;
       if (!visible || mode !== "shell" || activeId !== id) {
+        if (focusArrivalId === id) focusArrivalId = null;
         settleExplorerFocus();
         return;
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
       revealTab(id);
+      focusArrivalId = null;
       if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
@@ -4555,7 +4812,7 @@
     // the button's tooltip, so the user sees which before clicking.
     const second = splitPartner;
     if (!second) {
-      await splitPaneWithNewKind(first, nextLauncher, direction, position);
+      await splitPaneWithNewKind(first, nextLauncher, direction, position, { customLauncher: nextCustom ?? undefined });
       return;
     }
     focusTabStrip = false;
@@ -4576,7 +4833,7 @@
     kind: TabKind,
     direction: SplitDirection = "row",
     position: "before" | "after" = "after",
-    options?: { startDir?: string | null; insertCommand?: string | null },
+    options?: { startDir?: string | null; insertCommand?: string | null; customLauncher?: CustomLauncherRef },
   ): Promise<void> {
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
     if (!canCreateKind(kind)) {
@@ -4587,7 +4844,7 @@
     if (leafPaneIds(initialOwner?.tree ?? null).length >= MAX_SPLIT_PANES) return;
 
     const read =
-      kind === "shell" && options?.startDir === undefined
+      kind === "shell" && !options?.customLauncher && options?.startDir === undefined
         ? await sessions[anchorPaneId]?.readContext()
         : undefined;
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
@@ -4601,7 +4858,7 @@
 
     const anchorTab = tabState.tabs.find((tab) => tab.id === anchorPaneId);
     const dir =
-      kind === "shell"
+      kind === "shell" && !options?.customLauncher
         ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN))
         : null;
     focusTabStrip = false;
@@ -4652,6 +4909,7 @@
     }
 
     if (!createdId || createdId === anchorPaneId) return;
+    if (options?.customLauncher) nextState = setTabCustomLauncher(nextState, createdId, options.customLauncher);
     if (kind === "shell" && options?.insertCommand) {
       nextState = setTabInsertCommand(nextState, createdId, options.insertCommand);
     }
@@ -5355,7 +5613,7 @@
     activeSession={activeTab && activeDisplay
       ? {
           launcher: activeTab.launcher,
-          launcherLabel: launcherLabel(activeTab.launcher),
+          launcherLabel: tabLauncherLabel(activeTab),
           primary: activeDisplay.primary,
           secondary: activeDisplay.secondary,
           fullTitle: activeDisplay.fullTitle,
@@ -5385,7 +5643,9 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={detached
+      ? undefined
+      : () => void openPopoutOrReport("terminal", repoPath, toastStore.error)}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
@@ -5643,7 +5903,9 @@
              it, so the wrapper itself must not take focus or a role. -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
+          use:fileDropZone={tabFileDropZone(tab.id)}
           data-terminal-tab={tab.id}
+          data-file-drop={fileDropTabId === tab.id ? "true" : undefined}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
           data-in-split={inVisibleSplit ? "true" : "false"}
@@ -5728,7 +5990,7 @@
             tabState = nextState;
             splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
           }}
-          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint === 'pair' ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isActiveTab
+          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint === 'pair' || fileDropTabId === tab.id ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isActiveTab
             ? 'bg-surface border-accent/65 text-textPrimary font-medium'
             : inVisibleSplit
               ? 'bg-surface/60 border-border/65 text-textPrimary'
@@ -5787,12 +6049,7 @@
             aria-selected={isActiveTab}
             tabindex={isActiveTab ? 0 : -1}
             draggable={!isRenamingThisTab}
-            ondragstart={(event) => {
-              draggedGroupId = null;
-              draggedTabId = tab.id;
-              event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
-              if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-            }}
+            ondragstart={(event) => startTabDrag(event, tab)}
             ondragend={() => {
               draggedTabId = null;
               draggedGroupId = null;
@@ -5810,7 +6067,7 @@
             }}
             ondblclick={() => startInlineRename(tab.id, "tab")}
             onkeydown={handleTabKey}
-            title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
+            title={`${tabLauncherLabel(tab)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
             <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
@@ -5848,9 +6105,10 @@
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div
         bind:this={tabScroller}
+        use:fileDropZone={dockFileDropZone("strip")}
         data-terminal-tab-scroller
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
-        class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
+        class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden {dockFileDrop === 'strip' ? 'bg-accent/15' : ''}"
         role="tablist"
         aria-label="Terminal sessions"
         ondragover={(event) => {
@@ -6376,7 +6634,7 @@
             onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
           >
             <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
-            <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
+            <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : nextLauncherLabel}</span>
             <ChevronDown size={11} class="shrink-0" />
           </button>
         </div>
@@ -6385,12 +6643,12 @@
           class="gp-icon-btn"
           data-terminal-new
           disabled={!repoPath || !canCreateKind(nextLauncher)}
-          onclick={() => void openBeside(nextLauncher)}
+          onclick={() => nextCustom ? newCustomTab(nextCustom) : void openBeside(nextLauncher)}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
             openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
           }}
-          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
+          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${nextLauncherLabel} session`}
           title={capacityTitleFor(nextLauncher)}
         ><Plus size={14} /></button>
       </div>
@@ -6421,17 +6679,17 @@
           class="gp-field w-full mb-1"
         />
         <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
-          {#each filteredLaunchers as launcher, index (launcher.kind)}
+          {#each filteredLaunchers as launcher, index (launchChoiceKey(launcher))}
             <button
               type="button"
               role="option"
-              aria-selected={launcher.kind === nextLauncher}
+              aria-selected={launchChoiceKey(launcher) === nextChoiceKey}
               class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
-              onclick={() => chooseLauncher(launcher.kind)}
+              onclick={() => chooseLauncher(launcher)}
             >
               <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
               <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
+              {#if launchChoiceKey(launcher) === nextChoiceKey}
                 <Check size={12} class="ml-auto text-accent shrink-0" />
               {/if}
             </button>
@@ -6573,7 +6831,7 @@
         {@const ctxCanReplaceActive = Boolean(splitRoot && !ctxInActiveSplitGroup)}
         {@const ctxJoinTargets = pairJoinTargets(splitGroups, ctxTab.id).filter((target) => !(ctxCanPairWithActive && target.groupId === activeGroup?.id))}
         {@const canSplitPaneWithNew = Boolean(repoPath && leafPaneIds(ctxGroup?.tree ?? null).length < MAX_SPLIT_PANES && canCreateKind(ctxTab.launcher))}
-        {@const ctxKindLabel = ctxTab.launcher === "file" ? "Files" : launcherLabel(ctxTab.launcher)}
+        {@const ctxKindLabel = ctxTab.launcher === "file" ? "Files" : tabLauncherLabel(ctxTab)}
         {@const ctxStripIdx = orderedStripTabs.findIndex((candidate) => candidate.id === ctxTab.id)}
         {@const closableOtherIds = orderedStripTabs.filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned).map((candidate) => candidate.id)}
         {@const closableRightIds = ctxStripIdx >= 0 ? orderedStripTabs.slice(ctxStripIdx + 1).filter((candidate) => !candidate.pinned).map((candidate) => candidate.id) : []}
@@ -6688,9 +6946,9 @@
               disabled={!canSplitPaneWithNew}
               onclick={() => {
                 const targetId = ctxTab.id;
-                const launcher = ctxTab.launcher;
+                const { launcher, customLauncher } = ctxTab;
                 closeChrome();
-                void splitPaneWithNewKind(targetId, launcher, "row", "after");
+                void splitPaneWithNewKind(targetId, launcher, "row", "after", { customLauncher });
               }}
             >
               <Columns2 size={13} class="shrink-0" />
@@ -6704,9 +6962,9 @@
               disabled={!canSplitPaneWithNew}
               onclick={() => {
                 const targetId = ctxTab.id;
-                const launcher = ctxTab.launcher;
+                const { launcher, customLauncher } = ctxTab;
                 closeChrome();
-                void splitPaneWithNewKind(targetId, launcher, "col", "after");
+                void splitPaneWithNewKind(targetId, launcher, "col", "after", { customLauncher });
               }}
             >
               <Rows2 size={13} class="shrink-0" />
@@ -6825,7 +7083,7 @@
               <span>Remove from Split</span>
             </button>
           {/if}
-          {#if ctxTab.launcher === "file" && !explorerSidebarOpen}
+          {#if ctxTab.launcher === "file" && !ctxTab.folderMode && !ctxTab.snippet}
             <button
               type="button"
               role="menuitem"
@@ -6849,9 +7107,10 @@
             data-testid="terminal-tab-ctx-duplicate-kind"
             disabled={!repoPath || !canCreateKind(ctxTab.launcher)}
             onclick={() => {
-              const launcher = ctxTab.launcher;
+              const { launcher, customLauncher } = ctxTab;
               closeChrome();
-              void openBeside(launcher);
+              if (customLauncher) newCustomTab(customLauncher);
+              else void openBeside(launcher);
             }}
           >
             <Plus size={13} class="shrink-0" />
@@ -7198,20 +7457,20 @@
         </button>
         <div class="gp-menu-sep my-0.5" role="separator"></div>
         <span class="gp-label block px-2.5 py-0.5">New Split With…</span>
-        {#each dockTabTypes as item (item.kind)}
+        {#each dockTabTypes as item (launchChoiceKey(item))}
           <button
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid={`terminal-split-ctx-new-${item.kind}`}
+            data-testid={`terminal-split-ctx-new-${launchChoiceKey(item)}`}
             disabled={!canSplitCustomHere || !canCreateKind(item.kind)}
             onclick={() => {
               const targetId = activeId;
-              const kind = item.kind;
+              const { kind, customLauncher } = item;
               const dir = splitMenuDir;
               const pos = splitMenuPos;
               closeChrome();
-              if (targetId) void splitPaneWithNewKind(targetId, kind, dir, pos);
+              if (targetId) void splitPaneWithNewKind(targetId, kind, dir, pos, { customLauncher });
             }}
           >
             <LauncherIcon kind={item.kind} size={13} class="shrink-0" />
@@ -7534,7 +7793,15 @@
         >
           <span class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length - broadcastWaiting.size} panes in this split group</span>
+            {#if broadcastWaiting.size > 0}
+              <span
+                class="gp-chip shrink-0 tabular-nums"
+                data-tone="warn"
+                data-testid="terminal-broadcast-waiting"
+                title="A pane that waits for your answer gets no broadcast input, and what you type in it stays there."
+              >{broadcastWaiting.size} waiting for an answer, skipped</span>
+            {/if}
           </span>
           <button
             type="button"
@@ -7715,7 +7982,7 @@
                   <span class="flex-1 min-w-0 truncate">
                     {display.primary}{#if display.secondary}<span class="text-textMuted"> · {display.secondary}</span>{/if}
                   </span>
-                  <span class="shrink-0 text-micro">{launcherLabel(tab.launcher)}{#if tab.id === tabState.activeId} · Active{/if}{#if groupMeta} · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot} · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"} · Ended{:else if tabStatuses[tab.id] === "error"} · Error{/if}{#if unread.has(tab.id)} · Unread{/if}</span>
+                  <span class="shrink-0 text-micro">{tabLauncherLabel(tab)}{#if tab.id === tabState.activeId} · Active{/if}{#if groupMeta} · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot} · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"} · Ended{:else if tabStatuses[tab.id] === "error"} · Error{/if}{#if unread.has(tab.id)} · Unread{/if}</span>
                 </button>
               {:else}
                 <span class="text-textMuted">No terminals match.</span>
@@ -7839,7 +8106,7 @@
                     data-testid="terminal-explorer-send-file"
                     aria-label={`Send @${activeExplorerFile} to session`}
                     title={`Attach @${activeExplorerFile} to active agent or shell`}
-                    onclick={() => activeExplorerFile && sendReferenceToAgent(`@${activeExplorerFile} `)}
+                    onclick={() => activeExplorerFile && dockTreeCheckout && sendPathsToPreferredSession([absoluteIn(dockTreeCheckout, activeExplorerFile)], dockTreeCheckout)}
                   >
                     <Send size={12} />
                   </button>
@@ -7903,8 +8170,12 @@
           Open a repository to start a shell.
         </div>
       {:else if tabState.tabs.length === 0}
-        <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
-          <span>No sessions open.</span>
+        <div
+          use:fileDropZone={dockFileDropZone("empty")}
+          data-testid="terminal-empty-dock"
+          class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs {dockFileDrop === 'empty' ? 'bg-accent/15' : ''}"
+        >
+          <span>{dockFileDrop === "empty" ? "Open in a Files tab" : "No sessions open."}</span>
           <div class="flex flex-wrap items-center justify-center gap-2 px-4">
             {#each sessionTypes as launcher (launcher.kind)}
               <button
@@ -7918,6 +8189,19 @@
                 onclick={() => newTab(launcher.kind)}
               >
                 <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+              </button>
+            {/each}
+            {#each $terminalLaunchers as custom (custom.id)}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid={`terminal-empty-launch-custom-${custom.id}`}
+                disabled={!canCreateKind("shell")}
+                title={capacityTitleFor("shell")}
+                onclick={() => newCustomTab(custom)}
+              >
+                <LauncherIcon kind="shell" size={12} /> {custom.label}
               </button>
             {/each}
             <button
@@ -7949,7 +8233,7 @@
           {@const paneLocation = paneCheckout ?? paneSubdir}
           {@const isRenamingThisPane = inlineRenameTabId === tab.id && inlineRenameSurface === "pane"}
           <div
-            use:paneDropZone={tab.id}
+            use:fileDropZone={paneDropZone(tab.id)}
             class="terminal-pane absolute overflow-hidden flex flex-col {splitRoot && !zoomedPaneId ? (isFocusedPane ? 'ring-1 ring-inset ring-accent/65' : 'ring-1 ring-inset ring-border/35') : ''}"
             style={paneBoxStyle(tab.id)}
             data-pane-id={tab.id}
@@ -7957,7 +8241,7 @@
             class:hidden={!isVisiblePane && !warming.has(tab.id)}
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
+            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id, false, true); }}
             onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
             ondragover={(event) => {
               if (draggedTabId) {
@@ -7970,29 +8254,12 @@
                 tabDropHint = hint;
                 return;
               }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const isFileDrag = Boolean(
-                inApp || event.dataTransfer?.types.includes("application/x-waylode-filepath"),
-              );
-              if (!isFileDrag) return;
-              event.preventDefault();
-              if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-              const el = event.currentTarget;
-              if (!(el instanceof HTMLElement)) return;
-              const allowEdges = Boolean(inApp?.filesOnly && canEdgeSplitDrop(inApp.paths, tab.id));
-              const region = classifyDropRegion(
-                { x: event.clientX, y: event.clientY },
-                el.getBoundingClientRect(),
-                allowEdges,
-              );
-              fileDropHint = region ? { paneId: tab.id, region } : null;
             }}
             ondragleave={(event) => {
               if (event.currentTarget instanceof HTMLElement && event.currentTarget.contains(event.relatedTarget as Node | null)) {
                 return;
               }
               if (tabDropHint?.paneId === tab.id) tabDropHint = null;
-              if (fileDropHint?.paneId === tab.id) fileDropHint = null;
             }}
             ondrop={(event) => {
               if (draggedTabId) {
@@ -8068,25 +8335,6 @@
                 }
                 return;
               }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
-              const paths = inApp?.paths ?? (transferred ? [transferred] : []);
-              if (paths.length === 0) return;
-              event.preventDefault();
-              const el = event.currentTarget;
-              const filesOnly = inApp?.filesOnly ?? true;
-              const allowEdges = Boolean(filesOnly && canEdgeSplitDrop(paths, tab.id));
-              const region =
-                el instanceof HTMLElement
-                  ? classifyDropRegion(
-                      { x: event.clientX, y: event.clientY },
-                      el.getBoundingClientRect(),
-                      allowEdges,
-                    )
-                  : "center";
-              fileDropHint = null;
-              terminalDropZones.endInAppDrag();
-              handleFileDropOnPane(tab.id, paths, region ?? "center", filesOnly);
             }}
             role="tabpanel"
             tabindex="-1"
@@ -8110,10 +8358,7 @@
                     event.preventDefault();
                     return;
                   }
-                  draggedGroupId = null;
-                  draggedTabId = tab.id;
-                  event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
-                  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                  startTabDrag(event, tab);
                 }}
                 ondragend={() => {
                   draggedTabId = null;
@@ -8173,7 +8418,7 @@
                   <span
                     data-testid="terminal-split-pane-title"
                     class="split-pane-primary truncate min-w-8 {isFocusedPane ? 'font-semibold text-textPrimary' : 'font-medium text-textMuted'}"
-                    title={`${launcherLabel(tab.launcher)} — ${paneDisplay.fullTitle} (double-click to rename)`}
+                    title={`${tabLauncherLabel(tab)} — ${paneDisplay.fullTitle} (double-click to rename)`}
                     ondblclick={(event) => {
                       event.stopPropagation();
                       startInlineRename(tab.id, "pane");
@@ -8345,6 +8590,7 @@
               broadcasting={broadcastTargets.includes(tab.id)}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
+              customLauncher={tab.customLauncher}
               startDir={tab.startDir}
               active={visible && tab.id === tabState.activeId && mode === "shell"}
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
@@ -8369,6 +8615,7 @@
               onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+              arrivedByFocus={() => focusArrivalId === tab.id}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
@@ -8435,13 +8682,7 @@
                          : "left:0;top:50%;width:100%;height:50%;"}
               >
                 <span class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm">
-                  {fileDropHint.region !== "center"
-                    ? "Split & open file"
-                    : isPromptLauncher(tab.launcher)
-                      ? `Attach @path to ${launcherLabel(tab.launcher)}`
-                      : tab.launcher === "file" && (terminalDropZones.currentInAppDrag()?.filesOnly ?? true)
-                        ? "Open file in pane"
-                        : "Insert path into shell"}
+                  {fileDropHint.label}
                 </span>
               </div>
             {/if}
@@ -8509,6 +8750,7 @@
           <input
             type="text"
             class="gp-field w-full text-xs"
+            aria-label="Recipe name"
             placeholder="Recipe name (optional)…"
             bind:value={recipeNameDraft}
             data-testid="terminal-recipe-name-input"

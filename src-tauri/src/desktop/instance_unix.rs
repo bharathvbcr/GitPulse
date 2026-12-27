@@ -262,11 +262,15 @@ pub(super) fn claim(dir: &Path, deadline: Duration) -> Claim {
                         Err(Reach::Unreachable(_)) => {}
                     }
                 }
-                match earlier_owner(&paths) {
-                    None => return Claim::Primary(start_primary(file, paths)),
-                    // It may be starting or quitting, as below.
-                    Some(Claim::Blocked { .. }) if started.elapsed() < deadline => {}
-                    Some(claim) => return claim,
+                let Some(claim) = earlier_owner(&paths) else {
+                    return Claim::Primary(start_primary(file, paths));
+                };
+                // Not by closing alone: a process forked meanwhile would keep
+                // our lock, and the next look would name no owner.
+                crate::daemon_lock::unlock(&file);
+                // It may be starting or quitting, as below.
+                if !matches!(claim, Claim::Blocked { .. }) || started.elapsed() >= deadline {
+                    return claim;
                 }
             }
             Ok(false) => {

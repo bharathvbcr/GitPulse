@@ -258,7 +258,11 @@ export interface WorktreeInfo {
   is_detached: boolean;
   is_main: boolean;
   is_locked: boolean;
+  /** Why it is locked, in the words of whoever locked it, bounded by the backend. */
+  lock_reason?: string;
   is_prunable: boolean;
+  /** Why git would prune it. */
+  prunable_reason?: string;
   dirty_files: number | null;
   diff_stat: WorktreeDiffStat | null;
   main_divergence: WorktreeDivergence | null;
@@ -314,6 +318,8 @@ export interface MergeTeardownResult {
   checkout_fallback?: boolean;
   /** Why the checkout was left where it was, or that the fallback ran. */
   checkout_note?: string | null;
+  /** Set when the secret scan did not read everything the merge added. */
+  scan_note?: string;
 }
 
 /**
@@ -325,6 +331,13 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /**
+   * The `pre_remove` hook of a forced removal failed, or the hooks file
+   * couldn't be read; what the hook takes down may still be there.
+   */
+  hook_error?: string | null;
+  /** A `pre_remove` hook was not approved, so it did not run. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -360,6 +373,7 @@ export interface WorktreeHooksConfig {
   post_create: string[];
   pre_merge: string[];
   post_merge: string[];
+  pre_remove: string[];
 }
 
 /**
@@ -415,6 +429,14 @@ export interface WorktreeCreated {
 }
 
 /**
+ * What a squash has to say beyond that it squashed: the backend puts it in its
+ * own paragraph, such as where Git left uncommitted changes.
+ */
+export function squashNotice(output: string | null | undefined): string | null {
+  return output?.includes("\n\n") ? output : null;
+}
+
+/**
  * What to tell the reader after a worktree operation succeeded with a step
  * left undone: one sentence per step, empty when there is nothing to say.
  */
@@ -431,6 +453,7 @@ export function worktreeSetupNotices(
     cleanup_error?: string | null;
     sweep_problems?: string[];
     checkout_note?: string | null;
+    scan_note?: string | null;
   },
   when: "create" | "merge" | "remove",
 ): string[] {
@@ -449,10 +472,13 @@ export function worktreeSetupNotices(
   if (done.hook_error) {
     notices.push(when === "create"
       ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+      : when === "remove"
+        ? `The worktree was removed, but its pre-remove hook did not finish, so what it takes down may still be there: ${done.hook_error}`
+        : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);
+  if (when === "merge" && done.scan_note) notices.push(done.scan_note);
   return notices;
 }
 

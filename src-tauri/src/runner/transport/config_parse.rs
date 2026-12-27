@@ -4,6 +4,8 @@
 //! Cycle-, depth-, and size-capped `~/.ssh/config` parser with OpenSSH
 //! `Include` directive support.
 //!
+//! Used for the host suggestions of a new Mavi thread (`mavi::ssh::list_hosts`).
+//!
 //! Replaces the previous `Include`-blind scanner in `mavi/ssh.rs` while
 //! preserving deterministic ordering, wildcard skipping (`*`, `?`, `!`), and
 //! strict destination validation.

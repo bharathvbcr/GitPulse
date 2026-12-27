@@ -60,4 +60,6 @@ export interface ModsSnapshot {
 export interface ModsState extends ModsSnapshot {
   /** Set when the mods could not be read; nothing is active then. */
   readonly error?: string | null;
+  /** True once a read or an action has been answered; until then "no mods" is not known. */
+  readonly loaded?: boolean;
 }

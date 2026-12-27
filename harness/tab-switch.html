@@ -129,6 +129,11 @@
         ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        cmd_mavi_delegations: () => ({ delegations: [], agents: [], max_running: 4, max_unfinished: 8 }),
+        // The palette warms its file index as it opens and asks it at every keystroke; Live pulse reads the open file's commits.
+        cmd_palette_warm: () => 0,
+        cmd_palette_files: () => ({ hits: [], total: 0, indexed: 0, corrected: null, stale: false }),
+        cmd_get_file_history: () => ({ entries: [], has_more: false, revision: null }),
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),
@@ -159,6 +164,7 @@
         }),
         // No mods installed, so nothing is injected into the shell under test.
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/tmp/gitpulse-harness-mods", stateError: null, mods: [] }),
+        cmd_vscode_extensions_list: () => ({ safe_mode: false, extensions_dir: "/tmp/waylode-harness-extensions", state_error: null, extensions: [] }),
         // No other agents in either repository.
         cmd_agent_peers: (a) => ({ ok: true, repo_path: a.repoPath, peers: [], handoffs: [] }),
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
@@ -177,6 +183,7 @@
         cmd_get_status: (a) => DATA[a.repoPath]?.statuses ?? [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
+        cmd_commit_template: () => null,
         // The glance checks turn these on (glanceFacts) for their own block; every
         // other check sees the empty stash and unrecorded fetch it always did.
         cmd_stash_list: () => (glanceFacts.on ? { entries: glanceStash, truncated: false } : { entries: [], truncated: false }),
@@ -201,6 +208,7 @@
         cmd_list_worktrees: (a) => DATA[a.repoPath]?.worktrees ?? [],
         cmd_get_language_stats: () => langStats(),
         cmd_apple_intelligence_status: () => ({ compiled: false, state: "unsupported_os", reason: "not_compiled", detail: "Not in this build." }),
+        cmd_custom_launchers_list: () => [],
         // The crash dialog's two mount-time reads: nothing pending, not in safe mode.
         cmd_crash_report_pending: () => null,
         cmd_crash_safe_mode_status: () => ({ active: false, reason: null }),
@@ -337,6 +345,7 @@
         // glance checks answer with a snapshot whose collision scan found overlap.
         cmd_insights_snapshot: (a) => (glanceFacts.on ? glanceSnapshot(a.repoPath) : null),
         cmd_list_repo_files: (a) => (DATA[a.repoPath]?.statuses ?? []).map((entry) => entry.path),
+        cmd_git_identity: () => ({ name: null, email: null }),
         cmd_workbench_request: (a) => workbenchFixture(a),
       };
       // The workbench answers with a JSON string, and `page()` in
@@ -448,7 +457,7 @@
       // ---- where things are -----------------------------------------------------
       const sidebar = () => $("aside.gp-sidebar");
       const statusBar = () => $('footer[aria-label="Repository status bar"]');
-      const branchList = () => $('[role="tree"][aria-label="Branches"]');
+      const branchList = () => $('[role="region"][aria-label="Branches"]');
       const worktreesPanel = () => {
         const label = $$("span").find((el) => el.children.length === 0 && /^Worktrees \(\d+\)$/.test(text(el)));
         return label?.closest("div.flex")?.parentElement ?? null;
@@ -2087,7 +2096,9 @@
           // to; the window's own event routing is what the mock reproduces. An
           // in-app drag carries no paths and must not raise the veil.
           const DROPPED = "/code/tabs/dropped-folder";
-          fixtures.cmd_resolve_git_root = (a) => a.path;
+          fixtures.cmd_resolve_path_target = (a) => ({
+            exists: true, targetKind: "directory", canonicalPath: a.path, folderPath: a.path, fileName: null, gitRoot: a.path, relativeToGitRoot: "",
+          });
           const dropVeil = () => $('[data-testid="drop-overlay"]');
           const emitDrag = (type, paths) => emit(`tauri://drag-${type}`, { paths, position: { type: "Physical", x: 40, y: 40 } });
           await emitDrag("enter", []);
@@ -2096,7 +2107,7 @@
           await emitDrag("leave", []);
           await emitDrag("enter", [DROPPED]);
           await sleepUntil(() => dropVeil() !== null, 3000);
-          check("drop: a folder dragged over the window shows the veil", () => dropVeil() !== null && /Drop a Git repository to open/.test(text(dropVeil())));
+          check("drop: a folder dragged over the window shows the veil", () => dropVeil() !== null && /Drop to open/.test(text(dropVeil())));
           check("drop: the veil takes no pointer events, so the drop reaches the window", () => dropVeil() !== null && getComputedStyle(dropVeil()).pointerEvents === "none");
           check("drop: nothing has opened before the drop", () => !tabFor(DROPPED));
           await emitDrag("drop", [DROPPED]);
@@ -2104,7 +2115,6 @@
           check("drop: dropping the folder opens it as a repository tab", () => !!tabFor(DROPPED));
           await sleepUntil(() => dropVeil() === null, 3000);
           check("drop: the veil is gone once the folder is dropped", () => dropVeil() === null);
-          delete fixtures.cmd_resolve_git_root;
 
           // ---- 8. closing the docked dock slides its sheet down -----------------
           // Docked is the default mode and used to close with no animation at
@@ -2131,6 +2141,107 @@
           check("dock exit: the row is still there while it runs", () => !dock().classList.contains("hidden"));
           await sleepUntil(() => dock().classList.contains("hidden"), 2000);
           check("dock exit: after the exit the dock is hidden, not unmounted", () => !!dock() && dock().classList.contains("hidden"));
+
+          // ---- 9. files between the tree, the dock and Code ----------------------
+          // The window's native handler swallows the page's own dragover and
+          // drop, so the app plays them from the pointer (desktop/pageDrag.ts).
+          // Here too: a page cannot make a trusted dragstart, so the bridge is
+          // told which one stands for the browser's, and everything after it is
+          // pointer events, as it is in the app.
+          const { installPageDragBridge } = await import("../src/lib/desktop/pageDrag.ts");
+          const lifted = new WeakSet();
+          const stopBridge = installPageDragBridge(window, { isNative: (event) => lifted.has(event) });
+          const boxOf = (el) => el.getBoundingClientRect();
+          const middle = (el, fx = 0.5) => ({ clientX: boxOf(el).left + boxOf(el).width * fx, clientY: boxOf(el).top + boxOf(el).height / 2 });
+          const point = async (type, at, buttons) => {
+            window.dispatchEvent(new PointerEvent(type, { ...at, buttons, bubbles: true, cancelable: true }));
+            await wait(30);
+          };
+          const lift = (el) => {
+            const event = new DragEvent("dragstart", { bubbles: true, cancelable: true, ...middle(el) });
+            lifted.add(event);
+            el.dispatchEvent(event);
+          };
+          const carry = (at) => point("pointermove", at, 1);
+          const release = (at) => point("pointerup", at, 0);
+          fixtures.cmd_resolve_path_target = (a) => ({
+            exists: true, targetKind: "file", canonicalPath: a.path, folderPath: ALPHA, fileName: a.path.split("/").pop(), gitRoot: ALPHA, relativeToGitRoot: a.path.slice(ALPHA.length + 1),
+          });
+          const written = [];
+          fixtures.cmd_terminal_write = (a) => { written.push(a.data); return null; };
+          for (const cmd of ["cmd_get_file_blob", "cmd_detect_language", "cmd_terminal_set_split_child_grid", "cmd_terminal_listening_ports"]) QUIET.add(cmd);
+          // Room for the page, the dock and two panes side by side.
+          Object.assign($(".gp-shell").style, { width: "1280px", height: "100vh" });
+          $("#result").style.display = "none";
+          // The first-run tour, the tip and earlier toasts are drawn over the dock, and what is on top takes the pointer.
+          for (const label of ["Later", "Got it"]) {
+            $$("button").find((el) => text(el) === label)?.click();
+            await wait(300);
+          }
+          (await import("../src/lib/stores/toastStore.ts")).toastStore.clear();
+          $$("button", sidebar()).find((el) => text(el) === "Explorer")?.click();
+          const treeRow = (name) => $$('[role="treeitem"]').find((el) => text(el).includes(name));
+          const dockTab = (name) => $$("[data-terminal-tab]").find((el) => text(el).includes(name));
+          const shownPanes = () => $$(".terminal-pane").filter((el) => el.offsetParent !== null);
+          const shelf = () => $('[data-testid="dock-drop-shelf"]');
+          await sleepUntil(() => treeRow("file-01.ts"), 5000);
+          check("files: nothing offers a drop while nothing is dragged", () => shelf() === null && $('[data-testid="code-drop-overlay"]') === null);
+
+          lift(treeRow("file-01.ts"));
+          await sleepUntil(() => shelf() !== null, 2000);
+          check("files: lifting a file with the dock closed shows where the dock would take it", () => shelf() !== null);
+          await carry(middle(shelf()));
+          await sleepUntil(() => get(repoStore).terminalOpen && shownPanes().length > 0, 5000);
+          await wait(1200);
+          check("files: held there, the dock opens, and the drag goes on", () => get(repoStore).terminalOpen && document.documentElement.dataset.pageDrag !== undefined);
+          const shell = shownPanes()[0];
+          await carry(middle(shell));
+          check("files: over a shell it says what the drop will do", () => /Insert path into shell/.test(text(shell)));
+          await release(middle(shell));
+          await sleepUntil(() => written.length > 0, 3000);
+          check("files: dropped there, the path is typed and not run", () => written.join("") === `${ALPHA}/src/alpha/file-01.ts `);
+
+          lift(treeRow("file-02.ts"));
+          await carry(middle(shell, 0.98));
+          await release(middle(shell, 0.98));
+          await sleepUntil(() => shownPanes().length === 2, 4000);
+          check("files: dropped on its edge, the file opens in a pane beside it", () => shownPanes().length === 2 && !!dockTab("file-02.ts"));
+
+          lift($('[role="tab"]', dockTab("file-02.ts")));
+          const page = $("main.gp-workspace .gp-view");
+          const onPage = () => ({ clientX: boxOf(page).left + 200, clientY: boxOf(page).top + 60 });
+          await carry(onPage());
+          await sleepUntil(() => $('[data-testid="code-drop-overlay"]') !== null, 2000);
+          check("files: a Files tab dragged to the page offers to open in Code", () => $('[data-testid="code-drop-overlay"]') !== null);
+          await release(onPage());
+          await sleepUntil(() => get(repoStore).activeTab === "code", 4000);
+          check("files: dropped there, Code shows it and the dock keeps its tab", () =>
+            get(repoStore).activeTab === "code" && get(repoStore).selectedFilePath === "src/alpha/file-02.ts" && !!dockTab("file-02.ts"));
+
+          const typedBefore = written.length;
+          lift(treeRow("file-03.ts"));
+          await carry(middle(shell));
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          await release(middle(shell));
+          await settle();
+          check("files: Escape puts the file back", () => written.length === typedBefore && document.documentElement.dataset.pageDrag === undefined && $(".gp-drag-ghost") === null);
+          // A click on the sidebar's tree must end with the file on screen.
+          const { terminalDockExpanded } = await import("../src/lib/terminal/dockExpansion.ts");
+          const openIn = (label) => $$("button", $('[data-testid="sidebar-explorer-pane"]')).find((el) => text(el) === label)?.click();
+          page.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          terminalDockExpanded.set(true);
+          await settle();
+          openIn("Auto");
+          treeRow("file-05.ts").click();
+          await sleepUntil(() => !!dockTab("file-05.ts"), 4000);
+          check("files: clicked in the sidebar under an expanded dock, Auto opens it in the dock", () => get(terminalDockExpanded) && !!dockTab("file-05.ts"));
+          openIn("Code");
+          treeRow("file-06.ts").click();
+          await sleepUntil(() => !get(terminalDockExpanded), 4000);
+          await settle();
+          check("files: …and Code brings the page out from behind the dock", () =>
+            get(repoStore).selectedFilePath === "src/alpha/file-06.ts" && boxOf(page).height > 100 && getComputedStyle(page).visibility === "visible");
+          stopBridge();
           report_();
         } catch (error) {
           stopped(error);

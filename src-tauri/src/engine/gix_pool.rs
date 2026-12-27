@@ -112,9 +112,56 @@ pub(crate) struct GixPoolStats {
     pub evictions: u64,
 }
 
+/// A pool and its hit count for one test thread (see [`own_pool_for_test`]).
+#[cfg(all(test, unix))]
+#[derive(Default)]
+struct OwnPool {
+    state: Mutex<PoolState>,
+    hits: AtomicU64,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static OWN_POOL: std::cell::Cell<Option<&'static OwnPool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Puts the calling thread back on the shared pool when dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct OwnPoolGuard(());
+
+#[cfg(all(test, unix))]
+impl Drop for OwnPoolGuard {
+    fn drop(&mut self) {
+        OWN_POOL.set(None);
+    }
+}
+
+/// Gives the calling thread an empty pool of its own until the guard is
+/// dropped, for a test that counts evictions: the other tests of the process
+/// open repositories through the shared one. Threads it starts do not get it.
+#[cfg(all(test, unix))]
+pub(crate) fn own_pool_for_test() -> OwnPoolGuard {
+    OWN_POOL.set(Some(Box::leak(Box::default())));
+    OwnPoolGuard(())
+}
+
 fn pool() -> &'static Mutex<PoolState> {
+    #[cfg(all(test, unix))]
+    if let Some(own) = OWN_POOL.get() {
+        return &own.state;
+    }
     static POOL: OnceLock<Mutex<PoolState>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(PoolState::default()))
+}
+
+/// The hit count that goes with [`pool`].
+fn pool_hits() -> &'static AtomicU64 {
+    #[cfg(all(test, unix))]
+    if let Some(own) = OWN_POOL.get() {
+        return &own.hits;
+    }
+    &POOL_HITS
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
@@ -186,7 +233,7 @@ pub(crate) fn open_repo(
         let is_reftable = common_dir.join("reftable").exists();
         let stale = is_reftable || ConfigStamp::capture(&common_dir, &git_dir) != config_stamp;
         if !stale {
-            POOL_HITS.fetch_add(1, Ordering::Relaxed);
+            pool_hits().fetch_add(1, Ordering::Relaxed);
             return Ok(Some(repo.to_thread_local()));
         }
         let mut state = pool().lock().unwrap_or_else(PoisonError::into_inner);
@@ -791,7 +838,7 @@ pub(crate) fn pool_stats() -> GixPoolStats {
     GixPoolStats {
         len: state.entries.len(),
         capacity: effective_capacity(),
-        hits: POOL_HITS.load(Ordering::Relaxed),
+        hits: pool_hits().load(Ordering::Relaxed),
         misses: state.misses,
         evictions: state.evictions,
     }
@@ -805,7 +852,7 @@ pub(crate) fn reset_for_tests() {
     state.next_generation = 0;
     state.misses = 0;
     state.evictions = 0;
-    POOL_HITS.store(0, Ordering::Relaxed);
+    pool_hits().store(0, Ordering::Relaxed);
     ACTIVE_WORKTREES_HIGHWATER.store(MIN_POOLED_REPOS, Ordering::Relaxed);
     WATCHED_WORKTREES.store(0, Ordering::Relaxed);
 }

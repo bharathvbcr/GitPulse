@@ -159,6 +159,25 @@ describe("GitHub alert scan", () => {
   });
 });
 
+describe("update check", () => {
+  it("contacts the release server only with the preference on", async () => {
+    checkMock.mockResolvedValue(update({ updateAvailable: false }) as never);
+    start();
+    await flush();
+    mocks.tick?.();
+    await flush();
+    expect(checkMock).not.toHaveBeenCalled();
+    teardown();
+
+    // The control: the same boot does ask once the person has said yes.
+    disposed = false;
+    interfaceStore.setCheckForUpdates(true);
+    start();
+    await flush();
+    expect(checkMock).toHaveBeenCalled();
+  });
+});
+
 describe("teardown", () => {
   it("stops the idle shedder, window persistence, the timer and the repository watch", async () => {
     start();

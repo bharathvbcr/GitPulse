@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { branchTooltip, tagTooltip } from "./branchTooltip";
 import type { BranchInfo, TagInfo } from "./types";
+import { pullRequestFixture } from "../github/pullRequestFixture";
 
 function branch(overrides: Partial<BranchInfo> = {}): BranchInfo {
   return {
@@ -31,6 +32,13 @@ function branch(overrides: Partial<BranchInfo> = {}): BranchInfo {
 }
 
 describe("branchTooltip", () => {
+  it("names the branch's pull request for assistive tech, and nothing when there is none", () => {
+    expect(branchTooltip(branch(), 1_700_086_400, "relative", pullRequestFixture())).toContain(
+      "\nPull request #12, checks passed",
+    );
+    expect(branchTooltip(branch(), 1_700_086_400)).not.toContain("ull request");
+  });
+
   it("includes name, summary, author, age and upstream metadata", () => {
     const text = branchTooltip(branch(), 1_700_086_400);
     const lines = text.split("\n");

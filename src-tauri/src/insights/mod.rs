@@ -2474,7 +2474,7 @@ pub struct DirtyElsewhere {
     pub establishes: String,
 }
 
-const DIRTY_ELSEWHERE_ESTABLISHES: &str = "Lists the uncommitted files of every other worktree, so you can see whether a file you mean to edit is held. It cannot know which file you will edit: a clean worktree has no overlap with anyone yet. Before editing a file, ask gitpulse_collision_risk with its path; a worktree with scanned false was not read and says nothing.";
+const DIRTY_ELSEWHERE_ESTABLISHES: &str = "Lists the uncommitted files of every other worktree, so you can see whether a file you mean to edit is held. It cannot know which file you will edit: a clean worktree has no overlap with anyone yet. Before editing a file, ask waylode_collision_risk with its path; a worktree with scanned false was not read and says nothing.";
 
 /// The dirty files of every worktree of `repo_path` except `repo_path`'s own.
 ///
@@ -2831,7 +2831,9 @@ fn unlisted_info(target: &str) -> WorktreeInfo {
         is_detached: false,
         is_main: false,
         is_locked: false,
+        lock_reason: None,
         is_prunable: false,
+        prunable_reason: None,
         dirty_files: None,
         diff_stat: None,
         main_divergence: None,
@@ -3770,7 +3772,9 @@ mod tests {
             is_detached: false,
             is_main: false,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: None,
             diff_stat: None,
             main_divergence: None,
@@ -5576,7 +5580,9 @@ mod tests {
             is_detached: false,
             is_main,
             is_locked: false,
+            lock_reason: None,
             is_prunable: false,
+            prunable_reason: None,
             dirty_files: Some(0),
             diff_stat: None,
             main_divergence: None,
@@ -7404,7 +7410,9 @@ mod tests {
                 is_detached: false,
                 is_main: i == 0,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: Some(0),
                 diff_stat: None,
                 main_divergence: None,

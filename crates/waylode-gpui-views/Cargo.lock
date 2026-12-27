@@ -1704,7 +1704,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4665,9 +4665,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -8727,6 +8727,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "portable-pty",
+ "pulldown-cmark",
  "rayon",
  "regex",
  "reqwest",
@@ -8747,6 +8748,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-core-lib",
+ "waylode-explorer",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "zeroize",
@@ -8757,6 +8759,15 @@ name = "waylode-core-lib"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "waylode-explorer"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8771,6 +8782,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "waylode",
+ "waylode-explorer",
 ]
 
 [[package]]

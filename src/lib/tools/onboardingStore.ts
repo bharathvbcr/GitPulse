@@ -187,6 +187,19 @@ export async function refreshToolConfig(): Promise<ToolConfigView | null> {
   }
 }
 
+/**
+ * What is saved now, for a save that sends the whole file back: the copy from
+ * startup may hold values an organization policy had locked then. Null when it
+ * cannot be read. The store is left alone, so a failed save changes nothing.
+ */
+async function savedToolConfig(): Promise<ToolConfigView["config"] | null> {
+  try {
+    return (await getToolConfig())?.config ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep = "explain") {
   wizard.set({
     open: true,
@@ -441,7 +454,8 @@ export async function cancelInstall() {
 
 export async function dismissFirstRun(): Promise<boolean> {
   actionError.set(null);
-  const current = get(config)?.config ?? {
+  const base = (await savedToolConfig()) ?? get(config)?.config ?? null;
+  const current = base ?? {
     version: 1,
     devmap: {},
     manvi: {},
@@ -455,7 +469,7 @@ export async function dismissFirstRun(): Promise<boolean> {
         dismissed: true,
         skipped_tools: current.onboarding.skipped_tools ?? [],
       },
-    });
+    }, base);
     config.set(next);
     return true;
   } catch (e) {
@@ -470,7 +484,7 @@ export async function dismissFirstRun(): Promise<boolean> {
  * nothing and the first-run card came back on the next launch.
  */
 export async function markOnboardingComplete() {
-  const current = get(config)?.config ?? (await refreshToolConfig())?.config;
+  const current = (await savedToolConfig()) ?? get(config)?.config;
   if (!current) {
     throw new Error("Tool configuration is not loaded yet, so setup completion couldn't be recorded.");
   }
@@ -482,7 +496,7 @@ export async function markOnboardingComplete() {
       dismissed: true,
       skipped_tools: current.onboarding.skipped_tools ?? [],
     },
-  });
+  }, current);
   config.set(next);
 }
 

@@ -136,6 +136,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "src-tauri/Cargo.toml",
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
+      "crates/waylode-cred-broker/Cargo.toml",
       "crates/waylode-term/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
       "src-tauri/crates/Cargo.toml",
@@ -146,8 +147,9 @@ describe("ci:local mirrors the workflows it stands in for", () => {
   });
 
   // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt", "src-tauri/crates"])(
+  // cache (waylode-worktree), the remote verdict relay (waylode-gate-proxy) or the
+  // in-memory credential broker (waylode-cred-broker).
+  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "crates/waylode-cred-broker", "src-tauri/crates/waylode-vt", "src-tauri/crates"])(
     "builds and tests %s, which is not a src-tauri workspace member",
     (crateDir) => {
       const manifest = `${crateDir}/Cargo.toml`;
@@ -168,6 +170,14 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       }
     },
   );
+
+  it("vets and tests the merge-train failset tool, a Go module nothing else builds", () => {
+    const dir = "plugins/waylode/skills/merge-train/failset";
+    expect(existsSync(new URL(`../${dir}/go.mod`, import.meta.url))).toBe(true);
+    const lines = GATES.filter((gate) => gate.program === "go").map(commandLine);
+    expect(lines).toEqual([`go -C ${dir} vet ./...`, `go -C ${dir} test -count=1 ./...`]);
+    for (const line of lines) expect(workflow("ci.yml")).toContain(`          ${line}\n`);
+  });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");
@@ -196,6 +206,10 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const gate = GATES.find((g) => g.id === "design-lint");
     expect(gate).toBeDefined();
     expect(commandLine(gate!)).toBe("bun run design:gate");
+    // CI runs it too, so a rule cannot drift for whoever skips ci:local.
+    expect(gate?.local).toBeUndefined();
+    expect(gate?.covers).toEqual(["bun run design:gate"]);
+    expect(workflow("ci.yml")).toMatch(/^ +run: bun run design:gate$/m);
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.

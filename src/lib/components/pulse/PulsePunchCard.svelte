@@ -4,6 +4,7 @@
 <script lang="ts">
   import { computePunchCard } from "../../pulse/metrics";
   import type { PulseCommitSummary, PunchCardCell } from "../../pulse/types";
+  import { focusGridCell, nextGridCell, type GridCell } from "../../dom/dataGrid";
   import Clock from "@lucide/svelte/icons/clock";
   import Moon from "@lucide/svelte/icons/moon";
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
@@ -19,6 +20,10 @@
   const punch = $derived(computePunchCard(commits));
   let hoveredCell = $state<PunchCardCell | null>(null);
 
+  let gridEl = $state<HTMLElement | null>(null);
+  // The one cell in the Tab order.
+  let tabCell = $state<GridCell>({ row: 0, col: 0 });
+
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21];
 
@@ -26,6 +31,13 @@
     if (h === 0) return "12am";
     if (h === 12) return "12pm";
     return h < 12 ? `${h}am` : `${h - 12}pm`;
+  }
+
+  function handleCellKey(cell: GridCell, event: KeyboardEvent) {
+    const next = nextGridCell(cell, dayNames.length, 24, event);
+    if (!next) return;
+    event.preventDefault();
+    focusGridCell(gridEl, next);
   }
 </script>
 
@@ -53,13 +65,18 @@
 
   <!-- 24-hour grid -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[620px]">
+    <div
+      bind:this={gridEl}
+      role="grid"
+      aria-label="Commit punch card"
+      class="inline-flex flex-col gap-1 min-w-[620px]"
+    >
       <!-- Hour header labels -->
-      <div class="flex text-micro text-textMuted h-4">
-        <div class="w-8 shrink-0"></div>
+      <div role="row" class="flex text-micro text-textMuted h-4">
+        <div role="columnheader" class="w-8 shrink-0"><span class="sr-only">Day</span></div>
         <div class="flex-1 grid grid-cols-24 text-center">
           {#each Array(24) as _, h}
-            <span class="truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}">
+            <span role="columnheader" class="truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}">
               {formatHour(h)}
             </span>
           {/each}
@@ -67,10 +84,10 @@
       </div>
 
       <!-- 7 day rows -->
-      <div class="flex flex-col gap-1.5">
+      <div role="rowgroup" class="flex flex-col gap-1.5">
         {#each dayNames as dayName, dayIdx}
-          <div class="flex items-center gap-2">
-            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
+          <div role="row" class="flex items-center gap-2">
+            <span role="rowheader" class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
             <div class="flex-1 grid grid-cols-24 gap-1 items-center h-5">
               {#each Array(24) as _, h}
                 {@const cell = punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
@@ -80,7 +97,16 @@
 
                 <div
                   role="gridcell"
-                  tabindex="0"
+                  tabindex={tabCell.row === dayIdx && tabCell.col === h ? 0 : -1}
+                  data-grid-row={dayIdx}
+                  data-grid-col={h}
+                  aria-label="{dayName} at {formatHour(h)}: {count} commit{count === 1 ? '' : 's'}"
+                  onkeydown={(e) => handleCellKey({ row: dayIdx, col: h }, e)}
+                  onfocus={() => {
+                    tabCell = { row: dayIdx, col: h };
+                    hoveredCell = cell ?? null;
+                  }}
+                  onblur={() => (hoveredCell = null)}
                   onmouseenter={() => (hoveredCell = cell ?? null)}
                   onmouseleave={() => (hoveredCell = null)}
                   class="flex items-center justify-center h-5 w-full cursor-pointer group"

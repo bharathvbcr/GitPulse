@@ -62,6 +62,74 @@ pub fn listener_owner(ip: std::net::IpAddr, port: u16) -> ListenerOwner {
     }
 }
 
+/// `/proc/net/tcp` prints each 32-bit word of the address in host byte order.
+#[cfg(any(target_os = "linux", test))]
+fn parse_ip(hex: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    if !hex.is_ascii() {
+        return None;
+    }
+    let word = |i: usize| -> Option<[u8; 4]> {
+        Some(
+            u32::from_str_radix(hex.get(i * 8..i * 8 + 8)?, 16)
+                .ok()?
+                .to_ne_bytes(),
+        )
+    };
+    match hex.len() {
+        8 => Some(IpAddr::V4(Ipv4Addr::from(word(0)?))),
+        32 => {
+            let mut octets = [0u8; 16];
+            for i in 0..4 {
+                octets[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
+            }
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the client end of a loopback connection to `server` belongs to this
+/// account, or to root, which can read anything here anyway (and carries a
+/// Windows browser's connections into WSL). `None` where that cannot be told.
+pub(crate) fn client_is_ours(client: std::net::SocketAddr, server: u16) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let tcp = std::fs::read_to_string("/proc/self/net/tcp").ok()?;
+        // Not there when IPv6 is off, and then no socket is an IPv6 one.
+        let tcp6 = std::fs::read_to_string("/proc/self/net/tcp6").unwrap_or_default();
+        // SAFETY: `geteuid` takes no arguments and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        let uid = client_uid(&tcp, &tcp6, client, server);
+        Some(uid.is_some_and(|uid| uid == euid || uid == 0))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (client, server);
+        None
+    }
+}
+
+/// The uid that holds the socket bound to `client` and connected to port
+/// `server`. An IPv6 socket can make an IPv4 connection, and is in the second
+/// table under its IPv4-mapped address.
+#[cfg(any(target_os = "linux", test))]
+fn client_uid(tcp: &str, tcp6: &str, client: std::net::SocketAddr, server: u16) -> Option<u32> {
+    let address = |text: &str| {
+        let (ip, port) = text.split_once(':')?;
+        Some((parse_ip(ip)?, u16::from_str_radix(port, 16).ok()?))
+    };
+    tcp.lines().chain(tcp6.lines()).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (ip, port) = address(cols.get(1)?)?;
+        let (_, remote) = address(cols.get(2)?)?;
+        let uid = cols.get(7)?.parse().ok()?;
+        (ip.to_canonical() == client.ip() && port == client.port() && remote == server)
+            .then_some(uid)
+    })
+}
+
 /// Decides ownership from the text of `/proc/net/tcp` and `/proc/net/tcp6`,
 /// whose rows carry the owning uid. A connection reaches the most specific
 /// listener, so exact-address rows decide when there are any and wildcard rows
@@ -74,32 +142,7 @@ fn owner_from_proc_net(
     port: u16,
     euid: u32,
 ) -> ListenerOwner {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    // `/proc/net/tcp` prints each 32-bit word of the address in host byte order.
-    fn parse_ip(hex: &str) -> Option<IpAddr> {
-        if !hex.is_ascii() {
-            return None;
-        }
-        let word = |i: usize| -> Option<[u8; 4]> {
-            Some(
-                u32::from_str_radix(hex.get(i * 8..i * 8 + 8)?, 16)
-                    .ok()?
-                    .to_ne_bytes(),
-            )
-        };
-        match hex.len() {
-            8 => Some(IpAddr::V4(Ipv4Addr::from(word(0)?))),
-            32 => {
-                let mut octets = [0u8; 16];
-                for i in 0..4 {
-                    octets[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
-                }
-                Some(IpAddr::V6(Ipv6Addr::from(octets)))
-            }
-            _ => None,
-        }
-    }
+    use std::net::IpAddr;
 
     let mut exact: Vec<u32> = Vec::new();
     let mut wildcard: Vec<u32> = Vec::new();
@@ -607,6 +650,28 @@ mod tests {
                 ListenerOwner::NotOurs { uid: Some(1001) }
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn a_client_is_found_by_its_own_end_of_the_connection_in_either_family() {
+        const HEAD: &str = "sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout\n";
+        let row = |local: &str, remote: &str, uid: u32| {
+            format!("0: {local} {remote} 01 0:0 0:0 0 {uid} 0 1\n")
+        };
+        let client = "127.0.0.1:40000".parse().unwrap(); // 9C40, to port 8080: 1F90
+        let mapped = "0000000000000000FFFF00000100007F";
+        // The server's own end of the connection, and another connection.
+        let others =
+            row("0100007F:1F90", "0100007F:9C40", 7) + &row("0100007F:9C40", "0100007F:0050", 8);
+        let v4 = format!(
+            "{HEAD}{others}{}",
+            row("0100007F:9C40", "0100007F:1F90", 1001)
+        );
+        assert_eq!(client_uid(&v4, "", client, 8080), Some(1001));
+        let v6 = row(&format!("{mapped}:9C40"), &format!("{mapped}:1F90"), 1002);
+        assert_eq!(client_uid(&others, &v6, client, 8080), Some(1002));
+        assert_eq!(client_uid(&others, HEAD, client, 8080), None);
     }
 
     /// The real scan, on a listener this process bound.

@@ -726,6 +726,68 @@ struct Turn {
     diff: prompt::BudgetedDiff,
 }
 
+/// Secret hits named in a refusal's message; the count says how many there were.
+const NAMED_PROMPT_SECRET_HITS: usize = 5;
+
+/// Refuses a [`Turn`] in which `dc_redact::find_secret` (the commit and push
+/// gates' detector, via [`crate::leak_scan::Tally`]) matches a credential
+/// shape, with the `SecretScanBlocked` kind those gates answer with.
+///
+/// Only [`run_manvi`] asks, and only for a provider that is not `local`: that
+/// is the one place a prompt leaves this machine, and Manvi redacts nothing
+/// on the way. The message and the detail carry rule names and 1-based prompt
+/// line numbers, never the matched text or the line.
+fn scan_turn_for_secrets(turn: &Turn, destination: &str) -> Result<(), CommandError> {
+    let mut tally = crate::leak_scan::Tally::default();
+    tally.scan_blob("system prompt", turn.system.as_bytes());
+    tally.scan_blob("prompt", turn.user.as_bytes());
+    if tally.hits_total == 0 {
+        return Ok(());
+    }
+
+    let one = tally.hits_total == 1;
+    let mut message = format!(
+        "AI request blocked by the secret scan. Nothing was sent to {destination}.\n{} {} of the prompt {} like a credential:",
+        tally.hits_total,
+        if one { "line" } else { "lines" },
+        if one { "looks" } else { "look" },
+    );
+    for hit in tally.hits.iter().take(NAMED_PROMPT_SECRET_HITS) {
+        message.push_str(&format!(
+            "\n  {} at {} line {}",
+            hit.rule, hit.path, hit.line
+        ));
+    }
+    let unnamed = tally
+        .hits_total
+        .saturating_sub(NAMED_PROMPT_SECRET_HITS as u64);
+    if unnamed > 0 {
+        message.push_str(&format!("\n  and {unnamed} more"));
+    }
+    message
+        .push_str("\nRemove the secret from the change, or choose a local model, then try again.");
+
+    let hits: Vec<Value> = tally
+        .hits
+        .iter()
+        .map(|hit| serde_json::json!({ "rule": hit.rule, "path": hit.path, "line": hit.line }))
+        .collect();
+    let detail = serde_json::json!({
+        "gate": "ai_prompt",
+        "engine": crate::leak_scan::ENGINE,
+        "hits": hits,
+        "hits_total": tally.hits_total,
+        "skipped": [],
+        "skipped_total": 0,
+        "failure": null,
+    });
+    Err(CommandError::typed_with_detail(
+        crate::ipc_error::IpcErrorKind::SecretScanBlocked,
+        message,
+        detail,
+    ))
+}
+
 /// Runs one feature end to end on the route the caller chose.
 fn run(
     feature: Feature,
@@ -867,7 +929,11 @@ fn run_manvi(
         );
     }
 
-    // 3. The call itself.
+    // 3. The call itself. The turn that would be sent is the one scanned: a
+    //    prompt that leaves this machine carries no detected credential.
+    if cloud.provider != "local" {
+        scan_turn_for_secrets(&turn, &cloud.destination)?;
+    }
     let reply = assist_call(
         cloud,
         serde_json::json!({
@@ -1399,7 +1465,8 @@ pub fn generate_commit_message(
 /// GitPulse cannot use) the message is the one written from the patch, with a
 /// warning naming why. Nothing is sent anywhere on that path. Errors that are
 /// not about the route still reach the caller: nothing staged, an unreadable
-/// patch, and the loopback consent refusal.
+/// patch, the loopback consent refusal, and a staged credential a cloud model
+/// would have been sent ([`scan_turn_for_secrets`]).
 pub fn generate_commit_message_routed(
     repo_path: &str,
     route: Result<Route, CommandError>,
@@ -1524,7 +1591,7 @@ fn generate_commit_message_with(
     };
 
     match engine {
-        CommitEngine::Local(selection) => Ok(finish_with_model(
+        CommitEngine::Local(selection) => finish_with_model(
             repo_path,
             Route::Local(Some(selection)),
             &draft,
@@ -1532,8 +1599,8 @@ fn generate_commit_message_with(
             &branch,
             &diff,
             started,
-        )),
-        CommitEngine::Manvi(cloud) => Ok(finish_with_model(
+        ),
+        CommitEngine::Manvi(cloud) => finish_with_model(
             repo_path,
             Route::Manvi(cloud),
             &draft,
@@ -1541,7 +1608,7 @@ fn generate_commit_message_with(
             &branch,
             &diff,
             started,
-        )),
+        ),
         CommitEngine::OnDevice => Ok(finish_on_device(&draft, started)),
         CommitEngine::Patch => Ok(generation_from_patch(&draft, started, None)),
     }
@@ -1563,6 +1630,9 @@ fn configured_assisted_by_trailer(model: &str) -> Option<String> {
 
 /// Phrases the message with the model the route names, falling back to the
 /// message already written from the patch when it cannot.
+///
+/// A secret-scan refusal is not such a failure: it reaches the caller, so a
+/// staged credential is named rather than reported as an unreachable model.
 fn finish_with_model(
     repo_path: &str,
     route: Route,
@@ -1571,7 +1641,7 @@ fn finish_with_model(
     branch: &str,
     diff: &str,
     started: Instant,
-) -> AiGeneration {
+) -> Result<AiGeneration, CommandError> {
     let destination = match &route {
         Route::Local(_) => "The model".to_string(),
         Route::Manvi(manvi) => manvi.destination.clone(),
@@ -1620,16 +1690,19 @@ fn finish_with_model(
                 );
             }
             generation.warnings.extend(draft.warnings.iter().cloned());
-            generation
+            Ok(generation)
         }
-        Err(error) => generation_from_patch(
+        Err(error) if error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked => {
+            Err(error)
+        }
+        Err(error) => Ok(generation_from_patch(
             draft,
             started,
             Some(&format!(
                 "{destination} could not be reached ({}). The message was written from the patch.",
                 error.message()
             )),
-        ),
+        )),
     }
 }
 

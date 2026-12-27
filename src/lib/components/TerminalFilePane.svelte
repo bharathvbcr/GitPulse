@@ -20,6 +20,7 @@
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
+  import { repoStore } from "../stores/repoStore";
   import type { FileBlob } from "../files/types";
   import type { DiffPayload } from "../repos/storeTypes";
   import { parseUnifiedDiff, type AnnotatedDiffLine } from "../diff/wordDiff";
@@ -54,6 +55,7 @@
   import MediaViewer from "./files/MediaViewer.svelte";
   import type { NoteFileHost } from "../files/pendingAnchor";
   import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
+  import EditorGoneBanner from "./files/EditorGoneBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import { isCommitSearchChord } from "../views/commitFilter";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -810,7 +812,15 @@
     </div>
   </div>
 
-  {#if activeConflict && filePath && currentDraft}
+  {#if doc?.error && filePath && repoPath && currentDraft}
+    <EditorGoneBanner
+      repo={repoPath}
+      path={filePath}
+      error={doc.error}
+      draft={currentDraft.content}
+      onSaved={(as) => (onSelectFile ? chooseFile(as) : repoStore.selectFilePath(as))}
+    />
+  {:else if activeConflict && filePath && currentDraft}
     <EditorConflictBanner
       path={filePath}
       disk={activeBlob?.text ?? ""}
@@ -822,7 +832,7 @@
     />
   {/if}
 
-  {#if loadError}
+  {#if loadError && !(doc?.error && currentDraft)}
     <div
       class="shrink-0 px-3 py-1.5 bg-danger/10 text-danger text-meta flex items-start gap-1.5"
       role="alert"
@@ -1044,6 +1054,11 @@
               onOpenLinkedFile={openLinkedFile}
             />
           </div>
+        </div>
+      {:else if doc?.error && !loadError}
+        <!-- A reload after a change on disk failed: the file was deleted, say. -->
+        <div role="alert" class="h-full flex items-center justify-center p-4 text-center text-danger text-xs">
+          <span class="min-w-0 wrap-break-word">Couldn't read this file. {doc.error}</span>
         </div>
       {/if}
     </div>

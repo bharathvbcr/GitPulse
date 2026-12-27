@@ -3,8 +3,10 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
+  agentSlashCommands,
   applyTriggerReplacement,
   buildAgentModelOptions,
+  createProjectCommandLoader,
   createRepoFileTriggerLoader,
   detectTrigger,
   failedAgentCatalogLaunchers,
@@ -12,9 +14,11 @@ import {
   filterRepoFiles,
   filterSlashCommands,
   formatAgentCatalogError,
+  type ProjectCommandState,
   type RepoFileTriggerState,
 } from "./composerTriggers";
 import type { CatalogState } from "../terminal/agentModelCatalog";
+import type { MaviProjectCommand } from "./types";
 
 describe("detectTrigger", () => {
   it("triggers at index 0 for /, @, and &", () => {
@@ -85,6 +89,71 @@ describe("applyTriggerReplacement", () => {
       text: "check @src/lib/mavi/prefs.svelte.ts ",
       caret: "check @src/lib/mavi/prefs.svelte.ts ".length,
     });
+  });
+});
+
+describe("agentSlashCommands", () => {
+  const project: MaviProjectCommand[] = [
+    { name: "deploy", description: "Ship to staging", skill: true },
+    { name: "review", description: "The project's own review", skill: false },
+  ];
+
+  it("lists what the repository keeps, then what the agent named, each once", () => {
+    const items = agentSlashCommands(project, {
+      slashCommands: ["deploy", "context", "clear", "review", "ops:rollback", "two words", ""],
+      skills: ["deploy", "ops:rollback"],
+    });
+    expect(items.map((item) => [item.command, item.label, item.description])).toEqual([
+      ["/deploy", "Skill", "Ship to staging"],
+      ["/review", "Command", "The project's own review"],
+      ["/context", "Command", ""],
+      ["/ops:rollback", "Skill", ""],
+    ]);
+    expect(items[0]).toMatchObject({ kind: "agent", insertText: "/deploy " });
+    expect(agentSlashCommands([], null)).toEqual([]);
+  });
+
+  it("follows Mavi's own commands in the menu, and is found by name or description", () => {
+    const agent = agentSlashCommands(project, null);
+    const context = { inThread: true, working: false };
+    const all = filterSlashCommands("", context, agent);
+    expect(all.slice(0, -2)).toEqual(filterSlashCommands("", context));
+    expect(all.slice(-2)).toEqual(agent);
+    expect(filterSlashCommands("review", context, agent).filter((c) => c.command === "/review").map((c) => c.kind)).toEqual([
+      "prompt",
+      "agent",
+    ]);
+    expect(filterSlashCommands("staging", context, agent).map((c) => c.command)).toEqual(["/deploy"]);
+  });
+});
+
+describe("createProjectCommandLoader", () => {
+  const deploy: MaviProjectCommand = { name: "deploy", description: "", skill: true };
+  const plan: MaviProjectCommand = { name: "plan-it", description: "", skill: false };
+
+  it("reads when the menu opens, keeps what it has through a failure, and drops it for another repository", async () => {
+    const seen: ProjectCommandState[] = [];
+    const list = vi.fn<(root: string) => Promise<readonly MaviProjectCommand[]>>();
+    const sync = createProjectCommandLoader({ list, describeError: String, onChange: (state) => seen.push(state) });
+
+    expect(sync("/a", false)).toBeNull();
+    expect(list).not.toHaveBeenCalled();
+    list.mockResolvedValueOnce([deploy]);
+    await sync("/a", true);
+    expect(seen.at(-1)).toEqual({ commands: [deploy], error: null });
+    list.mockRejectedValueOnce("denied");
+    await sync("/a", true);
+    expect(seen.at(-1)).toEqual({ commands: [deploy], error: "denied" });
+
+    // An answer for the repository just left is not shown for the new one.
+    let answer: (found: MaviProjectCommand[]) => void = () => {};
+    list.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const late = sync("/a", true);
+    expect(sync("/b", false)).toBeNull();
+    answer([plan]);
+    await late;
+    expect(seen.at(-1)).toEqual({ commands: [], error: null });
+    expect(sync(null, true)).toBeNull();
   });
 });
 

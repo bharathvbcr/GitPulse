@@ -104,7 +104,10 @@ fn replay(counters: &[(u64, u64)], level: Level, written: u64, read: u64) -> Inp
 #[test]
 fn the_never_gated_verbs_have_no_site() {
     let names: Vec<&str> = Site::ALL.iter().map(|s| s.name()).collect();
-    assert_eq!(names, ["checkout_probe", "ensure_room", "pty_spawn"]);
+    assert_eq!(
+        names,
+        ["checkout_probe", "ensure_room", "pty_spawn", "agent_spawn"]
+    );
     for verb in [
         "stop",
         "kill",
@@ -457,6 +460,26 @@ fn only_a_person_admits_what_pressure_refuses_and_only_for_the_window() {
     assert!(live.verdict.shed.reactive);
     let expired = tick(&mut governor, t + OVERRIDE_WINDOW);
     assert!(admit_on(Site::PtySpawn, &expired).is_err());
+}
+
+/// The app's "Admit anyway": a No, or a dialog that cannot be drawn, leaves
+/// launches refused, and the question names what is binding.
+#[test]
+fn admit_anyway_changes_nothing_without_a_yes() {
+    let _pressed = crate::sysload::inject_governor(input(Level::Critical));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let answer = admit_anyway(&|title, question| {
+        asked.borrow_mut().push(format!("{title} {question}"));
+        false
+    });
+    assert!(
+        answer.as_ref().is_err_and(|e| e.contains("Not admitted")),
+        "{answer:?}"
+    );
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("critical"), "{asked:?}");
+    assert!(admit(Site::PtySpawn, "/nonexistent").is_err());
 }
 
 #[test]
@@ -959,6 +982,7 @@ fn the_session_override_is_one_launch_each_site_passing_once_within_a_minute() {
     assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
     assert!(governor.take_session_override(Site::EnsureRoom, "/a", t + SECOND));
     assert!(governor.take_session_override(Site::PtySpawn, "/a", t + 2 * SECOND));
+    assert!(governor.take_session_override(Site::AgentSpawn, "/a", t + 2 * SECOND));
     // One launch asks each site once: a second ask is another launch.
     for site in Site::ALL {
         assert!(
@@ -1395,4 +1419,96 @@ fn what_a_test_injects_holds_however_long_the_test_takes() {
     });
     assert!(disk_remedy_due());
     assert_eq!(super::shed(), shed);
+}
+
+/// A process with no governor repeats the verdict the app published, and only
+/// while the hook would act on it; its own admission and shedding stay as they
+/// were.
+#[test]
+fn a_process_without_a_governor_reports_the_published_verdict() {
+    use crate::sysload::{PublishedVerdict, Why};
+    let sensor = |state, level| SensorReport {
+        state,
+        age_ms: Some(30_000),
+        level,
+        enabled: Some(true),
+        reason: None,
+    };
+    let snapshot = |tier, admit| {
+        let mut snap = Snapshot::empty(clock(100), WriterIdentity::default(), true);
+        snap.platform = Platform::Governed;
+        snap.largest_foreign = Reading::Value(7);
+        snap.verdict = Reading::Value(PublishedVerdict {
+            tier,
+            binding: (tier != Tier::Clear).then_some(Binding::Swap),
+            admit,
+            shed_background: tier != Tier::Clear,
+            shed_reactive: tier == Tier::Severe,
+        });
+        snap
+    };
+    let fresh = sensor(SensorState::Fresh, Some(Level::Normal));
+
+    for (tier, admit, reason) in [
+        (Tier::Severe, false, Reason::Pressure),
+        (Tier::Severe, true, Reason::LaunchGateOff),
+        (Tier::Elevated, true, Reason::Elevated),
+        (Tier::Clear, true, Reason::Healthy),
+    ] {
+        let snap = snapshot(tier, admit);
+        let report = report_beside(&fresh, Some(&snap));
+        let verdict = &report.verdict;
+        assert_eq!(
+            (verdict.tier, verdict.admit, verdict.reason),
+            (tier, admit, reason)
+        );
+        assert_eq!(verdict.sensor, SensorState::Fresh);
+        assert_eq!(verdict.shed.background, tier != Tier::Clear);
+        assert_eq!(verdict.shed.reactive, tier == Tier::Severe);
+        assert_eq!(verdict.shed.cause, verdict.binding);
+        assert!(verdict.warnings.is_empty(), "{:?}", verdict.warnings);
+        assert_eq!(report.largest_foreign, Some(7));
+    }
+
+    let severe = snapshot(Tier::Severe, false);
+    let stale = sensor(SensorState::StaleRecent, Some(Level::Critical));
+    let verdict = report_beside(&stale, Some(&severe)).verdict;
+    assert_eq!(verdict.reason, Reason::Pressure);
+    assert!(verdict.warnings[0].contains("stale 30s"), "{verdict:?}");
+
+    // Clear beside a level nobody could read is unknown, not healthy.
+    let unreadable = sensor(SensorState::Fresh, None);
+    let verdict = report_beside(&unreadable, Some(&snapshot(Tier::Clear, true))).verdict;
+    assert_eq!(verdict.reason, Reason::SensorUnavailable);
+
+    // Nothing to act on is still "not governed".
+    let mut off = severe.clone();
+    off.enabled = false;
+    let mut pending = severe.clone();
+    pending.verdict = Reading::Unavailable(Why::NotYet);
+    let mut advised = snapshot(Tier::Clear, true);
+    advised.platform = Platform::Advise;
+    let old = sensor(SensorState::StaleOld, Some(Level::Critical));
+    let dead = sensor(SensorState::Dead, None);
+    for (name, sensor, snap) in [
+        ("stale-old", &old, Some(&severe)),
+        ("dead", &dead, Some(&severe)),
+        ("no snapshot", &fresh, None),
+        ("switched off", &fresh, Some(&off)),
+        ("no verdict yet", &fresh, Some(&pending)),
+        ("a platform nothing governs", &fresh, Some(&advised)),
+    ] {
+        let verdict = report_beside(sensor, snap).verdict;
+        assert_eq!(verdict.reason, Reason::NotGoverned, "{name}");
+        assert!(verdict.admit && verdict.tier == Tier::Clear, "{name}");
+    }
+
+    // This process still refuses and sheds nothing of its own.
+    assert_eq!(report().verdict.reason, Reason::NotGoverned);
+    assert_eq!(shed(), Shed::default());
+
+    // Its own governor, when it has one, is asked first.
+    let _own = inject(input(Level::Normal));
+    let verdict = report_beside(&fresh, Some(&severe)).verdict;
+    assert_eq!(verdict.reason, Reason::Healthy);
 }

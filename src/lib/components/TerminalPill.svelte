@@ -69,6 +69,7 @@
         repoPath: session.repoPath,
         label: session.label,
         launcher,
+        customLauncher: session.customLauncher,
         status: session.status,
         title: registryTitle ?? liveTitle,
         checkout: session.checkout,

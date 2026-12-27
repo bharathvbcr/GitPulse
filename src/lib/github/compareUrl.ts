@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { GitHubRemoteOption } from "./types";
+
 /**
  * The GitHub "open a pull request" URL for a pair of branches.
  *
@@ -24,6 +26,23 @@ export function isCompareRef(value: string): boolean {
   if (value.includes("?")) return false;
   if (value.includes("#")) return false;
   return true;
+}
+
+/**
+ * The head side of a compare link from a branch of this checkout. When the
+ * repository in use is not `origin` (a fork checkout working with its parent),
+ * the branch is on the fork and GitHub needs its owner: `owner:branch`.
+ */
+export function compareHead(
+  branch: string,
+  remotes: readonly GitHubRemoteOption[] | undefined,
+): string {
+  const used = remotes?.find((remote) => remote.selected);
+  const origin = remotes?.find((remote) => remote.name === "origin");
+  if (!branch || !used || !origin) return branch;
+  if (used.host.toLowerCase() !== origin.host.toLowerCase()) return branch;
+  if (used.owner.toLowerCase() === origin.owner.toLowerCase()) return branch;
+  return `${origin.owner}:${branch}`;
 }
 
 /**

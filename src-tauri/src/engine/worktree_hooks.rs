@@ -8,6 +8,8 @@
 //! - `post_create`: Run setup commands (e.g. `npm ci`, database seeding) in newly created worktrees.
 //! - `pre_merge`: Run checks/tests prior to merging a worktree into main.
 //! - `post_merge`: Run teardown/cleanup actions.
+//! - `pre_remove`: Run in a worktree right before it is removed (e.g. stop its
+//!   containers, drop its database), while its files are still there.
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
@@ -54,6 +56,8 @@ pub struct WorktreeHooksConfig {
     pub pre_merge: Vec<String>,
     #[serde(default)]
     pub post_merge: Vec<String>,
+    #[serde(default)]
+    pub pre_remove: Vec<String>,
 }
 
 impl WorktreeHooksConfig {
@@ -62,6 +66,7 @@ impl WorktreeHooksConfig {
             "post_create" => Ok(&self.post_create),
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
+            "pre_remove" => Ok(&self.pre_remove),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
@@ -142,7 +147,12 @@ fn read_hooks_file(repo_root: &Path) -> Result<Option<LoadedHooks>, CommandError
             parse_simple_toml_hooks(&content)
         }
         .map_err(|e| e.wrap(|e| format!("Invalid .gitpulse/{file}: {e}")))?;
-        for list in [&config.post_create, &config.pre_merge, &config.post_merge] {
+        for list in [
+            &config.post_create,
+            &config.pre_merge,
+            &config.post_merge,
+            &config.pre_remove,
+        ] {
             if list.len() > MAX_HOOK_COMMANDS
                 || list
                     .iter()
@@ -205,7 +215,10 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
             return Err(format!("line {}: expected key = value", index + 1).into());
         };
         let key = key.trim();
-        if !matches!(key, "post_create" | "pre_merge" | "post_merge") {
+        if !matches!(
+            key,
+            "post_create" | "pre_merge" | "post_merge" | "pre_remove"
+        ) {
             continue;
         }
         let items = parse_toml_strings(val.trim())
@@ -213,7 +226,8 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
         match key {
             "post_create" => cfg.post_create = items,
             "pre_merge" => cfg.pre_merge = items,
-            _ => cfg.post_merge = items,
+            "post_merge" => cfg.post_merge = items,
+            _ => cfg.pre_remove = items,
         }
     }
 
@@ -396,6 +410,17 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
     fs::rename(&staged, &path)
         .map_err(|e| format!("Cannot record hook approval: {e}"))
         .map_err(CommandError::from)
+}
+
+/// Whether the repository's hooks file lists a command for `hook_name`,
+/// approved or not. Reads the file and nothing else, so a caller can skip what
+/// it only has to do when there is a hook.
+pub(crate) fn lists_hook(repo_root: &Path, hook_name: &str) -> Result<bool, CommandError> {
+    let Some(loaded) = read_hooks_file(repo_root)? else {
+        return Ok(false);
+    };
+    let commands = loaded.config.commands(hook_name)?;
+    Ok(commands.iter().any(|c| !c.trim().is_empty()))
 }
 
 /// The command gate as hooks are handed it: the repository and the argv
@@ -850,6 +875,28 @@ mod tests {
         let parsed = parse_json_hooks(r#"{"post_merge":["echo done"]}"#).unwrap();
         assert_eq!(parsed.post_merge, vec!["echo done"]);
         assert!(parse_json_hooks("[1]").is_err());
+    }
+
+    /// `pre_remove` was an unknown key, so it was dropped without a word.
+    #[test]
+    fn pre_remove_is_read_from_both_formats_and_bounded() {
+        let toml =
+            parse_simple_toml_hooks("[worktree]\npre_remove = \"docker compose down\"\n").unwrap();
+        assert_eq!(toml.pre_remove, vec!["docker compose down"]);
+        assert!(toml.post_merge.is_empty());
+        let json = parse_json_hooks(r#"{"worktree":{"pre_remove":["docker compose down"]}}"#);
+        assert_eq!(json.unwrap(), toml);
+
+        let repo = crate::test_support::git_repo();
+        assert!(!lists_hook(repo.path(), "pre_remove").unwrap(), "no file");
+        write_hooks(repo.path(), "hooks.json", TOUCH);
+        assert!(!lists_hook(repo.path(), "pre_remove").unwrap());
+        assert!(lists_hook(repo.path(), "post_create").unwrap());
+        let many = vec!["true"; MAX_HOOK_COMMANDS + 1];
+        let many = serde_json::json!({"worktree": {"pre_remove": many}}).to_string();
+        write_hooks(repo.path(), "hooks.json", &many);
+        let err = lists_hook(repo.path(), "pre_remove").unwrap_err();
+        assert!(err.contains("more than"), "{err}", err = err.message());
     }
 
     #[test]

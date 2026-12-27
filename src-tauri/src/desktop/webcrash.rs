@@ -15,8 +15,13 @@
 //! confirmation is disarmed until the reloaded page listens again, and reloads
 //! back off once crashes repeat. Reloading never stops: a blank window that
 //! will not come back is worse than one that comes back slowly.
+//!
+//! macOS and Linux report the termination (WebKitGTK's `web-process-terminated`
+//! signal, through the framework port). Only macOS can say what caused it, or
+//! has footprint samples; the records on Linux say neither was available.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -96,9 +101,16 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
     };
     // The evidence is taken before anything else can change it: the moment,
     // and the footprints the sampler had read up to it.
-    let at = Instant::now();
-    let at_ms = wall_ms();
-    let ring = crate::sysload::webcontent::snapshot();
+    #[cfg(target_os = "macos")]
+    let (at, at_ms, ring) = (
+        Instant::now(),
+        wall_ms(),
+        crate::sysload::webcontent::snapshot(),
+    );
+    #[cfg(target_os = "macos")]
+    let samples = ring.dump(at, None);
+    #[cfg(not(target_os = "macos"))]
+    let samples = unsampled();
     log::error!(
         target: "desktop",
         "web content process of '{label}' terminated ({count} in the last {}s); reloading {}",
@@ -116,7 +128,6 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
         // Off this callback: listing the sessions asks the terminal host.
         let crashed = label.clone();
         let for_window = webview.clone();
-        let ring = ring.clone();
         if let Err(error) = crate::supervisor::spawn_once(
             "webview-crash-record",
             "webview crash record",
@@ -125,7 +136,7 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
                 let context = context_json(
                     &window_state(&for_window),
                     crate::terminal::session_attachment_counts(&sessions),
-                    &ring.dump(at, None),
+                    &samples,
                 );
                 crate::terminal::record_webview_evidence(
                     &sessions,
@@ -133,11 +144,14 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
                     &crashed,
                     context,
                 );
+                #[cfg(not(target_os = "macos"))]
+                record_unavailable(&crashed, Some(&sessions), NO_ATTRIBUTION);
             },
         ) {
             log::warn!(target: "desktop", "the crash was not recorded in the session lifecycle log: {error}");
         }
     }
+    #[cfg(target_os = "macos")]
     start_attribution(label.clone(), at, at_ms, ring, sessions);
     if label == "main" {
         super::exit::disarm(webview.app_handle(), "the main window's page crashed");
@@ -173,15 +187,31 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
 
 /// How far before the termination a Jetsam report may be dated and still be
 /// counted as written for it.
+#[cfg(target_os = "macos")]
 const JETSAM_SLACK_MS: u64 = 15_000;
 
 /// One attribution at a time: a crash storm queues no `log show` processes.
+#[cfg(target_os = "macos")]
 static ATTRIBUTING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Why a termination outside macOS has no cause on record.
+#[cfg(not(target_os = "macos"))]
+const NO_ATTRIBUTION: &str = "this platform keeps no log of what ended a web process";
+
+/// The footprint samples outside macOS: none, saying why.
+#[cfg(not(target_os = "macos"))]
+fn unsampled() -> crate::sysload::webcontent::Dump {
+    crate::sysload::webcontent::Dump {
+        lines: Vec::new(),
+        note: "web processes are not sampled on this platform".to_string(),
+    }
 }
 
 /// What the window was doing. `None` where Tauri would not say.
@@ -225,6 +255,7 @@ fn context_json(
 
 /// The attribution record: what the unified log and the diagnostics directory
 /// said, and the footprint samples narrowed to the pid the log named.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_json(
     attribution: &crate::terminal::incident::WebAttribution,
     jetsam: &crate::terminal::incident::JetsamProbe,
@@ -239,6 +270,7 @@ fn evidence_json(
 }
 
 /// The one app-log line for a termination's evidence.
+#[cfg(any(target_os = "macos", test))]
 fn evidence_line(
     label: &str,
     attribution: &crate::terminal::incident::WebAttribution,
@@ -279,8 +311,10 @@ fn evidence_line(
 }
 
 /// Clears [`ATTRIBUTING`] however the attribution thread ends.
+#[cfg(target_os = "macos")]
 struct Attributing;
 
+#[cfg(target_os = "macos")]
 impl Drop for Attributing {
     fn drop(&mut self) {
         ATTRIBUTING.store(false, Ordering::Release);
@@ -290,6 +324,7 @@ impl Drop for Attributing {
 /// Asks the unified log and the diagnostics directory what killed the content
 /// process, on a supervised thread: `log show` takes seconds and must never
 /// hold the page's reload or the main thread.
+#[cfg(target_os = "macos")]
 fn start_attribution(
     label: String,
     at: Instant,
@@ -529,6 +564,23 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("no cause"), "{line}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_termination_outside_macos_records_why_it_has_no_samples_and_no_cause() {
+        let context = context_json(&WindowState::default(), Some((1, 0)), &unsampled());
+        assert_eq!(
+            context["webcontent_samples"]["note"],
+            "web processes are not sampled on this platform"
+        );
+        assert_eq!(
+            context["webcontent_samples"]["lines"],
+            serde_json::json!([])
+        );
+        let cause = unavailable_json(NO_ATTRIBUTION);
+        assert_eq!(cause["attribution"]["status"], "unavailable");
+        assert_eq!(cause["attribution"]["detail"], NO_ATTRIBUTION);
     }
 
     #[test]

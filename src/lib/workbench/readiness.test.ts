@@ -3,7 +3,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { checkTasksReadiness, getTaskReadiness } from "./readiness";
+import { checkTasksReadiness, getTaskReadiness, readinessFailureMessage, sameReadiness, type ReadinessCheck, type TaskReadiness } from "./readiness";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -54,5 +54,44 @@ describe("checkTasksReadiness", () => {
   it("fails the whole check when the reply has no items array", async () => {
     reply({ ok: true });
     await expect(checkTasksReadiness(["t1"])).rejects.toThrow("omitted the items array");
+  });
+});
+
+const checked = (over: Partial<TaskReadiness> = {}): ReadinessCheck => ({
+  ok: true,
+  readiness: {
+    id: "t1", ready: false, ready_with_subtasks: false, readiness_reason: "blocked_by_tasks",
+    blocked_by: [{ id: "b", title: "Blocker", status: "ready" }], blocking: [], open_subtasks: [], open_subtask_count: 0, total_subtask_count: 0, ...over,
+  },
+});
+const unread: ReadinessCheck = { ok: false, error: "readiness batch response was truncated" };
+
+describe("sameReadiness", () => {
+  it("holds for equal reads whatever order they answered in", () => {
+    expect(sameReadiness(new Map(), new Map())).toBe(true);
+    expect(sameReadiness(new Map([["t1", checked()], ["t2", unread]]), new Map([["t2", unread], ["t1", checked()]]))).toBe(true);
+  });
+
+  it.each([
+    ["a missing card", new Map<string, ReadinessCheck>()],
+    ["another card", new Map([["t2", checked()]])],
+    ["a card that could not be read", new Map([["t1", unread]])],
+    ["a card that is now ready", new Map([["t1", checked({ ready: true, readiness_reason: "ready", blocked_by: [] })]])],
+    ["a renamed blocker", new Map([["t1", checked({ blocked_by: [{ id: "b", title: "Renamed", status: "ready" }] })]])],
+    ["a new subtask count", new Map([["t1", checked({ open_subtask_count: 1 })]])],
+  ])("does not hold for %s", (_, next) => {
+    expect(sameReadiness(new Map([["t1", checked()]]), next)).toBe(false);
+  });
+});
+
+describe("readinessFailureMessage", () => {
+  it("says nothing when every task was read", () => {
+    expect(readinessFailureMessage(new Map())).toBeNull();
+    expect(readinessFailureMessage(new Map([["t1", checked()]]))).toBeNull();
+  });
+
+  it("says why, and how many when only some were missed", () => {
+    expect(readinessFailureMessage(new Map([["t1", unread], ["t2", unread]]))).toBe("readiness batch response was truncated");
+    expect(readinessFailureMessage(new Map([["t1", checked()], ["t2", unread]]))).toBe("readiness batch response was truncated (1 of 2 tasks)");
   });
 });

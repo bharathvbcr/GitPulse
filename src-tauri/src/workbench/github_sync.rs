@@ -140,6 +140,13 @@ impl IssueTransport for GhCliTransport {
                 )
             })?;
         if !remote.slug().eq_ignore_ascii_case(expected_slug) {
+            // A task keeps the repository it was linked to when the checkout's
+            // chosen remote changes, as long as a remote still points at it.
+            if let Some(linked) = crate::github::github_remote_by_slug(repo_path, expected_slug)
+                .map_err(|e| WorkbenchError::new("github_unavailable", e.into_message()))?
+            {
+                return Ok(linked);
+            }
             return Err(WorkbenchError::new(
                 "repository_mismatch",
                 format!(

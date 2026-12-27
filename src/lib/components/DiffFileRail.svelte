@@ -136,7 +136,11 @@
       ? "Commit files"
       : rail.source === "compare"
         ? "Compared files"
-        : "Changed files",
+        : rail.source === "range"
+          ? "Range files"
+          : rail.source === "stash"
+            ? "Stashed files"
+            : "Changed files",
   );
 
   const viewedCount = $derived(

@@ -20,7 +20,21 @@
  * the user cannot reach — the classic failure of naive window-state restore.
  */
 
+import type { PopoutKind } from "../windowing/popout";
+
 const STORAGE_KEY = "gitpulse_window_state";
+
+/** Which window a rect belongs to: the main window, or a detached one by what it shows. */
+export type WindowKind = "main" | PopoutKind;
+
+/**
+ * Where a window's rect is kept. The main window keeps the original key, so
+ * its saved size survives; each kind of popout has its own, so opening or
+ * moving one never overwrites the main window's.
+ */
+export function windowStateStorageKey(kind: WindowKind = "main"): string {
+  return kind === "main" ? STORAGE_KEY : `${STORAGE_KEY}_${kind}`;
+}
 
 /** Physical pixels, as Tauri reports and accepts them. */
 export interface WindowRect {
@@ -143,10 +157,13 @@ export interface WindowStateStorage {
   setItem(key: string, value: string): void;
 }
 
-export function readWindowState(storage: WindowStateStorage | null): WindowRect | null {
+export function readWindowState(
+  storage: WindowStateStorage | null,
+  kind: WindowKind = "main",
+): WindowRect | null {
   if (!storage) return null;
   try {
-    return parseWindowState(storage.getItem(STORAGE_KEY));
+    return parseWindowState(storage.getItem(windowStateStorageKey(kind)));
   } catch {
     return null;
   }
@@ -161,12 +178,13 @@ export function readWindowState(storage: WindowStateStorage | null): WindowRect 
 export function writeWindowState(
   storage: WindowStateStorage | null,
   rect: WindowRect,
+  kind: WindowKind = "main",
 ): void {
   if (!storage) return;
   try {
     const next = shouldPersist(rect)
       ? rect
-      : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
+      : { ...(readWindowState(storage, kind) ?? rect), maximized: rect.maximized };
     if (
       !isFiniteNumber(next.x) ||
       !isFiniteNumber(next.y) ||
@@ -177,7 +195,7 @@ export function writeWindowState(
     ) {
       return;
     }
-    storage.setItem(STORAGE_KEY, JSON.stringify(next));
+    storage.setItem(windowStateStorageKey(kind), JSON.stringify(next));
   } catch {
     /* a full or unavailable store must never break window handling */
   }
@@ -217,6 +235,7 @@ export async function installWindowStatePersistence(
   storage: WindowStateStorage | null =
     typeof localStorage === "undefined" ? null : localStorage,
   debounceMs = 400,
+  kind: WindowKind = "main",
 ): Promise<() => void> {
   if (!isTauriHost || !storage) return () => {};
 
@@ -231,7 +250,7 @@ export async function installWindowStatePersistence(
       height: monitor.size.height,
     }));
 
-    const restored = clampToMonitors(readWindowState(storage), monitors);
+    const restored = clampToMonitors(readWindowState(storage, kind), monitors);
     if (restored) {
       const { PhysicalPosition, PhysicalSize } = await import("@tauri-apps/api/dpi");
       await win.setSize(new PhysicalSize(restored.width, restored.height));
@@ -249,13 +268,17 @@ export async function installWindowStatePersistence(
           win.outerPosition(),
           win.isMaximized(),
         ]);
-        writeWindowState(storage, {
-          x: position.x,
-          y: position.y,
-          width: size.width,
-          height: size.height,
-          maximized,
-        });
+        writeWindowState(
+          storage,
+          {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized,
+          },
+          kind,
+        );
       } catch {
         /* the window can go away mid-capture during shutdown */
       }

@@ -12,7 +12,10 @@
 //! 3. `WAYLODE_BIN_DIR` when set to a non-empty **absolute** directory path.
 //! 4. Current executable parent directory (`std::env::current_exe().parent()`).
 //! 5. Passive app-owned bin directory (`tool_install::release::app_bin_dir_path()`).
-//! 6. `PATH` and GUI fallback directories (`engine::process::find_external_tool`).
+//! 6. `PATH` and GUI fallback directories (`engine::process::find_companion`), without
+//!    those inside a repository this process works on. One companion answers for every
+//!    repository, so none of them may be where it comes from. Steps 1 to 5 are choices of
+//!    the person or Waylode's own folders and are taken as they are.
 
 use crate::engine::process;
 use crate::tool_config;
@@ -94,6 +97,11 @@ pub enum CompanionResolveError {
     Disabled(ExternalTool),
     /// The companion binary was not found in any search rung.
     NotFound { bin_name: String },
+    /// There is one, but only in a folder of a project Waylode works on. Not the same as
+    /// [`Self::NotFound`]: nobody decided to do without it.
+    OnlyInProject { bin_name: String, folder: PathBuf },
+    /// There is one, but whether it is inside a project could not be told.
+    NotJudged { bin_name: String },
 }
 
 impl CompanionResolveError {
@@ -102,6 +110,21 @@ impl CompanionResolveError {
             Self::InvalidExplicitEnv { message, .. } => message,
             Self::Disabled(tool) => format!("{} is disabled in Waylode settings", tool.as_str()),
             Self::NotFound { bin_name } => format!("{bin_name} is not installed"),
+            Self::OnlyInProject { bin_name, folder } => {
+                let why = format!(
+                    "{bin_name} was found only inside a project ({}), so Waylode doesn't use it. \
+                     Install {bin_name} outside the project, or choose its path in Waylode's settings.",
+                    folder.display()
+                );
+                process::not_used(&bin_name, why)
+            }
+            Self::NotJudged { bin_name } => {
+                let why = format!(
+                    "Waylode could not tell whether the {bin_name} it found belongs to a project, \
+                     so it doesn't use it. Choose its path in Waylode's settings."
+                );
+                process::not_used(&bin_name, why)
+            }
         }
     }
 }
@@ -247,20 +270,78 @@ pub fn resolve_passive_or_path(bin_name: &str) -> Option<ResolvedCompanion> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    resolve_passive_or_path_with(bin_name, exe_dir.as_deref())
+    resolve_passive_or_path_with(bin_name, exe_dir.as_deref()).ok()
 }
 
-pub(crate) fn resolve_passive_or_path_with(
+fn resolve_passive_or_path_with(
     bin_name: &str,
     current_exe_dir: Option<&Path>,
-) -> Option<ResolvedCompanion> {
+) -> Result<ResolvedCompanion, process::NotFound> {
     if let Some(found) = find_in_passive_suite_dirs(bin_name, current_exe_dir) {
-        return Some(found);
+        return Ok(found);
     }
-    process::find_external_tool(bin_name).map(|path| ResolvedCompanion {
+    let path = process::find_companion(bin_name)?;
+    Ok(ResolvedCompanion {
         path,
         source: CompanionSource::PathSearch,
     })
+}
+
+/// [`crate::tool_capability::resolve_cached`], with the remembered path judged once more:
+/// a repository that was opened since then can be the one it is in.
+pub(crate) fn resolve_cached(
+    tool: ExternalTool,
+    probe: impl Fn() -> Result<String, String>,
+) -> Result<String, String> {
+    let path = crate::tool_capability::resolve_cached(tool, &probe)?;
+    if may_answer(tool, Path::new(&path)) {
+        return Ok(path);
+    }
+    crate::tool_capability::invalidate(tool);
+    crate::tool_capability::resolve_cached(tool, probe)
+}
+
+/// What to tell the person when `tool` is there and Waylode doesn't use it, because it is
+/// only inside a project or may be. That is not the same as a tool that is not installed.
+pub(crate) fn there_but_not_used(tool: ExternalTool) -> Option<String> {
+    let found = resolve_companion(CompanionQuery {
+        bin_name: tool.as_str(),
+        explicit_envs: &[tool.env_bin(), tool.legacy_env_bin()],
+        managed: Some(tool),
+    });
+    match found {
+        Err(
+            why @ (CompanionResolveError::OnlyInProject { .. }
+            | CompanionResolveError::NotJudged { .. }),
+        ) => Some(why.into_message()),
+        _ => None,
+    }
+}
+
+/// Whether the `tool` at `path`, found earlier, may still answer for the repositories this
+/// process works on: the person chose it, it is in one of Waylode's own folders, or it is
+/// outside all of them.
+pub(crate) fn may_answer(tool: ExternalTool, path: &Path) -> bool {
+    let chosen = |choice: &str| Path::new(choice) == path;
+    if check_explicit_env(&[tool.env_bin(), tool.legacy_env_bin()])
+        .is_ok_and(|explicit| explicit.is_some_and(|explicit| chosen(&explicit.path)))
+        || tool_config::saved_binary(tool).is_some_and(|saved| chosen(&saved))
+    {
+        return true;
+    }
+    is_in_own_folder(path) || process::is_outside_known_repositories(path)
+}
+
+/// Whether `path` is right in one of the folders Waylode keeps its programs in.
+pub(crate) fn is_in_own_folder(path: &Path) -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let own = [waylode_bin_dir(), exe_dir, app_bin_dir_path().ok()];
+    let folder = path.parent();
+    own.iter()
+        .flatten()
+        .any(|dir| folder == Some(dir.as_path()))
 }
 
 /// Resolves a Waylode suite companion binary using the canonical 6-step
@@ -297,10 +378,16 @@ pub(crate) fn resolve_companion_with(
     }
 
     // 3-6. WAYLODE_BIN_DIR -> current_exe().parent() -> app_bin_dir_path() -> PATH + GUI fallbacks.
-    resolve_passive_or_path_with(query.bin_name, current_exe_dir).ok_or_else(|| {
-        CompanionResolveError::NotFound {
-            bin_name: query.bin_name.to_string(),
+    let bin_name = query.bin_name.to_string();
+    resolve_passive_or_path_with(query.bin_name, current_exe_dir).map_err(|why| match why {
+        process::NotFound::OnlyInside(folder) => {
+            CompanionResolveError::OnlyInProject { bin_name, folder }
         }
+        process::NotFound::Unreadable(why) => {
+            crate::logging::record_in_file(&format!("looking for {bin_name}: {why}"));
+            CompanionResolveError::NotJudged { bin_name }
+        }
+        process::NotFound::Nowhere => CompanionResolveError::NotFound { bin_name },
     })
 }
 
@@ -539,6 +626,123 @@ mod tests {
             assert_eq!(res.source, CompanionSource::PathSearch);
             assert_eq!(res.path, path_bin_file.to_string_lossy());
         }
+    }
+
+    /// A main checkout at `top`, by the files Git keeps in one.
+    fn checkout(top: &Path) {
+        fs::create_dir_all(top.join(".git/objects")).expect("objects");
+        fs::create_dir_all(top.join(".git/refs")).expect("refs");
+        fs::write(top.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    }
+
+    /// One companion answers for every repository Waylode works on, so `PATH` does not
+    /// give it one from inside any of them. What the person chose is taken as it is.
+    #[test]
+    fn a_companion_on_path_comes_from_outside_every_known_repository() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_file = tmp.path().join("cfg/tools.json");
+        fs::create_dir_all(tmp.path().join("cfg")).expect("cfg");
+        fs::write(&cfg_file, "{}").expect("write tools.json");
+        // A name no machine has, so that the fixed folders do not answer.
+        let bin_name = "waylode-companion-under-test";
+        let query = CompanionQuery {
+            bin_name,
+            explicit_envs: &["WAYLODE_DEVMAP_BIN"],
+            managed: None,
+        };
+        let (one, two) = (tmp.path().join("one"), tmp.path().join("two"));
+        checkout(&one);
+        checkout(&two);
+        let first = write_exec(&one.join("tools"), bin_name);
+        write_exec(&two.join("tools"), bin_name);
+        let outside = write_exec(&tmp.path().join("usr/bin"), bin_name);
+        let folder = |file: &Path| file.parent().expect("folder").to_path_buf();
+        let every = [folder(&first), two.join("tools"), folder(&outside)];
+        // The rest of PATH stays, for tests in the same process.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bind = |folders: &[PathBuf]| {
+            let folders = folders.iter().cloned().chain(std::env::split_paths(&path));
+            crate::test_support::env::bind_env(&serial)
+                .remove("WAYLODE_DEVMAP_BIN")
+                .remove(WAYLODE_BIN_DIR_ENV)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_file)
+                .set("PATH", std::env::join_paths(folders).expect("PATH"))
+                .invalidating(crate::tool_config::invalidate_cache)
+        };
+        process::note_repository(&one);
+        process::note_repository(&two);
+        {
+            let _env = bind(&every);
+            let found = resolve_companion_with(query, None).expect("outside");
+            assert_eq!(found.path, outside.to_string_lossy());
+        }
+        {
+            let _env = bind(&every[..1]);
+            let error = resolve_companion_with(query, None).expect_err("only inside");
+            assert_eq!(
+                error,
+                CompanionResolveError::OnlyInProject {
+                    bin_name: bin_name.to_string(),
+                    folder: folder(&first),
+                }
+            );
+            let message = process::for_a_person(error.into_message());
+            assert!(message.contains("only inside a project"), "{message}");
+            assert!(message.contains("settings"), "what to do: {message}");
+        }
+        {
+            let _env = bind(&every).set("WAYLODE_DEVMAP_BIN", &first);
+            let found = resolve_companion_with(query, None).expect("named by the person");
+            assert_eq!(found.path, first.to_string_lossy());
+            assert_eq!(found.source, CompanionSource::ExplicitEnv);
+        }
+        {
+            let _env = bind(&every).set(WAYLODE_BIN_DIR_ENV, folder(&first));
+            let found = resolve_companion_with(query, None).expect("the person's folder");
+            assert_eq!(found.path, first.to_string_lossy());
+        }
+    }
+
+    /// What was found before a repository was opened is judged again afterwards.
+    #[test]
+    fn a_remembered_companion_is_judged_when_its_repository_is_opened() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_file = tmp.path().join("cfg/tools.json");
+        fs::create_dir_all(tmp.path().join("cfg")).expect("cfg");
+        fs::write(&cfg_file, "{}").expect("write tools.json");
+        let repo = tmp.path().join("repo");
+        checkout(&repo);
+        let inside = write_exec(&repo.join("tools"), "devmap");
+        let outside = write_exec(&tmp.path().join("usr/bin"), "devmap");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .remove(WAYLODE_BIN_DIR_ENV)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_file)
+            .set(
+                "PATH",
+                std::env::join_paths([repo.join("tools"), tmp.path().join("usr/bin")])
+                    .expect("PATH"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(|| crate::tool_capability::invalidate(ExternalTool::Devmap));
+        let ask = || {
+            let query = CompanionQuery {
+                bin_name: "devmap",
+                explicit_envs: &["WAYLODE_DEVMAP_BIN"],
+                managed: Some(ExternalTool::Devmap),
+            };
+            resolve_cached(ExternalTool::Devmap, || {
+                resolve_companion_with(query, None)
+                    .map(|found| found.path)
+                    .map_err(CompanionResolveError::into_message)
+            })
+        };
+        assert_eq!(ask().expect("found"), inside.to_string_lossy());
+        process::note_repository(&repo);
+        assert_eq!(ask().expect("found again"), outside.to_string_lossy());
     }
 
     #[test]
