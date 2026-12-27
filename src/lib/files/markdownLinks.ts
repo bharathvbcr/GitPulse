@@ -421,7 +421,8 @@ export function prepareRenderedMarkdown(
     if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
-    const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];
+    // The whole word: `\b` after it would read a `c++` or `c#` fence as `c`.
+    const language = /\blanguage-([\w+#.-]{1,32})(?![\w+#.-])/.exec(block.querySelector("code")?.className ?? "")?.[1];
     if (language) frame.setAttribute("data-language", language);
     const button = owner.createElement("button");
     button.setAttribute("type", "button");

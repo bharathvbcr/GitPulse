@@ -230,6 +230,28 @@
       check("copy takes the code as written, unescaped", () => copied.at(-1) === 'fn main() {\n    println!("hello <world> & \\"friends\\"");\n}\n');
       check("the copy button says it copied", () => copy.textContent === "Copied");
 
+      // --- code colours, off until the reader asks ---------------------------
+      {
+        const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
+        const block = page().querySelector(".gp-md-code[data-language='rust']");
+        const code = block.querySelector("code"), written = code.textContent;
+        const label = () => getComputedStyle(block, "::before").content;
+        check("code is plain and unlabelled until the setting is on", () => !block.querySelector("code span") && label() === "none");
+        const asked = [];
+        fixture.cmd_syntax_highlight = a => { asked.push(a.language); return a.language === "rust" ? [{ start: 0, end: 2, kind: "keyword" }] : []; };
+        interfaceStore.setMarkdownCodeColors(true);
+        // The label also waits for the copy button above to stop saying "Copied".
+        await until(() => block.querySelector("code span") && label().includes("rust"), 3000);
+        check("turned on, a fence is coloured and names its language", () => {
+          const span = block.querySelector("code span");
+          return asked.includes("rust") && span?.textContent === "fn" && css(span, "color") !== css(code, "color") && label().includes("rust");
+        });
+        check("colouring leaves the code's text alone", () => code.textContent === written);
+        interfaceStore.setMarkdownCodeColors(false); await settle();
+        check("turned off, the code is plain again", () => !block.querySelector("code span") && code.textContent === written && label() === "none");
+        fixture.cmd_syntax_highlight = () => [];
+      }
+
       // --- the outline -----------------------------------------------------
       const outlineButton = [...viewer().querySelectorAll("button")].find(b => b.textContent.includes("Outline"));
       outlineButton.click(); await settle();

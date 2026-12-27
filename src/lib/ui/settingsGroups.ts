@@ -100,6 +100,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
 
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
+  { section: "diff", label: "Markdown", settings: ["markdown-code-colors"] },
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 

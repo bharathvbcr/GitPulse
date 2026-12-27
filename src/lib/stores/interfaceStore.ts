@@ -189,6 +189,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   diffWordWrap: boolean;
   /** Whether a diff opens with syntax colouring on. */
   diffSyntaxHighlight: boolean;
+  /** Whether fenced code in rendered Markdown is coloured and names its language. */
+  markdownCodeColors: boolean;
   /** Whether a newly opened repository ignores whitespace-only changes. */
   diffIgnoreWhitespace: boolean;
   /** Columns a literal tab advances to, everywhere code is drawn. */
@@ -708,6 +710,7 @@ const DEFAULTS: InterfacePrefs = {
   diffLayout: "unified",
   diffWordWrap: false,
   diffSyntaxHighlight: true,
+  markdownCodeColors: false,
   diffIgnoreWhitespace: false,
   tabWidth: DEFAULT_TAB_WIDTH,
   showLanguageBar: true,
@@ -959,6 +962,7 @@ function readPrefs(): InterfacePrefs {
         parsed.diffSyntaxHighlight,
         DEFAULTS.diffSyntaxHighlight,
       ),
+      markdownCodeColors: bool(parsed.markdownCodeColors, DEFAULTS.markdownCodeColors),
       diffIgnoreWhitespace: bool(
         parsed.diffIgnoreWhitespace,
         DEFAULTS.diffIgnoreWhitespace,
@@ -1281,6 +1285,7 @@ function createInterfaceStore() {
     setDiffLayout: (layout: DiffLayout) => patch({ diffLayout: layout }),
     setDiffWordWrap: (wrap: boolean) => patch({ diffWordWrap: wrap }),
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
+    setMarkdownCodeColors: (on: boolean) => patch({ markdownCodeColors: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
     setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),

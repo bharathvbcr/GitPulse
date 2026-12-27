@@ -2086,6 +2086,19 @@
                     </p>
                   </div>
                   </section>
+
+                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["markdown-code-colors"])}>
+                    <h3 class="gp-label mb-1">Markdown</h3>
+                    <div data-setting="markdown-code-colors" hidden={!shown("markdown-code-colors")}>
+                      <SettingToggle
+                        label="Color code in Markdown"
+                        description="Colors fenced code in rendered Markdown and names its language. Off, it stays plain. Colors step aside while you search inside a file."
+                        ariaLabel="Color code in Markdown"
+                        checked={$interfaceStore.markdownCodeColors}
+                        onchange={(next) => interfaceStore.setMarkdownCodeColors(next)}
+                      />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "analysis"}
                 <section

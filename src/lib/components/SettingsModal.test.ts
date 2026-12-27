@@ -592,9 +592,10 @@ describe("SettingsModal diff and code panel", () => {
     expect(diff).toContain(
       'aria-label="Open repositories with whitespace-only changes ignored"',
     );
-    // Wrap off, syntax on, whitespace off — one switch checked of the three.
+    expect(diff).toContain('aria-label="Color code in Markdown"');
+    // Wrap off, syntax on, whitespace off, Markdown colours off — one switch checked of the four.
     const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
-    expect(switches).toHaveLength(3);
+    expect(switches).toHaveLength(4);
     expect(switches.filter((s) => s.includes('"true"'))).toHaveLength(1);
   });
 

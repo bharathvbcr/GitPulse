@@ -204,6 +204,27 @@ html.light .gp-markdown {
   color: rgb(var(--md-tip));
   border-color: rgb(var(--md-tip) / 0.65);
 }
+/* The block's language, in the corner Copy appears in. Only with "Color code in
+   Markdown" on, and it makes way for the button with no transition of its own. */
+.gp-markdown[data-code-colors] .gp-md-code[data-language]::before {
+  content: attr(data-language);
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  max-width: 40%;
+  overflow: hidden;
+  padding: 1px 8px;
+  border-radius: var(--gp-r-full);
+  background: rgb(var(--c-surface));
+  color: rgb(var(--c-text-muted));
+  @apply text-micro;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.gp-markdown[data-code-colors] .gp-md-code[data-language]:is(:hover, :has(> .gp-md-copy:is(:focus-visible, [data-copied])))::before {
+  content: none;
+}
 .gp-markdown table {
   display: block;
   max-width: 100%;

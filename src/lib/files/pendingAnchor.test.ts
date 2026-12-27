@@ -121,7 +121,7 @@ describe("openLinkedFile", () => {
     expect(component).toContain("await openLinkFromNote(from, target, onOpenFile, undefined, wanted)");
     expect(route).toContain("return openLinkedFile(note, target, {");
     expect(route).toContain("    host,");
-    expect(viewer).toContain("<MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} />");
+    expect(viewer).toContain("<MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} plainCode={mdSearchOpen} />");
     // MediaViewer is how the Code page and the terminal pane reach the viewer.
     expect(media.slice(media.indexOf("load={loadMarkDevViewer}"), media.indexOf("{:else if isHtml}"))).toContain(
       "onOpenLinkedFile,",

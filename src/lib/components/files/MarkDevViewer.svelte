@@ -494,7 +494,7 @@
       {/each}
     </dl>
   {/if}
-  <MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} />
+  <MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} plainCode={mdSearchOpen} />
 {/snippet}
 
 <div
