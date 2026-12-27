@@ -257,13 +257,14 @@ impl Console {
         let status = current();
         ConsoleState {
             version: env!("CARGO_PKG_VERSION"),
-            // The page shows shell commands, which a Windows machine cannot run.
+            // A policy that is already installed is the one to replace, also when
+            // it is not in the first place that is searched.
             install_path: status
-                .searched_paths
-                .first()
-                .filter(|_| cfg!(unix))
-                .cloned(),
+                .path
+                .clone()
+                .or_else(|| status.searched_paths.first().cloned()),
             macos: cfg!(target_os = "macos"),
+            windows: cfg!(windows),
             policy: load_enterprise_policy().loaded().cloned(),
             status,
             settings: LOCKABLE
@@ -302,6 +303,7 @@ struct ConsoleState {
     version: &'static str,
     install_path: Option<String>,
     macos: bool,
+    windows: bool,
     status: EnterprisePolicyStatus,
     /// The policy in force, to start an edit from.
     policy: Option<EnterprisePolicy>,

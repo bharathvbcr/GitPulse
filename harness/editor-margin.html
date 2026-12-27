@@ -133,6 +133,9 @@ const marks = (from = editor()) => all("[data-margin-mark]", from);
 const names = from => marks(from).map(mark => mark.getAttribute("aria-label"));
 const mark = (name, from) => marks(from).find(el => el.getAttribute("aria-label").startsWith(name));
 const card = () => document.querySelector('[data-testid="margin-card"]');
+// A card takes the keyboard once it is placed, closes when anything scrolls, and fades out before it leaves the page. All of it can come late on a slow machine.
+const cardHasKeyboard = label => until(() => card()?.contains(document.activeElement), label);
+const cardGone = label => until(() => !card(), label);
 const margin = (from = editor()) => from.querySelector('[data-testid="code-margin"]');
 const area = (n = 0) => editor(n).querySelector("textarea");
 const panel = () => host.querySelector('[data-testid="file-history-panel"]');
@@ -185,26 +188,27 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   press(document.body, "Escape"); await until(() => !card(), "the card closes");
   const viewer = () => editor().querySelector('[aria-label="Code viewer"]');
   viewer().focus(); press(viewer(), "F5", { altKey: true }); await wait(80);
-  press(viewer(), "F5", { altKey: true }); await wait(80);
+  press(viewer(), "F5", { altKey: true }); await until(() => /Ln 13,/.test(editor().textContent) && /Change 2 of/.test(editor().textContent), "the second change");
   check("Alt+F5 steps through the changes and says where it is", () => /Ln 13,/.test(editor().textContent) && /Change 2 of \d/.test(editor().textContent));
-  press(viewer(), "F5", { altKey: true, shiftKey: true }); await wait(80);
+  press(viewer(), "F5", { altKey: true, shiftKey: true }); await until(() => /Ln 4,/.test(editor().textContent), "the first change again");
   check("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
   // `click()` is a click without a pointer, as Enter makes it, so the card takes the keyboard.
-  mark("2 lines deleted").click(); await until(card, "the card of the third change"); await wait(60);
+  await scrollsOver(); mark("2 lines deleted").click(); await cardHasKeyboard("the keyboard in the card of the third change");
   check("a mark opened from the keyboard puts the keyboard in its card", () => card().contains(document.activeElement));
-  inCard("Next change").click(); await wait(120);
+  inCard("Next change").click(); await cardGone("the card closes after Next change"); await wait(120);
   check("Next change on a card goes on from its own change, wherever the caret is", () => /Change 4 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
   check("and the keyboard is back in the code, not lost with the card", () => document.activeElement === viewer());
   // Steps until the second change is in view: only marks near the view are drawn.
   const toSecond = async () => {
     for (let i = 0; i < 4 && !mark("Added lines 13"); i++) { press(viewer(), "F5", { altKey: true }); await wait(100); }
+    await scrollsOver();
     return mark("Added lines 13");
   };
-  (await toSecond()).click(); await until(card, "the card of the second change"); await wait(60);
-  press(document.activeElement, "F5", { altKey: true }); await wait(120);
+  (await toSecond()).click(); await cardHasKeyboard("the keyboard in the card of the second change");
+  press(document.activeElement, "F5", { altKey: true }); await cardGone("the card closes after Alt+F5"); await wait(120);
   check("Alt+F5 works inside a card too", () => !card() && /Change 3 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
-  (await toSecond()).click(); await until(card, "the card again"); await wait(60);
-  inCard("Next change").focus(); press(document.activeElement, "Tab"); await wait(120);
+  (await toSecond()).click(); await cardHasKeyboard("the keyboard in the card again");
+  inCard("Next change").focus(); press(document.activeElement, "Tab"); await cardGone("the card closes after Tab"); await wait(120);
   check("Tab past the card's last button closes it and goes back to its mark", () => !card() && document.activeElement === mark("Added lines 13"));
 
   all('[data-testid="code-fold"]', editor())[0].click(); await wait(100);
@@ -228,7 +232,9 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   button("Show file before this change", card()).click();
   await until(() => shown() === 19, "the version before the blamed change");
   check("a blamed line leads to the file before that change, in the file's history", () => Boolean(panel()) && /^Version 42 of/.test(label()), label);
-  await until(() => !card(), "the card goes"); await wait(150);
+  await cardGone("the card goes");
+  // The list takes the keyboard once its commits are read and drawn.
+  await until(() => document.activeElement.closest("[data-history-stop]"), "the keyboard in the list of commits");
   check("the keyboard goes with it, to the commits", () => Boolean(document.activeElement.closest("[data-history-stop]")), () => document.activeElement.outerHTML.slice(0, 120));
   check("and the card does not stay over it", () => !card());
   check("read under the name the file had then", () => calls.filter(([cmd, args]) => cmd === "cmd_get_file_blob" && args.commitId === id(19)).every(([, args]) => args.filePath === oldName));
@@ -277,8 +283,10 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   await until(() => /1 error/.test(guardPanel().textContent) && !button("Move { up", guardPanel()).disabled, "the finding returns");
   await typeAt(area(), 0, "// top\n");
   check("a fix made for older text can't be pressed", () => button("Move { up", guardPanel()).disabled);
-  area().scrollTop = 0; await wait(80);
-  check("marks follow the text as it is typed", () => names().some(name => name.startsWith("Added line 1")), names);
+  area().scrollTop = 0;
+  // Only marks near the view are drawn, and the view follows the scroll a frame later.
+  const atTop = () => names().some(name => name.startsWith("Added line 1")); await until(atTop, "the marks at the top");
+  check("marks follow the text as it is typed", atTop, names);
   await until(() => !button("Move { up", guardPanel()).disabled, "checked again");
   button("Turn checks off", guardPanel()).click(); await wait(80);
   check("the checks can be turned off, and say so", () => /Language checks are off/.test(guardPanel().textContent) && localStorage.getItem("waylode.editor.languageGuards") === "off");

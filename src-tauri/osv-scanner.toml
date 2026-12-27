@@ -24,3 +24,7 @@ reason = "bincode 1.3.3 is unmaintained (no vulnerability); reached only via syn
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
 reason = "chrono is unmaintained (no vulnerability) and never compiled: serde_with names it only in weak features, which Cargo.lock records without activating"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+reason = "excepted 2026-12-27: a local program can cut the app off from D-Bus on Linux, no data is exposed; zbus 5 has no patched release and tauri-plugin-opener and tauri-plugin-single-instance still require it; remove when both accept zbus 6.9"

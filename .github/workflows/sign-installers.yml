@@ -13,17 +13,59 @@
 # any workflow on any branch can read a repository secret, but a job in an
 # environment runs only where the environment's deployment rules allow (main
 # and the v* / nightly-* refs, set by the owner in repository settings; a
-# workflow cannot set that). So there is no `secrets:` mapping in this
-# workflow's call and none in its callers; see docs/RELEASE_CHANNELS.md for the
-# owner's checklist. The token is read-only: the build matrix has no secret in
-# reach and the publish jobs have a write token but no key, so no one job can
-# both sign and rewrite a release. The key reaches the CLI through the
-# environment only. Losing the updater key strands every installed app, since
-# each trusts only the public key in its own config.
+# workflow cannot set that). GitHub gives a called workflow an environment's
+# secret only when its caller passes that name; otherwise it is empty, with no
+# error. So each caller passes the names below, one by one and never with
+# `secrets: inherit`, which would hand over every repository secret as well. The
+# value still comes from the environment, in the job that declares it. See
+# docs/RELEASE_CHANNELS.md for the owner's checklist. The token is read-only: the
+# build matrix has no secret in reach and the publish jobs have a write token
+# but no key, so no one job can both sign and rewrite a release. The key reaches
+# the CLI through the environment only. Losing the updater key strands every
+# installed app, since each trusts only the public key in its own config.
 name: Sign Installers
 
 on:
   workflow_call:
+    # `required` means that the caller has to pass the name; GitHub does not check
+    # that it has a value. The steps below refuse a missing or partial set.
+    secrets:
+      APPLE_CERTIFICATE:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_SIGNING_IDENTITY:
+        required: true
+      APPLE_INSTALLER_IDENTITY:
+        required: true
+      APPLE_INSTALLER_CERTIFICATE:
+        required: true
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_API_KEY:
+        required: true
+      APPLE_API_KEY_ID:
+        required: true
+      APPLE_API_ISSUER:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      WINDOWS_SIGNING_CERT_BASE64:
+        required: true
+      WINDOWS_SIGNING_CERT_PASSWORD:
+        required: true
+      GPG_PRIVATE_KEY:
+        required: true
+      GPG_PASSPHRASE:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: true
     outputs:
       windows_authenticode:
         description: 'Windows signing mode resolved from the release-signing environment variable WINDOWS_AUTHENTICODE: empty (installers Authenticode-signed and verified) or "unsigned" (declared unsigned and verified to carry no signature).'

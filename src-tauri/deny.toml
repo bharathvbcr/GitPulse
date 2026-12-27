@@ -34,6 +34,15 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; upstream tauri plugins require zbus 5" },
+  # A real flaw, excepted on 2026-12-27 because zbus 5 has no patched release: a
+  # message with an unknown header field makes zbus stop reading, so another
+  # program on the same Linux session bus can cut Waylode off from D-Bus. It
+  # exposes no data. zbus 5 comes only from tauri-plugin-opener and
+  # tauri-plugin-single-instance, whose newest releases still require it; what is
+  # lost is opening links and files through D-Bus, and a second launch reaching the
+  # first window. Remove this when both plugins accept zbus 6.9. It is not for
+  # zbus 6, which has the fix (scripts/advisory-lockfile-contract.test.ts).
+  { id = "RUSTSEC-2026-0724", reason = "2026-12-27: zbus 5 has no patched release and tauri-plugin-opener and tauri-plugin-single-instance require it; a local program can cut the app off from D-Bus on Linux, no data is exposed; remove when both accept zbus 6.9" },
   # bincode 1.3.3 is unmaintained (no vulnerability). It reaches this graph only
   # through syntect, whose `parsing` feature always enables its dump loader; the
   # only bytes it decodes are syntect's own syntax set compiled into the binary
@@ -41,6 +50,13 @@ ignore = [
   # network input. syntect is trimmed to default-syntaxes + regex-fancy, which
   # already drops yaml-rust. Revisit when syntect ships a release off bincode 1.
   { id = "RUSTSEC-2025-0141", reason = "bincode reached only via syntect's built-in syntax dump, decoded from bytes compiled into the binary; no external input" },
+  # paste and ttf-parser are unmaintained notices with no patched release and no
+  # vulnerability. Neither is in the src-tauri graph; they are excepted for the
+  # three crates/waylode-gpui-* lockfiles, whose osv-scanner.toml files name the
+  # chain (scripts/advisory-lockfile-contract.test.ts requires both places).
+  # Revisit when gpui ships a release after 0.3.0.
+  { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; in the gpui prototype lockfiles through rav1e 0.8.1, which image's weak ravif feature records and no crate enables" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; gpui 0.3.0 depends on it directly" },
 ]
 
 [licenses]
