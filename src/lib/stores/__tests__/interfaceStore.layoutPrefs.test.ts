@@ -194,6 +194,14 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).savedProfiles).toEqual([]);
   });
 
+  it("holds the bars' contrast only when asked, and Reset appearance lets go", () => {
+    expect(get(interfaceStore).holdChromeContrast).toBe(false);
+    interfaceStore.setHoldChromeContrast(true);
+    expect(get(interfaceStore).holdChromeContrast).toBe(true);
+    interfaceStore.resetAppearance();
+    expect(get(interfaceStore).holdChromeContrast).toBe(false);
+  });
+
   it("sets the UI font, field hue and wallpaper motion", () => {
     interfaceStore.setFontUi("IBM Plex Sans");
     interfaceStore.setFieldHue(212);

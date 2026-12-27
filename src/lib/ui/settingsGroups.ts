@@ -40,7 +40,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "appearance",
     label: "Material",
-    settings: ["material-intensity", "float-blur", "background-field", "transparency", "native-glass"],
+    settings: ["material-intensity", "chrome-contrast", "float-blur", "background-field", "transparency", "native-glass"],
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },

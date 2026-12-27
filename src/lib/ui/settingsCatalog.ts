@@ -310,6 +310,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     requires: "nativeMaterial",
   },
   {
+    id: "chrome-contrast",
+    section: "appearance",
+    label: "Hold title and status bar contrast",
+    keywords: "contrast readable title bar status bar wallpaper glass text accessibility",
+    requires: "nativeMaterial",
+  },
+  {
     id: "float-blur",
     section: "appearance",
     label: "Float blur",
@@ -906,6 +913,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "density",
     "radiusScale",
     "materialIntensity",
+    "holdChromeContrast",
     "floatBlur",
     "fieldLevel",
     "fieldHue",

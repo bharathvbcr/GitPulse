@@ -1212,6 +1212,7 @@ function createInterfaceStore() {
     /** Sets one appearance's intensity; the other keeps its own. */
     setMaterialIntensity: (theme: Appearance, intensity: number) =>
       patch((prefs) => ({ materialIntensity: { ...prefs.materialIntensity, [theme]: intensity } })),
+    setHoldChromeContrast: (hold: boolean) => patch({ holdChromeContrast: hold }),
     setFloatBlur: (px: number) => patch({ floatBlur: Math.round(Math.min(FLOAT_BLUR_MAX, Math.max(0, px))) }),
     setFieldLevel: (level: FieldLevel) => patch({ fieldLevel: level }),
     setFieldHue: (degrees: number) => patch({ fieldHue: degrees }),
