@@ -832,7 +832,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "terminal",
     label: "Terminal input & rendering",
     keywords:
-      "terminal copy select selection auto mouse highlight clipboard option alt meta mac macos keyboard layout at sign german word motion escape b f smooth wheel scroll scrolling glide animate animation notch trackpad ligatures calt liga programming font webgl gpu renderer rendering hardware acceleration draw cpu performance glitch rust engine xterm worker thread fast memory screen reader voiceover accessibility a11y announce assistive agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send shell console",
+      "terminal copy select selection auto mouse highlight clipboard option alt meta mac macos keyboard layout at sign german word motion escape b f smooth wheel scroll scrolling glide animate animation notch trackpad ligatures calt liga programming font webgl gpu renderer rendering hardware acceleration draw cpu performance glitch rust engine xterm worker thread fast memory screen reader voiceover accessibility a11y announce assistive agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send shell console mode nvda jaws orca",
   },
   {
     id: "terminal-browser",
@@ -927,6 +927,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalGpu",
     "terminalRustEngine",
     "terminalLigatures",
+    "screenReaderMode",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "graphOrder", "graphLaneLayout", "showGraphAvatars", "showGithubAvatars"],

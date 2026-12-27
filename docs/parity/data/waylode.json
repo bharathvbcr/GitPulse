@@ -1069,8 +1069,8 @@
       "status": "unverified"
     },
     "a11y.screen_reader": {
-      "status": "partial",
-      "note": "A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app.",
+      "status": "yes",
+      "note": "App-wide screen reader mode (Auto/On/Off) detects macOS VoiceOver automatically via AppKit, pairs xterm's accessible row tree with an editable shell command input bar (with direct-input bypass for full-screen TUIs), exposes valid ARIA structure across staging, commit, conflict resolution, commit graph, and agent approvals, and announces discrete Git and agent turn transitions through shared polite/assertive live regions.",
       "sources": [
         "termsess",
         "termdoc"

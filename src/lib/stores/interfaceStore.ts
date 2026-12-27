@@ -141,6 +141,12 @@ export function isWatchScope(value: unknown): value is WatchScope {
   return value === "narrow" || value === "whole";
 }
 
+export type ScreenReaderMode = "auto" | "on" | "off";
+
+function isScreenReaderMode(value: unknown): value is ScreenReaderMode {
+  return value === "auto" || value === "on" || value === "off";
+}
+
 export interface InterfacePrefs extends AppearancePrefs {
   /**
    * Which accent tint the window wears. Applied as an inline `--c-accent`
@@ -403,17 +409,18 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalScrollback: number;
   terminalAgentScrollback: number;
   /**
-   * Builds xterm's accessibility tree — a row list plus a live region that
-   * announces new output — so VoiceOver and other assistive technology can
-   * read the terminal at all. Without it the grid is a canvas of glyphs with
-   * no accessible text behind it.
-   *
-   * Opt-in rather than always on because the tree is rebuilt as output
-   * arrives, which is a real cost on a session that prints continuously, and
-   * the web gives no reliable signal that a screen reader is running. It does
-   * NOT make the shell's current input line an editable accessible field:
-   * xterm's focused textarea stays empty by design, so tools that expand text
-   * by reading and rewriting the focused field still cannot act here.
+   * App-wide screen reader mode:
+   * - `"auto"`: activates automatically when a native OS screen reader (e.g.,
+   *   macOS VoiceOver) is detected by `accessibility.rs`.
+   * - `"on"`: always enables screen reader mode (including xterm's accessibility
+   *   tree and the accessible terminal command input bar).
+   * - `"off"`: disables screen reader mode even when an OS screen reader is active.
+   */
+  screenReaderMode: ScreenReaderMode;
+  /**
+   * Legacy boolean mirror for `screenReaderMode === "on"`. Kept for existing
+   * preference readers and tests; prefer `screenReaderMode` and
+   * `screenReaderActive` from `src/lib/ui/screenReader.ts`.
    */
   terminalScreenReader: boolean;
   /**
@@ -778,6 +785,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalFontSize: TERMINAL_FONT_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
   terminalAgentScrollback: TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  screenReaderMode: "auto",
   terminalScreenReader: false,
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
@@ -1065,6 +1073,11 @@ function readPrefs(): InterfacePrefs {
         parsed.terminalAgentScrollback,
         TERMINAL_AGENT_SCROLLBACK_DEFAULT,
       ),
+      screenReaderMode: isScreenReaderMode(parsed.screenReaderMode)
+        ? parsed.screenReaderMode
+        : parsed.terminalScreenReader === true
+          ? "on"
+          : DEFAULTS.screenReaderMode,
       terminalScreenReader: bool(parsed.terminalScreenReader, DEFAULTS.terminalScreenReader),
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
@@ -1467,7 +1480,16 @@ function createInterfaceStore() {
       patch({ terminalScrollback: clampTerminalScrollback(rows, TERMINAL_SCROLLBACK_DEFAULT) }),
     setTerminalAgentScrollback: (rows: number) =>
       patch({ terminalAgentScrollback: clampTerminalScrollback(rows, TERMINAL_AGENT_SCROLLBACK_DEFAULT) }),
-    setTerminalScreenReader: (on: boolean) => patch({ terminalScreenReader: on }),
+    setScreenReaderMode: (mode: ScreenReaderMode) =>
+      patch({
+        screenReaderMode: isScreenReaderMode(mode) ? mode : DEFAULTS.screenReaderMode,
+        terminalScreenReader: mode === "on",
+      }),
+    setTerminalScreenReader: (on: boolean) =>
+      patch({
+        terminalScreenReader: on,
+        screenReaderMode: on ? "on" : "off",
+      }),
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),

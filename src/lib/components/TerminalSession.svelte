@@ -382,6 +382,8 @@
   import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
+  import AccessibleTerminalInput from "./AccessibleTerminalInput.svelte";
+  import { osScreenReaderState, resolveScreenReaderActive, screenReaderActive } from "../ui/screenReader";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
@@ -1579,8 +1581,13 @@
   /** The Rust engine when it is chosen, this webview can run it and nothing here rules it out; else xterm. */
   function buildTerm(): SessionTerminal {
     const prefs = get(interfaceStore);
+    const srActive = resolveScreenReaderActive(
+      prefs.screenReaderMode,
+      get(osScreenReaderState),
+      prefs.terminalScreenReader,
+    );
     // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
-    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader) return buildXterm();
+    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || srActive) return buildXterm();
     const refusal = rustTerminalRefusal();
     if (refusal !== null) { noteEngineFallback(refusal); return buildXterm(); }
     const { os } = get(hostPlatform);
@@ -1699,7 +1706,11 @@
       scrollback: sessionScrollback(),
       // Wheel feel: see `terminal/scrollFeel.ts` and docs/PERFORMANCE.md (2026-11-06).
       ...scrollFeelOptions(get(interfaceStore).terminalSmoothWheel),
-      screenReaderMode: get(interfaceStore).terminalScreenReader,
+      screenReaderMode: resolveScreenReaderActive(
+        get(interfaceStore).screenReaderMode,
+        get(osScreenReaderState),
+        get(interfaceStore).terminalScreenReader,
+      ),
       /**
        * OSC 8 hyperlinks — the ones a program embeds in its own output.
        * `allowNonHttpProtocols` stays false so xterm drops a non-web target
@@ -3204,6 +3215,22 @@
     return !disposed && !exited;
   }
 
+  /** Sends a composed command line from the accessible input bar straight to the PTY. */
+  export function submitAccessibleCommand(command: string): boolean {
+    if (disposed || exited) return false;
+    const payload = `${command}\r`;
+    const to = term ?? leaving;
+    if (to) {
+      to.input(payload, true);
+      return true;
+    }
+    if (lifecycle) {
+      typeRaw(payload);
+      return true;
+    }
+    return false;
+  }
+
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
@@ -3945,7 +3972,7 @@
   // derived. interfaceStore publishes a fresh object per preference write, so
   // a bare `$interfaceStore.x` in these effects re-ran all of them, in every
   // open terminal, on any unrelated write (a pane resize, a surface switch).
-  const screenReaderSetting = $derived($interfaceStore.terminalScreenReader);
+  const screenReaderSetting = $derived($screenReaderActive);
   const smoothWheelSetting = $derived($interfaceStore.terminalSmoothWheel);
   const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);
   const fontSizeSetting = $derived($interfaceStore.terminalFontSize);
@@ -4750,6 +4777,15 @@
       hold={composerHoldReason}
       submit={submitPrompt}
       onLeave={() => term?.focus()}
+    />
+  {:else if screenReaderSetting}
+    <!-- Outside `container`: keeps typing, cursor navigation, and text
+         expansion inside a real input control rather than xterm's empty
+         helper textarea, with a direct-input bypass for full-screen TUIs. -->
+    <AccessibleTerminalInput
+      disabled={exited || spawning}
+      onSubmit={submitAccessibleCommand}
+      onFocusTerminal={() => term?.focus()}
     />
   {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}

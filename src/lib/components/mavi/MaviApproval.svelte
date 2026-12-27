@@ -208,6 +208,7 @@
   bind:this={sectionEl}
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
+  aria-labelledby="mavi-approval-title-{tool.approval?.requestId ?? tool.id}"
   data-request={tool.approval?.requestId}
   data-waylode-protected="true"
   tabindex="-1"
@@ -215,9 +216,9 @@
 >
   <header class="mavi-approval-head flex items-center gap-2 bg-warn/10 text-xs">
     <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
-    <span class="font-medium text-textPrimary truncate">
+    <h3 id="mavi-approval-title-{tool.approval?.requestId ?? tool.id}" class="font-medium text-textPrimary truncate m-0 text-xs">
       {tool.name === "Bash" ? "Run a command?" : isEditTool(tool.name) ? `${tool.name === "Write" ? "Write" : "Edit"} ${subject}?` : `Use ${tool.name}?`}
-    </span>
+    </h3>
     {#if tool.parentId}
       <span class="gp-chip shrink-0" data-tone="warn" title="Asked by a subagent the agent started">Subagent</span>
     {/if}
@@ -302,18 +303,18 @@
       {#if unanswerable}
         <p class="text-meta text-warn" role="note" data-unanswerable>{UNANSWERABLE}</p>
       {:else if denying}
-        <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
+        <button type="button" class="gp-btn" data-variant="danger" disabled={busy} aria-label="Confirm deny {tool.name}" onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
             <X size={12} aria-hidden="true" />
           {/if}
           Deny
-          <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
+          <span class="gp-keycap ml-0.5 text-micro" aria-hidden="true">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
         </button>
-        <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
+        <button type="button" class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title={inputHidden ? "Allow" : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}>
+        <button type="button" class="gp-btn" data-variant="primary" disabled={busy} aria-label="Allow {tool.name}" onclick={() => answer("allow")} title={inputHidden ? "Allow" : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}>
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
@@ -321,12 +322,12 @@
           {/if}
           Allow
           {#if !inputHidden}
-            <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
+            <span class="gp-keycap ml-0.5 text-micro" aria-hidden="true">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
           {/if}
         </button>
-        <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
+        <button type="button" class="gp-btn" disabled={busy} aria-label="Deny {tool.name}" onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           Deny
-          <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
+          <span class="gp-keycap ml-0.5 text-micro" aria-hidden="true">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
         </button>
       {/if}
       {#if error}<span class="text-meta text-danger" role="alert">{error}</span>{/if}
