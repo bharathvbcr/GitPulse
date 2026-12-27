@@ -540,7 +540,7 @@ pub(crate) fn model_choice_from_record(
 }
 
 /// Keys for Claude Code's session-scoped `--settings` object, with their values.
-type ClaudeSettings = Vec<(&'static str, serde_json::Value)>;
+pub(crate) type ClaudeSettings = Vec<(&'static str, serde_json::Value)>;
 
 /// A [`ModelChoice`] as `provider`'s own flags, plus any keys that belong in
 /// Claude Code's `--settings` object. Validated first, so nothing a launch
@@ -576,7 +576,10 @@ fn model_flags(
 /// One object because `--settings` takes a single value: a second occurrence
 /// would replace the first, and the notification channel would be lost the
 /// moment someone chose an advisor.
-fn merge_claude_settings(flags: &mut Vec<String>, entries: ClaudeSettings) -> Result<(), String> {
+pub(crate) fn merge_claude_settings(
+    flags: &mut Vec<String>,
+    entries: ClaudeSettings,
+) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -823,7 +826,7 @@ fn merge_settings_value_into_args(
     let head = &args[..end];
     if head.iter().any(|arg| arg.starts_with("--settings=")) {
         return Err(
-            "cannot apply Contained Claude Code sandbox: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
+            "cannot add Waylode's Claude Code settings: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
                 .to_owned(),
         );
     }
@@ -834,20 +837,20 @@ fn merge_settings_value_into_args(
         .collect();
     if settings_indices.len() > 1 {
         return Err(
-            "cannot apply Contained Claude Code sandbox: multiple --settings flags are not permitted"
+            "cannot add Waylode's Claude Code settings: multiple --settings flags are not permitted"
                 .to_owned(),
         );
     }
     if let Some(&at) = settings_indices.first() {
         let Some(raw) = args.get(at + 1) else {
             return Err(
-                "cannot apply Contained Claude Code sandbox: --settings flag is missing a value"
+                "cannot add Waylode's Claude Code settings: --settings flag is missing a value"
                     .to_owned(),
             );
         };
         let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
             .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                "cannot add Waylode's Claude Code settings: caller --settings must be a JSON object rather than a file path or invalid JSON"
                     .to_owned()
             })?;
         obj.insert(key.to_owned(), value);
@@ -978,10 +981,15 @@ pub(crate) fn apply_isolation_posture(
                     merge_settings_value_into_args(&mut updated, key, value)?;
                 }
             } else if !strategy.extra_args.is_empty() {
-                let insert_at = updated
-                    .iter()
-                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
-                    .unwrap_or(0);
+                // In front of Codex's `resume` subcommand, never behind it.
+                let insert_at = if provider.map(str::trim) == Some("codex") {
+                    0
+                } else {
+                    updated
+                        .iter()
+                        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                        .unwrap_or(0)
+                };
                 for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
                     updated.insert(insert_at + offset, flag);
                 }
@@ -1120,8 +1128,9 @@ pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 /// The single Rust owner of resume CLI arguments beside [`policy`].
 ///
 /// Maps `(provider, session_id, checkout)` into the provider's documented
-/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`, or
-/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`]).
+/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`,
+/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`], or the
+/// `codex resume <uuid>` subcommand, which the launch and policy flags precede).
 /// Refuses unsupported providers and malformed ids instead of letting callers
 /// construct raw resume flags.
 pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<String>, String> {
@@ -1152,6 +1161,14 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -1780,7 +1797,15 @@ pub(crate) fn apply_permission_mode(
             "Bypass requires acknowledgment for this attempt.".to_owned()
         });
     }
-    let (flags, _) = policy(provider, mode).map_err(|error| error.message)?;
+    let (flags, inspect) = policy(provider, mode).map_err(|error| error.message)?;
+    let mut args = args;
+    if inspect && provider == "claude" {
+        merge_settings_value_into_args(
+            args.get_or_insert_with(Vec::new),
+            PLAN_CLASSIFIER_SETTING,
+            serde_json::Value::Bool(false),
+        )?;
+    }
     let mut expanded: Vec<String> = flags.into_iter().map(String::from).collect();
     expanded.extend(args.unwrap_or_default());
     Ok(Some(expanded))
@@ -1829,6 +1854,13 @@ pub(crate) fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str
         _ => None,
     }
 }
+
+/// In Claude Code's plan mode the auto mode classifier approves shell commands,
+/// which can change files, unless this setting is false. Then the person is
+/// asked before each command outside the built-in read-only set that their
+/// allow rules do not cover. Every Claude Code launch that promises Plan only
+/// passes it (code.claude.com/docs/en/settings-reference#useautomodeduringplan).
+pub(crate) const PLAN_CLASSIFIER_SETTING: &str = "useAutoModeDuringPlan";
 
 fn policy(provider: &str, mode: &str) -> Result<(Vec<&'static str>, bool), WorkbenchError> {
     let flags = match (provider, mode) {
@@ -1930,6 +1962,13 @@ pub(super) fn arguments(
         launch_flags(provider, &extras.launch)
             .map_err(|message| error("invalid_input", message))?,
     );
+    if inspect && provider == "claude" {
+        merge_claude_settings(
+            &mut args,
+            vec![(PLAN_CLASSIFIER_SETTING, serde_json::Value::Bool(false))],
+        )
+        .map_err(|message| error("invalid_input", message))?;
+    }
     match provider {
         "codex" => args.extend(["--cd".into(), cwd.into()]),
         "grok" => args.extend(["--cwd".into(), cwd.into()]),
@@ -1989,8 +2028,9 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod permission_default_tests {
     use super::{
-        apply_permission_mode, claude_control_permission_mode, mavi_mode_from_claude_wire,
-        permission_launchers, policy, validate_permission_default, BYPASS_MODE, PERMISSION_MODES,
+        apply_permission_mode, arguments, claude_control_permission_mode,
+        mavi_mode_from_claude_wire, permission_launchers, policy, validate_permission_default,
+        Extras, BYPASS_MODE, PERMISSION_MODES, PLAN_CLASSIFIER_SETTING,
     };
 
     fn args(items: &[&str]) -> Option<Vec<String>> {
@@ -2017,7 +2057,7 @@ mod permission_default_tests {
                 "--permission-mode",
                 "plan",
                 "--settings",
-                "{}",
+                r#"{"useAutoModeDuringPlan":false}"#,
                 "--",
                 "do the thing"
             ]
@@ -2027,6 +2067,21 @@ mod permission_default_tests {
             out.iter().position(|a| a == "--permission-mode").unwrap() < separator,
             "a permission flag after `--` is prompt text, not a permission"
         );
+    }
+
+    /// What `mode` adds for `launcher`: the policy table's flags, and for Claude
+    /// Code's Plan only the setting that keeps its classifier from approving
+    /// commands.
+    fn table_arguments(launcher: &str, mode: &str) -> Vec<String> {
+        let (flags, _) = policy(launcher, mode).expect("a mode applied without a policy arm");
+        let mut out: Vec<String> = flags.into_iter().map(String::from).collect();
+        if (launcher, mode) == ("claude", "inspect") {
+            out.extend([
+                "--settings".to_owned(),
+                r#"{"useAutoModeDuringPlan":false}"#.to_owned(),
+            ]);
+        }
+        out
     }
 
     #[test]
@@ -2042,7 +2097,7 @@ mod permission_default_tests {
                 );
                 assert_eq!(
                     out.unwrap(),
-                    policy(&launcher, mode).unwrap().0,
+                    table_arguments(&launcher, mode),
                     "{launcher}/{mode} disagreed with the policy table"
                 );
             }
@@ -2110,7 +2165,13 @@ mod permission_default_tests {
                 // typo, not a different mode.
                 assert_eq!(
                     out.unwrap().unwrap(),
-                    vec!["--permission-mode", "plan", "--keep"]
+                    vec![
+                        "--permission-mode",
+                        "plan",
+                        "--settings",
+                        r#"{"useAutoModeDuringPlan":false}"#,
+                        "--keep"
+                    ]
                 );
             } else {
                 assert!(out.is_err(), "{mode:?} was accepted");
@@ -2254,10 +2315,8 @@ mod permission_default_tests {
                         continue;
                     }
                     // Anything else that succeeded must be exactly the table's
-                    // flags followed by what the caller passed.
-                    let (flags, _) =
-                        policy(launcher, mode.trim()).expect("a mode applied without a policy arm");
-                    let mut expected: Vec<String> = flags.into_iter().map(String::from).collect();
+                    // arguments followed by what the caller passed.
+                    let mut expected = table_arguments(launcher, mode.trim());
                     expected.push("--carried".into());
                     assert_eq!(out, expected, "{launcher}/{mode}/ack={acknowledged}");
                     // And bypass only ever with an acknowledgement.
@@ -2291,9 +2350,41 @@ mod permission_default_tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(out.len(), carried.len() + 2);
+        assert_eq!(out.len(), carried.len() + 4);
         assert_eq!(&out[..2], &["--permission-mode", "plan"]);
-        assert_eq!(&out[2..], &carried[..]);
+        assert_eq!(&out[4..], &carried[..]);
+    }
+
+    /// A terminal tab and a task's terminal both promise that Plan only changes
+    /// nothing unasked.
+    #[test]
+    fn plan_mode_is_launched_without_the_classifier() {
+        let off = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--settings")?;
+            let settings: serde_json::Value = serde_json::from_str(&args[at + 1]).ok()?;
+            settings[PLAN_CLASSIFIER_SETTING].as_bool()
+        };
+        let tab = apply_permission_mode(Some("claude"), Some("inspect"), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(off(&tab), Some(false), "{tab:?}");
+        let task = arguments(
+            "claude",
+            "inspect",
+            false,
+            "/c",
+            std::path::Path::new("/brief.md"),
+            &Extras::default(),
+        )
+        .unwrap();
+        assert_eq!(off(&task), Some(false), "{task:?}");
+        assert!(apply_permission_mode(
+            Some("claude"),
+            Some("inspect"),
+            false,
+            args(&["--settings", "/tmp/theirs.json"]),
+        )
+        .is_err());
     }
 
     #[test]
@@ -4368,7 +4459,12 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", &SID.to_ascii_uppercase(), repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert!(super::resume("codex", "not-a-uuid", repo).is_err());
+        assert!(super::resume("codex", super::AGY_CONTINUE_SENTINEL, repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
@@ -4398,6 +4494,26 @@ mod hook_launch_tests {
         let resume_at = argv.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(argv[resume_at + 1], SID);
         assert_eq!(argv[resume_at + 2..], ["--", "continue task"]);
+
+        // Codex resumes with a subcommand: its own flags come first.
+        let argv = super::interactive_args(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &LaunchOptions::default(),
+            repo,
+            Some(SID),
+            None,
+            false,
+            Some(vec!["--".into(), "continue task".into()]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(argv.starts_with(&["--sandbox".to_owned(), "workspace-write".to_owned()]));
+        assert_eq!(
+            argv[argv.len() - 4..],
+            ["resume", SID, "--", "continue task"]
+        );
 
         // Raw session/resume flags in caller args are refused across providers.
         for bad in [
@@ -4736,6 +4852,29 @@ mod hook_launch_tests {
             vec!["--sandbox".to_owned(), "workspace-write".to_owned()]
         );
         assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
+
+        // A resumed conversation's sandbox flags precede the subcommand too.
+        let sid = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
+        let resumed = ["resume", sid, "--", "continue task"].map(str::to_owned);
+        let (codex_args, _) = super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &policy,
+            Some(resumed.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_args.unwrap(),
+            [
+                "--sandbox",
+                "workspace-write",
+                "resume",
+                sid,
+                "--",
+                "continue task"
+            ]
+        );
 
         for provider in ["claude", "codex"] {
             assert_eq!(

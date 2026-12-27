@@ -72,10 +72,10 @@ describe("crash marker writers", () => {
   });
 
   it("a clean exit is recorded as the quit begins, before any teardown step can wedge", () => {
-    const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run(");
+    const run = bodyOf(read("src-tauri/src/teardown.rs"), "pub fn run<W: FnOnce()>(");
     const mark = run.search(call("crate::logging::crash::mark_clean_exit"));
     expect(mark).toBeGreaterThanOrEqual(0);
-    expect(mark).toBeLessThan(run.search(call("steps")));
+    expect(mark).toBeLessThan(run.search(call("steps_after")));
   });
 
   it("the macOS reply path that calls process::exit records the clean exit first", () => {
@@ -92,6 +92,30 @@ describe("crash marker writers", () => {
   it("a terminated web content process leaves a marker unless it was already suppressed", () => {
     const handler = bodyOf(read("src-tauri/src/desktop/webcrash.rs"), "pub fn on_terminated");
     expect(handler).toContain("crate::logging::crash::record_web_content(");
+  });
+
+  it("a crashed page is reported and reloaded on Linux as on macOS, through the framework port", () => {
+    const both = '#[cfg(any(target_os = "macos", target_os = "linux"))]';
+    expect(code(read("src-tauri/src/desktop/mod.rs"))).toContain(`${both}\npub mod webcrash;`);
+    expect(code(read("src-tauri/src/lib.rs"))).toMatch(
+      /#\[cfg\(any\(target_os = "macos", target_os = "linux"\)\)\]\s+let builder = builder\.on_web_content_process_terminate\(desktop::webcrash::on_terminated\);/,
+    );
+    // Each hop of the hook: a gate left at Apple's platforms anywhere on the
+    // way leaves a crashed Linux page blank with nothing failing to compile.
+    const framework = "src-tauri/framework";
+    expect(read(`${framework}/wry/src/webkitgtk/mod.rs`)).toContain("webview.connect_web_process_terminated(");
+    for (const [file, hop] of [
+      ["tauri-runtime-wry/src/lib.rs", "{\n    if let Some(on_web_content_process_terminate_handler) ="],
+      ["tauri/src/manager/webview.rs", "if pending.on_web_content_process_terminate_handler.is_none()"],
+      ["tauri/src/app.rs", "#[must_use]\n  pub fn on_web_content_process_terminate<F>("],
+    ]) {
+      const text = read(`${framework}/${file}`);
+      const at = text.indexOf(hop);
+      expect(at, `${file}: ${hop}`).toBeGreaterThan(-1);
+      expect(text.slice(0, at).trimEnd().split("\n").at(-1)?.trim(), file).toBe(
+        '#[cfg(not(any(target_os = "windows", target_os = "android")))]',
+      );
+    }
   });
 });
 describe("the report body both sides handle", () => {

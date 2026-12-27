@@ -23,7 +23,7 @@ Waylode never stores GitHub credentials. If `gh` is missing, the rest of the app
 
 ## Policy shows Unchecked
 
-MANVI is optional. **Unchecked** means the harness was absent or that rung could not run. It is not a pass. Install from **Settings → Agents** (or the policy card in Work → Overview) when a sibling `Manvi` checkout is available, or run `go -C manvi install ./cmd/manvi` yourself, then press Reconnect. Otherwise treat Unchecked as "this check did not run". See [[Policy and AI]].
+MANVI is optional. **Unchecked** means the harness was absent or that rung could not run. It is not a pass. Install from **Settings → Agents** (or the policy card in Work → Dashboard) when a sibling `Manvi` checkout is available, or run `go -C manvi install ./cmd/manvi` yourself, then press Reconnect. Otherwise treat Unchecked as "this check did not run". See [[Policy and AI]].
 
 ## Local AI will not connect
 

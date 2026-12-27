@@ -60,12 +60,15 @@ describe("labels", () => {
   it("does not use the word 'pop', which means nothing outside a terminal", () => {
     expect(stashActionLabel("pop")).toBe("Apply & remove");
     expect(stashActionLabel("apply")).toBe("Apply");
+    expect(stashActionLabel("branch")).toBe("Create branch");
   });
 
   it("leads with whether the entry survives, the thing users get wrong", () => {
     expect(stashActionConsequence("apply")).toContain("keeps the stash entry");
     expect(stashActionConsequence("pop")).toContain("removes the stash entry");
     expect(stashActionConsequence("drop")).toContain("not recoverable");
+    expect(stashActionConsequence("branch")).toContain("checks out a branch");
+    expect(stashActionConsequence("branch")).toContain("removes the stash entry");
   });
 });
 
@@ -76,6 +79,7 @@ describe("destructiveness", () => {
     expect(isDestructiveStashAction("pop")).toBe(true);
     expect(isDestructiveStashAction("drop")).toBe(true);
     expect(isDestructiveStashAction("apply")).toBe(false);
+    expect(isDestructiveStashAction("branch")).toBe(false);
   });
 });
 

@@ -155,7 +155,9 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   it("wires FileViewer preferred editor button and O shortcut", () => {
     const source = readFileSync(new URL("./FileViewer.svelte", import.meta.url), "utf8");
     expect(source).toContain("openInPreferredEditor");
-    expect(source).toContain('data-testid="file-open-in-editor"');
+    const group = readFileSync(new URL("./files/EditorGroup.svelte", import.meta.url), "utf8");
+    expect(group).toContain('data-testid="file-open-in-editor"');
+    expect(group).toContain("actions.openInEditor(activePath)");
     expect(source).toContain('e.key.toLowerCase() === "o"');
   });
 
@@ -325,6 +327,8 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     const statusSource = readFileSync(new URL("./StatusBar.svelte", import.meta.url), "utf8");
     expect(bridgeSource).toContain("routeNotification");
     expect(bridgeSource).toContain('severity: "blocking"');
+    // A waiting terminal tab announces itself, so the thread's toast reads the thread alone.
+    expect(bridgeSource).toContain("[record.key, maviStore.ownStatus(record)]");
     expect(statusSource).toContain("notificationRoutingStore");
     expect(statusSource).toContain('data-testid="statusbar-dnd-toggle"');
   });

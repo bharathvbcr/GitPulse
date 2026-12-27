@@ -324,6 +324,8 @@ pub(super) fn spawn<R: tauri::Runtime>(
     if source.state != "prepared" || source.revision != launch.expected_revision {
         return Err(WorkbenchError::new("launch_consumed", "This attempt was already claimed or ended. Inspect its run state; starting again requires a new attempt."));
     }
+    // The agent is looked for outside this repository too, trusted or not.
+    crate::engine::process::note_repository(std::path::Path::new(&source.cwd));
     let program = terminal_command::program(&source.provider)?;
     // Read once, so the flags the build is checked for are the flags it gets.
     let defaults = crate::tool_config::agent_defaults();
@@ -338,8 +340,8 @@ pub(super) fn spawn<R: tauri::Runtime>(
         None => defaults.model_for(&source.provider).cloned(),
     };
     // Decided once, here, so the build is checked for the flags it is given.
-    let hook = claude_hook::for_launch(&source.provider);
     let collision_hook = claude_hook::for_collision_guard(&source.provider);
+    let hook = claude_hook::launch_from(&source.provider, &collision_hook);
     let git_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&source.cwd))
         .unwrap_or_else(|| std::path::PathBuf::from(&source.cwd));
     let trusted_repo = crate::repository_trust::TrustedRepoRoot::require(&git_root)

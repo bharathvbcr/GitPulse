@@ -8,7 +8,8 @@
  * when their top edge is dragged up, nudge with ArrowUp/ArrowDown and persist
  * one height each. The clamp, the ceiling against the container and the
  * pointer-capture drag have one owner here so the two cannot drift apart;
- * each pane supplies only its bounds and what it does with a height.
+ * each pane supplies only its bounds and what it does with a height. A pane at
+ * the right-hand side of its view uses the same clamp and drag for its width.
  */
 
 export interface PaneBounds {
@@ -70,8 +71,18 @@ export function nudgedPaneHeight(key: string, current: number, step: number): nu
   return null;
 }
 
+/**
+ * The width an ArrowLeft / ArrowRight asks for on a pane at the right, or null
+ * for any other key. Left grows the pane, matching a drag of its left edge.
+ */
+export function nudgedPaneWidth(key: string, current: number, step: number): number | null {
+  if (key === "ArrowLeft") return current + step;
+  if (key === "ArrowRight") return current - step;
+  return null;
+}
+
 export interface PaneDragHandlers {
-  /** The clamped height the pointer is asking for; called per pointermove. */
+  /** The clamped height (or width) the pointer is asking for; called per pointermove. */
   onHeight: (px: number) => void;
   /** The drag finished (pointerup or pointercancel); commit what was shown. */
   onEnd: () => void;
@@ -85,21 +96,26 @@ export interface PaneDragHandlers {
  * grows the pane, so the delta is inverted, and it is clamped exactly as the
  * store would clamp it so the release commits what was shown. Returns false
  * (and does nothing) for a non-primary button.
+ *
+ * With `edge` "left" the pane sits at the right of its view and the drag sizes
+ * its width: the same rules, along x.
  */
 export function startPaneDrag(
   event: PointerEvent,
-  startHeight: number,
+  startSize: number,
   bounds: PaneBounds,
   handlers: PaneDragHandlers,
+  edge: "top" | "left" = "top",
 ): boolean {
   if (event.button !== 0) return false;
   event.preventDefault();
-  const startY = event.clientY;
+  const along = (at: PointerEvent) => (edge === "left" ? at.clientX : at.clientY);
+  const start = along(event);
   const handle = event.currentTarget as HTMLElement;
   handle.setPointerCapture(event.pointerId);
 
   const move = (moveEvent: PointerEvent) => {
-    handlers.onHeight(clampPaneHeight(startHeight + (startY - moveEvent.clientY), bounds));
+    handlers.onHeight(clampPaneHeight(startSize + (start - along(moveEvent)), bounds));
   };
   const end = () => {
     handle.removeEventListener("pointermove", move);

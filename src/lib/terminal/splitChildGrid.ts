@@ -103,7 +103,7 @@ export interface SplitChildGridInput {
 export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CHILDREN_AHEAD): Grid[] {
   const { parentTree, parentPaneId, areaHeight, metrics, scrollbarWidth = 0, zoomed = false } = input;
   if (zoomed || !metrics || !(input.canvas.width > 0) || !(input.canvas.height > 0)) return [];
-  const parentBox = computeSplitLayout(parentTree, parentPaneId, null).panes[parentPaneId];
+  const parentBox = computeSplitLayout(parentTree, parentPaneId, null, areaHeight).panes[parentPaneId];
   if (!parentBox) return [];
   // What surrounds a pane's terminal does not change as panes are added: read it off the parent as laid out now.
   const parentHasHeader = parentTree !== null && leafPaneIds(parentTree).length > 1;
@@ -118,7 +118,7 @@ export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CH
     const placeholder = `\u0000split-child-${n}`;
     const next = planChildSplit(tree, parentPaneId, placeholder, canvas.width, canvas.height);
     if (!next || !leafPaneIds(next).includes(placeholder)) break;
-    const childBox = computeSplitLayout(next, parentPaneId, null).panes[placeholder];
+    const childBox = computeSplitLayout(next, parentPaneId, null, areaHeight).panes[placeholder];
     if (!childBox) break;
     // The canvas the child is laid out on is the one after the split: never shorter than its panes need.
     const nextHeight = Math.max(areaHeight, minimumSplitHeight(next, parentPaneId, null));

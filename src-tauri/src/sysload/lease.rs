@@ -766,6 +766,53 @@ pub fn launch_env(
     }
 }
 
+/// [`launch_env`] for an agent started on this computer, under the lease and
+/// steward settings in force: the one rule for a terminal's agent and one that
+/// runs outside a terminal.
+pub fn agent_launch_env(
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    // The lease-bin links are shell wrappers (`hooks::lease_wrapper`, Unix
+    // only), so elsewhere nothing is injected.
+    #[cfg(unix)]
+    let enabled = {
+        let steward_settings = crate::tool_config::manvi_steward_settings();
+        let (steward_forced, _) = crate::harness::steward::env_override_of(
+            std::env::var(crate::harness::steward::STEWARD_ENV)
+                .ok()
+                .as_deref(),
+        );
+        // The steward can only slow builds when Manvi is configured, so a user
+        // without Manvi keeps exactly the PATH their lease setting gives.
+        crate::hooks::lease_wrapper::should_inject_lease_bin(
+            crate::tool_config::host_load_leases().mode,
+            crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
+                && crate::harness::steward::manvi_ready_cached(),
+        )
+    };
+    #[cfg(not(unix))]
+    let enabled = false;
+    let config = crate::path_layout::state_dir();
+    launch_env(config.as_deref(), existing_path, enabled)
+}
+
+/// [`agent_launch_env`] put on `command`, whose own `PATH` (else the one it
+/// would inherit) follows the links. Never for a command that runs on another
+/// host: the links and the slots are this computer's.
+pub fn apply_agent_launch_env(command: &mut std::process::Command) {
+    let own_path = command
+        .get_envs()
+        .find(|(name, _)| *name == "PATH")
+        .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
+    let existing = own_path.unwrap_or_else(|| std::env::var_os("PATH"));
+    for (name, value) in agent_launch_env(existing.as_deref()) {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+}
+
 /// Makes `<config>/lease-bin/{cargo,go}` symlinks to `hook`, replacing a
 /// wrong or missing one by rename so a build never finds the folder half made.
 /// `Err` says what could not be done; links already right are left alone.

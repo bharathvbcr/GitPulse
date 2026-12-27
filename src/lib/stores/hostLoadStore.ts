@@ -823,7 +823,8 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
 export const MAX_HOST_LOAD_HISTORY = 60;
 
 const pulseStore = writable<HostLoadPulse | null>(null);
-const arrivalStore = writable<HostLoadPulse | null>(null);
+/** The same pulses, unfiltered: an object value notifies on every set. */
+const tickStore = writable<HostLoadPulse | null>(null);
 const statusStore = writable<HostLoadStatus | null>(null);
 const historyStore = writable<readonly HostLoadPulse[]>([]);
 let historyBuffer: HostLoadPulse[] = [];
@@ -869,7 +870,8 @@ export function retainHostLoadHistory(): () => void {
 
 /**
  * Compares the displayed status, host metric, and governor fields of two
- * pulses while ignoring volatile per-tick metadata (`age_ms`, `snapshot_seq`).
+ * pulses while ignoring volatile per-tick metadata (`snapshot_seq`, and
+ * `age_ms` while the reading is fresh: nothing shows it then).
  * Returning `true` lets `pulseStore` skip redundant subscriber notifications
  * when nothing visible or governing changed.
  */
@@ -878,6 +880,7 @@ export function hostLoadPulseDisplayEqual(a: HostLoadPulse | null, b: HostLoadPu
   if (!a || !b) return false;
   if (
     a.state !== b.state ||
+    (a.state !== "fresh" && a.age_ms !== b.age_ms) ||
     a.pressure !== b.pressure ||
     a.level !== b.level ||
     a.enabled !== b.enabled ||
@@ -916,15 +919,7 @@ export function hostLoadPulseDisplayEqual(a: HostLoadPulse | null, b: HostLoadPu
   return true;
 }
 
-/**
- * Records an arrived pulse; display subscribers hear of it only when it differs.
- * A status read (`reread`) may return the reading already seen, which is no new
- * arrival: counting it would let polling hide a sampler that has stopped.
- */
-function receivePulse(pulse: HostLoadPulse | null, reread = false): void {
-  const last = get(arrivalStore);
-  const repeated = reread && last?.snapshot_seq === pulse?.snapshot_seq && hostLoadPulseDisplayEqual(last, pulse);
-  if (!repeated) arrivalStore.set(pulse);
+function setPulseIfChanged(pulse: HostLoadPulse | null): void {
   if (hostLoadPulseDisplayEqual(lastPulse, pulse)) return;
   lastPulse = pulse;
   pulseStore.set(pulse);
@@ -1012,7 +1007,8 @@ export function startHostLoad(): void {
     HOST_LOAD_PULSE_EVENT,
     (event) => {
       const pulse = sanitizePulse(event.payload);
-      receivePulse(pulse);
+      tickStore.set(pulse);
+      setPulseIfChanged(pulse);
       if (historyConsumers > 0) appendHistory(pulse);
       announceRefusal(pulse);
       rereadProfileIfUnsettled();
@@ -1069,7 +1065,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     const status = await invoke<HostLoadStatus>("cmd_host_load_status");
     statusStore.set(status);
     const pulse = pulseOf(status);
-    receivePulse(pulse, true);
+    setPulseIfChanged(pulse);
     if (historyConsumers > 0) appendHistory(pulse, true);
     return status;
   })().finally(() => {
@@ -1291,23 +1287,23 @@ export function ensureHostLoadSettings(): Promise<HostLoadSettings> {
   return loadingSettings;
 }
 
-/** Saves `change` on top of the latest settings read or saved anywhere. */
-export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
-  let latest: HostLoadSettings = DEFAULT_HOST_LOAD_SETTINGS;
-  settingsStore.subscribe((value) => {
-    if (value) latest = value;
-  })();
+/**
+ * Saves `change` on top of the latest settings read or saved anywhere. When
+ * nothing has been read yet it reads first, and a failed read saves nothing:
+ * the defaults must never replace what the person saved.
+ */
+export async function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
+  const latest = await ensureHostLoadSettings();
   return saveHostLoadSettings({ ...latest, ...change });
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
 /**
- * Every reading that arrives, including one that reads the same as the last, but
- * not a status read that returns a reading already seen. For
- * consumers that count pulses or time their arrival; a display reads
- * {@link hostLoadPulse}, which stays quiet while nothing visible changed.
+ * Every pulse the sampler sends, one notification each, the same reading or
+ * not. For what counts pulses or measures how long since one came. A status
+ * read is not one: it returns the stored reading, however old.
  */
-export const hostLoadPulseArrivals: Readable<HostLoadPulse | null> = { subscribe: arrivalStore.subscribe };
+export const hostLoadTicks: Readable<HostLoadPulse | null> = { subscribe: tickStore.subscribe };
 export const hostLoadStatus: Readable<HostLoadStatus | null> = {
   subscribe: statusStore.subscribe,
 };
@@ -1353,7 +1349,8 @@ export const hostPressure: Readable<PressureInput> = derived(
  */
 export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void {
   const sanitized = pulse === null ? null : sanitizePulse({ ...pulse });
-  receivePulse(sanitized);
+  tickStore.set(sanitized);
+  setPulseIfChanged(sanitized);
   if (sanitized !== null) appendHistory(sanitized);
 }
 
@@ -1363,12 +1360,12 @@ export function resetHostLoadForTests(): void {
   refreshing = null;
   noticeShown = false;
   lastPulse = null;
-  arrivalStore.set(null);
   lastReaderSeq = null;
   historyBuffer = [];
   historyConsumers = 0;
   profileRetries = 0;
   profileRetryNotBefore = 0;
+  tickStore.set(null);
   pulseStore.set(null);
   statusStore.set(null);
   historyStore.set([]);

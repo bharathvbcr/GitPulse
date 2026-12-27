@@ -17,10 +17,8 @@ impl TestTempDir {
     fn new() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "waylode-cred-broker-test-{}-{id}",
-            std::process::id()
-        ));
+        // Short: macOS allows a socket path 103 bytes and its temp dir takes 49.
+        let path = std::env::temp_dir().join(format!("wl-broker-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -399,6 +397,26 @@ fn socketpair_inherited_fd_serves_manvi_provider_scope() {
 }
 
 #[test]
+fn a_non_blocking_stream_is_served_until_the_client_leaves() {
+    let bundle = SecretBundle::read_once(&mut Cursor::new(sample_bundle_json())).unwrap();
+    let store = Arc::new(SecretStore::new(bundle));
+    let policy = Arc::new(PeerPolicy::for_current_user());
+
+    // What `accept` returns on macOS, where the listener's mode is inherited.
+    let (server_end, mut client_end) = UnixStream::pair().unwrap();
+    server_end.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || serve_stream(server_end, &policy, &store));
+
+    for _ in 0..8 {
+        let pong = rpc(&mut client_end, serde_json::json!({"op": "ping"}));
+        assert!(pong.ok, "ping refused: {:?}", pong.error);
+    }
+
+    drop(client_end);
+    srv.join().unwrap();
+}
+
+#[test]
 fn bundle_validation_errors_never_leak_account_or_key_identifiers() {
     let cases = [
         (
@@ -684,6 +702,12 @@ fn tokenless_fallback_rejects_untrusted_dir_symlinks_and_deleted_binaries() {
     // ownership/permission checks must refuse to trust it.
     policy.trusted_binary_dirs.push(dir.path().to_path_buf());
     policy.trusted_binary_dirs.push(std::env::temp_dir());
+
+    // Root's own files are trusted by design, so as root the directory has to be
+    // writable by others to be one an unprivileged user could plant a binary in.
+    if policy.expected_uid == 0 {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
 
     // 1. Spoofed binary in a user-writable directory is rejected.
     let spoof_peer = PeerIdentity {

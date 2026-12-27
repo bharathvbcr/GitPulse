@@ -14,6 +14,7 @@
     remigrateTitle,
     TIP_WARM_WINDOW_MS,
     tipGuideOf,
+    tipPullRequestOf,
     tipShowDelay,
     tipTextOf,
     TOOLTIP_ANCHOR_SELECTOR,
@@ -23,6 +24,14 @@
   import { destinationGuide, type DestinationGuide, type GuideContext } from "../views/viewGuide";
   import { LAYERS } from "../ui/layers";
   import ViewGuideCard from "./ViewGuideCard.svelte";
+  import PullRequestHoverCard from "./github/PullRequestHoverCard.svelte";
+  import { isCaseInsensitiveFs } from "../repos/paths";
+  import {
+    lookupPullRequest,
+    pullRequestReads,
+    readForCheckout,
+    type PullRequestLookup,
+  } from "../github/pullRequestReads";
 
   /**
    * Global styled tooltip — mounted once, upgrades every `title=` in the app
@@ -40,6 +49,11 @@
    * instead: a one-line "Work (F10)" does not tell a new user what the pane
    * is. Those resolve through the view catalog into ViewGuideCard.
    *
+   * A pull-request anchor carries `data-tip-pr` and `data-tip-pr-repo`, and
+   * shows PullRequestHoverCard from the last pull-request read. Showing it
+   * never calls `gh`. A number that read does not list falls back to the
+   * anchor's own text.
+   *
    * Shows after a short delay, follows neither mouse nor scroll (scroll hides),
    * flips above the anchor near the viewport bottom, and clamps horizontally.
  * Text wraps anywhere, not only at spaces: a file path is one unbroken word
@@ -56,6 +70,7 @@
   let placed = $state(false);
   let text = $state("");
   let guide = $state<DestinationGuide | null>(null);
+  let pullRequest = $state.raw<Extract<PullRequestLookup, { kind: "found" }> | null>(null);
   let left = $state(0);
   let top = $state(0);
   let bubble: HTMLDivElement | undefined = $state();
@@ -96,7 +111,20 @@
     visible = false;
     placed = false;
     guide = null;
+    pullRequest = null;
     text = "";
+  }
+
+  /** The pull request an anchor names, as the last read of its repository has it. */
+  function pullRequestFor(el: HTMLElement): typeof pullRequest {
+    const named = tipPullRequestOf(el);
+    if (!named) return null;
+    const tabs = get(repoStore).openTabs;
+    const read = readForCheckout(get(pullRequestReads), named.repoPath, tabs, {
+      caseInsensitive: isCaseInsensitiveFs(),
+    });
+    const found = lookupPullRequest(read, named.number);
+    return found.kind === "found" ? found : null;
   }
 
   function reveal() {
@@ -129,8 +157,9 @@
     activeEl = el;
     const key = tipGuideOf(el);
     guide = key ? destinationGuide(key, get(hostPlatform).os, guideContext()) : null;
+    pullRequest = guide ? null : pullRequestFor(el);
     text = guide ? "" : tipTextOf(el);
-    if (!guide && !text.trim()) return;
+    if (!guide && !pullRequest && !text.trim()) return;
     timer = setTimeout(() => {
       // Decided when the delay ends, not when the pointer arrived: a pill that
       // opens its menu on pointer-enter is expanded by now. An anchor removed
@@ -208,7 +237,7 @@
           continue;
         }
         const next = remigrateTitle(el);
-        if (next === null || el !== activeEl || guide) continue;
+        if (next === null || el !== activeEl || guide || pullRequest) continue;
         if (!next.trim()) {
           hide();
           continue;
@@ -257,7 +286,7 @@
   <div
     bind:this={bubble}
     role="tooltip"
-    class="gp-pop pointer-events-none fixed border border-edgeStrong bg-surface text-meta leading-snug text-textPrimary shadow-pop {guide
+    class="gp-pop pointer-events-none fixed border border-edgeStrong bg-surface text-meta leading-snug text-textPrimary shadow-pop {guide || pullRequest
       ? 'w-72 overflow-hidden rounded-xl p-0'
       : 'max-w-xs whitespace-pre-line [overflow-wrap:anywhere] rounded-lg px-2.5 py-1.5'} {placed
       ? 'opacity-100'
@@ -266,6 +295,8 @@
   >
     {#if guide}
       <ViewGuideCard {guide} />
+    {:else if pullRequest}
+      <PullRequestHoverCard pr={pullRequest.pr} readAt={pullRequest.read.at} />
     {:else}
       {text}
     {/if}

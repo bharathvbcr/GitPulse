@@ -35,6 +35,18 @@ describe("RebaseModal plan validation", () => {
   });
 });
 
+describe("RebaseModal stops", () => {
+  it("offers the edit step", () => {
+    expect(source).toContain('<option value="Edit">edit</option>');
+  });
+
+  it("closes on a paused rebase and passes on what git said about it", () => {
+    expect(source).toMatch(
+      /result\.output\?\.status === "paused" && result\.output\.detail\) \{\s*toastStore\.warning\([^)]*result\.output\.detail[^)]*\);\s*\}\s*onClose\?\.\(\);/,
+    );
+  });
+});
+
 /**
  * The plan list is the dialog's one scroller (max-h-80). A hard clip slices the
  * row at its edge in half; the shared edge fade softens it and the scroll

@@ -35,6 +35,8 @@ struct Shared {
     /// An op the server does not advertise in `hello`, for a server this build
     /// cannot use.
     unadvertised: Mutex<Option<&'static str>>,
+    /// Runs that go on when they are told to stop.
+    stubborn: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -76,8 +78,13 @@ impl Shared {
                 json!({"protocol": 1, "ops": ops, "posture": "host"})
             }
             "serve.stop_all" => {
-                let stopped: Vec<String> = relock(&self.jobs).drain(..).map(|(id, _)| id).collect();
-                json!({"stopped": stopped, "pending": []})
+                let pending = relock(&self.stubborn).clone();
+                let mut jobs = relock(&self.jobs);
+                let stopped: Vec<String> = jobs
+                    .extract_if(.., |(id, _)| !pending.contains(id))
+                    .map(|(id, _)| id)
+                    .collect();
+                json!({"stopped": stopped, "pending": pending})
             }
             _ => json!({"ok": true}),
         })
@@ -112,6 +119,7 @@ impl FakeServer {
             ),
             ops: Mutex::new(Vec::new()),
             unadvertised: Mutex::new(None),
+            stubborn: Mutex::new(Vec::new()),
         });
         let listener = UnixListener::bind(socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -195,6 +203,15 @@ impl Drop for Reset {
     fn drop(&mut self) {
         hosted::reset_exit_choice();
         hosted::observe(hosted::Observed::Untried);
+        hosted::forget_interrupted();
+    }
+}
+
+/// The origin of a server that may be used.
+fn from_outside() -> hosted::Origin {
+    hosted::Origin {
+        program: "/bin/sh".into(),
+        handed: vec!["/usr/bin".into(), "/bin".into()],
     }
 }
 
@@ -213,6 +230,7 @@ fn record_for(plan: &hosted::HostPlan, shared: &Shared, profile: &Path, selectio
             profile: profile.display().to_string(),
             restart: false,
             start_us: 0,
+            origin: Some(from_outside()),
         },
     )
     .unwrap();
@@ -404,7 +422,7 @@ fn a_socket_nobody_answers_on_is_gone_and_a_file_that_is_not_a_socket_is_not() {
     assert_eq!(connection.hosted_view(), hosted::View::Gone);
 
     // A socket file whose server was killed: still nothing to adopt.
-    drop(UnixListener::bind(&plan.paths.socket).unwrap());
+    crate::test_support::dead_socket(&plan.paths.socket);
     assert_eq!(connection.hosted_view(), hosted::View::Gone);
 
     // Something else at the path is never removed and never read as "gone".
@@ -571,6 +589,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
         profile: "/p".into(),
         restart: false,
         start_us: 1,
+        origin: None,
     };
     assert!(
         hosted::end_idle_server(&paths, &recorded(4242), &status(4242, &["a"]))
@@ -615,6 +634,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         restart: false,
         // Not this process's start time.
         start_us: 1,
+        origin: None,
     };
     let status = hosted::ServeStatus {
         protocol: 1,
@@ -950,4 +970,268 @@ fn a_record_without_a_socket_is_adopted_on_the_checks_that_remain() {
         hosted::View::Live { jobs, .. } => assert_eq!(jobs.len(), 1),
         other => panic!("an older record was refused: {other:?}"),
     }
+}
+
+/// A server that is a process of its own, so it can be ended: a fake that answers as a
+/// `sleep`, and is gone when that is.
+struct StandIn {
+    shared: Arc<Shared>,
+    pid: u32,
+    start_us: u64,
+    ended: std::sync::mpsc::Receiver<std::process::ExitStatus>,
+}
+
+impl StandIn {
+    fn start(paths: &hosted::HostPaths, jobs: &[(&str, &str)]) -> Self {
+        Self::start_script(paths, jobs, "exec /bin/sleep 60")
+    }
+
+    fn start_script(paths: &hosted::HostPaths, jobs: &[(&str, &str)], script: &str) -> Self {
+        use crate::procguard::LockedSpawn;
+        use std::os::unix::process::CommandExt;
+        paths.prepare().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn_locked()
+            .expect("spawn a stand-in");
+        let pid = child.id();
+        let start_us = crate::sysload::procscan::probe_one(pid as i32)
+            .expect("the stand-in's start time")
+            .start_us;
+        let server = FakeServer::start_as(&paths.socket, jobs, true, pid);
+        let shared = server.shared.clone();
+        let (tell, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let status = child.wait();
+            drop(server);
+            let _ = tell.send(status.expect("wait for the stand-in"));
+        });
+        Self {
+            shared,
+            pid,
+            start_us,
+            ended,
+        }
+    }
+
+    fn record(&self, paths: &hosted::HostPaths, profile: &Path, origin: Option<hosted::Origin>) {
+        let status = hosted::ServeStatus {
+            protocol: 1,
+            owner_id: self.shared.owner.clone(),
+            process_id: self.pid,
+            controller: true,
+            jobs: Vec::new(),
+        };
+        let mut record = hosted::Record::new(paths, &status, "default", profile);
+        assert_eq!(record.start_us, self.start_us);
+        record.origin = origin;
+        hosted::write_record(paths, &record).unwrap();
+    }
+
+    fn signal(&self) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt;
+        self.ended
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the server was left running")
+            .signal()
+    }
+
+    fn is_running(&self) -> bool {
+        self.ended.try_recv().is_err()
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = crate::procguard::signal::signal_process(
+            self.pid as i32,
+            self.start_us,
+            &|pid| crate::sysload::procscan::probe_one(pid).map(|facts| facts.start_us),
+            libc::SIGKILL,
+            "the end of a test",
+        );
+    }
+}
+
+fn a_repository(top: &Path) -> PathBuf {
+    std::fs::create_dir_all(top.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(top.join(".git/refs")).unwrap();
+    std::fs::write(top.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(top.join("tools")).unwrap();
+    std::fs::write(top.join("tools/manvi"), "#!/bin/sh\n").unwrap();
+    top.to_path_buf()
+}
+
+/// The program and the folders of its `PATH`: either one in a repository that is opened
+/// while the server runs ends it. It is told to stop its runs first, nothing else reaches
+/// it, and the person is told that they ended.
+#[test]
+fn a_hosted_server_is_ended_when_the_repository_it_came_from_is_opened() {
+    let serial = test_serial();
+    let _reset = Reset;
+    let _none = bind_no_binary(&serial);
+    for folder_only in [false, true] {
+        hosted::forget_interrupted();
+        let dir = short_dir();
+        let repo = a_repository(&dir.path().join("repo"));
+        let plan = plan_in(dir.path(), None);
+        let server = StandIn::start(&plan.paths, &[("a", "running"), ("b", "running")]);
+        let (connection, profile) = connection(dir.path(), plan.clone(), None);
+        let mut origin = from_outside();
+        if folder_only {
+            origin.handed.insert(0, repo.join("tools"));
+        } else {
+            origin.program = repo.join("tools/manvi").display().to_string();
+        }
+        server.record(&plan.paths, &profile, Some(origin));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = told.clone();
+        connection.on_runs_lost(Arc::new(move |runs| relock(&heard).extend(runs)));
+
+        let ask = || connection.call("work.runs.managed.stop", json!({"id": "x"}));
+        ask().expect("nothing speaks against it yet");
+        assert_eq!(server.shared.saw("work.runs.managed.stop"), 1);
+        assert_eq!(hosted::interrupted_sentence(), None);
+
+        crate::engine::process::note_repository(&repo);
+        ask().expect_err("there is no other Manvi");
+        assert_eq!(server.signal(), Some(libc::SIGTERM));
+        assert_eq!(server.shared.saw("work.runs.managed.stop"), 1);
+        assert_eq!(server.shared.saw("serve.stop_all"), 1);
+        assert_eq!(*relock(&told), ["a", "b"]);
+        assert_eq!(
+            hosted::interrupted_sentence().as_deref(),
+            Some("Waylode ended 2 agent runs, because their agent runtime was not known to come from outside your projects.")
+        );
+        assert!(managed_hosting()
+            .detail
+            .starts_with("Waylode ended 2 agent runs"));
+    }
+}
+
+/// A server an earlier build recorded: nobody knows where it came from. It is ended and one
+/// that is known takes its place, whose origin is written down.
+#[test]
+fn a_server_of_unknown_origin_is_replaced() {
+    let serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+    let binary = listening_binary(dir.path());
+    let _binary = bind_test_binary(&serial, binary.to_str().unwrap());
+    let started = Arc::new(Mutex::new(None));
+    let plan = plan_in(dir.path(), Some(started.clone()));
+    let server = StandIn::start(&plan.paths, &[]);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    server.record(&plan.paths, &profile, None);
+
+    connection
+        .call("work.runs.managed.stop", json!({"id": "a"}))
+        .expect("answered by the new one");
+    assert_eq!(server.signal(), Some(libc::SIGTERM));
+    assert_eq!(server.shared.saw("work.runs.managed.stop"), 0);
+    assert_eq!(server.shared.saw("serve.stop_all"), 0, "it held no run");
+    assert_eq!(hosted::interrupted_sentence(), None);
+    let new = relock(&started).take().expect("a new one was started");
+    assert_eq!(new.shared.saw("work.runs.managed.stop"), 1);
+    let origin = hosted::read_record(&plan.paths)
+        .unwrap()
+        .unwrap()
+        .origin
+        .expect("written down");
+    assert_eq!(origin.program, binary.display().to_string());
+    assert!(!origin.handed.is_empty());
+    assert!(connection.shutdown());
+}
+
+/// With a start time that is not the recorded one, the process is somebody else's: it and
+/// its runs are left alone, and it is not used.
+#[test]
+fn a_server_of_unknown_origin_that_is_not_the_recorded_process_is_left_alone() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+    let plan = plan_in(dir.path(), None);
+    let server = StandIn::start(&plan.paths, &[("a", "running")]);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    server.record(&plan.paths, &profile, None);
+    let mut record = hosted::read_record(&plan.paths).unwrap().unwrap();
+    record.start_us -= 1;
+    hosted::write_record(&plan.paths, &record).unwrap();
+
+    let error = connection
+        .call("work.runs.managed.stop", json!({"id": "a"}))
+        .expect_err("not used");
+    let shown = crate::engine::process::for_a_person(error.message());
+    assert!(shown.contains("could not end it"), "{shown}");
+    assert!(shown.contains(&server.pid.to_string()), "{shown}");
+    assert!(!shown.contains("os error"), "{shown}");
+    assert_eq!(server.shared.saw("work.runs.managed.stop"), 0);
+    assert_eq!(server.shared.saw("serve.stop_all"), 0);
+    assert!(server.is_running());
+    assert_eq!(hosted::interrupted_sentence(), None);
+}
+
+/// Reading what a server holds uses it as well.
+#[test]
+fn a_server_of_unknown_origin_is_not_adopted_for_its_runs() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+    let plan = plan_in(dir.path(), None);
+    let server = StandIn::start(&plan.paths, &[("a", "running")]);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    server.record(&plan.paths, &profile, None);
+    assert_eq!(connection.hosted_view(), hosted::View::Gone);
+    assert_eq!(server.signal(), Some(libc::SIGTERM));
+    assert_eq!(server.shared.saw("serve.stop_all"), 1);
+}
+
+/// Most machines lack some of the folders Waylode adds to a `PATH`. The same server answers
+/// every question, and keeps its runs.
+#[test]
+fn a_hosted_server_with_a_folder_that_is_not_there_goes_on_answering() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+    let plan = plan_in(dir.path(), None);
+    let server = StandIn::start(&plan.paths, &[("a", "running")]);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    let mut origin = from_outside();
+    origin.handed.push(dir.path().join("go/bin"));
+    server.record(&plan.paths, &profile, Some(origin));
+    for asked in 1..=2 {
+        connection
+            .call("work.runs.managed.stop", json!({"id": "x"}))
+            .expect("answered");
+        assert_eq!(server.shared.saw("work.runs.managed.stop"), asked);
+    }
+    assert_eq!(server.shared.saw("serve.status"), 1, "one connection");
+    assert_eq!(server.shared.saw("serve.stop_all"), 0);
+    assert!(server.is_running());
+    assert_eq!(hosted::interrupted_sentence(), None);
+}
+
+/// The person is told about the runs that ended, not about the ones that were asked to.
+#[test]
+fn only_runs_that_ended_are_said_to_have_ended() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+    let plan = plan_in(dir.path(), None);
+    let stays = "trap '' TERM; while :; do /bin/sleep 1; done";
+    let server = StandIn::start_script(&plan.paths, &[("a", "running"), ("b", "running")], stays);
+    // Until the shell has set its trap the signal would end it.
+    thread::sleep(Duration::from_millis(500));
+    *relock(&server.shared.stubborn) = vec!["b".into()];
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    server.record(&plan.paths, &profile, None);
+    connection
+        .call("work.runs.managed.stop", json!({"id": "x"}))
+        .expect_err("not used");
+    assert!(server.is_running());
+    assert_eq!(
+        hosted::interrupted_sentence().as_deref(),
+        Some("Waylode ended 1 agent run, because its agent runtime was not known to come from outside your projects.")
+    );
 }

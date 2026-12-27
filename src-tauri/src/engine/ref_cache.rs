@@ -1462,6 +1462,7 @@ mod tests {
                 crate::engine::GitReader::default_branch_name(path).unwrap();
             }
         });
+        use crate::engine::worktree::read_log;
         let spawned = process::spawn_log::spawns_in(&fx.main);
         let count = |needle: &str| {
             spawned
@@ -1469,10 +1470,13 @@ mod tests {
                 .filter(|argv| argv.iter().any(|arg| arg.contains(needle)))
                 .count()
         };
+        // In-process, and kept: three listings over refs that stood still
+        // build it once.
+        assert_eq!(count("%(HEAD)"), 0, "branch listing by child");
         assert_eq!(
-            count("%(HEAD)"),
-            0,
-            "branch listing runs in-process via gix_pool"
+            read_log::reads_of(read_log::Kind::BranchListing, &fx.main),
+            1,
+            "branch listing"
         );
         assert_eq!(
             count("%(refname:short)%00%(objectname)%00%(contents"),
@@ -1483,7 +1487,6 @@ mod tests {
         // Named and All differ in their ref patterns, so each is one listing,
         // read in-process and kept like any other.
         assert_eq!(count("%(objecttype)"), 0, "graph decorations by child");
-        use crate::engine::worktree::read_log;
         assert_eq!(
             read_log::reads_of(read_log::Kind::RefDecorations, &fx.main),
             2,

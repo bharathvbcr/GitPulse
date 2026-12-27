@@ -216,9 +216,9 @@ describe("what the technique cannot reach", () => {
   it("FleetView and the GitHub panels are wired as the behaviour assumes (structure, not exact text)", async () => {
     const { readFileSync } = await import("node:fs");
     const fleet = readFileSync(join(ROOT, "src/lib/components/FleetView.svelte"), "utf8");
-    // Three store-fed deriveds gated on the `active` prop via the shared controller.
+    // Four store-fed deriveds gated on the `active` prop via the shared controller.
     expect(fleet).toMatch(/createSurfaceActivity\(\s*\(\)\s*=>\s*active\s*\)/);
-    expect(fleet.match(/surface\.derive\(/g)).toHaveLength(3);
+    expect(fleet.match(/surface\.derive\(/g)).toHaveLength(4);
     expect(fleet).toMatch(/let\s*\{\s*active\s*=\s*true\s*\}/);
     const panel = readFileSync(join(ROOT, "src/lib/components/GitHubPanel.svelte"), "utf8");
     // The mount path is the only reader that may reuse a fresh read.

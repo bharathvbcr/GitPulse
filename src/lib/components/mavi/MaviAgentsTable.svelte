@@ -17,10 +17,15 @@
   import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
+  import { DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { canResumeConversation, providerLabel } from "../../mavi/providers";
+  import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import RepoLogo from "../RepoLogo.svelte";
 
   let {
@@ -40,6 +45,24 @@
   }
 
   async function end(row: MaviAgentRow) {
+    // Ending one thread alone needs no question; ending others with it does.
+    const delegated = maviStore.unfinishedDelegations(row.key).length;
+    const unknown = maviStore.delegationsUnknown(row.key);
+    if (delegated > 0 || unknown) {
+      const parts: string[] = [];
+      if (delegated > 0) {
+        parts.push(
+          `${delegated === 1 ? "A thread" : `${delegated} threads`} “${row.title}” delegated ${delegated === 1 ? "is still running and ends" : "are still running and end"} too. What they changed stays in their worktrees.`,
+        );
+      }
+      if (unknown) parts.push(DELEGATIONS_UNKNOWN);
+      const ok = await askConfirm({
+        title: "End this thread's agent",
+        message: parts.join(" "),
+        confirmLabel: delegated > 0 ? "End agents" : "End agent",
+      });
+      if (!ok) return;
+    }
     try {
       await maviStore.stop(row.key);
     } catch (error) {
@@ -88,6 +111,7 @@
             <div class="flex items-center gap-2 min-w-0">
               <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
               <span class="font-medium text-textPrimary truncate">{row.title}</span>
+              <MaviProviderIcon backend={row.backend ?? "claude"} label={providerLabel(row.backend ?? "claude", row.launcherId, acpLaunchers.profiles)} />
             </div>
             <div class="mt-1 flex items-center gap-1.5 text-textMuted min-w-0 pl-4">
               {#if row.root}
@@ -95,6 +119,9 @@
               {/if}
               <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
             </div>
+            {#if row.parent}
+              <div class="mt-0.5 pl-4 text-textMuted truncate" title={row.parent}>Delegated by “{row.parent}”</div>
+            {/if}
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-4">
               <button
                 type="button"
@@ -112,7 +139,7 @@
                   class="gp-btn"
                   data-size="sm"
                   aria-label="End Mavi thread {row.title}"
-                  title="End this thread's agent; the conversation can be resumed"
+                  title={canResumeConversation(row.backend ?? "claude") ? "End this thread's agent; the conversation can be resumed" : "End this thread's agent; it can't resume the conversation"}
                   onclick={() => void end(row)}
                 >
                   <Square size={11} aria-hidden="true" /> <span>End</span>

@@ -66,6 +66,15 @@ describe("task attempt transport", () => {
     for (const change of [{state:"done"},{provider:"shell"},{permission_mode:"skip"},{source_revision:0},{exit_code:-1},{outcome_uncertain:"false"},{session_id:12},{reason:null}]) expect(()=>taskRun({...run,...change})).toThrow();
     expect(taskRun({...run,state:"unresolved",outcome_uncertain:true})).toMatchObject({state:"unresolved",outcome_uncertain:true});
   });
+  it("reads the run of a delegated Mavi thread, so one never hides the others on the board", async () => {
+    // As `mavi::delegate::council` records it: a kind the board cannot start.
+    const mavi = {...run, id:"dlg-1-1", kind:"mavi", state:"running", session_id:"mavi-1", mavi_thread_key:"0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b"};
+    expect(taskRun(mavi)).toMatchObject({kind:"mavi", mavi_thread_key:mavi.mavi_thread_key});
+    native.mockResolvedValueOnce(JSON.stringify({ok:true,items:[mavi,{...run,state:"exited"}],total:2,shown:2,has_more:false,next_cursor:null}));
+    expect((await listTaskRuns("task")).items.map((item) => item.kind)).toEqual(["mavi","external_terminal"]);
+    // The key belongs to that kind alone, and a kind nobody knows is still refused.
+    for (const change of [{kind:"external_terminal"},{kind:"managed"},{kind:"other"},{mavi_thread_key:" "},{mavi_thread_key:7}]) expect(() => taskRun({...mavi,...change})).toThrow();
+  });
   it("accepts Grok and Antigravity terminal runs", () => {
     expect(taskRun({...run, provider:"grok"})).toMatchObject({provider:"grok"});
     expect(taskRun({...run, provider:"agy"})).toMatchObject({provider:"agy"});

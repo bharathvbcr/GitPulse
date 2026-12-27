@@ -490,16 +490,17 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
-  it("refuses to opt a user in from a corrupt stored value", async () => {
+  it.each(["autoRunCoverage", "checkForUpdates"] as const)("refuses to opt a user in to %s from a missing or corrupt stored value", async (field) => {
     // Anything other than an explicit `true` leaves it off: a partially
-    // written blob must not start test suites on the next launch. Prefs are
+    // written blob must not start test suites, or contact the release server,
+    // on the next launch. Prefs are
     // read once when the store is created, so each case needs a fresh module
     // reading a fresh blob. The suite runs without a DOM, so `window` is
     // stubbed with the in-memory storage the app already uses in tests.
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
     const load = async (stored: unknown) => {
       const storage = memoryStorage({
-        gitpulse_interface_prefs: JSON.stringify({ autoRunCoverage: stored }),
+        gitpulse_interface_prefs: JSON.stringify({ [field]: stored }),
       });
       Object.defineProperty(globalThis, "window", {
         value: { localStorage: storage },
@@ -507,10 +508,11 @@ describe("interfaceStore", () => {
         writable: true,
       });
       vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).autoRunCoverage;
+      return get((await import("../interfaceStore")).interfaceStore)[field];
     };
     try {
-      for (const stored of ["true", 1, "yes", {}, [], null]) {
+      // `undefined` is a profile saved before the preference existed.
+      for (const stored of [undefined, "true", 1, "yes", {}, [], null]) {
         expect(await load(stored), `stored: ${JSON.stringify(stored)}`).toBe(false);
       }
       // The control: an explicit `true` does opt in, so the cases above are

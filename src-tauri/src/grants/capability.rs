@@ -276,6 +276,9 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return true;
     }
+    if repo_relative && parts.iter().any(|part| part.eq_ignore_ascii_case(".codex")) {
+        return true;
+    }
     for part in parts {
         if matches!(part.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube") {
             return true;
@@ -1265,6 +1268,7 @@ mod tests {
             "touch .mcp.json",
             "touch .claude/settings.json",
             "touch .claude/settings.local.json",
+            "touch .codex/config.toml",
             "cp evil.toml .waylode/ci.toml",
             "touch .waylode/capability-grants.json",
             "touch src/main.rs && rm -rf .git/hooks/pre-commit",

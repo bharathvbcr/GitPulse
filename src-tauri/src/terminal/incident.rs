@@ -1623,15 +1623,16 @@ mod tests {
     /// stop the thread between two of them for longer than a few milliseconds;
     /// the group then closes short of [`THRESHOLD`] and no incident comes,
     /// which is the window working, not the recorder failing. A 5 ms window
-    /// did exactly that on ubuntu-latest's 8-thread run, beside
+    /// did exactly that on ubuntu-latest's 8-thread run, and so did one of
+    /// 100 ms, beside
     /// `fifty_threads_ending_at_once_make_exactly_one_incident_every_time`'s
     /// 400 threads ("timed out waiting for the round's incident").
     ///
     /// Not passed through `coverage_relaxed`: an incident is published when its
     /// window closes, so the window is every round's latency, and that helper's
-    /// 5 s floor under instrumentation would make `stored_incidents_are_bounded`
-    /// take minutes and its rounds outlast `wait_until`'s deadline.
-    const BACK_TO_BACK_WINDOW: Duration = Duration::from_millis(100);
+    /// 5 s floor under instrumentation would leave a round little of
+    /// `wait_until`'s deadline.
+    const BACK_TO_BACK_WINDOW: Duration = Duration::from_secs(1);
 
     fn recorder(
         window: Duration,
@@ -1740,19 +1741,29 @@ mod tests {
 
     #[test]
     fn stored_incidents_are_bounded() {
-        let (rec, _seen, sink) = recorder(BACK_TO_BACK_WINDOW);
+        // Published directly: the bound does not depend on how an incident
+        // came about, and grouping one from live ends depends on the clock.
+        let (rec, seen, sink) = recorder(BACK_TO_BACK_WINDOW);
         for round in 0..(MAX_STORED + 5) {
-            for i in 0..3 {
-                report(&rec, &sink, &format!("r{round}-{i}"));
-            }
-            wait_until("the round's incident", || {
-                rec.recent()
-                    .first()
-                    .is_some_and(|p| p.session_ids[0].starts_with(&format!("r{round}-")))
-            });
-            wait_until("the worker to stop", || !rec.worker_running());
+            let ids: Vec<String> = (0..THRESHOLD).map(|i| format!("r{round}-{i}")).collect();
+            let ends: Vec<_> = ids.iter().map(|id| (0, id.as_str(), TERM)).collect();
+            let incidents = run(&ends);
+            assert_eq!(incidents.len(), 1, "round {round}");
+            rec.publish(&incidents[0], Attribution::none("test"), Some(&sink));
         }
-        assert_eq!(rec.recent().len(), MAX_STORED);
+        assert_eq!(seen.lock().unwrap().len(), MAX_STORED + 5, "all delivered");
+        let kept = rec.recent();
+        assert_eq!(kept.len(), MAX_STORED);
+        assert_eq!(
+            kept[0].session_ids[0],
+            format!("r{}-0", MAX_STORED + 4),
+            "newest first"
+        );
+        assert_eq!(
+            kept[MAX_STORED - 1].session_ids[0],
+            "r5-0",
+            "oldest dropped"
+        );
     }
 
     /// The defect: the attribution thread was a raw start whose panic nothing

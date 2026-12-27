@@ -50,6 +50,32 @@ function op(extra: Partial<RepoOperation> = {}): RepoOperation {
   };
 }
 
+describe("pause reason", () => {
+  const paused = (extra: Partial<RepoOperation>) =>
+    op({ kind: "Rebase", available: ["abort", "skip", "continue"], ...extra });
+
+  it("tells an edit stop and a failed command from resolved conflicts", () => {
+    expect(nextStep(paused({ pause_reason: "Edit" }))).toMatch(/chose to edit/);
+    expect(nextStep(paused({ pause_reason: "ExecFailed" }))).toMatch(/command in this rebase failed/);
+    for (const pause_reason of [null, undefined]) {
+      expect(nextStep(paused({ pause_reason }))).toMatch(/All conflicts are resolved/);
+    }
+  });
+
+  it("leads with the files while any are conflicted", () => {
+    expect(nextStep(paused({ pause_reason: "Conflict", conflicted_total: 2 }))).toMatch(/Resolve 2 files/);
+  });
+
+  it("republishes when only the reason changed, and not for an absent one", () => {
+    const state = (pause_reason?: RepoOperation["pause_reason"]) => ({
+      operation: paused({ pause_reason }),
+      probeFailed: false,
+    });
+    expect(operationStatesEqual(state("Edit"), state(null))).toBe(false);
+    expect(operationStatesEqual(state(undefined), state(null))).toBe(true);
+  });
+});
+
 describe("labels", () => {
   it("names every kind, with no gaps and no leaked identifiers", () => {
     for (const kind of ALL_KINDS) {
@@ -180,7 +206,7 @@ describe("nextStep", () => {
   it("counts the blocking files and points at the view that fixes them", () => {
     const text = nextStep(op({ conflicted_total: 3, available: ["abort"] }));
     expect(text).toContain("3 files");
-    expect(text).toContain("Work → Overview");
+    expect(text).toContain("Work → Dashboard");
   });
 
   it("uses the singular for one file", () => {
@@ -192,7 +218,7 @@ describe("nextStep", () => {
   it("switches to the forward instruction once conflicts clear", () => {
     const text = nextStep(op({ conflicted_total: 0, available: ["abort", "continue"] }));
     expect(text).toContain("continue");
-    expect(text).not.toContain("Work → Overview");
+    expect(text).not.toContain("Work → Dashboard");
   });
 
   it("does not invent an instruction when git wants something unmodelled", () => {

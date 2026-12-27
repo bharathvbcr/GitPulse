@@ -247,7 +247,7 @@ fn ignore_catchable_signals() {
 
 fn spawn_decoy(dir: &Path, sink: &Path, log: &Path, spec: &Spec) -> Option<i32> {
     let exe = dir.join(spec.exe);
-    std::fs::copy(sink, &exe).expect("copy the sink under its name");
+    common::copy_program(sink, &exe).expect("copy the sink under its name");
     let argv0 = match spec.argv0 {
         Some("@PATH@") => exe.to_string_lossy().into_owned(),
         Some(other) => other.to_string(),
@@ -2180,7 +2180,7 @@ fn victim(n: usize) -> (i32, PathBuf) {
     let sink = lab.dir.join("sink");
     let exe = lab.dir.join("gitpulse-victim");
     if !exe.exists() {
-        std::fs::copy(&sink, &exe).expect("copy sink");
+        common::copy_program(&sink, &exe).expect("copy sink");
     }
     let log = lab.dir.join(format!("victim-{n}.log"));
     std::fs::write(&log, "").expect("victim log");
@@ -2397,8 +2397,8 @@ fn newest_and_oldest_pick_the_process_the_real_tool_picks_even_among_equal_start
     let decoy_exe = lab.dir.join("gitpulse-tie");
     let plain_exe = lab.dir.join("plainsink2");
     let _ = std::fs::remove_file(&decoy_exe);
-    std::fs::copy(lab.dir.join("sink"), &decoy_exe).expect("copy");
-    std::fs::copy(lab.dir.join("sink"), &plain_exe).expect("copy");
+    common::copy_program(lab.dir.join("sink"), &decoy_exe).expect("copy");
+    common::copy_program(lab.dir.join("sink"), &plain_exe).expect("copy");
     let mut breaks = Vec::new();
     let mut ties = 0;
     for round in 0..12 {

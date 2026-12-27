@@ -78,8 +78,8 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   the window refuses (a late one, for a window a detach already forgave) is
   refused to the view exactly as in-process. The cost is the "second
   flow-control layer" the card warned of: an acknowledgement is a round trip
-  (`cmd_terminal_ack` runs it on the control pool, not on an async-runtime
-  worker). Requests: `hello`, `retire`,
+  (`cmd_terminal_ack` runs it on its own acknowledgement pool, apart from the
+  control pool and not on an async-runtime worker). Requests: `hello`, `retire`,
   `spawn`, `write`, `resize`, `ack`, `detach`, `detach_all`, `attach`,
   `attach_tracked`, `kill`, `stop_all`, `list`, `context`, `listening_ports`,
   `background`, `limit`, `stall`, `receipts`, `forget`, `transcript` (protocol 3),
@@ -111,6 +111,36 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
   closed — which detaches every view, as the app's death would.
 * One app at a time. A second `hello` while one is connected is refused with
   a reason; the next is welcome once the first's connection ends.
+* `waylode-ptyd connect` (the bridge a remote runner is reached through over SSH)
+  takes the place of the `connect` before it for the same `--dir`, because a
+  dead SSH link looks the same as a quiet one: after a sleep or a change of
+  network the runner's sshd can keep the old bridge, and the one client slot,
+  for hours. Each `connect` records its pid and creation identity in
+  `connect.owner` in the host directory, under `connect.lock`, and first sends
+  SIGTERM to the recorded one. It does so only when that pid is still the same
+  process, this user's, and running `waylode-ptyd`; otherwise it signals nothing
+  and the refusal above stands. The host's rule does not change, and the app on
+  the same machine is never recorded and never displaces anyone.
+  (`terminal/host/takeover.rs`)
+  * Two computers on one runner displace each other: the last one wins. The
+    displaced bridge says "another Waylode took over this terminal host" on
+    stderr, the app there ends its tabs with that reason, and it does not
+    connect to that runner again on its own, so two apps that both refresh do
+    not trade the runner. Reconnecting, starting, stopping or cleaning up a
+    session there takes it back, and so does the kill switch's tick after 60
+    seconds when it still owes that runner a stop.
+  * Only a person's request, or a stop still owed to one, takes over. A list or
+    refresh sets `WAYLODE_CONNECT_NO_TAKEOVER=1`, and that `connect` leaves the
+    recorded one alone and says the host is in use, so opening the runners panel
+    never ends another computer's tabs. A person's request also gives up on a
+    stream that has been silent for 5 seconds and opens another.
+  * When the host itself dies, its `connect` ends too, although SSH still holds
+    the input open, so the app is told at once.
+  * A runner with an older `waylode-ptyd` records nothing and keeps the refusal.
+* Within one app, opening a runner session that a tab already shows moves it: the
+  app sends `detach`, then `attach`, and ends the first tab with the reason.
+  Closing a tab that lost its session leaves the other tab's view alone.
+  (`runner/ptyd.rs`)
 
 ## Flow control across two links
 
@@ -798,7 +828,7 @@ into the rows they belong to (2, 3 and 4).
 | 1 | Workbench: `terminal_run.rs:73` `spawn(&TerminalSessions)`, `:159` `start(&TerminalSessions)`, `:270` `impl SessionObserver for RunObserver` | — | **Stays.** Both functions keep their `&TerminalSessions` parameter (the facade). `RunObserver` stays in the app: it writes to the workbench store, which the host never opens. Its `before_spawn` runs before the spawn request (the app now picks the session id), `started` when the reply names the pid, `finished` when the `exit` event or a receipt arrives. A run whose observer died with an earlier app gets an *adopted* observer that rebuilds `receipts::Observed` from the stored run. | — |
 | 2 | `TerminalSessions` `Arc<Mutex<HashMap>>` cloned into teardown (`lib.rs:177-178`, `:625`); `teardown.rs:46` | The `Engine` session map itself (masters, children, readers) inside `waylode-ptyd` | On `#[cfg(unix)]`, `TerminalSessions` holds only `host: HostClient` (cloned into teardown and `procguard::set_shutdown_hook`). `teardown.rs:46` (`stop_terminals`) becomes *stop* or *disconnect* by the quit choice; a signal exit disconnects. Non-Unix (`#[cfg(not(unix))]`) keeps `Engine` in-process. | **Unix in-process engine path & `Option<HostClient>` deleted** (Migration Step 3): `TerminalSessions::engine` on Unix and all Unix fallback branches in `terminal/mod.rs`, `terminal/ipc.rs`, and `terminal/orchestrate.rs`. |
 | 3 | Page-load detach (`desktop/mod.rs:255-256`) | `detach_all` runs in the host | The call site stays and sends `detach_all`; it is a disconnect of views, never a stop. | — |
-| 4 | `cmd_terminal_*` (`commands/terminals.rs`), and `quitRisks` | — | **Stays**, unchanged in signature. Each command calls the same `terminal::` function, which routes unconditionally to `state.host` on Unix (`cmd_terminal_ack` unconditionally runs on the async control pool). `cmd_terminal_sessions` returns the host's list, so `quitRisks` (`quitGuard.ts`) already treats the host list as authoritative and needs no change. | **Unix in-process branch deleted** in `commands/terminals.rs` (`cmd_terminal_ack` and helpers no longer check an `is_host` opt-in). |
+| 4 | `cmd_terminal_*` (`commands/terminals.rs`), and `quitRisks` | — | **Stays**, unchanged in signature. Each command calls the same `terminal::` function, which routes unconditionally to `state.host` on Unix (`cmd_terminal_ack` unconditionally runs on the async acknowledgement pool). `cmd_terminal_sessions` returns the host's list, so `quitRisks` (`quitGuard.ts`) already treats the host list as authoritative and needs no change. | **Unix in-process branch deleted** in `commands/terminals.rs` (`cmd_terminal_ack` and helpers no longer check an `is_host` opt-in). |
 | 5 | Per-session `Channel` + `OutputFlow` credit, `Route::Hold` dropping bytes (mod.rs:1783-1785), no ring | `OutputFlow` (the window) and the new ring | The `Channel` (a webview object) and the relay that forwards `output`/`end` frames to it and `ack`s back | Dropping detached bytes: replaced by the ring. |
 | 6 | `terminal-loss` / `terminal-exit` / incident emits | The decision to emit (reader, finalize) | The emits themselves and the incident `Recorder`, fed by `loss` and `exit` events through `SessionEvents` | The `AppHandle` parameter of the engine |
 | 7 | `SessionWatcher::observe` on raw bytes in the reader (mod.rs:759-825, `:1872`) | **Runs in the host's reader**, on every byte as now, so a detached session's bell is still seen while an app is connected | `alerts::offer` runs in the app, fed by `notice` events | — |

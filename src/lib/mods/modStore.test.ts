@@ -54,6 +54,7 @@ vi.mock("../ipc/invoke", () => ({
 import {
   createGeneration,
   activeModPaletteCommands,
+  createModStore,
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
@@ -154,5 +155,31 @@ describe("an older answer never overwrites a newer one", () => {
     await slow;
     expect(get(modStore).mods.length).toBe(1);
     expect(get(modStore).error ?? null).toBeNull();
+  });
+});
+
+describe("whether the mods have been read", () => {
+  it("is not claimed before the first answer, and a failed read is an answer", async () => {
+    const store = createModStore();
+    expect(get(store).loaded ?? false).toBe(false);
+    calls.fail = true;
+    await store.refresh();
+    expect(get(store).loaded).toBe(true);
+    expect(get(store).error).toBe("mods directory unreadable");
+  });
+
+  it("an action that fails over the first read starts another read", async () => {
+    let release: () => void = () => {};
+    calls.holds[0] = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = createModStore();
+    const first = store.refresh();
+    // The mocked app knows only cmd_mods_list, so an uninstall is refused.
+    await expect(store.uninstall("m")).rejects.toThrow("cmd_mods_uninstall");
+    release();
+    await first;
+    await vi.waitFor(() => expect(get(store).loaded).toBe(true));
+    expect(get(store).mods.length).toBe(1);
   });
 });

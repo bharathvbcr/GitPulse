@@ -47,6 +47,10 @@ const ADVICE: Partial<Record<CommitGraphState, { title: string; detail: string }
   },
 };
 
+/** `no_bloom` without the claim about HEAD. */
+const NO_BLOOM_HEAD_UNCHECKED =
+  "File history and log by path still read trees to find the commits that touched a path.";
+
 /**
  * The hint for a report, or `null` when there is nothing to say: the graph is
  * present and covering HEAD, the repository has no commits, or the report
@@ -56,7 +60,10 @@ export function commitGraphHint(report: CommitGraphReport | null | undefined): C
   if (!report) return null;
   const advice = ADVICE[report.state];
   if (advice) {
-    return { tone: "advice", ...advice, command: COMMIT_GRAPH_COMMAND };
+    const hint: CommitGraphHint = { tone: "advice", ...advice, command: COMMIT_GRAPH_COMMAND };
+    // HEAD was not looked up: it is unreadable without git, or its branch has no commits yet.
+    if (report.state === "no_bloom" && report.head_covered !== true) hint.detail = NO_BLOOM_HEAD_UNCHECKED;
+    return hint;
   }
   if (report.state === "unknown") {
     return {

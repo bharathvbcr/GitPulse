@@ -464,6 +464,37 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
         ),
     });
 
+    // A session outlives the ssh login that started it unless logind ends the
+    // login's processes. No line at all where there is no logind to ask. Not
+    // required: logind can exempt a user, which the probe cannot tell.
+    if let Some(setting) = facts
+        .get("kill_user_processes")
+        .filter(|_| os.as_deref() == Some("Linux"))
+    {
+        checks.push(match setting {
+            "b true" => check(
+                "session_survival",
+                false,
+                CheckStatus::Fail,
+                "This host's logind sets KillUserProcesses=yes, so a session may be ended when \
+                 the ssh connection that started it closes. The host's administrator can set \
+                 KillUserProcesses=no, or list your user in KillExcludeUsers, in \
+                 /etc/systemd/logind.conf. Waylode changes nothing there.",
+            ),
+            "b false" => check(
+                "session_survival",
+                false,
+                CheckStatus::Pass,
+                "logind leaves a login's processes running after it ends.",
+            ),
+            _ => not_reported(
+                "session_survival",
+                false,
+                "whether logind ends a login's processes",
+            ),
+        });
+    }
+
     // Claude Code's sign-in, from an exit code only. Not required: a runner
     // that is signed out still works, and the first session signs in in its tab.
     checks.push(match facts.get("claude_path") {
@@ -792,6 +823,44 @@ mod tests {
         let no_load = eval(&without(&good(), "load1"));
         assert!(no_load.probe.ready);
         assert_eq!(status(&no_load, "load"), CheckStatus::NotRun);
+    }
+
+    #[test]
+    fn a_logind_that_ends_login_processes_is_an_advisory_failure() {
+        let with = |value: &'static str| {
+            let mut pairs = good();
+            pairs.push(("kill_user_processes", value));
+            eval(&pairs)
+        };
+        let killed = with("b true");
+        assert!(killed.probe.ready, "advisory: the runner is still usable");
+        assert_eq!(status(&killed, "session_survival"), CheckStatus::Fail);
+        let detail = &named(&killed, "session_survival").detail;
+        assert!(
+            detail.contains("may be ended") && detail.contains("KillExcludeUsers"),
+            "{detail}"
+        );
+        assert_eq!(
+            status(&with("b false"), "session_survival"),
+            CheckStatus::Pass
+        );
+        for unreadable in ["", "true", "b maybe"] {
+            assert_eq!(
+                status(&with(unreadable), "session_survival"),
+                CheckStatus::NotRun,
+                "{unreadable:?}"
+            );
+        }
+        // No logind to ask (no key), and no such thing on macOS: no line.
+        let mut mac: Vec<_> = without(&good(), "os");
+        mac.extend([("os", "Darwin"), ("kill_user_processes", "b true")]);
+        for quiet in [eval(&good()), eval(&mac)] {
+            assert!(!quiet
+                .probe
+                .checks
+                .iter()
+                .any(|c| c.id == "session_survival"));
+        }
     }
 
     #[test]
@@ -1276,6 +1345,22 @@ mod tests {
         let facts = probe_with_login_shell("/opt/x:/usr/bin:/bin");
         assert_eq!(facts.get("login_path"), Some("/opt/x:/usr/bin:/bin"));
         assert_eq!(facts.get("login_path_helpers"), Some("ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_script_asks_logind_whether_it_ends_login_processes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let busctl = dir.path().join("busctl");
+        std::fs::write(
+            &busctl,
+            "#!/bin/sh\n[ \"$1 $5\" = 'get-property KillUserProcesses' ] && echo 'b true'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&busctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let facts = probe_with_login_shell(&format!("{}:/usr/bin:/bin", dir.path().display()));
+        assert_eq!(facts.get("kill_user_processes"), Some("b true"));
     }
 
     #[cfg(unix)]

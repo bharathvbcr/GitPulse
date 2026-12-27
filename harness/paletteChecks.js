@@ -24,6 +24,18 @@ const symbol = (name, repo) => ({ symbol_name: name, file_path: `src/${name}.ts`
 // would have been testing the error path.
 const response = items => ({ source_freshness: { fresh: true, generation_id: 1 }, available: true, reason: null, items, shown: items.length, total: items.length, truncated: false });
 let failWorkspace = false, missingRegistry = false, partialWorkspace = false, failedRepo = false;
+// The native index in miniature: enough to drive the page. How files rank is tested in Rust.
+let holdFiles = null, staleOnce = false;
+const copied = [];
+const paletteFiles = async ({ query, offset, limit }) => {
+  if (holdFiles) await holdFiles.promise;
+  const known = query === "raedme" ? "readme" : query.toLowerCase();
+  const hits = files.map(path => ({ path, at: path.toLowerCase().indexOf(known) })).filter(({ at }) => at >= 0)
+    .map(({ path, at }) => ({ path, score: 800, positions: Array.from({ length: known.length }, (_, i) => at + i), reason: null }));
+  const stale = staleOnce; staleOnce = false;
+  return { hits: (stale ? [] : hits).slice(offset, offset + limit), total: stale ? 0 : hits.length, indexed: files.length, corrected: known === query.toLowerCase() ? null : known, stale };
+};
+const hold = () => { let release; const promise = new Promise(resolve => { release = resolve; }); holdFiles = { promise }; return () => { holdFiles = null; release(); }; };
 let files = ["src/App.svelte", "src/lib/components/CommandPalette.svelte", "README.md"];
 const fixture = {
  cmd_resolve_repo: a => { if(failedRepo) throw Error("Repository missing"); return { path: a.path, name: "GitPulse", is_bare: false }; },
@@ -37,6 +49,9 @@ const fixture = {
  cmd_workspace_sync: () => ({ repos: [] }),
  cmd_workspace_list: () => ({ version: 1, registry_root: "/fixture/GitPulse", registry_path: "fixture", repos: missingRegistry ? [] : [{ name: "other", root: "/fixture/other", db: "", db_path: "" }] }),
  cmd_list_repo_files: () => files,
+ cmd_palette_files: paletteFiles, cmd_palette_warm: () => files.length,
+ cmd_search_content: ({ pattern }) => ({ matches: pattern === "needle" ? [{ path: "src/hay.ts", line: 7, column: 3, text: "  a needle here", text_clipped: false }] : [], files: 1, truncated: false, truncated_reason: null, revision: null }),
+ cmd_codeintel_cancel: () => null,
  cmd_create_branch: () => "", cmd_fetch: () => "",
  cmd_codeintel_search: a => new Promise(resolve => pending.set(a.query, resolve)),
  cmd_workspace_search: () => { if (failWorkspace) throw Error("Workspace offline"); return { items: [symbol("workspaceResult", "other")], shown: 1, total: partialWorkspace ? 75 : 1, hidden: partialWorkspace ? 74 : 0, truncated: partialWorkspace, unavailable: partialWorkspace ? [{repo:"unavailable-repo",reason:"Index missing"}] : [], repos_queried: 1, semantic: false }; },
@@ -115,9 +130,48 @@ if (params.has("check")) {
   await key("End"); check("End highlights the final visible option", input().getAttribute("aria-activedescendant") === "palette-option-49");
   await key("PageDown"); check("last result page remains reachable", Boolean(option("file-124.ts")) && root.querySelectorAll("[role=option]").length === 25);
   await type("/file-124.ts"); check("filtering searches the entire file inventory", Boolean(option("file-124.ts")) && root.textContent.includes("1–1 of 1 results"));
-  check("file typing reuses the current inventory", calls.filter(c => c.cmd === "cmd_list_repo_files").length === 1);
+  check("typing never lists the repository's files in the page", !calls.some(c => c.cmd === "cmd_list_repo_files"));
   await type("/no-such-file"); check("empty results never reference a missing active descendant", !input().hasAttribute("aria-activedescendant") && root.textContent.includes("No matching results"));
   await type("/file-124.ts"); await key("Enter"); await closed(); check("file results open Explorer with the right path", !input() && get(repoStore).selectedFilePath === "src/file-124.ts");
+  // The mixed list: one box over commands, files, branches, symbols and text.
+  await open(); check("an empty palette suggests before anything is typed", [...root.querySelectorAll(".palette-group")].length >= 1);
+  files = ["src/needle.ts", "README.md", ...files.slice(0, 20)];
+  await type("needle"); await waitFor(() => option("a needle here"));
+  check("one query finds files and text under their own headings", ["Files", "Text in files"].every(name => [...root.querySelectorAll(".palette-group")].some(el => el.textContent === name)));
+  check("the mixed list marks what matched", option("needle.ts").querySelector("b")?.textContent === "needle");
+  option("a needle here").click(); await closed(); check("a text match opens its file", get(repoStore).selectedFilePath === "src/hay.ts");
+  await open(); await key("ArrowUp"); check("Up in an empty field brings the last query back", input().value === "needle");
+  await type("/raedme"); await waitFor(() => option("README.md"));
+  check("a misspelt file is found and the correction is said", /Showing readme/.test(root.textContent));
+  await type("pul"); check("an ordinary prefix finds its command", Boolean(option("Pull")));
+  await type("setitngs"); check("a misspelt command is found", Boolean(option("Open Settings")) && /Showing settings/.test(root.textContent));
+  // Enter typed ahead of the answer opens what was typed, not what was on screen.
+  await type("/file-001"); await waitFor(() => option("file-001.ts"));
+  { const release = hold(); await type("/file-002"); await key("Enter");
+    check("Enter waits while the files on screen answer an older query", Boolean(input()) && Boolean(option("file-001.ts")) && get(repoStore).selectedFilePath !== "src/file-001.ts");
+    release(); await closed(); check("and then opens the file that was typed", get(repoStore).selectedFilePath === "src/file-002.ts"); }
+  await open(); await type("/file-001"); await waitFor(() => option("file-001.ts"));
+  { const release = hold(); await type("/file-003"); await key("Enter"); await type("/file-004"); release(); await settle(); await settle();
+    check("typing on cancels a waiting Enter", Boolean(input()) && Boolean(option("file-004.ts")) && get(repoStore).selectedFilePath === "src/file-002.ts"); }
+  { const release = hold(); await type("pusher"); await key("Enter"); release(); await settle(); await settle();
+    check("a waiting Enter never falls through to a command that was not under it", Boolean(input()) && !calls.some(c => /push/.test(c.cmd))); }
+  { const before = calls.filter(c => c.cmd === "cmd_fetch").length; const fetched = () => calls.filter(c => c.cmd === "cmd_fetch").length - before;
+    await type("fecth"); await waitFor(() => option("Fetch all remotes")); await key("Enter");
+    check("a guess at a command that changes the repository asks for a second Enter", Boolean(input()) && fetched() === 0 && root.textContent.includes("Press Enter again"));
+    await key("Enter"); await closed(); check("and the second Enter runs it", fetched() === 1); await open(); }
+  await type("/file"); await waitFor(() => option("file-001.ts"));
+  { const release = hold(); await type("/file-0"); await key("Enter"); await key("PageDown"); release(); await settle(); await settle();
+    check("paging cancels a waiting Enter", Boolean(input()) && get(repoStore).selectedFilePath === "src/file-002.ts"); }
+  staleOnce = true; await type("/file-005"); await waitFor(() => option("file-005.ts"));
+  check("an answer from an old listing is replaced by a fresh one", calls.some(c => c.cmd === "cmd_palette_warm"));
+  window.__gpStubs.set("clipboard", { writeText: async text => { copied.push(text); } });
+  await type("/file-005.ts:12"); await waitFor(() => option("file-005.ts")); await key("Enter", { shiftKey: true }); await closed();
+  check("Shift+Enter copies the path with its line", copied.join() === "src/file-005.ts:12" && !input());
+  await open(); await type("/file-005.ts:12"); await waitFor(() => option("file-005.ts")); await key("Enter", { ctrlKey: true }); await settle();
+  check("Ctrl+Enter asks for the editor at that line", calls.some(c => /editor/i.test(c.cmd) && JSON.stringify(c.args).includes("src/file-005.ts") && JSON.stringify(c.args).includes("12")));
+  await key("Escape"); await closed(); await open(); await type("branch"); await key("n", { ctrlKey: true }); check("Ctrl+N moves down the list", input().getAttribute("aria-activedescendant") === "palette-option-1");
+  await key("p", { ctrlKey: true }); check("Ctrl+P moves up the list", input().getAttribute("aria-activedescendant") === "palette-option-0");
+  await key("Escape"); await closed();
   await open(); await type(":closing"); await key("Escape"); await new Promise(resolve => setTimeout(resolve, 250));
   check("closing cancels a queued search", !pending.has("closing"));
   await open(); await type(":switch-mode"); await waitFor(() => pending.has("switch-mode")); await type("Open Settings");
@@ -158,7 +212,8 @@ if (params.has("check")) {
   check("a branch named after the repository changed is never created in the one now in front", created.every(c => c.args.repoPath === origin) && !created.some(c => c.args.repoPath === "/fixture/branch-prompt-other"));
   check("and where it is created, it is the repository the palette was built for", created.length === 1 && created[0].args.branchName === "from-palette");
   await repoStore.openRepo(origin); await settle();
-  await open(); await type("Fetch all remotes");
+  // The answered prompt is still leaving, and the palette will not open over one.
+  await waitFor(() => !promptRoot.querySelector('[aria-modal="true"]')); await open(); await type("Fetch all remotes");
   const fetchesBefore = calls.filter(c => c.cmd === "cmd_fetch").length;
   await key("Enter"); await settle(); await new Promise(resolve => setTimeout(resolve, 100));
   check("a palette command with no prompt runs in the repository in front, through the store", (f => f.length === 1 && f[0].args.repoPath === origin)(calls.filter(c => c.cmd === "cmd_fetch").slice(fetchesBefore)));

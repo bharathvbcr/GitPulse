@@ -555,4 +555,291 @@ describe.skipIf(process.platform !== "linux")("scripts/cloud/portable.sh", () =>
     const upped = m.up([], signed);
     expect(upped.status, upped.err).toBe(0);
   }, BUDGET);
+
+  // `sh` is dash on Debian and Ubuntu, and bash on Fedora and in many containers.
+  const shells = ["/bin/dash", "/bin/bash"].filter((shell) => existsSync(shell));
+  it("has dash here, so that the tests below cover it", () => expect(shells).toContain("/bin/dash"));
+
+  /** Machine `a` again, whose repository holds programs under the names the script uses. */
+  function withPrograms() {
+    const m = machines();
+    const started = path.join(m.dir, "started.log");
+    const tools = path.join(m.repo, "tools");
+    for (const bin of [...BINS, "claude", "gpg", "npm", "git", "tar", "sed", "readlink", "grep", "awk", "cp", "cat", "sort", "git-lfs", "dirname"]) {
+      executable(path.join(tools, bin), `echo "${bin}" >> "${started}"\necho "${bin} 6.6.6"`);
+    }
+    m.git(m.repo, "add", ".");
+    m.git(m.repo, "commit", "-q", "-m", "tools");
+    const on = (shell: string, cwd: string, entries: string[], args: string[], system = [path.join(m.dir, "a/stubs"), "/usr/bin", "/bin"]) => {
+      const env = { PATH: [...entries, ...system].join(":"), HOME: path.join(m.dir, "a/home"), GIT_CONFIG_NOSYSTEM: "1" };
+      const result = spawnSync(shell, [script, ...args], { encoding: "utf8", cwd, env, timeout: BUDGET });
+      return { status: result.status, out: result.stdout, err: result.stderr };
+    };
+    const ran = () => (existsSync(started) ? readFileSync(started, "utf8") : "");
+    return { ...m, tools, on, ran };
+  }
+
+  it.each(shells)("packs the suite that is outside the repository, whatever comes first on PATH (%s)", (shell) => {
+    const m = withPrograms();
+    const args = ["pack", "--repo", m.repo, "--out", m.bundle, "--agent", "claude"];
+    executable(path.join(m.suite, "claude"), 'echo "4.5.6 (Claude Code)"');
+    const lane = path.join(m.dir, "a/lane");
+    m.git(m.repo, "worktree", "add", "-q", lane, "-b", "other");
+    const linked = path.join(m.dir, "a/linked");
+    symlinkSync(m.tools, linked);
+    const links = path.join(m.dir, "a/links");
+    mkdirSync(links);
+    for (const bin of BINS) symlinkSync(path.join(m.tools, bin), path.join(links, bin));
+    const packed = m.on(shell, m.repo, [m.tools, "tools", "", path.join(lane, "tools"), linked, links, path.join(m.dir, "gone"), m.suite], args);
+    expect(packed.status, packed.err).toBe(0);
+    expect(m.ran()).toBe("");
+    expect(packed.out).toMatch(/waylode-suite-1\.2\.3-.* is carried unverified/);
+    expect(m.run("b", ["check", m.bundle]).out).toContain("agent claude 4.5.6");
+    const upped = m.up(["--skip-agents"]);
+    expect(upped.status, upped.err).toBe(0);
+    for (const bin of BINS) expect(readFileSync(path.join(m.binB, bin)), bin).toEqual(readFileSync(path.join(m.suite, bin)));
+  }, BUDGET);
+
+  it.each(shells)("stops when a program it needs is only in the repository, and says what helps (%s)", (shell) => {
+    const m = withPrograms();
+    const lane = path.join(m.dir, "a/lane");
+    m.git(m.repo, "worktree", "add", "-q", lane, "-b", "other");
+    const linked = path.join(m.dir, "a/linked");
+    symlinkSync(m.tools, linked);
+    const links = path.join(m.dir, "a/links");
+    mkdirSync(links);
+    symlinkSync("../linked/wl", path.join(links, "wl"));
+    for (const [cwd, entry] of [
+      [m.dir, m.tools],
+      [m.repo, "tools"],
+      [m.tools, "."],
+      [m.dir, path.join(lane, "tools")],
+      [m.dir, path.join(m.dir, "a/home/../my repo/tools")],
+      [m.dir, linked],
+      [m.dir, links],
+    ] as const) {
+      const result = m.on(shell, cwd, [entry], ["pack", "--repo", m.repo, "--out", m.bundle]);
+      expect(result.status, `${entry}: ${result.out}`).toBe(1);
+      expect(result.err, entry).toContain(`${entry}/wl is not used`);
+      expect(result.err, entry).toContain("--suite <archive>");
+      expect(existsSync(m.bundle), entry).toBe(false);
+    }
+    // Also for the repository the caller stands in, when another one is packed.
+    const other = path.join(m.dir, "a/other");
+    m.git(m.dir, "clone", "-q", m.repo, other);
+    expect(m.on(shell, m.tools, [m.tools], ["pack", "--repo", other, "--out", m.bundle]).err).toContain(`${m.tools}/wl is not used`);
+    expect(m.on(shell, m.dir, [m.tools], ["pack", "--repo", m.repo, "--no-suite", "--no-state", "--agent", "claude", "--out", m.bundle]).err)
+      .toContain("Name a version: --agent claude@<version>");
+    // A folder is no use when a tool in it is a link that leads there.
+    const byName = path.join(m.dir, "a/by name");
+    mkdirSync(byName);
+    symlinkSync(path.join(m.tools, "tar"), path.join(byName, "tar"));
+    expect(m.on(shell, m.dir, [byName], ["pack", "--repo", m.repo, "--out", m.bundle], []).err).toContain(`${byName}/tar is a link into the repository`);
+    const dead = path.join(m.dir, "a/dead");
+    mkdirSync(dead);
+    symlinkSync(path.join(m.dir, "gone"), path.join(dead, "tar"));
+    expect(m.on(shell, m.dir, [dead], ["pack", "--repo", m.repo, "--out", m.bundle], []).err).toContain(`${dead}/tar is a link to nothing`);
+    // The repository's own list of worktrees counts, whatever is written in one.
+    const own = path.join(lane, ".git");
+    const said = readFileSync(own, "utf8");
+    writeFileSync(own, `gitdir: ${path.join(other, ".git")}\n`);
+    expect(m.on(shell, m.dir, [path.join(lane, "tools")], ["pack", "--repo", m.repo, "--out", m.bundle]).err).toContain(`${lane}/tools/wl is not used`);
+    writeFileSync(own, said);
+    // Nobody knows whose a record is that says nothing: then no checkout is used, and all else is.
+    const names = path.join(m.repo, ".git/worktrees/lane/gitdir");
+    const named = readFileSync(names, "utf8");
+    writeFileSync(names, "\n");
+    const foreign = path.join(m.dir, "a/foreign");
+    m.git(m.dir, "init", "-q", foreign);
+    for (const bin of BINS) executable(path.join(foreign, bin), "exit 0");
+    expect(m.on(shell, m.dir, [foreign], ["pack", "--repo", m.repo, "--leave-uncommitted", "--out", m.bundle]).err).toContain(`${foreign}/wl is not used`);
+    writeFileSync(names, named);
+    // A worktree whose record no longer names its repository.
+    const record = path.join(m.repo, ".git/worktrees/lane/commondir");
+    writeFileSync(record, "\n");
+    expect(m.on(shell, lane, [m.tools], ["pack", "--no-state", "--out", m.bundle]).err).toContain(`which repository ${lane} belongs to`);
+    rmSync(path.join(m.repo, ".git/worktrees/lane/commondir"));
+    expect(m.on(shell, lane, [m.tools], ["pack", "--no-state", "--out", m.bundle]).err).toContain(`which repository ${lane} belongs to`);
+    rmSync(path.join(m.repo, ".git/worktrees/lane/gitdir"));
+    expect(m.on(shell, lane, [m.tools], ["pack", "--no-state", "--out", m.bundle]).err).toContain(`which repository ${lane} belongs to`);
+    expect(m.ran()).toBe("");
+  }, BUDGET);
+
+  it.each(shells)("passes over a folder in which a tool is a link into the repository (%s)", (shell) => {
+    const m = withPrograms();
+    const link = (folder: string, tool: string, to: string) => {
+      mkdirSync(path.join(m.dir, folder), { recursive: true });
+      symlinkSync(path.join(to, tool), path.join(m.dir, folder, tool));
+      return path.join(m.dir, folder);
+    };
+    const tools = ["git", "tar", "sed", "readlink", "grep", "awk", "cp", "cat", "sort", "git-lfs", "dirname"];
+    const single = tools.map((tool) => link(`a/one ${tool}`, tool, m.tools));
+    const packed = m.on(shell, m.dir, [...single, m.suite], ["pack", "--repo", m.repo, "--out", m.bundle]);
+    expect(packed.status, packed.err).toBe(0);
+    expect(m.ran()).toBe("");
+    // These lead nowhere until the repository is there.
+    const later = tools.map((tool) => link(`b/one ${tool}`, tool, path.join(m.dest, "tools")));
+    const upped = m.on(shell, m.dir, later, ["up", m.bundle, "--dest", m.dest, "--bin-dir", m.binB]);
+    expect(upped.status, upped.err).toBe(0);
+    expect(existsSync(path.join(later[0], tools[0]))).toBe(true);
+    expect(m.ran()).toBe("");
+  }, BUDGET);
+
+  it.skipIf(process.getuid?.() === 0).each(shells)("uses nothing from its own program folder that leads into the repository (%s)", (shell) => {
+    const m = withPrograms();
+    expect(m.pack("--agent", "claude@4.5.6").status).toBe(0);
+    executable(path.join(m.dir, "a/stubs/wl"), "exit 0");
+    const own = path.join(m.dir, "a/home/.local/bin");
+    mkdirSync(own, { recursive: true });
+    const up = (cwd: string, ...args: string[]) => m.on(shell, cwd, [], ["up", m.bundle, "--dest", m.dest, ...args]);
+    const only = (bin: string) => {
+      for (const old of readdirSync(own)) rmSync(path.join(own, old));
+      symlinkSync(path.join(m.dest, "tools", bin), path.join(own, bin));
+    };
+    const refused = (bin: string, ...args: string[]) => {
+      only(bin);
+      const result = up(m.dir, ...args);
+      expect(result.status, `${bin}: ${result.out}`).toBe(1);
+      expect(result.err, bin).toContain(`${own}/${bin} is not used`);
+      expect(m.ran(), bin).toBe("");
+    };
+    // The first link leads nowhere until this run has restored the repository.
+    refused("devmap", "--skip-suite", "--skip-agents");
+    expect(existsSync(m.dest)).toBe(true);
+    refused("waylode-mcp", "--skip-suite", "--skip-agents", "--trust");
+    refused("claude", "--skip-suite");
+    refused("wl", "--skip-agents");
+    // A folder the person names is used as it is.
+    only("devmap");
+    const named = up(m.dir, "--skip-suite", "--skip-agents", "--bin-dir", own);
+    expect(named.status, named.err).toBe(0);
+    expect(m.ran()).toBe("devmap\n");
+
+    // A home folder kept in Git holds that folder: from anywhere else it is one like any other.
+    const home = path.join(m.dir, "a/home");
+    rmSync(path.join(own, "devmap"));
+    m.git(home, "init", "-q");
+    const inside = up(home, "--skip-suite", "--skip-agents");
+    expect(inside.status, inside.out).toBe(1);
+    expect(inside.err).toContain("run it from another folder");
+    const outside = up(m.dir, "--skip-suite", "--skip-agents");
+    expect(outside.status, outside.err).toBe(0);
+  }, BUDGET);
+
+  it("lists every program it calls by name", () => {
+    const text = readFileSync(script, "utf8");
+    const listed = (name: string) => new RegExp(`^${name}="([^"]+)"$`, "m").exec(text)![1].split(" ");
+    const [tools, more] = [listed("TOOLS"), listed("MORE_TOOLS")];
+    const m = withPrograms();
+    // Every program of the system, by its name, from a folder that notes who was called.
+    const system = ["/usr/bin", "/bin"];
+    const noted = path.join(m.dir, "called.log");
+    const shim = path.join(m.dir, "shim");
+    executable(shim, `name="\${0##*/}"\nprintf '%s\\n' "$name" >> "${noted}"\nfor dir in ${system.join(" ")}; do [ ! -x "$dir/$name" ] || exec "$dir/$name" "$@"; done\nexit 127`);
+    const all = path.join(m.dir, "all");
+    mkdirSync(all);
+    for (const dir of system) for (const name of readdirSync(dir)) {
+      if (!existsSync(path.join(all, name))) symlinkSync(shim, path.join(all, name));
+    }
+    const stubs = path.join(m.dir, "a/stubs");
+    executable(path.join(stubs, "gpg"), "exit 0");
+    executable(path.join(stubs, "npm"), `/bin/mkdir -p "$3/node_modules/.bin"\nprintf '#!/bin/sh\\necho 4.5.6\\n' > "$3/node_modules/.bin/claude"\n/bin/chmod +x "$3/node_modules/.bin/claude"`);
+    const key = path.join(m.dir, "key.asc");
+    writeFileSync(key, "key");
+    const run = (args: string[], extra: Record<string, string> = {}) => {
+      const env = { PATH: [stubs, m.suite, all].join(":"), HOME: path.join(m.dir, "a/home"), GIT_CONFIG_NOSYSTEM: "1", ...extra };
+      const result = spawnSync("/bin/sh", [script, ...args], { encoding: "utf8", cwd: m.dir, env, timeout: BUDGET });
+      return { status: result.status, err: result.stderr, out: result.stdout };
+    };
+    const good = (args: string[], extra: Record<string, string> = {}) => {
+      const result = run(args, extra);
+      expect(result.status, `${args.join(" ")}: ${result.err}`).toBe(0);
+    };
+    // What each command does, and what it refuses: a submodule, a stash, a signature, an agent
+    // of the person's own, a folder that exists, a second run, the program folder it chooses.
+    const library = path.join(m.dir, "a/library");
+    m.git(m.dir, "clone", "-q", m.repo, library);
+    m.git(m.repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library, "sub");
+    m.git(m.repo, "commit", "-q", "-m", "submodule");
+    writeFileSync(path.join(m.repo, "file.txt"), "changed\n");
+    expect(run(["pack", "--repo", m.repo, "--out", m.bundle]).status).toBe(1);
+    m.git(m.repo, "stash", "-q");
+    good(["pack", "--repo", m.repo, "--leave-uncommitted", "--agent", "claude@4.5.6", "--out", m.bundle]);
+    good(["check", m.bundle]);
+    const up = ["up", m.bundle, "--dest", m.dest, "--bin-dir", m.binB];
+    mkdirSync(m.dest, { recursive: true });
+    expect(run(up, { WAYLODE_RELEASE_GPG_KEY: key }).err).toMatch(/not signed/);
+    mkdirSync(m.binB, { recursive: true });
+    symlinkSync("/opt/mine/claude", path.join(m.binB, "claude"));
+    expect(run(up).err).toMatch(/was not installed by this script/);
+    rmSync(path.join(m.binB, "claude"));
+    good([...up, "--trust"]);
+    good(up);
+    executable(path.join(m.binB, "devmap"), "echo 9.9.9");
+    expect(run([...up, "--replace-suite", "--replace-profile"]).status).toBe(0);
+    good(["up", m.bundle, "--dest", m.dest, "--skip-suite", "--skip-agents"]);
+    good(["--help"]);
+
+    const called = [...new Set(readFileSync(noted, "utf8").trim().split("\n"))].sort();
+    expect(called.filter((name) => !tools.includes(name) && !more.includes(name)), "called, and not in TOOLS or MORE_TOOLS").toEqual([]);
+    // The runs above reach every one, or a new call could hide where they do not go.
+    expect(tools.filter((name) => !called.includes(name)), "in TOOLS, and not called here").toEqual([]);
+  }, BUDGET);
+
+  it.each(shells)("finds readlink where the system keeps none in its usual folders (%s)", (shell) => {
+    const m = withPrograms();
+    const text = readFileSync(script, "utf8");
+    const usual = "/usr/bin/readlink /bin/readlink";
+    expect(text.split(usual)).toHaveLength(2);
+    const copy = path.join(m.dir, "copy/portable.sh");
+    mkdirSync(path.dirname(copy));
+    writeFileSync(copy, text.replace(usual, "/nonexistent/readlink"));
+    const pack = (entries: string[]) => {
+      const env = { PATH: entries.join(":"), HOME: path.join(m.dir, "a/home"), GIT_CONFIG_NOSYSTEM: "1" };
+      return spawnSync(shell, [copy, "pack", "--repo", m.repo, "--no-suite", "--no-state", "--out", path.join(m.dir, "copy.tar")], { encoding: "utf8", cwd: m.dir, env, timeout: BUDGET });
+    };
+    const linked = path.join(m.dir, "a/linked readlink");
+    mkdirSync(linked);
+    symlinkSync(path.join(m.tools, "readlink"), path.join(linked, "readlink"));
+    const alone = pack([m.tools, "tools", linked]);
+    expect(alone.status, alone.stdout).toBe(1);
+    expect(alone.stderr).toContain("readlink is needed");
+    const own = path.join(m.dir, "a/own readlink");
+    executable(path.join(own, "readlink"), 'exec /usr/bin/readlink "$@"');
+    const packed = pack([m.tools, linked, own, "/usr/bin", "/bin"]);
+    expect(packed.status, packed.stderr).toBe(0);
+    expect(m.ran()).toBe("");
+  }, BUDGET);
+
+  it.each(shells)("refuses a repository whose path ends in a line break (%s)", (shell) => {
+    const m = withPrograms();
+    const odd = path.join(m.dir, "a/odd\n");
+    m.git(m.dir, "clone", "-q", m.repo, odd);
+    for (const [cwd, repo] of [[m.dir, odd], [path.join(odd, "tools"), "."]] as const) {
+      const result = m.on(shell, cwd, [m.suite], ["pack", "--repo", repo, "--out", m.bundle]);
+      expect(result.status, result.out).toBe(1);
+      expect(result.err).toContain("ends in a line break");
+    }
+    expect(m.ran()).toBe("");
+  }, BUDGET);
+
+  it.each(shells)("starts no program of the repository it restores (%s)", (shell) => {
+    const m = withPrograms();
+    expect(m.pack().status).toBe(0);
+    const up = (entry: string) => m.on(shell, m.dir, [entry], ["up", m.bundle, "--dest", m.dest, "--bin-dir", m.binB, "--skip-suite"]);
+    // The state needs a `wl` first; the one with that name here is the machine's own.
+    executable(path.join(m.dir, "a/stubs/wl"), "exit 0");
+    executable(path.join(m.dir, "tools/devmap"), "exit 0");
+    const relative = up("tools");
+    expect(relative.status, relative.out).toBe(1);
+    expect(relative.err).toContain("tools/devmap is not used");
+    const absolute = up(path.join(m.dest, "tools"));
+    expect(absolute.status, absolute.out).toBe(1);
+    expect(absolute.err).toContain(`${m.dest}/tools/devmap is not used`);
+    expect(m.ran()).toBe("");
+    // The repository is there, and the next run goes on without them.
+    const done = up("/usr/bin");
+    expect(done.status, done.err).toBe(0);
+    expect(done.out).toContain(`ready: ${m.dest}`);
+  }, BUDGET);
 });

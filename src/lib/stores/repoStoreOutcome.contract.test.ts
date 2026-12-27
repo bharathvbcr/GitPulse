@@ -53,6 +53,8 @@ describe("mutation names are derived from repoStore.ts", () => {
       "stageAll",
       "unstageAll",
       "stageSelectivePatch",
+      "discardSelectivePatch",
+      "undoSelectiveDiscard",
       "stashSave",
       "stashPop",
       "push",
@@ -182,6 +184,8 @@ describe("components never send a mutating command themselves", () => {
       "cmd_deadbranch_clean",
       "cmd_deadbranch_restore",
       "cmd_discard_changes",
+      "cmd_discard_selective_patch",
+      "cmd_undo_selective_discard",
       "cmd_restore_file_from_commit",
       "cmd_push",
     ]) {

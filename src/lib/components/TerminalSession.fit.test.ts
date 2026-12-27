@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildTermTheme, sameTheme, shouldRefit } from "./TerminalSession.svelte";
+import { buildSearchDecorations, buildTermTheme, sameTheme, shouldRefit } from "./TerminalSession.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"),
@@ -109,6 +109,18 @@ describe("TerminalSession theme", () => {
     expect(parsedWithoutProbe(buildTermTheme(read).background)).toBe(true);
     expect(parsedWithoutProbe(buildTermTheme((n, f) => (n === "--bg-terminal" ? "rgba(20, 26, 41, 0.5)" : f)).background)).toBe(true);
     expect(buildTermTheme((n, f) => (n === "--bg-terminal" ? "transparent" : f)).background).toBe("#00000000");
+  });
+
+  it("draws find matches in the theme's colours, not fixed ones", () => {
+    const tokens: Record<string, string> = { "--color-warn": "rgb(126 84 0)", "--accent-color": "rgb(48 64 175)" };
+    const colours = buildSearchDecorations((name, fallback) => tokens[name] ?? fallback);
+    expect(colours).toEqual({
+      matchBorder: "#7e5400",
+      matchOverviewRuler: "#7e5400",
+      activeMatchBorder: "#3040af",
+      activeMatchColorOverviewRuler: "#3040af",
+    });
+    expect(source).toContain("decorations: buildSearchDecorations(tokenReader())");
   });
 
   it("falls back to the default palette when a token is missing", () => {

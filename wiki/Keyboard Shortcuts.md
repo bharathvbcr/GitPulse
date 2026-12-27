@@ -32,7 +32,7 @@ macOS listed first; Windows / Linux in the second column.
 
 The terminal dock has its own shortcuts, listed in its shortcut guide (splits, pane focus, Find, text size); for example `⌘D` splits right and `⌘⇧D` splits down on macOS.
 
-Sections (Work: Overview/Remote/Tasks; Code: Explorer/Map; History: Graph/Diff; Insights: Pulse/Coverage/Health/Storage) are switched with `⌥` + the section's digit while that view is active, or by name in the command palette.
+Sections (Work: Dashboard/Remote/Tasks; Code: Explorer/Map; History: Graph/Diff; Insights: Pulse/Coverage/Health/Storage) are switched with `⌥` + the section's digit while that view is active, or by name in the command palette.
 
 ## Fleet (focus in the grid, not in a text field)
 

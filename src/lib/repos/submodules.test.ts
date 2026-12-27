@@ -9,7 +9,9 @@ import {
   canSync,
   describeSubmodules,
   initializableSubmodules,
+  canUpdateFromRemote,
   isDestructiveSubmoduleChange,
+  submoduleAddProblem,
   needsAttention,
   parseSubmoduleList,
   sortSubmodules,
@@ -127,6 +129,8 @@ describe("change consequences", () => {
   const changes: SubmoduleChange[] = [
     { kind: "update", path: null, recursive: true },
     { kind: "update", path: "vendor/lib", recursive: false },
+    { kind: "update", path: "vendor/lib", recursive: false, remote: true },
+    { kind: "add", url: "https://example.test/lib.git", path: "vendor/lib", branch: null },
     { kind: "sync", path: null, recursive: false },
     { kind: "deinit", path: "vendor/lib", force: true },
   ];
@@ -134,6 +138,33 @@ describe("change consequences", () => {
   it("describes every change", () => {
     for (const change of changes) {
       expect(submoduleChangeConsequence(change), change.kind).toBeTruthy();
+    }
+  });
+
+  it("asks before a remote update and says what it can leave behind", () => {
+    const remote: SubmoduleChange = { kind: "update", path: "vendor/lib", recursive: false, remote: true };
+    expect(isDestructiveSubmoduleChange(remote)).toBe(true);
+    expect(submoduleChangeConsequence(remote)).toContain("on no branch is left behind");
+    expect(isDestructiveSubmoduleChange({ kind: "add", url: "u", path: "p", branch: null })).toBe(false);
+  });
+
+  it("offers a remote update only where there is a checkout and a URL", () => {
+    expect(canUpdateFromRemote(sub())).toBe(true);
+    expect(canUpdateFromRemote(sub({ state: "CommitDiffers" }))).toBe(true);
+    expect(canUpdateFromRemote(sub({ state: "Uninitialized" }))).toBe(false);
+    expect(canUpdateFromRemote(sub({ state: "Conflicted" }))).toBe(false);
+    expect(canUpdateFromRemote(sub({ url: null, orphaned: true }))).toBe(false);
+  });
+
+  it("stops a submodule that cannot be added before asking git", () => {
+    const url = "https://example.test/lib.git";
+    expect(submoduleAddProblem(url, "vendor/my lib")).toBeNull();
+    expect(submoduleAddProblem("git@example.test:o/lib.git", "lib")).toBeNull();
+    for (const bad of ["", "  ", "--upload-pack=sh", "ext::sh -c id"]) {
+      expect(submoduleAddProblem(bad, "vendor/lib"), bad).toBeTruthy();
+    }
+    for (const bad of ["", "-f", "/abs", "\\abs", "C:\\abs", "../up", "a/../../b", "a\\..\\b"]) {
+      expect(submoduleAddProblem(url, bad), bad).toBeTruthy();
     }
   });
 

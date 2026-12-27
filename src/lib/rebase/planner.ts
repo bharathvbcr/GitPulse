@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+import type { RepoOperation } from "../repos/operation";
+
+export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword" | "Edit";
 
 export interface RebaseRangeCommit {
   id: string;
@@ -10,7 +12,21 @@ export interface RebaseRangeCommit {
 
 export interface RebaseStep {
   commit_id: string;
-  action: "Pick" | "Squash" | "Fixup" | "Drop" | { Reword: string };
+  action: "Pick" | "Squash" | "Fixup" | "Drop" | "Edit" | { Reword: string };
+}
+
+/** Mirrors the Rust `RebaseOutcomeStatus` under `rename_all = "lowercase"`. */
+export type RebaseOutcomeStatus = "completed" | "paused";
+
+/**
+ * Mirrors the Rust `RebaseOutcome`: the `output` of `cmd_rebase_interactive`.
+ * A paused rebase is a success of the command; the banner takes over from it.
+ */
+export interface RebaseOutcome {
+  status: RebaseOutcomeStatus;
+  operation: RepoOperation | null;
+  /** What git said when it stopped for neither a conflict nor an `edit` step. */
+  detail: string | null;
 }
 
 export interface PlannerItem {
@@ -133,13 +149,13 @@ export function autosquashRebasePlan(items: readonly PlannerItem[]): PlannerItem
  * nearest kept commit before it; a dropped commit is not one. With only drops
  * ahead of it there is nothing to fold into but the onto commit itself, which
  * git refuses ("cannot 'squash' without a previous commit") and which the
- * backend rejects with the same rule, so the dialog stops it first. Pick and
- * reword keep a commit.
+ * backend rejects with the same rule, so the dialog stops it first. Pick,
+ * reword and edit keep a commit.
  */
 export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>): string | null {
   let hasKeptCommit = false;
   for (const item of items) {
-    if (item.action === "Pick" || item.action === "Reword") {
+    if (item.action === "Pick" || item.action === "Reword" || item.action === "Edit") {
       hasKeptCommit = true;
     } else if ((item.action === "Squash" || item.action === "Fixup") && !hasKeptCommit) {
       return `Can't ${item.action.toLowerCase()} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;

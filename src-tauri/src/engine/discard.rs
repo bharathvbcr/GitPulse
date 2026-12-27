@@ -22,7 +22,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::git_cli::{git_captured_with_stdin, git_text, sandbox_join, validate_repo};
+use crate::engine::git_cli::{
+    git_captured, git_captured_with_stdin, git_text, sandbox_join, validate_repo,
+};
 use crate::engine::git_reader::{parse_status_records, RawStatusRecord};
 use crate::engine::git_writer::{
     worktree_mutation_lock, GitWriter, StashSaveOptions, MAX_INDEX_ARGV_BYTES,
@@ -60,7 +62,7 @@ pub struct DiscardFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LeftFile {
     pub path: String,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -117,6 +119,60 @@ pub fn plan(repo_path: &str, new_only: bool) -> Result<DiscardPlan, CommandError
         files,
         left,
     })
+}
+
+/// What a discard of one path would take: the file, or every changed file of a
+/// folder. What cannot go to a stash entry is in `left` with the reason; with
+/// nothing in `files`, discarding the path has no way back.
+pub fn plan_path(repo_path: &str, path: &str) -> Result<DiscardPlan, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    sandbox_join(&repo, path)?;
+    let folder = path.trim_end_matches('/');
+    let inside = |path: &str| path.trim_end_matches('/') == folder || is_under(path, folder);
+    let mut plan = DiscardPlan {
+        checkout: plain_path_text(&repo.to_string_lossy()),
+        files: Vec::new(),
+        left: Vec::new(),
+    };
+    let records = status_records(&repo)?;
+    if !records
+        .iter()
+        .any(|record| record.work_status != ' ' && inside(&record.path))
+    {
+        return Ok(plan);
+    }
+    if let Err(why) = can_stash(&repo, &records, path) {
+        plan.left.push(LeftFile {
+            path: path.to_string(),
+            reason: why.into_message(),
+        });
+        return Ok(plan);
+    }
+    let Look {
+        mut changed,
+        mut left,
+        ..
+    } = sorted_out(&repo, &records)?;
+    changed.retain(|file| inside(&file.path));
+    left.retain(|file| inside(&file.path));
+    within_limits(changed.iter().map(|file| file.path.as_str()))?;
+    plan.files = changed
+        .iter()
+        .map(|file| listed(&repo, file))
+        .collect::<Result<_, _>>()?;
+    plan.left = left;
+    Ok(plan)
+}
+
+/// Whether `git stash push` would take `path` now, as far as can be told
+/// without writing.
+fn can_stash(repo: &Path, records: &[RawStatusRecord], path: &str) -> Result<(), CommandError> {
+    GitWriter::refuse_if_parked(repo, "stash")?;
+    refuse_blocked_index(records)?;
+    if !git_captured(repo, &["rev-parse", "-q", "--verify", "HEAD"])?.success {
+        return Err("This repository has no commit yet, and Git cannot stash without one.".into());
+    }
+    stash::refuse_push(repo, &[path.to_string()], true)
 }
 
 /// Whether `path` names a folder, which is discarded file by file.
@@ -184,9 +240,7 @@ where
     within_limits(shown.iter().map(|file| file.path.as_str()))?;
 
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     GitWriter::refuse_if_parked(&repo, "discard")?;
 
     let Look {
@@ -336,6 +390,13 @@ struct Look {
 /// Every unstaged change of the checkout, sorted into what a discard takes and
 /// what it leaves. Reads no file's content.
 fn look(repo: &Path) -> Result<Look, CommandError> {
+    let records = status_records(repo)?;
+    refuse_blocked_index(&records)
+        .map_err(|error| error.wrap(|why| format!("Nothing was discarded: {why}")))?;
+    sorted_out(repo, &records)
+}
+
+fn status_records(repo: &Path) -> Result<Vec<RawStatusRecord>, CommandError> {
     let status = git_text(
         repo,
         &[
@@ -346,18 +407,21 @@ fn look(repo: &Path) -> Result<Look, CommandError> {
             "--no-renames",
         ],
     )?;
-    let records = parse_status_records(status.as_bytes());
-    refuse_blocked_index(&records)?;
+    Ok(parse_status_records(status.as_bytes()))
+}
+
+/// [`look`], for a status already read.
+fn sorted_out(repo: &Path, records: &[RawStatusRecord]) -> Result<Look, CommandError> {
     let deleted: Vec<&str> = records
         .iter()
         .filter(|record| record.work_status == 'D')
         .map(|record| record.path.as_str())
         .collect();
-    let ignored = tracked_but_ignored(repo, &records)?;
+    let ignored = tracked_but_ignored(repo, records)?;
 
     let mut changed = Vec::new();
     let mut left = Vec::new();
-    for record in &records {
+    for record in records {
         let (index, work) = (record.index_status, record.work_status);
         // Staged only: nothing of it is unstaged, so a discard does not touch it.
         if work == ' ' {
@@ -393,7 +457,7 @@ fn look(repo: &Path) -> Result<Look, CommandError> {
             }),
             Err(reason) => left.push(LeftFile {
                 path: record.path.clone(),
-                reason,
+                reason: reason.to_string(),
             }),
         }
     }
@@ -422,7 +486,7 @@ fn refuse_blocked_index(records: &[RawStatusRecord]) -> Result<(), CommandError>
             continue;
         };
         return Err(format!(
-            "Nothing was discarded: {} {why} first; until then Git cannot stash any file.",
+            "{} {why} first; until then Git cannot stash any file.",
             record.path
         )
         .into());

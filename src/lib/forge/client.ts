@@ -3,7 +3,8 @@
 
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
-import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
+import { taskWrite, WorkbenchError, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -48,6 +49,42 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Mirrors Rust `IntegrationProvider`: a service whose token Waylode keeps. */
+export type IntegrationProvider = "gitlab" | "bitbucket" | "linear" | "jira";
+
+/** Mirrors Rust `IntegrationTokenSource`: where a request would take its token from. */
+export type IntegrationTokenSource = "store" | "env" | "none";
+
+/** Mirrors Rust `IntegrationTokenStatus`. Never holds the token. */
+export interface IntegrationTokenStatus {
+  source: IntegrationTokenSource;
+  /** Why a token can't be read, saved or removed on this machine. */
+  store_error: string | null;
+}
+
+/** `site` is the GitLab host or the Jira site URL; Bitbucket and Linear have one address each. */
+export function integrationTokenStatus(
+  provider: IntegrationProvider,
+  site: string | null,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_status", { provider, site });
+}
+
+export function saveIntegrationToken(
+  provider: IntegrationProvider,
+  site: string | null,
+  token: string,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_save", { provider, site, token });
+}
+
+export function deleteIntegrationToken(
+  provider: IntegrationProvider,
+  site: string | null,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_delete", { provider, site });
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -64,6 +101,11 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+/** A listing's count for display: `30+` when the forge holds more than was read. */
+export function forgeCount(shown: number, truncated: boolean | undefined): string {
+  return truncated ? `${shown}+` : `${shown}`;
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
@@ -72,16 +114,24 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
-export function postForgeNote(
+/**
+ * Posts a note on `repo`, judged by the policy of the open repository at
+ * `repoPath`. Records the gate verdict once; callers must not record it again.
+ */
+export async function postForgeNote(
+  repoPath: string,
   repo: ForgeRepoRef,
   prNumber: number,
   body: string,
 ): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
+  const result = await invoke<Guarded<ForgeNoteReceipt>>("cmd_forge_post_note", {
+    repoPath,
     repo,
     prNumber,
     body,
   });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result.output;
 }
 
 export function importLinearIssues(
@@ -154,16 +204,45 @@ export function buildWorkbenchTaskFromImport(
   };
 }
 
+export interface TrackerImportResult {
+  imported: Task[];
+  /** Ids already in Task storage, left exactly as they were. */
+  skipped: string[];
+  failed: Array<{ id: string; error: string }>;
+}
+
+/** Whether Task storage already holds `id`. A read that failed for any other reason throws: it is not proof the task is new. */
+async function taskExists(id: string, getTaskFn: (id: string) => Promise<unknown>): Promise<boolean> {
+  try {
+    await getTaskFn(id);
+    return true;
+  } catch (err) {
+    if (err instanceof WorkbenchError && err.code === "not_found") return false;
+    throw err;
+  }
+}
+
+/**
+ * Creates one task per tracker issue. An issue keeps the same task id on every
+ * import, so one imported before is skipped: the task may hold edits, a
+ * checklist or links the tracker knows nothing about.
+ */
 export async function importTasksToWorkbench(
   items: readonly WorkbenchImportedTask[],
   repositoryId: string,
   putTaskFn: (input: Record<string, unknown>) => Promise<Task>,
   makeRequestId: () => string,
-): Promise<{ imported: Task[]; failed: Array<{ id: string; error: string }> }> {
+  getTaskFn: (id: string) => Promise<unknown>,
+): Promise<TrackerImportResult> {
   const imported: Task[] = [];
+  const skipped: string[] = [];
   const failed: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
+      if (await taskExists(item.id, getTaskFn)) {
+        skipped.push(item.id);
+        continue;
+      }
       const payload = buildWorkbenchTaskFromImport(item, repositoryId, makeRequestId());
       imported.push(await putTaskFn(payload));
     } catch (err) {
@@ -173,5 +252,13 @@ export async function importTasksToWorkbench(
       });
     }
   }
-  return { imported, failed };
+  return { imported, skipped, failed };
+}
+
+/** What an import did, in one line. */
+export function trackerImportSummary({ imported, skipped, failed }: TrackerImportResult): string {
+  const kept = skipped.length > 0 ? ` ${skipped.length} imported before and left unchanged.` : "";
+  return failed.length > 0
+    ? `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).${kept}`
+    : `Imported ${imported.length} issue(s) onto the Task Board.${kept}`;
 }

@@ -91,10 +91,12 @@ describe("OutgoingCommitReview", () => {
 
   it("is mounted by GitHubPanel before, and outside, the GitHub availability branch", () => {
     const at = panel.indexOf("<OutgoingCommitReview />");
-    const chain = panel.indexOf("{#if (loading && !ctx) || (workflowsLoading && !workflows)}");
+    const chain = panel.indexOf("{#if loading && !ctx}");
     expect(at).toBeGreaterThan(0);
     expect(at).toBeLessThan(chain);
-    // Nothing between the mount and the availability chain opens a branch that could hide it.
-    expect(panel.slice(at, chain)).not.toMatch(/\{#if|\{:else/);
+    // No branch is open where it is mounted, so none can hide it.
+    const before = panel.slice(panel.lastIndexOf("</script>"), at);
+    const count = (tag: RegExp) => (before.match(tag) ?? []).length;
+    expect(count(/\{#if\b/g)).toBe(count(/\{\/if\}/g));
   });
 });

@@ -18,7 +18,7 @@
 
 import { invoke as tauriInvoke } from "../ipc/invoke";
 import { parseListing } from "./detachedSessions";
-import { parseTerminalContext } from "./sessionContext";
+import { isShellProgram, parseTerminalContext } from "./sessionContext";
 import { runningAgents, type TerminalSessionRecord } from "./sessionRegistry";
 import { LAUNCHERS } from "./tabs";
 
@@ -52,7 +52,17 @@ export async function quitRisks(
     const raw = await invoke<unknown>("cmd_terminal_sessions");
     if (!Array.isArray(raw)) throw new Error("The terminal host returned an invalid session list.");
     for (const listing of raw.map(parseListing)) {
-      if (!listing || known.has(listing.id)) continue;
+      if (!listing) continue;
+      if (known.has(listing.id)) {
+        // A saved launcher shown again from Sessions is listed as a `shell`;
+        // only the program the host started tells it from one.
+        const record = records.find((candidate) => candidate.sessionId === listing.id);
+        if (record && !counted.has(listing.id) && !listing.launcher && !isShellProgram(listing.shell)) {
+          counted.add(listing.id);
+          risks.push({ label: record.label, repoPath: record.repoPath });
+        }
+        continue;
+      }
       risks.push({ label: listing.launcher ?? "Terminal", repoPath: listing.repo });
     }
   } catch (error) {

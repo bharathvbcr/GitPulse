@@ -549,6 +549,86 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+/// Scope of a [`PtyConsentGrant`]. Typing into a terminal is code execution, so
+/// the only scope there is names exactly that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PtyConsentScope {
+    /// Keyboard input into one session's terminal.
+    #[serde(rename = "pty.input")]
+    PtyInput,
+}
+
+/// Time-boxed consent, granted by a person at the desktop, for one device to
+/// type into one session (Opus P0-7).
+///
+/// The host is the authority: it checks its own record of the grant on every
+/// [`ControlPlaneEvent::PtyInput`]. This copy tells the phone what to offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyConsentGrant {
+    /// Identifier echoed in [`ControlPlaneEvent::PtyInput`] and in the audit log.
+    pub consent_grant_id: String,
+    /// Session the grant covers.
+    pub session_key: String,
+    /// Host device that issued the grant.
+    pub host_id: String,
+    /// Device the grant was issued to.
+    pub device_id: String,
+    /// What the grant allows.
+    pub scope: PtyConsentScope,
+    /// Unix epoch milliseconds when granted.
+    pub granted_at_ms: i64,
+    /// Unix epoch milliseconds after which the grant is dead.
+    pub expires_at_ms: i64,
+}
+
+/// Why a repository's state in a snapshot is not complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeGapKind {
+    /// The scan ran and failed.
+    Failed,
+    /// The scan was not attempted.
+    Skipped,
+    /// The scan stopped at a limit.
+    Truncated,
+    /// The last good answer is old.
+    Stale,
+}
+
+/// A repository the host could not fully read, so the phone never shows an
+/// unread repository as a clean one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeGap {
+    /// Stable identifier of the gap.
+    pub id: String,
+    /// Absolute repository root path on the host.
+    pub repo_path: String,
+    /// Display label of the repository.
+    pub label: String,
+    /// What kind of gap it is.
+    pub kind: ProbeGapKind,
+    /// Human-readable reason.
+    pub reason: String,
+}
+
+/// Public summary of a device enrolled on the account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceInfo {
+    /// Stable device identifier.
+    pub device_id: String,
+    /// Human-readable device name.
+    pub name: String,
+    /// Device kind.
+    pub kind: DeviceKind,
+    /// Whether its approval key is held in hardware.
+    pub hardware_backed: bool,
+    /// Unix epoch seconds when its certificate expires.
+    pub expires_at: i64,
+    /// Whether the current revocation list names it.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -565,6 +645,16 @@ pub enum ControlPlaneEvent {
         sessions: Vec<SessionSnapshot>,
         /// All currently open approval tickets (source of truth on reconnect).
         open_approvals: Vec<ApprovalTicket>,
+        /// Repositories the host could not fully read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        probe_gaps: Vec<ProbeGap>,
+        /// Live terminal-input consents. A snapshot is authoritative: a grant
+        /// missing here is gone, whatever the phone remembers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pty_grants: Vec<PtyConsentGrant>,
+        /// Devices enrolled on the account.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paired_devices: Vec<PairedDeviceInfo>,
         /// Unix epoch milliseconds when generated.
         generated_at_ms: i64,
     },
@@ -654,6 +744,20 @@ pub enum ControlPlaneEvent {
         consent_grant_id: String,
         /// Standard base64-encoded input bytes.
         data_b64: String,
+    },
+    /// A person at the desktop granted time-boxed terminal input (Opus P0-7).
+    PtyConsentGranted {
+        /// The grant.
+        grant: PtyConsentGrant,
+    },
+    /// A terminal-input consent ended before it expired.
+    PtyConsentRevoked {
+        /// Session the grant covered.
+        session_key: String,
+        /// Grant that ended. A late revocation of an older grant must not end a newer one.
+        consent_grant_id: String,
+        /// Human-readable reason.
+        reason: String,
     },
     /// Updated IdentityKey-signed revocation list pushed over the tunnel.
     RevocationListUpdate {

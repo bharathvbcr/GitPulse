@@ -74,6 +74,12 @@ pub enum Contents<'a> {
         share_caches: bool,
         devmap: DevmapMode,
     },
+    /// For a delegated thread: the build caches, a DevMap store as `devmap`
+    /// says, the repository's approved `post_create` hooks, and of the files
+    /// `.worktreeinclude` names all but agents' settings.
+    Delegated {
+        devmap: DevmapMode,
+    },
 }
 
 /// The worktree that was made.
@@ -83,6 +89,8 @@ pub struct Made {
     pub devmap: DevmapOutcome,
     pub zero_copy_devmap: bool,
     pub sparse_cone: Option<Vec<String>>,
+    /// The worktree is there, but an approved `post_create` hook failed in it.
+    pub hook_error: Option<String>,
 }
 
 /// Makes `asked`, once the command gate has allowed it. A refusal leaves no
@@ -102,6 +110,25 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
     route
         .guard(repo, &add.line())
         .map_err(CommandError::plain)?;
+    let seeded = |caches: Option<CacheSelection>, devmap| {
+        add_worktree_with_devmap(
+            repo,
+            target,
+            Some(branch),
+            base,
+            false,
+            caches.as_ref(),
+            true,
+            devmap,
+        )
+        .map(|made| Made {
+            path: made.path,
+            devmap: made.devmap,
+            zero_copy_devmap: false,
+            sparse_cone: None,
+            hook_error: made.hook_error,
+        })
+    };
     match asked.contents {
         Contents::Nothing => {
             add_worktree(repo, target, Some(branch), base, false).map(|path| Made {
@@ -109,6 +136,7 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 devmap: DevmapOutcome::NotRequested,
                 zero_copy_devmap: false,
                 sparse_cone: None,
+                hook_error: None,
             })
         }
         Contents::Sparse {
@@ -135,30 +163,23 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 devmap: made.devmap,
                 zero_copy_devmap: made.zero_copy_devmap,
                 sparse_cone: Some(made.materialized_cone_dirs),
+                hook_error: None,
             })
         }
         Contents::Seeded {
             share_caches,
             devmap,
-        } => {
-            let caches = CacheSelection::for_new_worktree();
-            add_worktree_with_devmap(
-                repo,
-                target,
-                Some(branch),
-                base,
-                false,
-                share_caches.then_some(&caches),
-                true,
-                devmap,
-            )
-            .map(|made| Made {
-                path: made.path,
-                devmap: made.devmap,
-                zero_copy_devmap: false,
-                sparse_cone: None,
-            })
-        }
+        } => seeded(
+            share_caches.then_some(CacheSelection::for_new_worktree()),
+            devmap,
+        ),
+        Contents::Delegated { devmap } => seeded(
+            Some(CacheSelection {
+                without_agent_settings: true,
+                ..CacheSelection::for_new_worktree()
+            }),
+            devmap,
+        ),
     }
 }
 

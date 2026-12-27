@@ -57,6 +57,10 @@ pub struct OutputSink {
     /// renders (an orchestrated child's discard, an in-process listener)
     /// leaves the reader to answer (see `cursor_query`).
     answers_queries: bool,
+    /// The label of the app window whose view this is, so a window that closes
+    /// or reloads can let go of its own sessions. `None` for a sink that is no
+    /// window's, or whose caller did not say.
+    window: Option<Arc<str>>,
 }
 
 impl OutputSink {
@@ -72,6 +76,7 @@ impl OutputSink {
                 channel.send(body).map_err(|error| error.to_string())
             }),
             answers_queries: true,
+            window: None,
         }
     }
 
@@ -98,6 +103,7 @@ impl OutputSink {
                 Frame::End => Ok(()),
             }),
             answers_queries: false,
+            window: None,
         }
     }
 
@@ -116,6 +122,7 @@ impl OutputSink {
                 Frame::End => send(id, None),
             }),
             answers_queries: false,
+            window: None,
         }
     }
 
@@ -125,6 +132,18 @@ impl OutputSink {
     pub(crate) fn relayed_to_views(mut self) -> Self {
         self.answers_queries = true;
         self
+    }
+
+    /// This sink is a view in the app window labelled `label`.
+    #[cfg(feature = "gui")]
+    pub fn in_window(mut self, label: &str) -> Self {
+        self.window = Some(label.into());
+        self
+    }
+
+    /// Whether this sink is a view in the app window labelled `label`.
+    pub(super) fn is_in_window(&self, label: &str) -> bool {
+        self.window.as_deref() == Some(label)
     }
 
     /// Whether a view behind this sink answers the program's queries.
@@ -212,6 +231,16 @@ mod tests {
         slot.current().bytes("s", b"b").unwrap();
         assert_eq!(first_log.lock().unwrap().len(), 1);
         assert_eq!(second_log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_view_belongs_to_its_own_window_only() {
+        let (sink, _) = recording();
+        assert!(!sink.is_in_window("main"), "nobody said which window");
+        let sink = sink.in_window("waylode-popout-terminal-1");
+        assert!(sink.is_in_window("waylode-popout-terminal-1"));
+        assert!(!sink.is_in_window("waylode-popout-terminal-10"));
+        assert!(!sink.is_in_window("main"));
     }
 
     #[test]

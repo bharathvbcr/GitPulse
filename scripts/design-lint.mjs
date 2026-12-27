@@ -67,10 +67,14 @@
  *      `text-transform: uppercase` and `letter-spacing`. Misses `font-weight`
  *      set from a script expression.
  *   3  palette: `{text,bg,border[-side],ring,from,via,to,fill,stroke,divide,...}-
- *      <palette>-<shade>` tokens, and any `dark:` token that is a color
- *      utility (text-/bg-/border-/ring-... but not sizes, alignment, widths or
- *      arbitrary values). Applies to `.ts` strings and to `@apply` too. Misses `text-white`,
- *      `bg-black` (not palette names) and colors built by string concatenation.
+ *      <palette>-<shade>` tokens, any `dark:` token that is a color utility
+ *      (text-/bg-/border-/ring-... but not sizes, alignment, widths or
+ *      arbitrary values), `hover:`/`focus:`/`focus-visible:text-white`, and
+ *      `text-white` paired in the same class source with a solid semantic fill
+ *      (`bg-accent`, `bg-ok`, `bg-warn`, `bg-danger`, `bg-info`, `bg-unknown`).
+ *      Applies to `.ts` strings and to `@apply` too. Allows bare `text-white`
+ *      on dark avatar swatches or `bg-black/60` overlays, and misses colors
+ *      built by string concatenation.
  *   4  literals: `#hex` and `rgb(12 34 56)`/`hsl(...)` literals in `.svelte`
  *      markup attributes, mustaches and `<style>` declaration values, and in the
  *      declaration values of a stylesheet (token definitions and masks excepted, see
@@ -1133,6 +1137,8 @@ function eachToken(m, fn) {
 
 const PALETTE = "slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const PALETTE_UTIL = new RegExp(`^(?:text|bg|border(?:-[xytblrse])?|ring|ring-offset|outline|from|via|to|fill|stroke|divide|shadow|decoration|accent|caret|placeholder)-(?:${PALETTE})-(?:50|[1-9]00|950)$`);
+const SEMANTIC_BG_FILL = /^bg-(?:accent|ok|warn|danger|info|unknown)$/;
+const INTERACTIVE_WHITE_VARIANT = new Set(["hover", "focus", "focus-visible"]);
 const COLOR_PREFIX = /^(text|bg|border|ring|outline|from|via|to|fill|stroke|divide|decoration|placeholder|caret|accent)-(.+)$/;
 /** @type {Record<string, RegExp>} */
 const NON_COLOR_REST = {
@@ -1499,7 +1505,23 @@ export const RULES = [
       eachToken(m, (t) => {
         if (PALETTE_UTIL.test(t.util)) report(t.start, `${t.raw}: Tailwind palette color, use a role token (text-ok/warn/danger/info/unknown, text-accent, text-textMuted)`);
         else if (t.variants.includes("dark") && isColorUtil(t.util)) report(t.start, `${t.raw}: dark: color pair, role tokens already follow the theme`);
+        else if (t.util === "text-white" && t.variants.some((v) => INTERACTIVE_WHITE_VARIANT.has(v))) {
+          report(t.start, `${t.raw}: hardcoded white hover/focus text drops contrast in light mode, use a role token (hover:text-textPrimary, focus:text-textPrimary)`);
+        }
       });
+      for (const cs of m.classSources) {
+        for (const view of cs.views) {
+          const white = view.find(
+            (t) => t.util === "text-white" && !t.variants.includes("dark") && !t.variants.some((v) => INTERACTIVE_WHITE_VARIANT.has(v)),
+          );
+          if (!white) continue;
+          const fill = view.find((t) => SEMANTIC_BG_FILL.test(t.util) && t.opacity === null);
+          if (fill) {
+            report(white.start, `${white.raw} with ${fill.raw}: hardcoded white text on semantic fill, use the matching ink token (text-onAccent/onOk/onWarn/onDanger/onInfo/onUnknown)`);
+            break;
+          }
+        }
+      }
     },
   },
   {

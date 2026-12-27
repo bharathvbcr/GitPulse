@@ -631,7 +631,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(pasteBody.indexOf("extractClipboardImageFile(event.clipboardData)")).toBeLessThan(
       pasteBody.indexOf('invoke<string[]>("cmd_terminal_clipboard_files")'),
     );
-    expect(pasteBody).toContain("formatDroppedPathsForSession(paths, {");
+    expect(pasteBody).toContain("formatPaths(paths)");
   });
 
   it("registers bounded OSC 133 gutter decorations with 1-click Ask agent on non-zero exit and clears them on reset/unmount", () => {

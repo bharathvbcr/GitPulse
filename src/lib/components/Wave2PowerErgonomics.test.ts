@@ -42,7 +42,11 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     const statusBody = render(StatusBar, { props: {} }).body;
     expect(statusBody).toContain('data-testid="statusbar-spend-hud"');
     expect(read("TerminalPanel.svelte")).toContain('<LiveSpendHud variant="terminal"');
-    expect(read("RunActivity.svelte")).toContain('<LiveSpendHud variant="run"');
+    const runActivity = read("RunActivity.svelte");
+    expect(runActivity).toContain('<LiveSpendHud variant="run"');
+    // One run's HUD reads the run's own checkout and counts only its sessions.
+    expect(runActivity).toContain("repoPath={run.cwd}");
+    expect(runActivity).toContain("sessionIds={runSessionIds(run)}");
   });
 
   it("renders Policy dry-run simulator and grant modal trigger in PolicyActivity", () => {

@@ -82,12 +82,20 @@ case "$cmd" in
       cat "$HOME/.fake-tmux-error" >&2
       exit 1
     fi
+    # `-F '#{session_name}:#{session_attached}'`: the count is what a test wrote
+    # to <name>.attached, none by default.
+    fmt=''
+    [ "$1" = "-F" ] && fmt=$2
     found=0
     for f in "$state"/*.pid; do
       [ -e "$f" ] || continue
       name=$(basename "$f" .pid)
       if alive "$name"; then
-        echo "$name: 1 windows (created Sun Nov 15 00:00:00 2026)"
+        if [ -n "$fmt" ]; then
+          echo "$name:$(cat "$state/$name.attached" 2>/dev/null || echo 0)"
+        else
+          echo "$name: 1 windows (created Sun Nov 15 00:00:00 2026)"
+        fi
         found=1
       fi
     done

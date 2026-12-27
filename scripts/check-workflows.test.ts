@@ -10,7 +10,9 @@ import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
 import { inspectHeadlessProvisioningContract } from "./check-release-assets.mjs";
 import {
+  buildsOnly,
   INSTALL_HINT,
+  actionsWriteGrants,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
@@ -76,6 +78,45 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("refuses a token that can write to Actions, on the workflow or on a job", () => {
+    const at = (top: string, job = "") => actionsWriteGrants(`on: push\n${top}\njobs:\n  a:\n    runs-on: ubuntu-latest\n${job}    steps:\n      - run: 'echo actions: write'\n`);
+    const workflowGrant = ["the workflow grants actions: write, which nothing here needs"];
+    const jobGrant = ["job a grants actions: write, which nothing here needs"];
+    expect(at("permissions:\n  contents: read\n  actions: write")).toEqual(workflowGrant);
+    expect(at("permissions: write-all")).toEqual(workflowGrant);
+    expect(at("permissions: { contents: read, 'actions': \"write\" }")).toEqual(workflowGrant);
+    expect(at("permissions: {actions: write}")).toEqual(workflowGrant);
+    expect(at("permissions: {}", "    permissions:\n      contents: read\n      actions: write # upload\n")).toEqual(jobGrant);
+    expect(at("permissions: {}", "    permissions: write-all\n")).toEqual(jobGrant);
+    // A job written in flow style hides nothing.
+    const flow = (jobs: string) => actionsWriteGrants(`on: push\npermissions: {}\njobs:${jobs}\n`);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: { actions: write } }")).toEqual(jobGrant);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: write-all }")).toEqual(jobGrant);
+    expect(flow(" { a: { uses: ./b.yml, permissions: write-all } }")).toEqual(["a job grants actions: write, which nothing here needs"]);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: { actions: read } }")).toEqual([]);
+    // Reading Actions, writing elsewhere, or saying the words in a script is fine.
+    expect(at("permissions: read-all", "    permissions:\n      actions: read\n      issues: write\n")).toEqual([]);
+    expect(at("permissions: { actions: read, contents: write }")).toEqual([]);
+    expect(at("permissions: {}")).toEqual([]);
+    // A file the reader refuses is reported, never passed.
+    expect(actionsWriteGrants("a: &x 1\n")).toEqual([expect.stringContaining("its permissions could not be read")]);
+  });
+
+  it("applies that rule to every workflow, and coverage.yml runs on the read-only token", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-workflow-token-"));
+    try {
+      writeFileSync(path.join(dir, "a.yml"), "on: push\npermissions:\n  actions: write\njobs: {}\n");
+      expect(workflowPolicyFindings(dir)).toEqual(["a.yml: the workflow grants actions: write, which nothing here needs"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const real = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    for (const name of workflowFiles(real)) expect(actionsWriteGrants(readFileSync(path.join(real, name), "utf8")), name).toEqual([]);
+    const coverage = readFileSync(path.join(real, "coverage.yml"), "utf8");
+    expect(coverage).toMatch(/^permissions:\n {2}contents: read\n\n/m);
+    expect(coverage).not.toMatch(/^ {4}permissions:/m);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
@@ -234,14 +275,32 @@ describe("check:workflows", () => {
     expect(processes).toBeLessThanOrEqual(4);
   });
 
+  it("sets a line aside as building only when that is all it does", () => {
+    const build = "cargo test --manifest-path src-tauri/Cargo.toml --locked";
+    for (const line of [
+      `        run: ${build} --no-run`,
+      `        run: bash scripts/ci-linux-rust-build.sh ${build} --lib --no-run`,
+    ]) {
+      expect(buildsOnly(line), line).toBe(true);
+    }
+    for (const line of [
+      `        run: ${build}`,
+      `        run: ${build} --no-run && ${build}`,
+      `        run: ${build} # was --no-run`,
+      `          ${build} --no-run; ${build}`,
+    ]) {
+      expect(buildsOnly(line), line).toBe(false);
+    }
+  });
+
   it("caps uninstrumented cargo test threads so sidecar hello fixtures are not starved", () => {
     for (const name of ["ci.yml", "release.yml"]) {
       const source = readFileSync(
         fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)),
         "utf8",
       );
-      // A `--no-run` line only builds, so it starts no test threads.
-      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
+      // A line that only builds starts no test threads.
+      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !buildsOnly(line));
       expect(lines.length, name).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line, name).toContain("--test-threads=1");
@@ -336,14 +395,15 @@ describe("check:workflows", () => {
   // limit the job can overrun is a limit nothing can release through. Measured on
   // 15 runs on 2026-12-03/04 that reached the Rust step: 8 finished green in 77-89
   // minutes and 7 were cancelled by the old 90-minute limit, so the old limit sat
-  // inside the distribution it was meant to bound.
+  // inside the distribution it was meant to bound. The suite has grown since:
+  // run 52010721711 (3bc874bce2, 2026-12-26) was green after 114.6 minutes.
   it("gives the coverage job a timeout above the longest measured green run", () => {
     const coverage = readFileSync(
       fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
       "utf8",
     );
     const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(coverage)?.[1]);
-    const longestGreenMinutes = 89.2;
+    const longestGreenMinutes = 115;
     expect(limit, "coverage job has no timeout-minutes").toBeGreaterThan(0);
     expect(limit).toBeGreaterThanOrEqual(Math.ceil(longestGreenMinutes * 1.3));
     expect(limit).toBeLessThanOrEqual(360);
@@ -687,7 +747,8 @@ describe("check:workflows", () => {
     // The gate stays serial: the previous test asserts every ci.yml line does.
     expect(read("ci.yml")).toContain("--test-threads=1");
     const parallel = read("test-parallel.yml");
-    const lines = parallel.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+    // A line that only builds has no test threads to set.
+    const lines = parallel.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !buildsOnly(line));
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line).toContain("--test-threads=8");

@@ -32,7 +32,7 @@ export type ManviFocusDestination =
       readonly kind: "view";
       readonly tab: "work";
       readonly section: "overview";
-      readonly label: "Work → Overview";
+      readonly label: "Work → Dashboard";
     };
 
 export type ManviFocusKind = ManviFocusDestination["kind"];
@@ -46,7 +46,7 @@ const WORK_OVERVIEW: ManviFocusDestination = {
   kind: "view",
   tab: "work",
   section: "overview",
-  label: "Work → Overview",
+  label: "Work → Dashboard",
 };
 
 export interface ManviFocusTarget {

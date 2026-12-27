@@ -276,7 +276,7 @@ fn a_session_id_that_is_not_one_is_refused_before_anything_is_sent() {
 fn a_socket_with_no_host_behind_it_is_unreachable_not_empty() {
     let dir = short_tempdir();
     let path = dir.path().join(super::super::socket_name(4));
-    drop(UnixListener::bind(&path).unwrap());
+    crate::test_support::dead_socket(&path);
     assert!(path.exists(), "the dead host left its socket file");
     assert!(matches!(
         LegacyHost::connect(dir.path(), 4),

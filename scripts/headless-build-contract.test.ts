@@ -18,6 +18,8 @@ import { CARGO_ARGS } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+const worktreeCargo = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.toml"), "utf8");
+const worktreeLock = readFileSync(path.join(REPO_ROOT, "crates", "waylode-worktree", "Cargo.lock"), "utf8");
 const buildRs = readFileSync(path.join(REPO_ROOT, "src-tauri", "build.rs"), "utf8");
 
 /** Crates that exist only for the desktop shell. */
@@ -45,9 +47,9 @@ function table(name: string): string {
 }
 
 /** Every dependency entry for `crate`, across all `dependencies` tables except dev. */
-function dependencyEntries(crate: string): string[] {
+function dependencyEntries(crate: string, manifest = cargo): string[] {
   const out: string[] = [];
-  const lines = cargo.split("\n");
+  const lines = manifest.split("\n");
   let section = "";
   for (let i = 0; i < lines.length; i += 1) {
     const header = /^\s*\[(.+)\]\s*$/.exec(lines[i]);
@@ -215,6 +217,18 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(built).toEqual(headlessBins());
   });
 
+  it("check:headless also checks crates/waylode-worktree, locked", () => {
+    expect(pkg.scripts["check:headless"]).toMatch(
+      /&& cargo check --manifest-path crates\/waylode-worktree\/Cargo\.toml --locked$/,
+    );
+  });
+
+  it("the collision radar job builds without the desktop packages", () => {
+    const radar = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "collision-radar.yml"), "utf8");
+    expect(radar).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree");
+    expect(radar).not.toMatch(/libwebkit2gtk|libgtk-3/);
+  });
+
   it("a workflow step runs the headless tests, not only the headless build", () => {
     const stepScripts = [...ci.matchAll(/run:\s*bun run (\S+)/g)].map((match) => match[1]);
     const commands: string[] = [];
@@ -236,5 +250,36 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
     expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+  });
+});
+
+/**
+ * `waylode-worktree` is its own workspace, so its manifest decides on its own
+ * whether the desktop stack comes along: default features on `waylode`, or one
+ * patch table copied from src-tauri, put Tauri, GTK and WebKit back into every
+ * build of the CLI.
+ */
+describe("crates/waylode-worktree builds without the desktop stack", () => {
+  it("depends on waylode without default features and never asks for gui", () => {
+    const entries = dependencyEntries("waylode", worktreeCargo);
+    expect(entries.length, "waylode must be declared once").toBe(1);
+    expect(entries[0]).toMatch(/default-features\s*=\s*false/);
+    expect(entries[0]).not.toContain('"gui"');
+  });
+
+  it("patches only the notify port, which the headless library uses", () => {
+    const patches = worktreeCargo
+      .split(/^(?=\[)/m)
+      .filter((block) => block.startsWith("[patch."))
+      .flatMap((block) => block.split("\n").filter((line) => /^[\w-]+\s*=/.test(line)))
+      .map((line) => line.split("=")[0].trim());
+    expect(patches).toEqual(["notify"]);
+  });
+
+  it("locks no desktop crate", () => {
+    const locked = new Set([...worktreeLock.matchAll(/^name = "([^"]+)"$/gm)].map((match) => match[1]));
+    expect(locked.has("waylode"), "the lockfile must resolve waylode").toBe(true);
+    const desktop = [...GUI_CRATES, "tao", "muda", "gtk", "webkit2gtk", "tauri-runtime-wry"];
+    expect(desktop.filter((name) => locked.has(name))).toEqual([]);
   });
 });

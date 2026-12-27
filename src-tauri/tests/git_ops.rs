@@ -1455,6 +1455,75 @@ fn content_search_is_bounded_and_says_why() {
     assert!(search(&repo.path_str(), "", &opts, &never).is_err());
 }
 
+/// Path filters and whole word hold in the working tree, for a tracked file
+/// `.gitignore` names (searched separately), and in a revision's tree.
+#[test]
+fn content_search_keeps_to_its_path_filters_and_whole_words() {
+    use waylode_lib::engine::content_search::{search, ContentSearchOptions};
+    let repo = TestRepo::init();
+    repo.write("src/lib/a.ts", "needle\n");
+    repo.write("src/lib/a.js", "needles\n");
+    repo.write("web/src/b.ts", "needle\n");
+    repo.write("src/r/[id]/page.ts", "needle\n");
+    repo.write("KEEP.md", "needle\n");
+    repo.commit_all("seed");
+    // Tracked, and now ignored too.
+    repo.write(".gitignore", "KEEP.md\n");
+    repo.commit_all("ignore");
+    let paths = |include: &[&str], exclude: &[&str], word_regexp, revision: Option<&str>| {
+        let mut paths: Vec<String> = search(
+            &repo.path_str(),
+            "needle",
+            &ContentSearchOptions {
+                word_regexp,
+                include_globs: include.iter().map(|s| s.to_string()).collect(),
+                exclude_globs: exclude.iter().map(|s| s.to_string()).collect(),
+                revision: revision.map(String::from),
+                ..Default::default()
+            },
+            &|| false,
+        )
+        .expect("search")
+        .matches
+        .into_iter()
+        .map(|m| m.path)
+        .collect();
+        paths.sort();
+        paths
+    };
+    for revision in [None, Some("HEAD")] {
+        let ts = ["src/lib/a.ts", "src/r/[id]/page.ts", "web/src/b.ts"];
+        assert_eq!(paths(&["*.ts"], &[], false, revision), ts);
+        assert_eq!(
+            paths(&["src"], &["*.js", "/src/r"], false, revision),
+            [ts[0], ts[2]]
+        );
+        assert_eq!(paths(&["/src/"], &["lib"], false, revision), [ts[1]]);
+        assert_eq!(paths(&["src/r/[id]"], &[], false, revision), [ts[1]]);
+        assert_eq!(paths(&["*.md"], &[], false, revision), ["KEEP.md"]);
+        assert_eq!(
+            paths(&[], &["*.md", "web"], false, revision),
+            ["src/lib/a.js", ts[0], ts[1]]
+        );
+        assert_eq!(
+            paths(&[], &[], true, revision),
+            ["KEEP.md", ts[0], ts[1], ts[2]]
+        );
+        assert!(paths(&["nowhere"], &[], false, revision).is_empty());
+    }
+    let error = search(
+        &repo.path_str(),
+        "needle",
+        &ContentSearchOptions {
+            include_globs: vec!["../outside".into()],
+            ..Default::default()
+        },
+        &|| false,
+    )
+    .expect_err("a filter outside the repository");
+    assert!(error.contains(".."), "{error:?}");
+}
+
 fn staged_names(repo: &TestRepo) -> String {
     waylode_lib::engine::git_cli::git_text(
         repo.dir.path(),

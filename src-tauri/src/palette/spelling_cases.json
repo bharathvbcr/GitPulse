@@ -1,0 +1,18 @@
+[
+  ["palette", "palette", 0],
+  ["plaette", "palette", 1],
+  ["pallete", "palette", 2],
+  ["alette", "palette", 1],
+  ["paletttte", "palette", 2],
+  ["palettttte", "palette", null],
+  ["reposi", "repository", 0],
+  ["repsoit", "repository", 1],
+  ["setitngs", "settings", 1],
+  ["comit", "commit", 1],
+  ["engine", "palette", null],
+  ["", "palette", 0],
+  ["abcd", "", null],
+  ["ab", "", 2],
+  ["übershcrift", "überschrift", 1],
+  ["日本", "日木語", 1]
+]

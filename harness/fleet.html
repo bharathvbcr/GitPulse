@@ -50,17 +50,35 @@
         loc_prev: null, loc_prev_day: null, storage_prev_bytes: null, storage_prev_day: null,
         vulns_prev_total: null, vulns_prev_day: null, coverage_prev_pct: null, coverage_prev_day: null,
       });
+      /** Repositories with a wide reading, and a change since the last one, in every column. */
+      const BUSY = "/fleet/repo-";
+      const measured = new Date(Date.now() - 86_400_000).toISOString();
+      const busyMetrics = (path) => ({
+        ...emptyMetrics(path),
+        loc: 1234567, loc_language: "TypeScript", loc_at: measured, loc_prev: 1222222, loc_prev_day: "2026-01-01",
+        languages: [{ language: "TypeScript", color_hex: "#3178c6", category: "programming", code_lines: 1234567 }],
+        storage_bytes: 123.4e9, storage_reclaimable_bytes: 45.6e9, storage_at: measured, storage_prev_bytes: 111.1e9, storage_prev_day: "2026-01-01",
+        vulns_critical: 1, vulns_high: 27, vulns_moderate: 100, vulns_low: 0, vulns_unknown: 0, vulns_total: 128,
+        health_at: measured, vulns_prev_total: 116, vulns_prev_day: "2026-01-01",
+        coverage_pct: 87.6, coverage_truncated: true, coverage_at: measured, coverage_prev_pct: 75.2, coverage_prev_day: "2026-01-01",
+      });
       /** The ledger, as cmd_fleet_record_metrics leaves it. */
       const ledger = {};
+      let commitsRead = false;
       const facet = (path) => ({
-        repo_path: path, ok: true, error: "", worktrees_ok: true, worktrees_error: "", worktrees: 1,
+        repo_path: path, ok: true, error: "", worktrees_ok: true, worktrees_error: "", worktrees: path.startsWith(BUSY) ? 12 : 1,
         agents: {
-          ok: true, sessions: path === ALPHA ? 2 : 0, truncated: false,
+          ok: true, sessions: path === ALPHA ? 2 : path.startsWith(BUSY) ? 14 : 0, truncated: false,
           kinds: path === ALPHA ? [{ kind: "claude", sessions: 1 }, { kind: "gitpulse", sessions: 1 }] : [],
           live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
         },
         last_commit_ok: true, last_commit_epoch: nowEpoch - 3600,
-        commits_ok: false, commits_error: "git log refused", commits: null,
+        commits_ok: commitsRead, commits_error: commitsRead ? "" : "git log refused",
+        commits: commitsRead
+          ? path.startsWith(BUSY)
+            ? { window_days: 30, commits: 1240, authors: 9, active_days: 30, recent: 310, prior: 280, daily: new Array(30).fill(41), truncated: false }
+            : { window_days: 30, commits: 5, authors: 1, active_days: 1, recent: 5, prior: 2, daily: [...new Array(29).fill(0), 5], truncated: false }
+          : null,
         metrics_ok: true, metrics_error: "", metrics: ledger[path] ?? null,
       });
 
@@ -81,10 +99,17 @@
         // Beta has uncommitted work, so exactly one repository needs attention.
         cmd_get_status: (a) => a.repoPath === BETA
           ? [{ path: "src/a.ts", is_staged: false, status_code: "M", is_conflicted: false, additions: 1, deletions: 1 }]
-          : [],
+          : a.repoPath.startsWith(BUSY)
+            ? Array.from({ length: 128 }, (_, i) => ({ path: `src/${i}.ts`, is_staged: false, status_code: "M", is_conflicted: i < 12, additions: 97, deletions: 44 }))
+            : [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
-        cmd_stash_list: () => ({ entries: [], truncated: false }),
+        cmd_stash_list: (a) => ({
+          entries: Array.from({ length: a.repoPath.startsWith(BUSY) ? 12 : 0 }, (_, i) => ({
+            index: i, selector: `stash@{${i}}`, oid: "abc123456789", subject: "WIP", message: "WIP", branch: "main", timestamp: 1700000000,
+          })),
+          truncated: false,
+        }),
         cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
         cmd_watch_repo: (a) => a.repoPath,
         cmd_unwatch_repo: () => null,
@@ -103,6 +128,11 @@
         cmd_devmap_build: async () => {
           await held(heldBuilds);
           return { ok: true, binary: "devmap", lookup: "path", exit_code: 0, stdout: "", stderr: "", timed_out: false, report: { unchanged: false } };
+        },
+        cmd_github_review_requests: () => {
+          if (count("cmd_github_review_requests") > 1) throw new Error("gh: HTTP 502");
+          const row = (repo_slug, number, extra = {}) => ({ repo_slug, number, title: `Change ${number}`, url: `https://github.com/${repo_slug}/pull/${number}`, author: "ada", is_draft: false, ci_status: "success", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", ...extra });
+          return { pull_requests: [row("acme/app", 7), row("acme/site", 7, { ci_status: "failure" }), row("acme/app", 12, { is_draft: true })], total_count: 60, warning: null };
         },
         cmd_fleet_snapshot: (a) => ({
           repos: a.repoPaths.map(facet), requested: a.repoPaths.length, scanned: a.repoPaths.length,
@@ -136,7 +166,7 @@
         transformCallback: (cb) => cb,
       };
 
-      const { mount, tick } = await import("svelte");
+      const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");
       const { createChecks } = await import("./checks.ts");
       const { repoStore } = await import("../src/lib/stores/repoStore.ts");
@@ -181,7 +211,7 @@
           interfaceStore.setGlobalSurface("fleet");
           for (const path of [ALPHA, BETA, DOT, OLD]) await repoStore.openRepo(path, { activate: path === ALPHA });
           await repoStore.closeTab(get(repoStore).openTabs.find((t) => t.path === OLD).id);
-          mount(FleetView, { target: $("#stage") });
+          let fleet = mount(FleetView, { target: $("#stage") });
           await until(() => count("cmd_fleet_snapshot") >= 1 && !!th("Repository"));
           await settle();
 
@@ -310,6 +340,9 @@
           check("r re-runs the cheap sweep", () => count("cmd_fleet_snapshot") === sweeps + 1);
           check("each shortcut has a real control behind it", () =>
             !!filterBox() && !!button("Refresh") && $$("button[aria-expanded]", view()).some((el) => /Pulse/i.test(words(el))));
+          // The Escape typed above closed the menu.
+          $('[data-testid="fleet-columns-toggle"]').click();
+          await settle();
           button("Show all columns").click();
           await settle();
           check("Show all columns brings the column and its failure back, and the notice goes", () =>
@@ -394,8 +427,118 @@
           await until(() => !rowOf("beta"));
           check("the remove button closes an open repository", () => !get(repoStore).openTabs.some((t) => t.path === BETA));
 
+          // ---- review requests ------------------------------------------------
+          const reviews = () => $('[data-testid="pr-inbox"]');
+          check("review requests are not read until the list is opened", () => count("cmd_github_review_requests") === 0);
+          $('[data-testid="fleet-reviews-toggle"]').click();
+          await until(() => reviews() && words(reviews()).includes("Change 12"));
+          check("opening it reads once and groups every repository's rows", () =>
+            count("cmd_github_review_requests") === 1 && $$("h4", reviews()).map(words).join() === "acme/app,acme/site" &&
+            $$("li", reviews()).length === 3 && words(reviews()).includes("Showing the 3 most recently updated of 60."));
+          $$("button", reviews()).find((el) => words(el) === "Refresh").click();
+          await until(() => words(reviews()).includes("Couldn't read your review requests"));
+          check("a failed refresh keeps the rows and says they are from the last read", () =>
+            $$("li", reviews()).length === 3 && words(reviews()).includes("from the last read"));
+
           check("no expensive scan ever ran except the ones asked for", () =>
             count("cmd_get_language_stats") === 2 && count("cmd_storage_scan") === 1 && count("cmd_scan_deps_health") === 0 && count("cmd_scan_coverage") === 0);
+          // ---- the Columns menu closes like every other menu -----------------------
+          const columnsToggle = () => $('[data-testid="fleet-columns-toggle"]');
+          const columnsMenu = () => $('[data-testid="fleet-columns-menu"]');
+          columnsToggle().click();
+          await settle();
+          columnsMenu().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          await settle();
+          check("a press inside the Columns menu leaves it open", () => !!columnsMenu());
+          key(columnsMenu(), { key: "Escape" });
+          await until(() => !columnsMenu());
+          await settle();
+          check("Escape closes the Columns menu and returns focus to its button", () => !columnsMenu() && document.activeElement === columnsToggle());
+          columnsToggle().click();
+          await settle();
+          $("#outside").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+          await until(() => !columnsMenu());
+          check("so does a press outside it", () => !columnsMenu());
+
+          // ---- rows held by a collapsed band ---------------------------------------
+          // Mounted again: it opens on the severity bands, with Clean collapsed.
+          commitsRead = true;
+          await repoStore.openRepo(BETA, { activate: false });
+          await unmount(fleet);
+          fleet = mount(FleetView, { target: $("#stage") });
+          const band = (severity) => $(`[data-testid="fleet-band"][data-severity="${severity}"]`);
+          const bandToggle = (severity) => $('[data-testid="fleet-band-toggle"]', band(severity));
+          await until(() => !!band("clean") && !!rowOf("beta"));
+          await settle();
+          check("alpha starts out inside the collapsed Clean band", () => !rowOf("alpha") && bandToggle("clean").getAttribute("aria-expanded") === "false");
+          if (!get(interfaceStore).fleetPulseOpen) interfaceStore.toggleFleetPulse();
+          await settle();
+          const inPulse = (path) => $$("button", view()).find((el) => el.title.startsWith(`${path} `));
+          inPulse(ALPHA).click();
+          await until(() => !!rowOf("alpha"));
+          await settle();
+          check("choosing it in Fleet Pulse opens the band and focuses its row", () =>
+            document.activeElement === $("[data-fleet-row]", rowOf("alpha")));
+          bandToggle("clean").click();
+          await settle();
+          await search("alpha");
+          check("a match inside a collapsed band is not reported as no match", () =>
+            !rowOf("alpha") && !words(view()).includes("Nothing matches that") && words(view()).includes("1 of 2 match") && !!button("Expand all"));
+          button("Expand all").click();
+          await settle();
+          check("Expand all brings it back", () => !!rowOf("alpha"));
+          await search("");
+
+          // ---- a long flat list is one table ---------------------------------------------
+          // Every added one is fully measured, with a wide reading in each column.
+          for (let i = 1; i <= 58; i++) {
+            const path = `${BUSY}${String(i).padStart(2, "0")}`;
+            ledger[path] = busyMetrics(path);
+            await repoStore.openRepo(path, { activate: false });
+          }
+          headerButton("Repository").click();
+          await until(() => !!$('[data-testid="fleet-spacer-bottom"]'));
+          await settle();
+          const aligned = () => {
+            const cells = $$("td", rows()[3]).map((el) => el.getBoundingClientRect());
+            const heads = $$("thead th", view()).map((el) => el.getBoundingClientRect());
+            return cells.length === heads.length && heads.every((head, i) => Math.abs(head.left - cells[i].left) < 1 && Math.abs(head.right - cells[i].right) < 1);
+          };
+          const widths = () => $$("thead th", view()).map((head, i) => {
+            const cells = rows().map((tr) => $('[data-testid="fleet-cell"]', $$("td", tr)[i])).filter(Boolean);
+            const need = Math.max(0, ...cells.flatMap((el) => [...el.children].map((part) => el.getBoundingClientRect().right - part.getBoundingClientRect().left)));
+            return `${words(head)} needs ${Math.ceil(need)}+24 of ${Math.round(head.getBoundingClientRect().width)}`;
+          }).join(", ");
+          const heights = () => [...new Set(rows().map((tr) => tr.getBoundingClientRect().height))];
+          const scroller = $('[data-testid="fleet-scroller"]');
+          check("past thirty rows it draws some of them, in one table", () => $$("table", view()).length === 1 && rows().length > 0 && rows().length < 60);
+          check("whose cells stand under their headers", aligned);
+          check("and whose readings fit their cells", () => $$('[data-testid="fleet-cell"]', scroller).every((el) => {
+            const box = el.getBoundingClientRect();
+            return [...el.children].every((part) => part.getBoundingClientRect().left >= box.left - 1 && part.getBoundingClientRect().right <= box.right + 1);
+          }), () => widths());
+          check("a drawn row has the height the spacers assume", () => heights().every((height) => Math.abs(height - 44) < 1), () => heights().join());
+          const first = $('[data-fleet-row="0"]');
+          first.focus();
+          key(first, { key: "End" });
+          await until(() => document.activeElement?.dataset.fleetRow === "59");
+          await settle();
+          check("End focuses the last row, which was not drawn, and it is on screen", () => {
+            const row = document.activeElement.getBoundingClientRect(), box = scroller.getBoundingClientRect();
+            return document.activeElement.dataset.fleetRow === "59" && row.top >= box.top && row.bottom <= box.bottom + 1;
+          });
+          check("the columns have not moved", aligned);
+          scroller.scrollTop = 0;
+          await until(() => !!$('[data-fleet-row="0"]'));
+          await settle();
+          check("scrolled away from the focused row, one drawn row stays in the Tab order", () =>
+            $$('[data-fleet-row][tabindex="0"]').length === 1);
+          interfaceStore.toggleFleetCompact();
+          await settle();
+          check("compact rows match their own height too", () => heights().every((height) => Math.abs(height - 36) < 1), () => heights().join());
+          interfaceStore.toggleFleetCompact();
+          await settle();
+
           check("every IPC call had a fixture", () => unexpected.length === 0);
           check("no unhandled runtime errors", () => errors.length === 0);
           report_();

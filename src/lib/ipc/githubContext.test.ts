@@ -15,6 +15,8 @@ vi.mock("./invoke", () => ({
   },
 }));
 
+import { get } from "svelte/store";
+import { pullRequestReads, readForCheckout } from "../github/pullRequestReads";
 import { loadWork } from "../work/load";
 import { createWorkRefresh } from "../work/refresh";
 import {
@@ -253,5 +255,33 @@ describe("Work's GitHub read goes through the shared owner", () => {
       expect(projection.sources.github.detail).toContain("gh exploded");
     }
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+  });
+});
+
+describe("the pull requests a read listed", () => {
+  const listing = (...numbers: number[]) => ({
+    available: true, host: "github.com", owner: "o", repo: "r", workflow_runs: [], releases: [],
+    pull_requests: numbers.map((number) => ({ number })),
+  });
+  const tabs = [{ path: "/a", family: "/a/.git" }, { path: "/b", family: "/a/.git" }];
+  const listed = () => readForCheckout(get(pullRequestReads), "/a", tabs, { caseInsensitive: false })?.prs.map((pr) => pr.number);
+
+  it("are recorded once, dated by when gh was asked and not by who got the kept answer", async () => {
+    vi.useFakeTimers({ now: 1_000 });
+    try {
+      answer = () => listing(12);
+      await readGitHubContext("/a");
+      expect(listed()).toEqual([12]);
+      // #12 is merged from the linked checkout, whose own read lists nothing.
+      vi.setSystemTime(5_000);
+      answer = () => listing();
+      await readGitHubContext("/b", { force: true });
+      vi.setSystemTime(9_000);
+      expect(await readGitHubContext("/a")).toEqual(listing(12));
+      expect(calls).toHaveLength(2);
+      expect(listed()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

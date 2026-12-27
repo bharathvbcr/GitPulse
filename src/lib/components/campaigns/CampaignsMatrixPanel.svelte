@@ -30,6 +30,7 @@
     cancelBestOfNRace,
     cancelCampaign,
     compareBestOfNRace,
+    candidateCiChip,
     computeCampaignDagLayers,
     createCampaign,
     exportCampaignReplayBundle,
@@ -511,6 +512,7 @@
             ...cand,
             status: row.status,
             ci_passed: row.ci_passed,
+            ci_narrowed: row.ci_narrowed,
             own_checks: row.own_checks,
             edits_withheld: row.edits_withheld,
             files_changed: row.files_changed,
@@ -722,9 +724,10 @@
       branch: c.branch,
       status: c.status,
       ci_passed: c.ci_passed,
+      ci_narrowed: c.ci_narrowed,
       own_checks: c.own_checks,
       edits_withheld: c.edits_withheld,
-      ci_summary: c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : (c.own_checks ?? "not verified"),
+      ci_summary: c.ci_passed === true ? (c.ci_narrowed ? "affected tests only" : "CI passed") : c.ci_passed === false ? "CI failed" : (c.own_checks ?? "not verified"),
       files_changed: c.files_changed,
       insertions: c.insertions,
       deletions: c.deletions,
@@ -1231,6 +1234,7 @@
                     {@const uncommitted = uncommittedLabel(c)}
                     {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
                     {@const promo = getCandidatePromotionState(c)}
+                    {@const ciChip = candidateCiChip(c)}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3 font-mono text-micro">
                         <span
@@ -1260,8 +1264,8 @@
                       </td>
                       <td class="py-1.5 pr-3">
                         <div class="flex flex-col gap-0.5 items-start">
-                          <span class="gp-chip" data-tone={c.own_checks ? "warn" : c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
-                            {c.own_checks ? "Not verified" : c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
+                          <span class="gp-chip" data-tone={ciChip.tone} data-testid="candidate-ci-chip">
+                            {ciChip.label}
                           </span>
                           <span class="text-micro text-textMuted" data-testid="candidate-ci-summary">{c.ci_summary}</span>
                         </div>

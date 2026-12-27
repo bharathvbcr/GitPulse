@@ -109,6 +109,12 @@ describe("adoptResolutions (stale-parse protection)", () => {
     next.trailing_newline = false;
     expect(adoptResolutions(next, current).segments[0].Conflict?.resolution).toBe("Unresolved");
   });
+  it("carries choices onto a parse that now shows the common ancestor", () => {
+    const current = doc("a.txt", [chunk(0, "AcceptOurs")]);
+    const next = doc("a.txt", [chunk(0, "Unresolved")]);
+    next.segments[0].Conflict!.stage_base = "before";
+    expect(adoptResolutions(next, current).segments[0].Conflict).toMatchObject({ resolution: "AcceptOurs", stage_base: "before" });
+  });
   it("carries same-file resolutions onto a fresh parse by chunk index", () => {
     const current = doc("a.txt", [chunk(0, "Unresolved"), chunk(1, "AcceptTheirs"), chunk(2, { Custom: "merged line" })]);
     const next = doc("a.txt", [chunk(0, "Unresolved"), chunk(1, "Unresolved"), chunk(2, "Unresolved")]);
@@ -138,6 +144,13 @@ describe("adoptResolutions (stale-parse protection)", () => {
     const current = doc("a.txt", [chunk(0, "AcceptOurs")]);
     adoptResolutions(next, current);
     expect(current.segments[0].Conflict?.resolution).toBe("AcceptOurs");
+  });
+});
+
+describe("common ancestor", () => {
+  it("shows the one in the file's markers, and else the one from the index", () => {
+    expect(source).toContain("{@const ancestor = chunk.base_content ?? chunk.stage_base}");
+    expect(source).toContain('{#if ancestor !== undefined && ancestor !== null}<details class="base-context"><summary>Common ancestor</summary>');
   });
 });
 

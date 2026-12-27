@@ -3,8 +3,8 @@
 
 /**
  * Lightweight reactive facade for eager shell chrome (ViewTabBar, LiveSpendHud,
- * TerminalPillMenu) to read Mavi badge counts, live spend summaries, and active
- * threads without statically importing `store.svelte.ts` (and its reducer,
+ * TerminalPillMenu) and the diff to read Mavi badge counts, live spend
+ * summaries, active threads and the thread a diff came from without statically importing `store.svelte.ts` (and its reducer,
  * attachment, and client graph) into the startup bundle.
  *
  * Returns empty defaults until `maviStore` loads (via `MaviBridge`, `MaviView`,
@@ -31,6 +31,8 @@ export interface MaviSummarySource {
   attention(): MaviAttentionCounts;
   summaries(): MaviSummary[];
   liveThreads(): MaviLiveThread[];
+  /** The thread a diff of `root`'s uncommitted changes was opened from; see `MaviStore.diffThread`. */
+  diffThread(root: string | null): { key: string; title: string } | null;
 }
 
 const EMPTY_ATTENTION: MaviAttentionCounts = {
@@ -58,6 +60,10 @@ class MaviSummaryFacade {
 
   liveThreads(): MaviLiveThread[] {
     return this.#source ? this.#source.liveThreads() : EMPTY_LIVE_THREADS;
+  }
+
+  diffThread(root: string | null): { key: string; title: string } | null {
+    return this.#source ? this.#source.diffThread(root) : null;
   }
 }
 

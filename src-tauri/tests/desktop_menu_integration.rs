@@ -176,3 +176,176 @@ fn opening_a_path_that_is_not_a_repository_queues_nothing() {
         "a non-repository must not be queued as one"
     );
 }
+
+/// Rust listeners hear every event, once and in the order each thread sent them,
+/// whatever else is being sent. `framework/tauri/src/event/listener.rs` keeps an
+/// event sent while another is under way; upstream ran it only after a later event
+/// that had a Rust listener, so it could wait for good. The page hears events by
+/// another path. Rust listeners are used by these integration tests, and terminal
+/// output that never reached one failed them now and then.
+mod event_delivery {
+    use super::mock_app;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tauri::{Emitter, Listener};
+
+    fn arrives(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} never arrived");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_event_sent_beside_one_nobody_listens_for_is_not_left_waiting() {
+        let built = mock_app();
+        let app = built.handle();
+        let heard = Arc::new(AtomicUsize::new(0));
+        let count = heard.clone();
+        app.listen("heard", move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    app.emit("unheard", ()).unwrap();
+                }
+            });
+            let _stop = Stop(&done);
+            for sent in 1..=20_000 {
+                app.emit("heard", ()).unwrap();
+                arrives("an event", || heard.load(Ordering::SeqCst) == sent);
+            }
+        });
+    }
+
+    /// Lets the other thread end when an assertion fails, so the test reports it.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn busy_threads_and_listener_changes_neither_lose_repeat_nor_reorder_events() {
+        const THREADS: usize = 4;
+        const EACH: usize = 2_000;
+        let built = mock_app();
+        let app = built.handle();
+        let heard: Arc<Mutex<Vec<Vec<usize>>>> = Arc::new(Mutex::new(vec![Vec::new(); THREADS]));
+        let seen = heard.clone();
+        app.listen("numbered", move |event| {
+            let (thread, number): (usize, usize) = serde_json::from_str(event.payload()).unwrap();
+            seen.lock().unwrap()[thread].push(number);
+        });
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Bounded, so a queue that is never emptied fails the test instead of
+                // filling the machine's memory.
+                for _ in 0..100_000 {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let id = app.listen("numbered", |_| {});
+                    app.unlisten(id);
+                }
+            });
+            let _stop = Stop(&done);
+            let senders: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    scope.spawn(move || {
+                        for number in 0..EACH {
+                            app.emit("numbered", (thread, number)).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            arrives("an event", || {
+                heard.lock().unwrap().iter().map(Vec::len).sum::<usize>() >= THREADS * EACH
+            });
+        });
+        for numbers in heard.lock().unwrap().iter() {
+            assert!(numbers.iter().copied().eq(0..EACH), "{numbers:?}");
+        }
+    }
+
+    /// An emit that has taken over many actions makes other threads wait for its end, and
+    /// here its end waits for one of them.
+    #[test]
+    fn a_listener_can_wait_for_a_thread_that_sends_many_events() {
+        // Twice as many as `TAKEN_OVER` in the framework's `listener.rs`.
+        const MANY: usize = 128;
+        let app = mock_app();
+        let heard: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let seen = heard.clone();
+        app.listen("number", move |event| {
+            let number = event.payload().parse().unwrap();
+            seen.lock().unwrap().push(number);
+        });
+        let handle = app.handle().clone();
+        app.listen("start", move |_| {
+            let handle = handle.clone();
+            let sender = std::thread::spawn(move || {
+                for number in 0..MANY {
+                    handle.emit("number", number).unwrap();
+                }
+            });
+            sender.join().unwrap();
+        });
+        // On a thread of its own, so that an emit that never ends fails the test.
+        let handle = app.handle().clone();
+        let start = std::thread::spawn(move || handle.emit("start", ()).unwrap());
+        arrives("the end of the emit", || start.is_finished());
+        start.join().unwrap();
+        let heard = heard.lock().unwrap();
+        assert!(heard.iter().copied().eq(0..MANY), "{heard:?}");
+    }
+
+    /// Sends an event when it is dropped, as a listener that owns something can.
+    struct SendsOnDrop(tauri::AppHandle<tauri::test::MockRuntime>);
+    impl Drop for SendsOnDrop {
+        fn drop(&mut self) {
+            self.0.emit("dropped", ()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_listener_may_use_events_itself_and_what_it_does_happens_in_order() {
+        let app = mock_app();
+        let log: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let note = |name: &'static str| {
+            let log = log.clone();
+            move |_: tauri::Event| log.lock().unwrap().push(name)
+        };
+        app.listen("dropped", note("dropped"));
+        let owner = SendsOnDrop(app.handle().clone());
+        let owning = app.listen("other", move |_| {
+            let _ = &owner;
+        });
+        let (handle, late) = (app.handle().clone(), note("late"));
+        app.once("start", move |_| {
+            handle.unlisten(owning);
+            handle.listen("late", late);
+            handle.emit("late", ()).unwrap();
+        });
+        app.emit("start", ()).unwrap();
+        // Removing the owner sends its event after the one already waiting.
+        assert_eq!(*log.lock().unwrap(), ["late", "dropped"]);
+
+        // The same removal outside any event.
+        let owner = SendsOnDrop(app.handle().clone());
+        let owning = app.listen("other", move |_| {
+            let _ = &owner;
+        });
+        app.unlisten(owning);
+        assert_eq!(*log.lock().unwrap(), ["late", "dropped", "dropped"]);
+    }
+}

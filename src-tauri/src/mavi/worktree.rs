@@ -385,7 +385,7 @@ pub(crate) fn file_diff(root: &Path, path: &str) -> Result<(String, bool), Strin
         (_, bytes, cut) = run_capped("git", &args, Some(root), STATUS_DEADLINE, MAX_DIFF_BYTES)?;
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok((dc_redact::redact_secrets(&text), cut))
+    Ok((crate::ledger::redact::vendor_text(&text), cut))
 }
 
 #[cfg(test)]

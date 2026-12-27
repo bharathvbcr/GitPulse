@@ -25,8 +25,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
-  import { reportFailure } from "../../stores/mutationOutcome";
-  import { runBatchDiscard } from "../../files/discardFlow";
+  import { runBatchDiscard, runFileDiscard } from "../../files/discardFlow";
   import { toastStore } from "../../stores/toastStore";
   import { promptQuickCommit } from "../../commit/quickCommit";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
@@ -36,13 +35,16 @@
     statusBadgeClass,
     statusBadgeLabel,
     statusLiveKey,
+    statusMatchesScope,
     summarizeStatuses,
     understatedChurnTitle,
     understatedTotalTitle,
+    uniqueRowKeys,
   } from "../../files/fileStatus";
   import { formatPathParts } from "../../files/formatPath";
   import LanguageLogo from "../LanguageLogo.svelte";
   import Skeleton from "../Skeleton.svelte";
+  import VirtualList from "../VirtualList.svelte";
 
   let {
     selectedFile = null,
@@ -55,10 +57,18 @@
     onHide?: () => void;
   } = $props();
 
+  // A short list scrolls with the column. A bulk edit can change thousands of
+  // files, so past WINDOW_ABOVE only the cards in view are built, in a box of
+  // their own. CHANGE_ROW_HEIGHT includes the 6px gap under a card; windowing
+  // positions rows by it, so a card must not grow past the rest.
+  const WINDOW_ABOVE = 40;
+  const CHANGE_ROW_HEIGHT = 56;
+  const WINDOWED_ROWS = 10;
+
   let isRefreshing = $state(false);
   let lastRefreshed = $state<number>(Date.now());
   let recentCommits = $state<FileHistoryCommit[]>([]);
-  /** Why the history list is empty when it is not "no commits": a failed or unsupported read. */
+  /** Why the history list is empty when it is not "no commits": a failed read. */
   let historyNote = $state<string | null>(null);
   let isLoadingCommits = $state(false);
   let commitGuard: AsyncGuard | null = null;
@@ -119,10 +129,13 @@
       ? [...rawStatuses].sort((a, b) => Number(!!agentByPath.get(b.path)?.working) - Number(!!agentByPath.get(a.path)?.working))
       : rawStatuses,
   );
+  // Unique even when a status source reports one path twice.
+  let statusKeys = $derived(uniqueRowKeys(statuses.map((s) => s.path)));
   let dash = $derived(summarizeStatuses(statuses));
 
-  let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));
-  let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
+  // A partly staged file is on both sides, as in the sidebar's counts.
+  let stagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "staged")));
+  let unstagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "unstaged")));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
   let discardableFiles = $derived(statuses.filter((s) => hasUnstagedChanges(s)));
@@ -164,19 +177,13 @@
   }
 
   async function discardFile(path: string) {
-    // The repository this file belongs to, held across the confirm.
-    const target = repoStore.captureTarget();
-    const agent = agentByPath.get(path);
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: agent?.working
-        ? `The Mavi thread "${agent.title}" is editing ${path} right now. Discard all uncommitted changes to it anyway? This cannot be undone, and the agent may write to it again.`
-        : `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
+    await runFileDiscard({
+      store: repoStore,
+      ask: askConfirm,
+      say: toastStore.add,
+      path,
+      agent: agentByPath.get(path),
     });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
   }
 
   async function discardBatch(newOnly: boolean) {
@@ -215,18 +222,15 @@
         if (guard.isLive()) detectedLang = null;
       }
 
-      // 2. Commit history touching this file. A read that failed, or a path
-      // the history query cannot express, says so instead of reading as
-      // "no prior commits".
+      // 2. Commit history touching this file. A read that failed says so
+      // instead of reading as "no prior commits".
       const history = await loadFileHistory(invoke, repo, path, 6);
       if (!guard.isLive()) return;
       recentCommits = history.status === "loaded" ? history.commits : [];
       historyNote =
         history.status === "error"
           ? `Couldn't read this file's history: ${history.message}`
-          : history.status === "unsupported"
-            ? history.reason
-            : null;
+          : null;
     } finally {
       if (guard.isLive()) isLoadingCommits = false;
     }
@@ -436,86 +440,28 @@
           <span class="font-medium text-textPrimary">Working tree clean</span>
           <span class="text-micro text-textMuted">No pending or uncommitted modifications</span>
         </div>
+      {:else if statuses.length > WINDOW_ABOVE}
+        <div style="height: {WINDOWED_ROWS * CHANGE_ROW_HEIGHT}px" data-active-changes-windowed>
+          <VirtualList
+            items={statuses}
+            rowHeight={CHANGE_ROW_HEIGHT}
+            key={(_, i) => statusKeys[i]}
+            scrollCue
+            class="h-full"
+          >
+            {#snippet row(s)}
+              {#if s}
+                <div class="pb-1.5 pr-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                  {@render changeCard(s)}
+                </div>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        </div>
       {:else}
         <div class="space-y-1.5 pr-0.5">
-          {#each statuses as s}
-            {@const churnTitle = understatedChurnTitle(s)}
-            {@const isSelected = selectedFile === s.path}
-            {@const kind = classifyFileChange(s)}
-            <div
-              class="p-2 rounded-xl border transition-colors flex items-center justify-between gap-2 {isSelected
-                ? 'border-accent bg-accent/10 shadow-xs'
-                : 'border-edgeSoft bg-surface/50 hover:border-border'}"
-            >
-              <button
-                type="button"
-                onclick={() => onSelectFile?.(s.path)}
-                class="flex-1 min-w-0 text-left cursor-pointer"
-              >
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <LanguageLogo filePath={s.path} size={12} class="shrink-0" />
-                  <span class="px-1 py-0.2 text-micro font-semibold rounded {statusBadgeClass(kind)}">{statusBadgeLabel(kind)}</span>
-                  <span class="min-w-0 text-xs font-medium text-textPrimary truncate">{formatPathParts(s.path).name}</span>
-                  {#if agentByPath.get(s.path)}
-                    {@const agent = agentByPath.get(s.path)!}
-                    <span
-                      class="gp-chip shrink-0"
-                      data-kind="label"
-                      data-tone={agent.working ? "accent" : "neutral"}
-                      title="Edited by the Mavi thread “{agent.title}”"
-                    >
-                      <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
-                    </span>
-                  {/if}
-                </div>
-                <div class="text-micro text-textMuted font-mono truncate max-w-[180px] pl-4">
-                  {s.path}
-                </div>
-              </button>
-
-              <div class="flex items-center gap-1 shrink-0">
-                <!-- Same rule as the file tree: a flagged count shows amber
-                     with a tilde, even at 0/0 (an uncounted file). -->
-                {#if s.additions > 0 || s.deletions > 0 || churnTitle}
-                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-ok'}" title={churnTitle}>{churnTitle ? "~" : ""}+{s.additions}</span>
-                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-danger'}">-{s.deletions}</span>
-                {/if}
-
-                {#if s.is_staged}
-                  <button
-                    type="button"
-                    onclick={() => unstageFile(s.path)}
-                    title="Unstage"
-                    aria-label="Unstage"
-                    class="gp-icon-btn hover:text-warn"
-                    data-size="sm"
-                  >
-                    <Undo2 size={12} />
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    onclick={() => stageFile(s.path)}
-                    title="Stage"
-                    aria-label="Stage"
-                    class="gp-icon-btn hover:text-ok"
-                    data-size="sm"
-                  >
-                    <Check size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => discardFile(s.path)}
-                    title="Discard changes"
-                    aria-label="Discard changes"
-                    class="gp-icon-btn hover:text-danger"
-                    data-size="sm"
-                  >
-                    <Undo2 size={12} />
-                  </button>
-                {/if}
-              </div>
-            </div>
+          {#each statuses as s, i (statusKeys[i])}
+            {@render changeCard(s)}
           {/each}
         </div>
       {/if}
@@ -545,14 +491,8 @@
             <span class="text-micro text-textMuted font-mono truncate max-w-[200px]" title={selectedFile}>{selectedFile}</span>
             {#if activeFileStatus}
               {@const kind = classifyFileChange(activeFileStatus)}
-              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {kind === 'conflict'
-                ? 'bg-danger/15 text-danger'
-                : kind === 'staged'
-                  ? 'bg-ok/15 text-ok'
-                  : kind === 'untracked'
-                    ? 'bg-info/15 text-info'
-                    : 'bg-warn/15 text-warn'}">
-                {kind === "conflict" ? "Conflict" : kind === "staged" ? "Staged" : kind === "untracked" ? "Untracked" : "Modified"}
+              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {statusBadgeClass(kind)}">
+                {statusBadgeLabel(kind, true)}
               </span>
             {:else}
               <span class="px-1.5 py-0.5 text-micro font-semibold rounded bg-ok/15 text-ok">
@@ -629,3 +569,83 @@
     {/if}
   </div>
 </div>
+
+{#snippet changeCard(s: (typeof statuses)[number])}
+  {@const churnTitle = understatedChurnTitle(s)}
+  {@const isSelected = selectedFile === s.path}
+  {@const kind = classifyFileChange(s)}
+  <div
+    class="h-full p-2 rounded-xl border transition-colors flex items-center justify-between gap-2 {isSelected
+      ? 'border-accent bg-accent/10 shadow-xs'
+      : 'border-edgeSoft bg-surface/50 hover:border-border'}"
+  >
+    <button
+      type="button"
+      onclick={() => onSelectFile?.(s.path)}
+      class="flex-1 min-w-0 text-left cursor-pointer"
+    >
+      <div class="flex items-center gap-1.5 min-w-0">
+        <LanguageLogo filePath={s.path} size={12} class="shrink-0" />
+        <span class="px-1 py-0.2 text-micro font-semibold rounded {statusBadgeClass(kind)}">{statusBadgeLabel(kind)}</span>
+        <span class="min-w-0 text-xs font-medium text-textPrimary truncate">{formatPathParts(s.path).name}</span>
+        {#if agentByPath.get(s.path)}
+          {@const agent = agentByPath.get(s.path)!}
+          <span
+            class="gp-chip shrink-0"
+            data-kind="label"
+            data-tone={agent.working ? "accent" : "neutral"}
+            title="Edited by the Mavi thread “{agent.title}”"
+          >
+            <MessagesSquare size={9} aria-hidden="true" />{agent.working ? "Agent editing" : "Agent"}
+          </span>
+        {/if}
+      </div>
+      <div class="text-micro text-textMuted font-mono truncate max-w-[180px] pl-4">
+        {s.path}
+      </div>
+    </button>
+
+    <div class="flex items-center gap-1 shrink-0">
+      <!-- Same rule as the file tree: a flagged count shows amber
+           with a tilde, even at 0/0 (an uncounted file). -->
+      {#if s.additions > 0 || s.deletions > 0 || churnTitle}
+        <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-ok'}" title={churnTitle}>{churnTitle ? "~" : ""}+{s.additions}</span>
+        <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-danger'}">-{s.deletions}</span>
+      {/if}
+
+      {#if s.is_staged}
+        <button
+          type="button"
+          onclick={() => unstageFile(s.path)}
+          title="Unstage"
+          aria-label="Unstage"
+          class="gp-icon-btn hover:text-warn"
+          data-size="sm"
+        >
+          <Undo2 size={12} />
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={() => stageFile(s.path)}
+          title="Stage"
+          aria-label="Stage"
+          class="gp-icon-btn hover:text-ok"
+          data-size="sm"
+        >
+          <Check size={12} />
+        </button>
+        <button
+          type="button"
+          onclick={() => discardFile(s.path)}
+          title="Discard changes"
+          aria-label="Discard changes"
+          class="gp-icon-btn hover:text-danger"
+          data-size="sm"
+        >
+          <Undo2 size={12} />
+        </button>
+      {/if}
+    </div>
+  </div>
+{/snippet}

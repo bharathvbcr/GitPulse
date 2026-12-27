@@ -150,7 +150,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
 
         // Opus M1: Expose ONLY Deny and Deny & Stop on notifications — NEVER Approve.
         // Opus M5: Always post a visible notification; never use full-screen intents.
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(title)
             .setContentText(body)
@@ -160,9 +160,13 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
-            .addAction(0, "Deny", denyPendingIntent)
-            .addAction(0, "Deny & Stop", denyStopPendingIntent)
-            .build()
+        // A denial needs a ticket to name. Without one the buttons would do nothing.
+        if (ticketId.isNotEmpty()) {
+            builder
+                .addAction(0, "Deny", denyPendingIntent)
+                .addAction(0, "Deny & Stop", denyStopPendingIntent)
+        }
+        val notification = builder.build()
 
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(notificationId, notification)

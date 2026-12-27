@@ -1094,13 +1094,21 @@
   }
 
   function onScrollerDragOver(e: DragEvent) {
+    // A file dragged across the strip is not a repository tab being moved.
+    if (dragFrom === null) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
     const found = planAt(e);
     dropTarget = found ? { unit: unitKey(found.unit), before: found.before } : null;
   }
 
+  function onScrollerDragLeave(e: DragEvent) {
+    if (e.relatedTarget instanceof Node && scroller?.contains(e.relatedTarget)) return;
+    dropTarget = null;
+  }
+
   function onScrollerDrop(e: DragEvent) {
+    if (dragFrom === null) return;
     e.preventDefault();
     const found = planAt(e);
     const source = dragFrom;
@@ -1659,6 +1667,7 @@
         data-repo-strip-scroller
         role="presentation"
         ondragover={onScrollerDragOver}
+        ondragleave={onScrollerDragLeave}
         ondrop={onScrollerDrop}
         oncontextmenu={onStripContext}
       >

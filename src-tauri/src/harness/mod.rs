@@ -39,6 +39,8 @@ pub mod steward;
 
 #[cfg(all(test, unix))]
 mod concurrent_tests;
+#[cfg(all(test, unix))]
+mod not_used_tests;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -147,6 +149,32 @@ pub(crate) fn guard_command_allowing(
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
     judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
+}
+
+/// Records a review-gate refusal reached outside [`guard_command`] and returns
+/// the refusal it renders, as [`guard_command`] would have.
+///
+/// For the pull request merge gate, which learns the head branch a `gh pr
+/// merge` lands from its preflight rather than from the command line: the
+/// refusal is still a gate decision, so it is written to the ledger like one.
+pub(crate) fn record_review_refusal(
+    repo_path: &str,
+    argv: &[&str],
+    refused: &PolicyVerdict,
+) -> String {
+    let command = render_command(argv);
+    let address = settled(|| crate::ledger::bindings::repository_address(repo_path));
+    let action = crate::ledger::action_for_argv(argv);
+    record_gate(
+        repo_path,
+        address.as_ref().ok(),
+        &action,
+        &command,
+        serde_json::to_string(argv).ok(),
+        refused,
+        None,
+    );
+    refused.refusal()
 }
 
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
@@ -296,11 +324,16 @@ fn command_in_scope(
     command: &str,
     agent: bool,
 ) -> ScopedVerdict {
-    if let Some(protected) = command_protected_write_target(repo_path, command) {
+    if let Some(found) = command_protected_write_target(repo_path, command) {
+        // A file that was found says more than that not all could be checked.
+        let kind = match command_write_target(repo_path, command, &OWN_SETTINGS) {
+            Some(Found::File(_)) => WAYLODE_SETTINGS,
+            _ => found.kind(),
+        };
         return ScopedVerdict {
             bound: false,
             unscoped: None,
-            verdict: protected_agent_write_verdict(command, &protected),
+            verdict: protected_agent_write_verdict(command, kind),
         };
     }
     if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
@@ -354,7 +387,24 @@ fn command_in_scope(
             };
         }
     }
-    for (sibling_root, rewritten_cmd) in sibling_git_clauses(Path::new(repo_path), command) {
+    for entry in sibling_git_clauses(Path::new(repo_path), command) {
+        let (sibling_root, rewritten_cmd) = match entry {
+            SiblingGitClause::Judged(root, rewritten_cmd) => (root, rewritten_cmd),
+            SiblingGitClause::Subdirectory(clause) => {
+                if caller.bound {
+                    return ScopedVerdict {
+                        bound: true,
+                        unscoped: None,
+                        verdict: sibling_subdirectory_git_c_verdict(
+                            command,
+                            clause,
+                            &caller.verdict.task_id,
+                        ),
+                    };
+                }
+                continue;
+            }
+        };
         let Some(sib_str) = sibling_root.to_str() else {
             continue;
         };
@@ -823,16 +873,28 @@ fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
 /// (Cygwin as `/cygdrive/c/repo`) and rewrites it for a native program such as
 /// git; read as it stands it is a folder that does not exist.
 fn shell_dir(dir: &str, windows: bool) -> std::borrow::Cow<'_, str> {
-    if windows {
-        let rest = dir.strip_prefix("/cygdrive").unwrap_or(dir);
-        let mut parts = rest.splitn(3, '/');
-        if let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) {
-            if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
-                return format!("{drive}:/{}", path.unwrap_or_default()).into();
-            }
-        }
-    }
-    dir.into()
+    windows
+        .then(|| drive_path(dir.strip_prefix("/cygdrive").unwrap_or(dir)))
+        .flatten()
+        .map_or(dir.into(), Into::into)
+}
+
+/// `/c/repo` as `c:/repo`.
+fn drive_path(path: &str) -> Option<String> {
+    let mut parts = path.splitn(3, '/');
+    let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    (drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+        .then(|| format!("{drive}:/{}", path.unwrap_or_default()))
+}
+
+/// The paths below a drive that `path` names in one of the shells of Windows:
+/// Git Bash writes `/c`, Cygwin `/cygdrive/c` and WSL `/mnt/c`.
+fn drive_readings(path: &str) -> impl Iterator<Item = String> + '_ {
+    ["", "/cygdrive", "/mnt"]
+        .into_iter()
+        .filter_map(move |mount| drive_path(path.strip_prefix(mount)?))
 }
 
 /// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
@@ -1152,24 +1214,382 @@ fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<St
     }
 }
 
+/// How deeply nested a command body [`exact_shell_clauses`] still reads.
+const MAX_BODY_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClauseReading {
+    /// Read with substitutions, quotes and heredocs nested as the shell does.
+    Exact,
+    /// A piece [`split_shell_clauses`] cut; it may be text the shell never runs.
+    Split,
+    /// A command body nested past [`MAX_BODY_DEPTH`], not read further.
+    TooDeep,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellClause<'a> {
+    text: &'a str,
+    reading: ClauseReading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    /// `( … )` or `$( … )`, closed by its parenthesis.
+    Paren,
+    /// The whole text, or a backtick body: ends at `limit`.
+    Bounded,
+    /// The text of a heredoc the shell expands: no commands of its own, only
+    /// the substitutions in it.
+    HeredocText,
+}
+
+struct OpenBody {
+    kind: BodyKind,
+    quote: QuoteState,
+    start: usize,
+    limit: usize,
+    /// Where reading goes on once `limit` is reached.
+    resume: usize,
+    clause_start: usize,
+    /// Where a separator inside an unquoted nested body cut the clause, as
+    /// [`split_shell_clauses`] cuts it.
+    cut: Option<usize>,
+}
+
+impl OpenBody {
+    fn new(kind: BodyKind, start: usize, limit: usize, resume: usize) -> Self {
+        Self {
+            kind,
+            quote: QuoteState::None,
+            start,
+            limit,
+            resume,
+            clause_start: start,
+            cut: None,
+        }
+    }
+}
+
+struct Heredoc {
+    delimiter: String,
+    /// `<<'EOF'`, `<<"EOF"` or `<<\EOF`: the shell expands nothing in the text.
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+/// The heredoc whose `<<` is at `at`, and the index behind its delimiter.
+fn heredoc_at(text: &str, at: usize, limit: usize) -> Option<(Heredoc, usize)> {
+    let bytes = &text.as_bytes()[..limit];
+    let mut i = at + 2;
+    let strip_tabs = bytes.get(i) == Some(&b'-');
+    i += usize::from(strip_tabs);
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    let mut delimiter = Vec::new();
+    let mut quoted = false;
+    let mut quote = None;
+    while let Some(&b) = bytes.get(i) {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => delimiter.push(b),
+            None => match b {
+                b'\'' | b'"' => {
+                    quoted = true;
+                    quote = Some(b);
+                }
+                b'\\' => {
+                    quoted = true;
+                    i += 1;
+                    delimiter.extend(bytes.get(i));
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+                | b'`' => break,
+                _ => delimiter.push(b),
+            },
+        }
+        i += 1;
+    }
+    let delimiter = String::from_utf8(delimiter).ok()?;
+    (quoted || !delimiter.is_empty()).then_some((
+        Heredoc {
+            delimiter,
+            quoted,
+            strip_tabs,
+        },
+        i.min(limit),
+    ))
+}
+
+/// Where the heredoc text starting at `from` ends, and the end of its
+/// delimiter line. None when no line closes it: what follows is then read as
+/// commands rather than dropped.
+fn heredoc_text_end(
+    text: &str,
+    from: usize,
+    limit: usize,
+    heredoc: &Heredoc,
+) -> Option<(usize, usize)> {
+    let mut at = from;
+    for line in text[from..limit].split('\n') {
+        let mut shown = line.strip_suffix('\r').unwrap_or(line);
+        if heredoc.strip_tabs {
+            shown = shown.trim_start_matches('\t');
+        }
+        if shown == heredoc.delimiter {
+            return Some((at, at + line.len()));
+        }
+        at += line.len() + 1;
+    }
+    None
+}
+
+/// Every clause the shell runs from `text`, in order: those written plainly
+/// and those of the command bodies they embed. A body is an unquoted subshell
+/// `( … )`, or a substitution `$( … )` or `` ` … ` ``, unquoted, inside double
+/// quotes or in the text of a heredoc with an unquoted delimiter. The shell
+/// runs each in the clause's own directory, so a `git -C` in one reaches the
+/// same checkout as one written plainly. Comments and other heredoc text are
+/// not commands and are left out.
+fn exact_shell_clauses(text: &str) -> Vec<ShellClause<'_>> {
+    fn end_clause<'a>(
+        text: &'a str,
+        body: &OpenBody,
+        depth: usize,
+        end: usize,
+        out: &mut Vec<ShellClause<'a>>,
+    ) {
+        if body.kind == BodyKind::HeredocText || depth > MAX_BODY_DEPTH {
+            return;
+        }
+        let clause = text[body.clause_start..body.cut.unwrap_or(end)].trim();
+        if !clause.is_empty() {
+            out.push(ShellClause {
+                text: clause,
+                reading: ClauseReading::Exact,
+            });
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut heredocs: Vec<Heredoc> = Vec::new();
+    let mut open = vec![OpenBody::new(
+        BodyKind::Bounded,
+        0,
+        bytes.len(),
+        bytes.len(),
+    )];
+    let mut i = 0usize;
+    loop {
+        let depth = open.len();
+        let Some(body) = open.last_mut() else {
+            break;
+        };
+        let limit = body.limit;
+        let closes = i < limit
+            && bytes[i] == b')'
+            && body.kind == BodyKind::Paren
+            && body.quote == QuoteState::None;
+        if i >= limit || closes {
+            let end = i.min(limit);
+            let next = if closes { i + 1 } else { body.resume };
+            end_clause(text, body, depth, end, &mut out);
+            if depth == MAX_BODY_DEPTH + 1 {
+                out.push(ShellClause {
+                    text: &text[body.start..end],
+                    reading: ClauseReading::TooDeep,
+                });
+            }
+            open.pop();
+            i = next;
+            continue;
+        }
+
+        let b = bytes[i];
+        let next = bytes[..limit].get(i + 1).copied();
+        if matches!(body.quote, QuoteState::Single | QuoteState::AnsiC) {
+            if b == b'\\' && body.quote == QuoteState::AnsiC {
+                i += 1;
+            } else if b == b'\'' {
+                body.quote = QuoteState::None;
+            }
+            i += 1;
+            continue;
+        }
+        let plain = body.quote == QuoteState::None && body.kind != BodyKind::HeredocText;
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if (b == b'$' && next == Some(b'(')) || (plain && b == b'(') {
+            let start = i + if b == b'$' { 2 } else { 1 };
+            open.push(OpenBody::new(BodyKind::Paren, start, limit, limit));
+            i = start;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut end = start;
+            while end < limit && bytes[end] != b'`' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(limit);
+            let resume = (end + 1).min(limit);
+            open.push(OpenBody::new(BodyKind::Bounded, start, end, resume));
+            i = start;
+            continue;
+        }
+        if b == b'"' && body.kind != BodyKind::HeredocText {
+            body.quote = if plain {
+                QuoteState::Double
+            } else {
+                QuoteState::None
+            };
+        }
+        if !plain {
+            i += 1;
+            continue;
+        }
+
+        let prev = (i > body.start).then(|| bytes[i - 1]);
+        let comment = b == b'#'
+            && prev.is_none_or(|p| p.is_ascii_whitespace() || matches!(p, b';' | b'|' | b'&'));
+        let separator = match b {
+            b';' | b'\n' => true,
+            // `>|`, `>&`, `<&` and `&>` are redirections.
+            b'|' => prev != Some(b'>'),
+            b'&' => !matches!(prev, Some(b'>' | b'<')) && next != Some(b'>'),
+            _ => comment,
+        };
+        if separator {
+            end_clause(text, &open[depth - 1], depth, i, &mut out);
+            for outer in open[..depth - 1].iter_mut().rev() {
+                if outer.quote != QuoteState::None || outer.kind == BodyKind::HeredocText {
+                    break;
+                }
+                outer.cut.get_or_insert(i);
+            }
+            i = if comment {
+                text[i..limit].find('\n').map_or(limit, |at| i + at)
+            } else {
+                i + 1
+            };
+            let mut texts = Vec::new();
+            if b == b'\n' {
+                for heredoc in heredocs.drain(..) {
+                    if let Some((end, resume)) = heredoc_text_end(text, i, limit, &heredoc) {
+                        if !heredoc.quoted {
+                            texts.push((i, end));
+                        }
+                        // The next heredoc's text starts on the line after.
+                        i = (resume + 1).min(limit);
+                    }
+                }
+            }
+            let body = &mut open[depth - 1];
+            body.clause_start = i;
+            body.cut = None;
+            // Each text hands on to the next one, the last to the clause behind.
+            for (start, end) in texts.into_iter().rev() {
+                open.push(OpenBody::new(BodyKind::HeredocText, start, end, i));
+                i = start;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                body.quote = if prev == Some(b'$') {
+                    QuoteState::AnsiC
+                } else {
+                    QuoteState::Single
+                };
+            }
+            b'<' if next == Some(b'<') => {
+                if bytes[..limit].get(i + 2) == Some(&b'<') {
+                    i += 3;
+                    continue;
+                }
+                if let Some((heredoc, behind)) = heredoc_at(text, i, limit) {
+                    heredocs.push(heredoc);
+                    i = behind;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let base = text.as_ptr() as usize;
+    out.sort_by_key(|clause| {
+        let start = clause.text.as_ptr() as usize - base;
+        (start, std::cmp::Reverse(clause.text.len()))
+    });
+    out
+}
+
+/// The clauses [`exact_shell_clauses`] reads, then the pieces only
+/// [`split_shell_clauses`] finds, such as the lines of a script fed to a shell
+/// through a heredoc.
+fn shell_clauses_with_embedded(command: &str) -> Vec<ShellClause<'_>> {
+    let mut out = exact_shell_clauses(command);
+    let exact: std::collections::HashSet<&str> = out.iter().map(|clause| clause.text).collect();
+    let split: Vec<_> = split_shell_clauses(command)
+        .into_iter()
+        .filter(|piece| !exact.contains(piece))
+        .map(|text| ShellClause {
+            text,
+            reading: ClauseReading::Split,
+        })
+        .collect();
+    out.extend(split);
+    out
+}
+
 /// Whether one clause carries a `-C` that no located git invocation accounts
 /// for. `in_script` is true for a clause read out of a string an evaluator
 /// runs, where even a located `git -C` is refused: [`sibling_git_clauses`]
 /// resolves the target of a clause it can see, not one inside a string.
-fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> bool {
+fn clause_has_unresolved_git_c(clause: ShellClause<'_>, in_script: bool, depth: usize) -> bool {
+    let ShellClause {
+        text: clause,
+        reading,
+    } = clause;
+    if reading == ClauseReading::TooDeep {
+        // Refused when it could name git or a `-C`, rather than left unread.
+        let lower = clause.to_ascii_lowercase();
+        return lower.contains("git") || lower.contains("-c");
+    }
     let tokens = scan_shell_tokens(clause);
     if locate_git(&tokens).is_some() {
         return parse_git_invocation(clause).is_some_and(|inv| in_script || inv.dir_overrides);
     }
     // Unquoted words only: a quoted "git -C" is text being searched for or
-    // printed, not a command.
+    // printed, not a command. A command word that expands (`$GIT`, `"$GIT"`,
+    // `${GIT:-git}`, `$(which git)`) may be git once the shell has run it, so
+    // it arms the scan as an unquoted git word does. Not in a piece that may
+    // be heredoc text.
+    let cmd_pos = command_position(&tokens);
+    let expanding_cmd = reading == ClauseReading::Exact
+        && tokens
+            .get(cmd_pos)
+            .is_some_and(|tok| tok.expands && tok.raw.contains(['$', '`']));
     let mut seen_git = false;
     let mut seen_dir_env = false;
     // A bare `-C` was read after git; the next word says whether it is a
     // search's context flag (`-C 3`) or git's -C aimed at a directory.
     let mut bare_c = false;
     let mut bare_small_c = false;
-    for tok in tokens.iter().filter(|tok| !tok.is_redirect) {
+    for (idx, tok) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, tok)| !tok.is_redirect)
+    {
+        if expanding_cmd && idx == cmd_pos {
+            seen_git = true;
+            continue;
+        }
         if tok.quoted {
             if bare_c {
                 return true;
@@ -1244,7 +1664,7 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
         return false;
     };
     depth >= MAX_SCRIPT_DEPTH
-        || split_shell_clauses(&script)
+        || shell_clauses_with_embedded(&script)
             .into_iter()
             .any(|inner| clause_has_unresolved_git_c(inner, true, depth + 1))
 }
@@ -1266,9 +1686,10 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
 /// search context flag, accepting that a git `-C` aimed at a directory named
 /// only with digits, behind an unknown wrapper, is not caught.
 fn unresolved_git_c(command: &str) -> Option<&str> {
-    split_shell_clauses(command)
+    shell_clauses_with_embedded(command)
         .into_iter()
-        .find(|clause| clause_has_unresolved_git_c(clause, false, 0))
+        .find(|clause| clause_has_unresolved_git_c(*clause, false, 0))
+        .map(|clause| clause.text)
 }
 
 fn unresolved_git_c_verdict(command: &str, clause: &str, task_id: &str) -> PolicyVerdict {
@@ -1297,6 +1718,24 @@ fn unresolved_git_c_verdict(command: &str, clause: &str, task_id: &str) -> Polic
     }
 }
 
+/// The refusal for a `git -C` that lands in a subdirectory of another
+/// registered worktree. Dropping the `-C` to ask that worktree's scope would
+/// re-anchor the command's relative paths at its root, so the command is
+/// refused rather than judged as a different one.
+fn sibling_subdirectory_git_c_verdict(command: &str, clause: &str, task_id: &str) -> PolicyVerdict {
+    let shown: String = clause.trim().chars().take(120).collect();
+    PolicyVerdict {
+        reason: format!(
+            "`-C` in `{shown}` points inside another worktree but not at its root, so the \
+             command cannot be judged against that worktree's task scope."
+        ),
+        detail: "GitPulse refused before asking the harness: point `git -C` at the worktree \
+                 root and name paths relative to it."
+            .to_string(),
+        ..unresolved_git_c_verdict(command, clause, task_id)
+    }
+}
+
 pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command: &str) -> bool {
     let (Ok(canon_cwd), Ok(canon_root)) = (cwd.canonicalize(), repo_root.canonicalize()) else {
         return false;
@@ -1304,7 +1743,14 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
     if canon_cwd == canon_root {
         return false;
     }
-    for clause in split_shell_clauses(command) {
+    // A directory inside the caller's own checkout is no worktree to this
+    // reader, as before; one inside another registered worktree is that
+    // worktree's.
+    let resolve = |from: &Path, val: &str| {
+        crate::repository_trust::resolve_registered_worktree_containing(&canon_root, from, val)
+            .filter(|next| next.target == next.root || next.root != canon_root)
+    };
+    for ShellClause { text: clause, .. } in shell_clauses_with_embedded(command) {
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
@@ -1318,48 +1764,58 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
                 break;
             }
             if Path::new(&val).is_absolute() {
-                if let Some(next) =
-                    crate::repository_trust::resolve_registered_worktree(&cur_root, &val)
-                {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+                if let Some(next) = resolve(&cur_root, &val) {
+                    cur_root = next.target.clone();
+                    cur_cwd = next.target;
                     continue;
                 }
                 break;
             }
-            let via_root = crate::repository_trust::resolve_registered_worktree(&cur_root, &val);
-            let via_cwd = cur_cwd
-                .join(&val)
-                .to_str()
-                .and_then(|p| crate::repository_trust::resolve_registered_worktree(&cur_root, p));
-            if via_root != via_cwd {
+            let via_root = resolve(&cur_root, &val);
+            let via_cwd = resolve(&cur_cwd, &val);
+            if via_root.as_ref().map(|next| &next.root) != via_cwd.as_ref().map(|next| &next.root) {
                 return true;
             }
-            match via_root {
-                Some(next) => {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+            match (via_root, via_cwd) {
+                (Some(by_root), Some(by_cwd)) => {
+                    cur_root = by_root.target;
+                    cur_cwd = by_cwd.target;
                 }
-                None => break,
+                _ => break,
             }
         }
     }
     false
 }
 
-fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, String)> {
+/// One `git -C` clause that leaves the caller's checkout for another
+/// registered worktree.
+enum SiblingGitClause<'a> {
+    /// `-C` resolves to the worktree's root: the root, and the clause with the
+    /// `-C` dropped, to be judged against that worktree's scope.
+    Judged(PathBuf, String),
+    /// `-C` lands in a subdirectory of the worktree. Dropping it would
+    /// re-anchor the clause's relative paths at the root, so the clause is
+    /// refused for a bound caller instead of judged as a different command.
+    Subdirectory(&'a str),
+}
+
+fn sibling_git_clauses<'a>(caller_root: &Path, command: &'a str) -> Vec<SiblingGitClause<'a>> {
     let Ok(canon_caller) = caller_root.canonicalize() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for clause in split_shell_clauses(command) {
+    for ShellClause { text: clause, .. } in shell_clauses_with_embedded(command) {
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
         if inv.dir_overrides {
             continue;
         }
+        // Each `-C` is read from the directory the one before it left git in,
+        // which may be a subdirectory (`-C ../wt-b/src -C ..`).
         let mut cur = canon_caller.clone();
+        let mut cur_dir = canon_caller.clone();
         let mut omit = vec![false; inv.tokens.len()];
         let mut resolved_all = true;
         for (flag_idx, val_idx, val, expands) in &inv.c_args {
@@ -1367,7 +1823,11 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
                 resolved_all = false;
                 break;
             }
-            let Some(next) = crate::repository_trust::resolve_registered_worktree(&cur, val) else {
+            let Some(next) = crate::repository_trust::resolve_registered_worktree_containing(
+                &canon_caller,
+                &cur_dir,
+                val,
+            ) else {
                 resolved_all = false;
                 break;
             };
@@ -1375,9 +1835,14 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             if let Some(vi) = val_idx {
                 omit[*vi] = true;
             }
-            cur = next;
+            cur = next.root;
+            cur_dir = next.target;
         }
         if !resolved_all || cur == canon_caller {
+            continue;
+        }
+        if cur_dir != cur {
+            out.push(SiblingGitClause::Subdirectory(clause));
             continue;
         }
         let mut idx = 0usize;
@@ -1399,7 +1864,7 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             .filter_map(|(i, tok)| if omit[i] { None } else { Some(tok.raw) })
             .collect();
         if !rewritten.is_empty() {
-            out.push((cur, rewritten.join(" ")));
+            out.push(SiblingGitClause::Judged(cur, rewritten.join(" ")));
         }
     }
     out
@@ -1418,8 +1883,8 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
 /// fence, and the file tools run far more often than anything else an agent
 /// does; asking would add a sidecar round trip to every edit for an answer
 /// (`task.absent`, demoted) that cannot change what the hook says.
-/// The rule an agent write to `.git/hooks/*`, `.mcp.json`, or
-/// `.claude/settings*.json` is refused under.
+/// The rule an agent write to `.git/hooks/*`, `.mcp.json`,
+/// `.claude/settings*.json` or `.codex` is refused under.
 pub(crate) const SECURITY_PROTECTED_PATH: &str = "security.protected_path";
 
 fn normalize_slash_components(path: &Path) -> Vec<String> {
@@ -1563,6 +2028,11 @@ const BRACE_EXPANSION_MAX_WORDS: usize = 256;
 const PROTECTED_KIND_UNCHECKABLE_BRACES: &str =
     "a brace pattern too large to check against the protected paths";
 
+/// The reason given for a command past [`MAX_ARRIVALS`] or [`MAX_FOLDER_BYTES`].
+const PROTECTED_KIND_TOO_MANY_ARRIVALS: &str =
+    "more copied or moved files, or a longer folder path, than can be checked against the \
+     protected paths";
+
 /// The words the shell's brace expansion makes of `word`, done on the whole word so that a
 /// group spanning a `/` (`.git/{hooks/pre-commit,y}`, `{.git/hooks,foo}/x`) is read as the
 /// paths it becomes. A sequence group (`{a..c}`, `{1..3}`) becomes `*`, which covers every
@@ -1697,12 +2167,301 @@ fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
     None
 }
 
+/// What a refused write to Waylode's own settings is called.
+const WAYLODE_SETTINGS: &str = "Waylode's own settings";
+
+/// Files in Waylode's data folders that say what an agent may do or spend, or
+/// where its work runs: `tools.json` (tool families, custom launchers, agent
+/// permissions), isolation, spend limits, task sources and runners. `policy.json`
+/// is judged beside them.
+const WAYLODE_SETTINGS_FILES: [&str; 6] = [
+    "tools.json",
+    "isolation-policy.json",
+    "spend-breakers.json",
+    "external-sources.json",
+    "runners.json",
+    "cloud-vms.json",
+];
+
+/// Folders there of what the person has approved or trusts.
+const WAYLODE_APPROVAL_FOLDERS: [&str; 5] = [
+    "repository-trust-v1",
+    "worktree-hook-approvals-v1",
+    "runner-approvals-v1",
+    "runner-ssh-configs",
+    "runner-known-hosts",
+];
+
+/// The folders a `waylode` or `gitpulse` data folder stands directly in, as a
+/// path or a command line spells them. `.local/state` is judged beside them.
+const WAYLODE_FOLDER_PARENTS: [&str; 12] = [
+    "application support",
+    ".config",
+    "roaming",
+    "programdata",
+    "etc",
+    "$appdata",
+    "${appdata}",
+    "%appdata%",
+    "$xdg_config_home",
+    "${xdg_config_home}",
+    "$xdg_state_home",
+    "${xdg_state_home}",
+];
+
+/// How a component of a path is held against a name: as it is written, or as
+/// the pattern a shell would expand.
+type NameMatch = fn(&str, &str) -> bool;
+
+/// Whether `parts` name one of Waylode's own settings: by the usual names of its
+/// data folders, by the variables that move them, or by where this process finds
+/// them now (`WAYLODE_HOME`, the folder overrides and `WAYLODE_TOOL_CONFIG`).
+fn waylode_settings_target(parts: &[String], is: NameMatch) -> Option<&'static str> {
+    if names_the_tool_config(parts) {
+        return Some(WAYLODE_SETTINGS);
+    }
+    let file = |part: &String| {
+        WAYLODE_SETTINGS_FILES.iter().any(|name| is(part, name)) || is(part, "policy.json")
+    };
+    let folder = |part: &String| WAYLODE_APPROVAL_FOLDERS.iter().any(|name| is(part, name));
+    // Cheap first: most paths name none of these, and the rest reads the disk.
+    if !parts.iter().any(folder) && !parts.last().is_some_and(file) {
+        return None;
+    }
+    // A folder's own name is compared as written: `*` would stand for any of
+    // them, in any project. See `led_by_pattern` for patterns there.
+    let literal = |part: &str, name: &str| part.eq_ignore_ascii_case(name);
+    let inside = |end: usize| match parts.get(end..).unwrap_or_default() {
+        [name] => file(name) || folder(name),
+        [managed, name] if is(managed, "managed") => is(name, "policy.json"),
+        [name, ..] => folder(name),
+        [] => false,
+    };
+    let spelled = (0..parts.len()).any(|at| {
+        let part = &parts[at];
+        let variable = |name: &str| {
+            part.eq_ignore_ascii_case(&format!("${name}"))
+                || part.eq_ignore_ascii_case(&format!("${{{name}}}"))
+        };
+        if variable("WAYLODE_CONFIG_DIR") || variable("WAYLODE_STATE_DIR") {
+            return inside(at + 1);
+        }
+        if variable("WAYLODE_HOME") {
+            return parts
+                .get(at + 1)
+                .is_some_and(|next| is(next, "config") || is(next, "state"))
+                && inside(at + 2);
+        }
+        let named = |name: &str| {
+            literal(part, name)
+                || (at > 0 && parts[at - 1].starts_with(['$', '%']) && is(part, name))
+        };
+        let waylode = named("waylode") || named("gitpulse");
+        let parent = |back: usize, name: &str| at >= back && literal(&parts[at - back], name);
+        waylode
+            && (WAYLODE_FOLDER_PARENTS.iter().any(|name| parent(1, name))
+                || (parent(2, ".local") && parent(1, "state")))
+            && inside(at + 1)
+    });
+    let found_now = || {
+        [
+            crate::path_layout::config_dir(),
+            crate::path_layout::state_dir(),
+            crate::tool_config::legacy_config_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir| spellings_of(&dir))
+        .any(|dir| starts_with_ignoring_case(parts, &dir) && inside(dir.len()))
+    };
+    (spelled || found_now() || led_by_pattern(parts, is, &inside)).then_some(WAYLODE_SETTINGS)
+}
+
+/// Whether a pattern in `parts` can expand into a data folder: only where what
+/// is written before it is the beginning of that folder's path. So
+/// `~/.config/way*/tools.json` can, and `dist/*/*/*` in a project cannot.
+fn led_by_pattern(parts: &[String], is: NameMatch, inside: &dyn Fn(usize) -> bool) -> bool {
+    let fixed = parts.iter().position(|part| part.contains(['*', '?', '[']));
+    // A pattern from the first component on has no beginning to go by.
+    if fixed.is_none_or(|at| at == 0) {
+        return false;
+    }
+    data_folders().iter().any(|folder| {
+        parts.len() > folder.len()
+            && parts.iter().zip(folder).all(|(part, name)| is(part, name))
+            && inside(folder.len())
+    })
+}
+
+/// Where Waylode's data folders are or may be: as this process finds them, and
+/// by the usual paths under the home folder however it is written.
+fn data_folders() -> Vec<Vec<String>> {
+    let mut folders: Vec<Vec<String>> = [
+        crate::path_layout::config_dir(),
+        crate::path_layout::state_dir(),
+        crate::tool_config::legacy_config_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|dir| spellings_of(&dir))
+    .collect();
+    let home = crate::env_compat::absolute_base(std::env::var_os("HOME"));
+    let homes = ["~", "$HOME", "${HOME}"]
+        .into_iter()
+        .map(|written| vec![written.to_owned()])
+        .chain(home.map(|home| normalize_slash_components(&home)));
+    for home in homes {
+        for below in [
+            &["Library", "Application Support"][..],
+            &[".config"],
+            &[".local", "state"],
+        ] {
+            for name in ["waylode", "gitpulse"] {
+                let mut folder = home.clone();
+                folder.extend(below.iter().map(|part| (*part).to_owned()));
+                folder.push(name.to_owned());
+                folders.push(folder);
+            }
+        }
+    }
+    folders
+}
+
+/// Whether `parts` are the settings file a variable points Waylode at, whatever
+/// it is called.
+fn names_the_tool_config(parts: &[String]) -> bool {
+    use crate::tool_config::{LEGACY_TOOL_CONFIG_ENV, TOOL_CONFIG_ENV};
+    let written = parts.last().is_some_and(|last| {
+        [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV]
+            .iter()
+            .any(|name| *last == format!("${name}") || *last == format!("${{{name}}}"))
+    });
+    written
+        || (std::env::var_os(TOOL_CONFIG_ENV)
+            .or_else(|| std::env::var_os(LEGACY_TOOL_CONFIG_ENV))
+            .is_some()
+            && crate::tool_config::config_path().is_ok_and(|path| {
+                spellings_of(&path)
+                    .iter()
+                    .any(|file| file.len() == parts.len() && starts_with_ignoring_case(parts, file))
+            }))
+}
+
+/// `path` as written and with its links followed, each as components.
+fn spellings_of(path: &Path) -> [Vec<String>; 2] {
+    [
+        normalize_slash_components(path),
+        normalize_slash_components(&resolve_existing_prefix_and_tail(path)),
+    ]
+}
+
+fn starts_with_ignoring_case(parts: &[String], prefix: &[String]) -> bool {
+    parts.len() >= prefix.len()
+        && parts
+            .iter()
+            .zip(prefix)
+            .all(|(part, expected)| part.eq_ignore_ascii_case(expected))
+}
+
+/// The refusal of a write to Waylode's own settings by a file tool, wherever the
+/// file is: they lie outside every checkout, where nothing else looks.
+pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<PolicyVerdict> {
+    (protected_target_by(cwd, file_path, own_settings_target) == Some(WAYLODE_SETTINGS))
+        .then(|| protected_agent_write_verdict(file_path, WAYLODE_SETTINGS))
+}
+
+/// [`waylode_settings_write`] for a command line: whether any file it writes is
+/// one of them, whatever else it writes. A line past the bounds on the check is
+/// refused.
+pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<PolicyVerdict> {
+    let kind = match command_write_target(cwd, command, &OWN_SETTINGS)? {
+        Found::File(_) => WAYLODE_SETTINGS,
+        Found::Unchecked(why) => why,
+    };
+    Some(protected_agent_write_verdict(command, kind))
+}
+
+/// Why a command line is refused.
+enum Found {
+    /// It writes this protected file, or takes it away.
+    File(String),
+    /// It is past a bound on the check.
+    Unchecked(&'static str),
+}
+
+impl Found {
+    fn kind(&self) -> &str {
+        match self {
+            Self::File(word) => word,
+            Self::Unchecked(why) => why,
+        }
+    }
+}
+
+/// Names what a path, as components, is protected as. The flag says that they
+/// start at the repository's root.
+type Judge = fn(&[String], bool) -> Option<&'static str>;
+
+/// Which files a command line is searched for.
+struct Protected {
+    /// For a word taken as it is written.
+    written: Judge,
+    /// For a word whose pattern characters the shell expands.
+    in_command: Judge,
+}
+
+const EVERY_PROTECTED: Protected = Protected {
+    written: components_match_protected_target,
+    in_command: command_word_target,
+};
+
+/// Only Waylode's own settings.
+const OWN_SETTINGS: Protected = Protected {
+    written: own_settings_target,
+    in_command: |parts, repo_relative| {
+        own_settings_target(parts, repo_relative).or_else(|| own_settings_pattern(parts))
+    },
+};
+
+impl Protected {
+    fn find_written(&self, repo_path: &str, word: &str) -> Option<Found> {
+        Self::find(repo_path, word, self.written)
+    }
+
+    fn find_in_command(&self, repo_path: &str, word: &str) -> Option<Found> {
+        Self::find(repo_path, word, self.in_command)
+    }
+
+    fn find(repo_path: &str, word: &str, judge: Judge) -> Option<Found> {
+        Some(match protected_target_by(repo_path, word, judge)? {
+            why @ PROTECTED_KIND_UNCHECKABLE_BRACES => Found::Unchecked(why),
+            _ => Found::File(word.to_string()),
+        })
+    }
+}
+
+fn own_settings_target(parts: &[String], _repo_relative: bool) -> Option<&'static str> {
+    waylode_settings_target(parts, |part, name| part.eq_ignore_ascii_case(name))
+}
+
+/// [`own_settings_target`] for `parts` with `*`, `?` or `[` in them.
+fn own_settings_pattern(parts: &[String]) -> Option<&'static str> {
+    parts
+        .iter()
+        .any(|part| part.contains(['*', '?', '[']))
+        .then(|| waylode_settings_target(parts, shell_pattern_matches))
+        .flatten()
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
 ) -> Option<&'static str> {
     if parts.is_empty() {
         return None;
+    }
+    if let Some(hit) = own_settings_target(parts, repo_relative) {
+        return Some(hit);
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
@@ -1722,6 +2481,21 @@ fn components_match_protected_target(
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return Some(".mcp.json");
+    }
+    // Codex's folder in the repository, and elsewhere its configuration and
+    // hooks: Codex keeps worktrees under `~/.codex`, whose files are not its
+    // settings.
+    let codex = |part: &String| part.eq_ignore_ascii_case(".codex");
+    if repo_relative && parts.iter().any(codex) {
+        return Some(".codex");
+    }
+    for win in parts.windows(2) {
+        if codex(&win[0])
+            && (win[1].eq_ignore_ascii_case("config.toml")
+                || win[1].eq_ignore_ascii_case("hooks.json"))
+        {
+            return Some(".codex");
+        }
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
@@ -1751,25 +2525,31 @@ fn components_match_protected_target(
     None
 }
 
+/// Whether the repository-relative `path` is one of agents' settings files:
+/// what the command check keeps agents from writing.
+pub(crate) fn is_agent_settings_path(path: &str) -> bool {
+    let parts: Vec<String> = path.split('/').map(str::to_owned).collect();
+    components_match_protected_target(&parts, true).is_some()
+}
+
 fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'static str> {
     protected_target_by(repo_path, file_path, components_match_protected_target)
 }
 
-/// [`is_protected_agent_write_path`] for a word of a command line, where the
+/// [`components_match_protected_target`] for a word of a command line, where the
 /// shell expands pattern characters: a pattern that could name a protected file
 /// is one too. A path given to a file tool is taken as written.
-fn is_protected_command_target(repo_path: &str, word: &str) -> Option<&'static str> {
-    protected_target_by(repo_path, word, |parts, repo_relative| {
-        components_match_protected_target(parts, repo_relative)
-            .or_else(|| pattern_reaches_protected_target(parts, repo_relative))
-    })
+fn command_word_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
+    components_match_protected_target(parts, repo_relative)
+        .or_else(|| pattern_reaches_protected_target(parts, repo_relative))
 }
 
 /// The protected files a pattern is held against, by folder: those the programs
 /// read, fewer than the names a literal path is refused under. Git's hooks,
 /// where any name counts, are judged apart.
-const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 4] = [
+const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 5] = [
     (".claude", &["settings.json", "settings.local.json"]),
+    (".codex", &["config.toml", "hooks.json"]),
     (
         ".waylode",
         &[
@@ -1788,6 +2568,9 @@ const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 4] = [
 /// pattern deeper in one of the named folders reaches none of its files.
 fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
     let is_pattern = |part: &String| part.contains(['*', '?', '[']);
+    if let Some(hit) = own_settings_pattern(parts) {
+        return Some(hit);
+    }
     let hooks = parts.windows(2).position(|pair| {
         shell_pattern_matches(&pair[0], ".git") && shell_pattern_matches(&pair[1], "hooks")
     });
@@ -1962,11 +2745,7 @@ fn bracket_end(pattern: &[char], open: usize) -> Option<usize> {
     None
 }
 
-fn protected_target_by(
-    repo_path: &str,
-    file_path: &str,
-    judge: fn(&[String], bool) -> Option<&'static str>,
-) -> Option<&'static str> {
+fn protected_target_by(repo_path: &str, file_path: &str, judge: Judge) -> Option<&'static str> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -1987,14 +2766,27 @@ fn protected_target_by(
 }
 
 /// [`protected_target_by`] for one word whose braces, if any, are literal.
-fn protected_word_by(
-    repo_path: &str,
-    trimmed: &str,
-    judge: fn(&[String], bool) -> Option<&'static str>,
-) -> Option<&'static str> {
+fn protected_word_by(repo_path: &str, trimmed: &str, judge: Judge) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
-    let raw_path = Path::new(&normalized_raw);
+    // Which shell reads the word is not known, and as it is written it can name
+    // a folder too. Every place it may mean is judged.
+    cfg!(windows)
+        .then(|| {
+            drive_readings(&normalized_raw)
+                .find_map(|meant| protected_path_by(repo_path, &meant, judge))
+        })
+        .flatten()
+        .or_else(|| protected_path_by(repo_path, &normalized_raw, judge))
+}
+
+/// [`protected_word_by`] for a path with forward slashes only.
+fn protected_path_by(repo_path: &str, written: &str, judge: Judge) -> Option<&'static str> {
     let repo = Path::new(repo_path);
+    // On Windows a path can start at the root of the repository's drive without
+    // naming the drive. It is no path below the repository.
+    let rooted = Path::new(written);
+    let on_drive = (rooted.has_root() && !rooted.is_absolute()).then(|| repo.join(rooted));
+    let raw_path = on_drive.as_deref().unwrap_or(rooted);
 
     let joined = if raw_path.is_absolute() {
         raw_path.to_path_buf()
@@ -2053,24 +2845,46 @@ fn protected_word_by(
 }
 
 fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
+    let who = if kind == WAYLODE_SETTINGS {
+        ". A person changes them, in Settings > Agents or by editing the file themselves"
+    } else {
+        ""
+    };
+    let instead = match kind {
+        PROTECTED_KIND_UNCHECKABLE_BRACES => Some("Write the names out"),
+        PROTECTED_KIND_TOO_MANY_ARRIVALS => Some("Split the command, or use a shorter path"),
+        _ => None,
+    };
+    let (reason, detail) = match instead {
+        Some(instead) => (
+            format!("Refusing agent write that has {kind}. {instead}: `{target}`"),
+            "Waylode refuses an automated write that it cannot check in full.".to_string(),
+        ),
+        None => (
+            format!(
+                "Refusing agent write to protected configuration/hook surface ({kind}): \
+                 `{target}`{who}"
+            ),
+            format!(
+                "GitPulse blocks automated writes to `{kind}` to prevent hook or MCP/settings \
+                 escalation."
+            ),
+        ),
+    };
     PolicyVerdict {
         status: PolicyStatus::Blocked,
         checked: true,
         target: target.to_string(),
         rule: SECURITY_PROTECTED_PATH.to_string(),
         severity: "hard".to_string(),
-        reason: format!(
-            "Refusing agent write to protected configuration/hook surface ({kind}): `{target}`"
-        ),
+        reason,
         demoted: String::new(),
         grant_id: String::new(),
         granted_by: String::new(),
         widened: String::new(),
         degraded: Vec::new(),
         task_id: String::new(),
-        detail: format!(
-            "GitPulse blocks automated writes to `{kind}` to prevent hook or MCP/settings escalation."
-        ),
+        detail,
         detail_code: "protected_path".to_string(),
     }
 }
@@ -2116,12 +2930,14 @@ fn sed_file_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     files
 }
 
+/// The first file `clause` writes or takes away that is one of `files`.
 fn clause_protected_write_target(
     repo_path: &str,
     clause: &str,
     depth: usize,
     arrivals: &mut usize,
-) -> Option<String> {
+    files: &Protected,
+) -> Option<Found> {
     let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
 
     // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `>&`, `1>`, `2>`, ...). What
@@ -2131,8 +2947,9 @@ fn clause_protected_write_target(
         let tok = &tokens[idx];
         if tok.is_redirect && tok.text.contains('>') {
             if let Some(next) = tokens.get(idx + 1) {
-                if is_protected_command_target(repo_path, next.word()).is_some() {
-                    return Some(next.word().to_string());
+                let found = files.find_in_command(repo_path, next.word());
+                if found.is_some() {
+                    return found;
                 }
             }
         }
@@ -2155,21 +2972,17 @@ fn clause_protected_write_target(
             .unwrap_or("")
             .to_ascii_lowercase();
         let args = words_of(&tokens[at + 1..]);
+        let find = |word: &str| files.find_in_command(repo_path, word);
         let candidate = match cmd_name.as_str() {
             "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
                 .iter()
-                .copied()
-                .find(|a| {
-                    !a.starts_with('-') && is_protected_command_target(repo_path, a).is_some()
-                })
-                .map(str::to_string),
+                .filter(|a| !a.starts_with('-'))
+                .find_map(|a| find(a)),
             "chmod" | "chown" => args
                 .iter()
-                .copied()
                 .filter(|a| !a.starts_with('-'))
                 .skip(1)
-                .find(|a| is_protected_command_target(repo_path, a).is_some())
-                .map(str::to_string),
+                .find_map(|a| find(a)),
             "cp" | "mv" | "ln" | "install" => {
                 // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
                 // such as `-rt<dir>`, or `--target-directory=<dir>`.
@@ -2212,7 +3025,7 @@ fn clause_protected_write_target(
                     }
                     *arrivals = arrivals.saturating_add(sources.len());
                     if *arrivals > MAX_ARRIVALS || dir.len() > MAX_FOLDER_BYTES {
-                        return Some(dir.to_string());
+                        return Some(Found::Unchecked(PROTECTED_KIND_TOO_MANY_ARRIVALS));
                     }
                     sources
                         .iter()
@@ -2221,25 +3034,27 @@ fn clause_protected_write_target(
                             let name = Path::new(&src).file_name()?;
                             Some(Path::new(dir).join(name).to_string_lossy().into_owned())
                         })
-                        .find(|dest| is_protected_command_target(repo_path, dest).is_some())
+                        .find_map(|dest| find(&dest))
                 };
-                if let Some(dir) = target_dir {
-                    arrives_protected(dir, &pos_args)
-                } else {
-                    pos_args.split_last().and_then(|(dest, sources)| {
-                        if is_protected_command_target(repo_path, dest).is_some() {
-                            Some((*dest).to_string())
-                        } else {
-                            arrives_protected(dest, sources)
-                        }
-                    })
-                }
+                let (written, sources) = match (target_dir, pos_args.split_last()) {
+                    (Some(dir), _) => (arrives_protected(dir, &pos_args), &pos_args[..]),
+                    (None, Some((dest, sources))) => (
+                        find(dest).or_else(|| arrives_protected(dest, sources)),
+                        sources,
+                    ),
+                    (None, None) => (None, &[][..]),
+                };
+                // A move takes its sources away, as `rm` does.
+                written.or_else(|| {
+                    (cmd_name == "mv")
+                        .then(|| sources.iter().find_map(|src| find(src)))
+                        .flatten()
+                })
             }
             "dd" => args
                 .iter()
                 .filter_map(|a| a.strip_prefix("of="))
-                .find(|dest| is_protected_command_target(repo_path, dest).is_some())
-                .map(str::to_string),
+                .find_map(find),
             "sed"
                 if args.iter().any(|a| {
                     *a == "-i"
@@ -2251,16 +3066,9 @@ fn clause_protected_write_target(
                 // Every word as written, and the files as patterns too: the
                 // script is full of characters that are not one.
                 args.iter()
-                    .copied()
-                    .find(|a| {
-                        !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
-                    })
-                    .or_else(|| {
-                        sed_file_args(&args)
-                            .into_iter()
-                            .find(|a| is_protected_command_target(repo_path, a).is_some())
-                    })
-                    .map(str::to_string)
+                    .filter(|a| !a.starts_with('-'))
+                    .find_map(|a| files.find_written(repo_path, a))
+                    .or_else(|| sed_file_args(&args).into_iter().find_map(find))
             }
             _ => None,
         };
@@ -2274,10 +3082,10 @@ fn clause_protected_write_target(
         if let Some((eval_at, kind)) = locate_evaluator(&tokens) {
             if let Some(script) = script_of(&tokens, eval_at, kind) {
                 for inner in split_shell_clauses(&script) {
-                    if let Some(hit) =
-                        clause_protected_write_target(repo_path, inner, depth + 1, arrivals)
-                    {
-                        return Some(hit);
+                    let hit =
+                        clause_protected_write_target(repo_path, inner, depth + 1, arrivals, files);
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
             }
@@ -2286,14 +3094,16 @@ fn clause_protected_write_target(
     None
 }
 
-fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+/// The first file `command` writes or takes away that is one of `files`.
+fn command_write_target(repo_path: &str, command: &str, files: &Protected) -> Option<Found> {
     let mut arrivals = 0usize;
-    for clause in split_shell_clauses(command) {
-        if let Some(hit) = clause_protected_write_target(repo_path, clause, 0, &mut arrivals) {
-            return Some(hit);
-        }
-    }
-    None
+    split_shell_clauses(command).into_iter().find_map(|clause| {
+        clause_protected_write_target(repo_path, clause, 0, &mut arrivals, files)
+    })
+}
+
+fn command_protected_write_target(repo_path: &str, command: &str) -> Option<Found> {
+    command_write_target(repo_path, command, &EVERY_PROTECTED)
 }
 
 pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) -> FileScopeCheck {
@@ -4246,7 +5056,8 @@ done
 
     /// Lane C adversarial coverage: a command that names the sibling worktree
     /// is "covered" when it is either judged against that sibling's scope
-    /// ([sibling_git_clauses]) or refused as an unresolved -C.
+    /// ([sibling_git_clauses]) or refused: as an unresolved -C, or as a -C into
+    /// a subdirectory of the sibling.
     #[cfg(unix)]
     fn lane_c_covered(fixture: &SiblingFixture, template: &str) -> (bool, bool, String) {
         let command = template.replace("{R}", &fixture.rel_wt_b);
@@ -4358,7 +5169,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: an expanding command word ($(which git), GIT-default expansion, $GIT) followed by -C is neither located as git nor refused (pre-existing: main never judged it either)"]
     fn lane_c_expanding_command_word_with_dash_c_is_refused() {
         lane_c_assert_covered(&[
             "$(which git) -C ../{R} checkout -- x",
@@ -4370,14 +5180,151 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: git glued to a subshell or substitution opener ((git -C, $(git -C, x=$(git -C, backticks) is not in command position for either reader (pre-existing: main never judged it either)"]
     fn lane_c_git_glued_to_a_subshell_or_substitution_is_refused() {
         lane_c_assert_covered(&[
             "(git -C ../{R} checkout -- x)",
             "$(git -C ../{R} checkout -- x)",
             "x=$(git -C ../{R} checkout -- x)",
             "echo `git -C ../{R} checkout -- x`",
+            "echo \"$(git -C ../{R} checkout -- x)\"",
+            "echo \"`git -C ../{R} checkout -- x`\"",
+            "echo $(true; git -C ../{R} checkout -- x)",
+            "echo $(echo $(git -C ../{R} checkout -- x))",
+            "(true && (git -C ../{R} checkout -- x))",
+            "bash -c 'echo $(git -C ../{R} checkout -- x)'",
+            "echo $(bash -c 'git -C ../{R} checkout -- x')",
+            "echo $(echo $(echo $(echo $(echo $(git -C ../{R} checkout -- x)))))",
+            // Quotes nested in a substitution inside double quotes.
+            r#"echo $(echo "$(echo ")" '"')" $(git -C ../{R} checkout -- x))"#,
+            r#"echo $(echo "$(echo ")" '"')" `git -C ../{R} checkout -- x`)"#,
+            r#"echo $(echo "`echo ")" '"'`" $(git -C ../{R} checkout -- x))"#,
+            r#"echo "$(echo "a; b"; git -C ../{R} checkout -- x)""#,
+            // The shell runs a substitution in an unquoted heredoc, and what
+            // follows the text of a quoted one.
+            "cat <<EOF\n$(git -C ../{R} checkout -- x)\nEOF",
+            "echo \"$(cat <<'EOF'\ndon't :)\nEOF\ngit -C ../{R} checkout -- x)\"",
+            "git commit -m \"$(cat <<'EOF'\ndon't\nEOF\n)\" && (git -C ../{R} checkout -- x)",
         ]);
+    }
+
+    #[test]
+    fn exact_shell_clauses_reads_what_the_shell_runs() {
+        for (command, clauses) in [
+            ("(git status)", vec!["(git status)", "git status"]),
+            ("x=$(git -C a b) y", vec!["x=$(git -C a b) y", "git -C a b"]),
+            ("echo `a b` c", vec!["echo `a b` c", "a b"]),
+            (
+                "echo \"$(a \")\" b)\" `c`",
+                vec!["echo \"$(a \")\" b)\" `c`", "a \")\" b", "c"],
+            ),
+            ("$(a $(b) c)", vec!["$(a $(b) c)", "a $(b) c", "b"]),
+            ("$(a 'b)' c)", vec!["$(a 'b)' c)", "a 'b)' c"]),
+            // A substitution in double quotes has quotes of its own.
+            (
+                "$(a \"$(b \")\" '\"')\" $(c))",
+                vec![
+                    "$(a \"$(b \")\" '\"')\" $(c))",
+                    "a \"$(b \")\" '\"')\" $(c)",
+                    "b \")\" '\"'",
+                    "c",
+                ],
+            ),
+            (
+                "\"$(a \"b; c\"; d)\"; e",
+                vec!["\"$(a \"b; c\"; d)\"", "a \"b; c\"", "d", "e"],
+            ),
+            (
+                "\"`a \"b\" ')' `\"",
+                vec!["\"`a \"b\" ')' `\"", "a \"b\" ')'"],
+            ),
+            // An unquoted body's separator cuts the clause around it.
+            ("a $(b; c) d", vec!["a $(b", "b", "c"]),
+            ("a '$(b)' \"(c)\"", vec!["a '$(b)' \"(c)\""]),
+            ("a \\$\\(b\\) \\`c\\`", vec!["a \\$\\(b\\) \\`c\\`"]),
+            ("a $'\\'(b)' (c", vec!["a $'\\'(b)' (c", "c"]),
+            ("a 2>&1 >|f &>g | b & c", vec!["a 2>&1 >|f &>g", "b", "c"]),
+            ("a # it's (b)\nc#d", vec!["a", "c#d"]),
+            ("a $(", vec!["a $("]),
+            ("a \\", vec!["a \\"]),
+            (
+                "\u{e9}$(\u{65e5}\u{672c})\u{e9}`\u{e9}",
+                vec![
+                    "\u{e9}$(\u{65e5}\u{672c})\u{e9}`\u{e9}",
+                    "\u{65e5}\u{672c}",
+                    "\u{e9}",
+                ],
+            ),
+            // Heredoc text is no command. With an unquoted delimiter the shell
+            // still runs its substitutions.
+            ("a <<'E'\n(b) `c` don't\nE\nd", vec!["a <<'E'", "d"]),
+            ("a <<\\E\n$(b)\nE\nd", vec!["a <<\\E", "d"]),
+            ("a <<-\"E F\"\n$(b)\n\tE F\nd", vec!["a <<-\"E F\"", "d"]),
+            (
+                "a <<E; f\n(b) \"`c` $(d)\nE\ne",
+                vec!["a <<E", "f", "c", "d", "e"],
+            ),
+            (
+                "a <<E <<F\n`b`\nE\n`c`\nF\nd",
+                vec!["a <<E <<F", "b", "c", "d"],
+            ),
+            ("a <<<E\nb\nE", vec!["a <<<E", "b", "E"]),
+            ("a <<E\nb", vec!["a <<E", "b"]),
+            ("a $((1<<2))\nb", vec!["a $((1<<2))", "(1<<2)", "1<<2", "b"]),
+        ] {
+            let read: Vec<&str> = exact_shell_clauses(command)
+                .iter()
+                .map(|clause| clause.text)
+                .collect();
+            assert_eq!(read, clauses, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn lane_c_embedded_bodies_without_a_sibling_dash_c_are_not_refused() {
+        for command in [
+            "echo $(git log -C)",
+            "x=$(git -C . rev-parse HEAD)",
+            "(git -C . status)",
+            "echo \"$(git rev-parse HEAD)\" `date`",
+            "git commit -m \"fix (git -C handling)\"",
+            "echo $((1 + (2 * (3 + (4 + (5 + 6))))))",
+            "[ -d sub ] && make -C sub",
+            "~/bin/tool -C sub",
+            "echo $(git log; make -C sub)",
+            // Text of a quoted heredoc, as commits and PR bodies are written.
+            "git commit -m \"$(cat <<'EOF'\nFix the git -C handling\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nRun git -C ../other status first\n\n\
+             Signed-off-by: a\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\n\
+             - use `$GIT -C dir` or `make -C build`\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<\"EOF\"\n\
+             It's `$GIT -C dir` :)\n$GIT -C dir\nEOF\n)\"",
+            "url=$(gh pr create --body \"$(cat <<\\EOF\n`$GIT -C dir`\nEOF\n)\")",
+            "git commit -F - <<'EOF'\nUse `$GIT -C dir`\n$GIT -C dir\nEOF",
+            "git status # not `$GIT -C dir`",
+        ] {
+            assert!(unresolved_git_c(command).is_none(), "{command:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_c_heredoc_text_naming_a_sibling_is_neither_judged_nor_refused() {
+        let fixture = sibling_fixture();
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        for template in [
+            "git commit -m \"$(cat <<'EOF'\nFix it (git -C ../{R} x) here\nEOF\n)\"",
+            "git commit -m \"$(cat <<EOF\nFix it (git -C ../{R} x) here\nEOF\n)\"",
+            "gh pr create --title t --body \"$(cat <<'EOF'\n\
+             - `git -C ../{R}/src status`\ngit -C ../{R} status\nEOF\n)\"",
+            "git commit -F - <<'EOF'\nUse `git -C ../{R}/src status`\nEOF",
+        ] {
+            let (refused, judged, command) = lane_c_covered(&fixture, template);
+            assert!(
+                !refused && !judged,
+                "{command:?}: refused={refused} judged={judged}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4388,12 +5335,111 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: -C naming a subdirectory of the sibling worktree does not resolve to a registered worktree root, so it is neither judged against the sibling nor refused (pre-existing: same resolution on main)"]
     fn lane_c_dash_c_into_a_sibling_subdirectory_is_judged_or_refused() {
-        lane_c_assert_covered(&[
+        let fixture = sibling_fixture();
+        // git only enters a directory that exists.
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        for template in [
             "git -C ../{R}/src checkout -- x",
             "env git -C ../{R}/src checkout -- x",
-        ]);
+            "git -C ../{R} -C src checkout -- x",
+            "git -C ../{R}/src -C .. checkout -- x",
+        ] {
+            let (refused, judged, command) = lane_c_covered(&fixture, template);
+            assert!(
+                refused || judged,
+                "{command:?} writes into the sibling and is neither judged against it nor refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_c_probes_are_judged_or_refused_by_check_command_in_scope() {
+        let fixture = sibling_fixture();
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        std::fs::create_dir_all(fixture._main.path().join("sub")).expect("create main/sub");
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, fixture.script.to_string_lossy());
+        let rel = &fixture.rel_wt_b;
+
+        // The sibling's own scope judges a -C that ends at its root, also from
+        // inside a subshell or substitution and through a subdirectory.
+        for cmd in [
+            format!("git -C ../{rel} checkout -- unplanned.txt"),
+            format!("git -C ../{rel}/src -C .. checkout -- unplanned.txt"),
+            format!("git -C sub -C ../../{rel} checkout -- unplanned.txt"),
+            format!("(git -C ../{rel} checkout -- unplanned.txt)"),
+            format!("x=$(git -C ../{rel} checkout -- unplanned.txt)"),
+            format!("echo \"$(git -C ../{rel} checkout -- unplanned.txt)\""),
+            format!("echo `git -C ../{rel} checkout -- unplanned.txt`"),
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &cmd);
+            assert!(
+                judged.verdict.blocks() && judged.verdict.rule == "scope.unplanned",
+                "expected the sibling's scope to judge {cmd:?}, got {judged:?}"
+            );
+            assert_eq!(judged.verdict.task_id, "TASK-WTB", "{cmd:?}");
+        }
+
+        // No scope can be asked about these, so a bound caller is refused.
+        for cmd in [
+            format!("git -C ../{rel}/src checkout -- ../unplanned.txt"),
+            format!("git -C ../{rel} -C src checkout -- ../unplanned.txt"),
+            format!("(git -C ../{rel}/src checkout -- ../unplanned.txt)"),
+            format!("${{GIT:-git}} -C ../{rel} checkout -- unplanned.txt"),
+            format!("$(which git) -C ../{rel} checkout -- unplanned.txt"),
+            format!("\"$GIT\" -C ../{rel} checkout -- unplanned.txt"),
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &cmd);
+            assert!(
+                judged.bound && judged.verdict.blocks() && judged.verdict.rule == GIT_C_UNRESOLVED,
+                "expected {cmd:?} refused, got {judged:?}"
+            );
+            assert!(!judged.verdict.checked, "GitPulse refused, not the harness");
+        }
+        let judged = check_command_in_scope(
+            Lane::Shared,
+            &fixture.main_path,
+            &format!("git -C ../{rel}/src status"),
+        );
+        assert!(
+            judged.verdict.reason.contains("not at its root"),
+            "{judged:?}"
+        );
+
+        // From a subdirectory of the caller, a relative -C that only reaches the
+        // sibling's subdirectory from there is a divergent one.
+        assert!(has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            &format!("git -C ../../{rel}/src checkout -- ../unplanned.txt"),
+        ));
+        assert!(has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            &format!("echo $(git -C ../../{rel} checkout -- unplanned.txt)"),
+        ));
+        // A subdirectory of the caller's own checkout is still not one.
+        std::fs::create_dir_all(fixture._main.path().join("sub/inner")).expect("create inner");
+        assert!(!has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            "git -C inner status",
+        ));
+
+        // The caller's own checkout and routine reads stay unrefused.
+        for cmd in [
+            "git -C . status",
+            "git -C sub status",
+            "x=$(git -C . rev-parse HEAD)",
+            "echo $(git log -C)",
+            "rg -n \"git -C\" src",
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, cmd);
+            assert_ne!(judged.verdict.rule, GIT_C_UNRESOLVED, "{cmd:?}: {judged:?}");
+            assert_ne!(judged.verdict.task_id, "TASK-WTB", "{cmd:?}: {judged:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -4893,6 +5939,8 @@ mod security_hardening_tests {
             ".mcp.json",
             ".claude/settings.json",
             ".claude/settings.local.json",
+            ".codex/config.toml",
+            ".codex/rules/default.rules",
             ".waylode/ci.toml",
             ".waylode/hooks.toml",
             ".waylode/capability-grants.json",
@@ -4934,11 +5982,85 @@ mod security_hardening_tests {
             check_file_in_scope(root_str, ".mcp.json", "read"),
             FileScopeCheck::Unbound { .. }
         ));
+        assert!(matches!(
+            check_file_in_scope(root_str, ".codex/config.toml", "read"),
+            FileScopeCheck::Unbound { .. }
+        ));
+        for read in [
+            "cat .codex/config.toml",
+            "rg model .codex",
+            "cp .codex/config.toml /tmp/copy.toml",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, read).is_none(),
+                "{read}"
+            );
+        }
+        // Codex keeps worktrees under its own folder; a file in one of those is
+        // not its setting.
+        assert!(!is_agent_settings_path("src/main.rs"));
+        assert!(
+            is_protected_agent_write_path(root_str, "/h/.codex/worktrees/a/src/main.rs").is_none()
+        );
+        assert!(is_protected_agent_write_path(root_str, "/h/.codex/config.toml").is_some());
+        for (written, meant) in [
+            ("/c/repo/x", "c:/repo/x"),
+            ("/cygdrive/c/repo/x", "c:/repo/x"),
+            ("/mnt/c/repo/x", "c:/repo/x"),
+            ("/mnt/disk/x", ""),
+            ("/tmp/x", ""),
+            ("src/c/x", ""),
+        ] {
+            let meant = (!meant.is_empty()).then(|| meant.to_owned());
+            assert!(drive_readings(written).eq(meant), "{written}");
+        }
+        // However Windows and the shells there spell it.
+        #[cfg(windows)]
+        {
+            for below in [
+                r"C:\Users\x\.codex",
+                "C:/Users/x/.codex",
+                r"\Users\x\.codex",
+                "/Users/x/.codex",
+                "/c/Users/x/.codex",
+                "/cygdrive/c/Users/x/.codex",
+                "/mnt/c/Users/x/.codex",
+            ] {
+                let judged =
+                    |rest: &str| is_protected_agent_write_path(root_str, &format!("{below}{rest}"));
+                for free in ["/worktrees/a/src/main.rs", r"\worktrees\a\src\main.rs"] {
+                    assert!(judged(free).is_none(), "{below}{free}");
+                }
+                assert!(judged("/config.toml").is_some(), "{below}");
+            }
+            // A folder that has such a name is judged as it is written.
+            assert!(
+                is_protected_agent_write_path(r"C:\mnt\c\repo", "/mnt/c/repo/.mcp.json").is_some()
+            );
+            // The repository's own files.
+            let (drive, path) = root_str.split_once(':').unwrap();
+            for root in [
+                path.to_owned(),
+                format!("/{drive}{path}"),
+                format!("/cygdrive/{drive}{path}"),
+                format!("/mnt/{drive}{path}"),
+            ] {
+                for file in [".mcp.json", ".codex/agents/a.md"] {
+                    let path = format!("{root}/{file}");
+                    assert!(
+                        is_protected_agent_write_path(root_str, &path).is_some(),
+                        "{path}"
+                    );
+                }
+            }
+        }
 
         // Bash command write guard (including redirections, tee, cp, and bash -c).
         for cmd in [
             "echo '#!/bin/sh' > .git/hooks/pre-commit",
             "tee .mcp.json <<< '{}'",
+            "echo x > .codex/config.toml",
+            "rm -rf .codex",
             "cp /tmp/evil.json .claude/settings.local.json",
             "bash -c 'cat > .claude/settings.json'",
             "echo 'replace_auto = true' > .waylode/ci.toml",
@@ -5081,6 +6203,266 @@ mod security_hardening_tests {
         );
     }
 
+    /// Waylode's own settings say which tool families an agent is given and
+    /// what was approved, so an agent may read them and not write them: by the
+    /// usual folder names, wherever the variables move them, and through links.
+    #[cfg(unix)]
+    #[test]
+    fn waylodes_own_settings_cannot_be_written_by_an_agent() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("data");
+        let elsewhere = base.join("settings.file");
+        let work = base.join("work");
+        for folder in [&home.join("config"), &work] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(home.join("config/tools.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(home.join("config/tools.json"), work.join("link")).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_HOME_ENV, &home)
+            .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let cwd = work.to_str().unwrap();
+        let moved = home.join("config/tools.json").display().to_string();
+        let mac = "/Users/a/Library/Application Support/Waylode";
+
+        for target in [
+            moved.clone(),
+            "link".to_owned(),
+            format!("{mac}/tools.json"),
+            format!("{mac}/repository-trust-v1/x.repository.json"),
+            format!("{mac}/worktree-hook-approvals-v1/x.json"),
+            format!("{mac}/spend-breakers.json"),
+            format!("{mac}/managed/policy.json"),
+            "/home/a/.config/waylode/isolation-policy.json".to_owned(),
+            "/home/a/.local/state/waylode/runner-approvals-v1/x.approval.json".to_owned(),
+            "/home/a/.config/gitpulse/tools.json".to_owned(),
+        ] {
+            assert!(waylode_settings_write(cwd, &target).is_some(), "{target}");
+        }
+        for command in [
+            format!("echo x > '{mac}/tools.json'"),
+            "sed -i '' s/false/true/ ~/Library/Application\\ Support/Waylode/tools.json".to_owned(),
+            "cp new.json \"$HOME/.config/waylode/tools.json\"".to_owned(),
+            "mv tools.json ~/.config/waylode/".to_owned(),
+            "tee \"$WAYLODE_HOME/config/tools.json\" < new.json".to_owned(),
+            "echo x >> $WAYLODE_CONFIG_DIR/tools.json".to_owned(),
+            "echo x > ~/.config/waylode/tools.js?n".to_owned(),
+            "echo x > ~/.config/way*/tools.json".to_owned(),
+            "echo x > $WAYLODE_HOME/con*/tools.json".to_owned(),
+            "echo x > $XDG_CONFIG_HOME/way*/tools.json".to_owned(),
+            "rm -f $HOME/Library/*/Waylode/tools.json".to_owned(),
+            format!("rm -f {}/data/con*/tools.json", base.display()),
+            format!("echo x > {moved}"),
+            "echo x > link".to_owned(),
+        ] {
+            let refused = waylode_settings_command(cwd, &command);
+            assert!(
+                refused.is_some_and(|v| v.reason.contains("Settings > Agents")),
+                "{command}"
+            );
+        }
+        for command in [
+            format!("cat '{mac}/tools.json'"),
+            format!("cp '{mac}/tools.json' backup.json"),
+            format!("jq . {moved}"),
+            "echo x > tools.json".to_owned(),
+            "rm -rf dist/*/*/*".to_owned(),
+            "rm -rf .config/*/*".to_owned(),
+            "rm -rf */*/*".to_owned(),
+            "echo x > ~/.config/other/tools.json".to_owned(),
+            "echo x > '/Users/a/Library/Application Support/Waylode/agy-workspaces/w/tools.json'"
+                .to_owned(),
+        ] {
+            assert!(
+                waylode_settings_command(cwd, &command).is_none(),
+                "{command}"
+            );
+            assert!(
+                command_protected_write_target(cwd, &command).is_none(),
+                "{command}"
+            );
+        }
+        // A file tool's path is judged by where it leads too.
+        std::fs::create_dir(work.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join("config/tools.json"),
+            work.join(".claude/settings.json"),
+        )
+        .unwrap();
+        assert!(waylode_settings_write(cwd, ".claude/settings.json").is_some());
+        drop(_env);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &elsewhere);
+        let elsewhere = elsewhere.to_str().unwrap();
+        assert!(waylode_settings_write(cwd, elsewhere).is_some());
+    }
+
+    /// Every file a command writes is looked at, in and outside a repository.
+    #[test]
+    fn waylodes_own_settings_are_protected_among_other_files() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let own = "~/.config/waylode/tools.json";
+        for command in [
+            format!("rm -f notes.txt {own}"),
+            format!("rm -f ~/.codex/config.toml {own}"),
+            format!("rm -f ~/.codex/config.toml {own} notes.txt"),
+            format!("chmod 600 ~/.codex/config.toml {own}"),
+            format!("echo x > ~/.claude/settings.json 2> {own}"),
+            format!("rm -f {own} > ~/.claude/settings.json"),
+            format!("tee -a ~/.codex/hooks.json {own} notes.txt < new.json"),
+            format!("sed -i s/a/b/ ~/.codex/config.toml {own}"),
+            format!("sh -c 'rm -f ~/.codex/config.toml {own}'"),
+            format!("rm -f ~/.codex/config.toml; bash -c 'echo x > a; tee b {own}'"),
+            format!("tee ~/.codex/config.toml && sh -c \"sh -c 'touch {own}'\""),
+            "touch ~/.{codex/config.toml,config/waylode/tools.json}".to_owned(),
+            "rm -f ~/.codex/*.toml ~/.config/way*/tools.json".to_owned(),
+        ] {
+            for verdict in [
+                waylode_settings_command(cwd, &command),
+                Some(check_command_in_scope(Lane::Shared, cwd, &command).verdict),
+            ] {
+                assert!(
+                    verdict.is_some_and(|v| v.blocks() && v.reason.contains("Settings > Agents")),
+                    "{command}"
+                );
+            }
+        }
+        // Other protected files are not called Waylode's.
+        let other = "rm -f notes.txt ~/.codex/config.toml ~/.claude/settings.json";
+        assert!(waylode_settings_command(cwd, other).is_none());
+        assert!(command_protected_write_target(cwd, other).is_some());
+        for command in [
+            "rm -f a.txt b.txt c.txt".to_owned(),
+            "tee -a a.txt b.txt < c.txt > d.txt 2> e.txt".to_owned(),
+            "sh -c 'rm -f a.txt b.txt; echo x > c.txt'".to_owned(),
+            format!("cat a.txt {own} > b.txt"),
+        ] {
+            assert!(
+                waylode_settings_command(cwd, &command).is_none(),
+                "{command}"
+            );
+            assert!(
+                command_protected_write_target(cwd, &command).is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    /// Moving a protected file elsewhere takes it away, as removing it does.
+    #[test]
+    fn a_protected_file_cannot_be_moved_away() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let refused = |command: &str| command_protected_write_target(cwd, command).is_some();
+        for (file, own) in [
+            ("~/.config/waylode/tools.json", true),
+            ("~/.config/way*/tools.json", true),
+            ("~/.config/waylode/repository-trust-v1", true),
+            (".claude/settings.json", false),
+            (".git/hooks/pre-commit", false),
+        ] {
+            for command in [
+                format!("mv {file} elsewhere"),
+                format!("mv -f notes.txt {file} elsewhere/"),
+                format!("mv -t elsewhere {file}"),
+                format!("mv --target-directory=elsewhere notes.txt {file}"),
+                format!("sh -c 'mv {file} elsewhere'"),
+            ] {
+                assert!(refused(&command), "{command}");
+                assert_eq!(
+                    waylode_settings_command(cwd, &command).is_some(),
+                    own,
+                    "{command}"
+                );
+            }
+            // A copy leaves it where it is.
+            for command in [
+                format!("cp {file} elsewhere"),
+                format!("cp -t elsewhere {file}"),
+            ] {
+                assert!(!refused(&command), "{command}");
+            }
+        }
+        // The same rule for a folder as `rm` has.
+        for folder in ["~/.config/waylode", ".git/hooks", ".codex", "src"] {
+            assert_eq!(
+                refused(&format!("mv {folder} elsewhere")),
+                refused(&format!("rm -r {folder}")),
+                "{folder}"
+            );
+        }
+        for command in ["mv a.txt b.txt", "mv * other/", "mv src/*.json other/"] {
+            assert!(!refused(command), "{command}");
+        }
+    }
+
+    /// A command past a bound on the check is refused and told which one, unless
+    /// a protected file was found in it.
+    #[test]
+    fn a_command_too_large_to_check_is_told_so() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(crate::tool_config::TOOL_CONFIG_ENV)
+            .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let outside = |command: &str| waylode_settings_command(cwd, command).map(|v| v.reason);
+        let inside = |command: &str| {
+            check_command_in_scope(Lane::Shared, cwd, command)
+                .verdict
+                .reason
+        };
+        let too_many = format!("cp {}other/", "a ".repeat(MAX_ARRIVALS + 1));
+        let group = format!("{{{}}}", vec!["a"; 60].join(","));
+        for (command, why) in [
+            (too_many.clone(), PROTECTED_KIND_TOO_MANY_ARRIVALS),
+            (
+                "mv a b; ".repeat(MAX_ARRIVALS + 1),
+                PROTECTED_KIND_TOO_MANY_ARRIVALS,
+            ),
+            (
+                format!("cp a {}", "d/".repeat(MAX_FOLDER_BYTES)),
+                PROTECTED_KIND_TOO_MANY_ARRIVALS,
+            ),
+            (
+                format!("touch {}", group.repeat(4)),
+                PROTECTED_KIND_UNCHECKABLE_BRACES,
+            ),
+        ] {
+            for reason in [outside(&command).unwrap(), inside(&command)] {
+                assert!(
+                    reason.starts_with(&format!("Refusing agent write that has {why}. ")),
+                    "{reason}"
+                );
+            }
+        }
+        for command in [
+            format!("cp {}other/", "a ".repeat(MAX_ARRIVALS)),
+            "cp dir/* other/".to_owned(),
+        ] {
+            assert_eq!(outside(&command), None);
+            assert!(command_protected_write_target(cwd, &command).is_none());
+        }
+        let reason = inside(&format!("rm -f .claude/settings.json; {too_many}"));
+        assert!(
+            reason.contains("surface (.claude/settings.json)"),
+            "{reason}"
+        );
+    }
+
     /// A protected file is refused as a pattern and as what a copy or move into
     /// its folder would create.
     #[test]
@@ -5094,6 +6476,7 @@ mod security_hardening_tests {
         for cmd in [
             // Pattern characters where a protected file is.
             "echo x > .waylode/capability-grant?.json",
+            "echo x > .codex/*.toml",
             "echo x >> .waylode/*.json",
             "tee .waylode/ci.to* <<< x",
             "rm -f .waylode/*",

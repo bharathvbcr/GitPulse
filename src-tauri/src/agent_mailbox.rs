@@ -872,7 +872,7 @@ impl Mailbox {
     /// The mailbox beside the notification socket, in GitPulse's configuration
     /// directory.
     pub(crate) fn at_default() -> Result<Self, MailboxError> {
-        crate::path_layout::resolve_state_entry("agent-mailbox")
+        Self::default_root()
             .map(|root| Self {
                 root,
                 ledger: None,
@@ -880,6 +880,12 @@ impl Mailbox {
                 query_broker_socket: true,
             })
             .ok_or_else(|| MailboxError::Io("There is no GitPulse configuration directory.".into()))
+    }
+
+    /// Where [`Self::at_default`] is rooted. The desktop approval broker scopes
+    /// its issuance answers to the same directory.
+    pub(crate) fn default_root() -> Option<PathBuf> {
+        crate::path_layout::resolve_state_entry("agent-mailbox")
     }
 
     fn record_human_issuance(
@@ -931,11 +937,12 @@ impl Mailbox {
             return true;
         }
         if self.query_broker_socket {
-            // No release starts the approval broker yet. While nothing listens on its
-            // socket, a HumanConfirmed sidecar the app wrote into this private mailbox
-            // keeps the trust it had before the control plane, so a person's message
-            // claimed by `gitpulse-hook deliver` in another process still reads as
-            // theirs. Only a broker that answers and does not verify downgrades it.
+            // The app starts the approval broker at launch and records every message
+            // it deposits for a person in the ledger that broker answers from. A
+            // HumanConfirmed sidecar claimed in another process (`gitpulse-hook
+            // deliver`) is therefore the person's only when a listening broker
+            // verifies it. With no broker listening, anything running as this user
+            // could have written the sidecar, so it is downgraded like a refusal.
             #[cfg(unix)]
             {
                 use crate::alerts::approval_broker::{
@@ -945,8 +952,10 @@ impl Mailbox {
                     session_uuid,
                     request_id,
                     text_sha256,
-                ) != IssuanceAnswer::Refused;
+                ) == IssuanceAnswer::Verified;
             }
+            // No broker transport exists off Unix, so the sidecar keeps the trust
+            // it had before the control plane.
             #[cfg(not(unix))]
             {
                 return true;
@@ -957,10 +966,10 @@ impl Mailbox {
 
     /// Authenticates `provenance` for `(session_uuid, request_id, text)`.
     ///
-    /// A `HumanConfirmed` sidecar that the issuance ledger or a listening broker
-    /// refuses is downgraded to untrusted `PeerAgent` framing
-    /// (`human_verified = false`). The default mailbox with no broker listening
-    /// keeps the sidecar's trust (see [`Self::verify_human_issuance`]).
+    /// A `HumanConfirmed` sidecar that neither the issuance ledger nor a
+    /// listening broker verifies is downgraded to untrusted `PeerAgent` framing
+    /// (`human_verified = false`). On Unix that includes the default mailbox
+    /// with no broker listening (see [`Self::verify_human_issuance`]).
     fn authenticate_provenance(
         &self,
         session_uuid: &str,

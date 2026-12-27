@@ -195,7 +195,7 @@ impl Lab {
             if let Some(parent) = exe.parent() {
                 std::fs::create_dir_all(parent).expect("executable directory");
             }
-            std::fs::copy(sink(), &exe).expect("copy the sink under its name");
+            common::copy_program(sink(), &exe).expect("copy the sink under its name");
             let log = dir.join(format!("{}.log", want.label));
             std::fs::write(&log, "").expect("decoy log");
             let argv0 = want
@@ -1674,7 +1674,7 @@ fn root_only() {
 /// `fleet`) with the given arguments, returns their pids.
 fn foreign_fleet(dir: &Path, count: usize, args: &[Vec<u8>]) -> Vec<i32> {
     let exe = dir.join("fleet");
-    std::fs::copy(sink(), &exe).expect("copy the sink");
+    common::copy_program(sink(), &exe).expect("copy the sink");
     let log = dir.join("fleet.log");
     std::fs::write(&log, "").expect("fleet log");
     let mut pids = Vec::new();
@@ -1742,7 +1742,7 @@ fn root_hook_over_thousands_of_foreign_processes_refuses_and_stays_in_budget() {
     let fleet = foreign_fleet(&lab.dir, 3000, &[padded]);
     // a GitPulse-named process of another user whose arguments carry the target
     let exe = lab.dir.join("gitpulse-w5b-root");
-    std::fs::copy(sink(), &exe).expect("copy");
+    common::copy_program(sink(), &exe).expect("copy");
     let log = lab.dir.join("root.log");
     std::fs::write(&log, "").expect("log");
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o666)).expect("chmod");
@@ -1810,7 +1810,7 @@ fn root_hook_past_the_argument_budget_is_asked_never_silent() {
     let big = vec![b'a'; 120_000];
     let fleet = foreign_fleet(&lab.dir, 330, &[big.clone(), big]);
     let exe = lab.dir.join("gitpulse-w5b-tail");
-    std::fs::copy(sink(), &exe).expect("copy");
+    common::copy_program(sink(), &exe).expect("copy");
     let log = lab.dir.join("tail.log");
     std::fs::write(&log, "").expect("log");
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o666)).expect("chmod");

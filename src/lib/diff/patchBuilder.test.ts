@@ -8,6 +8,7 @@ import {
   buildFilePatchFromLines,
   parseHunkHeaderNumbers,
   serializeSelectivePatch,
+  discardableWorktreeId,
   shownIndexId,
 } from "./patchBuilder";
 
@@ -37,6 +38,19 @@ describe("parseHunkHeaderNumbers", () => {
       new_start: 1,
       new_lines: 1,
     });
+  });
+});
+
+describe("discardableWorktreeId", () => {
+  const id = (...head: string[]) => discardableWorktreeId(parseUnifiedDiff([...head, "@@ -1 +1 @@", "-a", "+b"].join("\n")));
+
+  it("is the worktree side of a changed file, and nothing for a new, deleted, conflicted or unnamed one", () => {
+    expect(id("diff --git a/f b/f", "index 422c2b7..19ad5dd 100644", "--- a/f", "+++ b/f")).toBe("19ad5dd");
+    expect(id("diff --git a/f b/f", "index 0000000..19ad5dd", "--- /dev/null", "+++ b/f")).toBeNull();
+    expect(id("diff --git a/f b/f", "index 422c2b7..0000000", "--- a/f", "+++ /dev/null")).toBeNull();
+    expect(id("--- /dev/null", "+++ b/f")).toBeNull();
+    expect(id("index 422c2b7,19ad5dd..0000000", "--- a/f", "+++ b/f")).toBeNull();
+    expect(id("--- a/f", "+++ b/f")).toBeNull();
   });
 });
 

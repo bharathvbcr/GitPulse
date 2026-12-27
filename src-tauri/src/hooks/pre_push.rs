@@ -5,6 +5,9 @@
 //! barrier. Runs strictly against local Git state (`git status`, `git diff-tree`,
 //! quarantined `merge-tree`), `file-claims.jsonl`, and `lanes/claims.json` with
 //! zero network calls.
+//!
+//! The installer can also put the secret scan of [`super::git_hooks`] in the
+//! same hook folder, when the person asks for it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,12 +16,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::git_hooks;
 use crate::engine::git_cli::{git_captured_with_stdin_timeout, resolve_git_common_dir};
 use crate::engine::git_reader::default_base;
 use crate::insights::claims::{self, ClaimSource};
 use crate::insights::merge_conflicts::{self, CommittedPathDivergence};
 use crate::insights::{self, same_path};
 use crate::repository_trust::TrustedRepoRoot;
+use crate::workbench::claude_hook::{self, Asked};
 
 /// Default wall-clock budget for a standalone CLI / `pre-push` collision check.
 pub const DEFAULT_PRE_PUSH_BUDGET: Duration = Duration::from_secs(10);
@@ -150,18 +155,18 @@ impl CollisionCheckReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PushRefUpdate {
-    local_ref: String,
-    local_oid: String,
+pub(super) struct PushRefUpdate {
+    pub(super) local_ref: String,
+    pub(super) local_oid: String,
     remote_ref: String,
-    remote_oid: String,
+    pub(super) remote_oid: String,
 }
 
-fn is_zero_oid(oid: &str) -> bool {
+pub(super) fn is_zero_oid(oid: &str) -> bool {
     !oid.is_empty() && oid.chars().all(|c| c == '0')
 }
 
-fn parse_push_ref_lines(raw: &str) -> Result<Vec<PushRefUpdate>, String> {
+pub(super) fn parse_push_ref_lines(raw: &str) -> Result<Vec<PushRefUpdate>, String> {
     let mut updates = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -670,6 +675,16 @@ pub fn check_collisions_for_push(
     report
 }
 
+/// Held while hook files are written: two writers would replace and sweep the
+/// same files.
+static WRITING_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writing_hooks() -> std::sync::MutexGuard<'static, ()> {
+    WRITING_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const PASSTHROUGH_MARKER: &str = "# waylode-collision-guard passthrough";
 const SHIM_METADATA_FILE: &str = ".waylode-hooks-meta.json";
 const SHIM_BASE: &str = "waylode-hooks";
@@ -679,6 +694,87 @@ struct HooksShimMetadata {
     version: u32,
     previous_local_hooks_path: Option<String>,
     original_hooks_dir: Option<String>,
+    /// Whether the hook files also run the secret scan.
+    #[serde(default)]
+    secret_scan: bool,
+    /// The program the hook files run, kept for a rewrite that has none: an
+    /// agent launch must not take it out of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_binary: Option<String>,
+}
+
+impl HooksShimMetadata {
+    fn name_hook_binary(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path.filter(|path| path.is_absolute()) {
+            self.hook_binary = Some(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// The program the `pre-push` file in `dir` runs, for an installation whose
+/// record does not say.
+fn named_in_files(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join("pre-push")).ok()?;
+    text.lines().find_map(|line| {
+        let line = line.trim_start();
+        let word = line.strip_prefix("waylode_hook=").or_else(|| {
+            line.strip_prefix("if [ -x ")
+                .and_then(|rest| rest.strip_suffix(" ]; then"))
+        })?;
+        let quoted = word.strip_prefix('\'')?.strip_suffix('\'')?;
+        let path = PathBuf::from(quoted.replace(r"'\''", "'"));
+        path.is_absolute().then_some(path)
+    })
+}
+
+/// Whether `path` is in a folder a build writes to, and so belongs to no
+/// installed app: `target` by name, or a folder cargo marked as its own.
+fn in_build_folder(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| {
+        dir.file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name == "target" || name.starts_with("target-"))
+            || dir.join("CACHEDIR.TAG").is_file()
+    })
+}
+
+/// Which program hook files are to run when nobody asked for one by installing.
+#[derive(Debug, PartialEq, Eq)]
+enum Naming {
+    Name(PathBuf),
+    /// There is none to name: the recorded one is not the hook any more, or there
+    /// was none, and none was offered.
+    NoProgram,
+    /// The recorded one is healthy but its scans do not answer the hook files,
+    /// and the offered one is a build's.
+    TooOld(PathBuf),
+    /// The recorded one could not be asked this time.
+    NoAnswer,
+}
+
+/// The recorded program stays as long as it runs and identifies itself. The
+/// `offered` one, the running app's, takes its place only when it does not, or
+/// when `scans` needs an answer it cannot give and the offered one is installed.
+/// Otherwise a development build would take over an installation's hook files.
+fn program_to_name(recorded: Option<&Path>, offered: Option<&Path>, scans: bool) -> Naming {
+    let offered = offered.filter(|path| path.is_absolute());
+    let take = || offered.map_or(Naming::NoProgram, |path| Naming::Name(path.to_path_buf()));
+    let Some(recorded) = recorded else {
+        return take();
+    };
+    let keep = || Naming::Name(recorded.to_path_buf());
+    if offered == Some(recorded) {
+        return keep();
+    }
+    match claude_hook::ask(recorded) {
+        Asked::Hook { answers_scan } if answers_scan || !scans => keep(),
+        Asked::Hook { .. } => match offered {
+            Some(path) if !in_build_folder(path) => Naming::Name(path.to_path_buf()),
+            _ => Naming::TooOld(recorded.to_path_buf()),
+        },
+        Asked::NotTheHook(_) => take(),
+        Asked::NoAnswer(_) => Naming::NoAnswer,
+    }
 }
 
 /// The repository's own `core.hooksPath`, or `None` when it sets none. A read
@@ -748,6 +844,8 @@ fn record_beside(shim_dir: &Path) -> PathBuf {
 pub(crate) enum HooksProblem {
     /// Nothing says which hooks the person had. Only they can end that.
     OriginalUnknown(String),
+    /// Hooks stay missing or out of date until the person acts.
+    ActNeeded(String),
     /// It did not work this time: a timeout, a locked file. Tried again when the
     /// repository is opened next.
     NotNow(String),
@@ -762,7 +860,9 @@ impl From<String> for HooksProblem {
 impl From<HooksProblem> for String {
     fn from(problem: HooksProblem) -> Self {
         match problem {
-            HooksProblem::OriginalUnknown(message) | HooksProblem::NotNow(message) => message,
+            HooksProblem::OriginalUnknown(message)
+            | HooksProblem::ActNeeded(message)
+            | HooksProblem::NotNow(message) => message,
         }
     }
 }
@@ -1057,25 +1157,138 @@ fn hook_target_assignment(repo_root: &Path, hooks_dir: &Path, hook_name: &str) -
     }
 }
 
+/// The word a hook file sets `waylode_hook` to. A path that is not absolute is
+/// left out: git runs hooks at the top of the checkout, where it would name a
+/// file of the repository.
+fn hook_word(hook_binary: Option<&Path>) -> String {
+    let binary = hook_binary
+        .filter(|path| path.is_absolute())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    posix_single_quote(&binary)
+}
+
+/// The lines that run the collision check before a push. Only the program named
+/// here runs, never one found on `PATH`. A conflict (1) or an incomplete check
+/// (2) stops the push; a check that cannot run says so and lets it go on.
+const COLLISION_CHECK_BLOCK: &str = r#"waylode_hook=@HOOK@
+waylode_why=
+if [ -z "$waylode_hook" ]; then
+  waylode_why='these hook files name no waylode-hook program'
+elif [ ! -f "$waylode_hook" ] || [ ! -x "$waylode_hook" ]; then
+  waylode_why="no program that can run is at $waylode_hook"
+elif "$waylode_hook" pre-push --repo "$repo_root" "$@" < <(printf '%s' "$waylode_ref_lines"); then
+  :
+else
+  waylode_status=$?
+  case "$waylode_status" in
+    1 | 2) exit "$waylode_status" ;;
+    *) waylode_why="$waylode_hook exited with status $waylode_status" ;;
+  esac
+fi
+if [ -n "$waylode_why" ]; then
+  printf '%s\n' "waylode: the collision check did not run ($waylode_why); the push goes on. To repair it, run waylode-hook install-pre-push in this repository." >&2
+fi
+"#;
+
 fn managed_pre_push_block(hook_binary: Option<&Path>) -> String {
-    let invocation = match hook_binary {
-        Some(bin) => {
-            let quoted = posix_single_quote(&bin.to_string_lossy());
-            format!(
-                "if [ -x {quoted} ]; then\n  {quoted} pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nelif command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nfi"
-            )
-        }
-        None => "if command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nfi".to_string(),
+    let invocation = COLLISION_CHECK_BLOCK.replace("@HOOK@", &hook_word(hook_binary));
+    format!("{HOOK_MARKER_START}\n{invocation}{HOOK_MARKER_END}\n")
+}
+
+/// The lines that run the secret scan, in POSIX sh. Only the program named here
+/// runs, never one found on `PATH`, and git goes on only when that program says
+/// the scan passed.
+const SECRET_SCAN_BLOCK: &str = r#"if [ "${WAYLODE_SKIP_SECRET_SCAN:-0}" != 1 ]; then
+  waylode_hook=@HOOK@
+  waylode_why=
+  if [ -z "$waylode_hook" ]; then
+    waylode_why='These hook files name no waylode-hook program.'
+  elif [ ! -f "$waylode_hook" ] || [ ! -x "$waylode_hook" ]; then
+    waylode_why="No program that can run is at $waylode_hook."
+  else
+    if waylode_said="$(WAYLODE_SCAN_ANSWER=1 "$waylode_hook" @MODE@ --repo "$repo_root" "$@"@STDIN@)"; then
+      waylode_status=0
+    else
+      waylode_status=$?
+    fi
+    case "$waylode_status:$waylode_said" in
+      '0:@PASSED@') ;;
+      0:*) waylode_why="$waylode_hook did not say that the scan passed: it is older than these hook files, or it is not waylode-hook." ;;
+      *':@REFUSED@') exit "$waylode_status" ;;
+      *) waylode_why="$waylode_hook did not finish the scan: it exited with status $waylode_status." ;;
+    esac
+  fi
+  if [ -n "$waylode_why" ]; then
+    printf '%s\n' \
+      "Stopped: the secret scan did not run. $waylode_why" \
+      'To repair: reinstall or update Waylode, then run `waylode-hook install-pre-push --secret-scan` in this repository, by its full path if it is not on your PATH.' \
+      'To remove these hooks: run `waylode-hook uninstall-pre-push`, or `git config --local --unset core.hooksPath` if this repository had no core.hooksPath of its own.' \
+      'To run one git command without the scan, set WAYLODE_SKIP_SECRET_SCAN=1 for it.' >&2
+    exit 1
+  fi
+fi
+"#;
+
+/// [`SECRET_SCAN_BLOCK`] for `mode`, with `stdin` redirected into the scan.
+/// Unlike the collision check, a scan that cannot run stops the git command:
+/// the person asked for it, and git would go on as if it had passed.
+fn secret_scan_block(hook_binary: Option<&Path>, mode: &str, stdin: &str) -> String {
+    // The path last, so nothing in it is taken for a placeholder.
+    SECRET_SCAN_BLOCK
+        .replace("@MODE@", mode)
+        .replace("@PASSED@", &git_hooks::passed_line(mode))
+        .replace("@REFUSED@", &git_hooks::refused_line(mode))
+        .replace("@STDIN@", stdin)
+        .replace("@HOOK@", &hook_word(hook_binary))
+}
+
+/// Whether the hook files in `dir`, which `record` stands for, are to be written
+/// again: the program they run (`recorded`) is not the hook any more, or they do
+/// not run it the way [`COLLISION_CHECK_BLOCK`] and [`SECRET_SCAN_BLOCK`] do.
+fn hook_files_are_stale(
+    dir: &Path,
+    record: &HooksShimMetadata,
+    recorded: Option<&Path>,
+    offered: Option<&Path>,
+) -> bool {
+    let file = |name: &str| std::fs::read_to_string(dir.join(name));
+    let old_form = if record.secret_scan {
+        let names_it = format!("waylode_hook={}\n", hook_word(recorded));
+        recorded.is_none()
+            || git_hooks::COMMIT_HOOKS
+                .into_iter()
+                .chain([("pre-push", git_hooks::PRE_PUSH)])
+                .any(|(name, mode)| {
+                    !file(name).is_ok_and(|text| {
+                        text.contains(&git_hooks::passed_line(mode)) && text.contains(&names_it)
+                    })
+                })
+    } else {
+        file("pre-push").is_ok_and(|text| {
+            text.contains("command -v waylode-hook") || text.contains("waylode_hook=''\n")
+        })
     };
-    format!("{HOOK_MARKER_START}\n{invocation}\n{HOOK_MARKER_END}\n")
+    old_form
+        || recorded.is_some_and(|path| {
+            offered != Some(path) && matches!(claude_hook::ask(path), Asked::NotTheHook(_))
+        })
 }
 
 fn build_pre_push_shim(
     repo_root: &Path,
     hook_binary: Option<&Path>,
     original_hooks_dir: &Path,
+    secret_scan: bool,
 ) -> String {
-    let block = managed_pre_push_block(hook_binary);
+    let mut block = managed_pre_push_block(hook_binary);
+    if secret_scan {
+        block.push_str(&secret_scan_block(
+            hook_binary,
+            git_hooks::PRE_PUSH,
+            " < <(printf '%s' \"$waylode_ref_lines\")",
+        ));
+    }
     let mut script = format!(
         "#!/usr/bin/env bash\nset -euo pipefail\n\nrepo_root=\"$(git rev-parse --show-toplevel)\"\nwaylode_ref_lines=\"$(cat; printf x)\"\nwaylode_ref_lines=\"${{waylode_ref_lines%x}}\"\n{block}"
     );
@@ -1086,25 +1299,46 @@ fn build_pre_push_shim(
     script
 }
 
-fn build_passthrough_shim(repo_root: &Path, original_hooks_dir: &Path, hook_name: &str) -> String {
+/// A hook file that runs `before`, then the person's own `hook_name`, if any.
+fn build_passthrough_shim(
+    repo_root: &Path,
+    original_hooks_dir: &Path,
+    hook_name: &str,
+    before: &str,
+) -> String {
     let assign = hook_target_assignment(repo_root, original_hooks_dir, hook_name);
     format!(
-        "#!/usr/bin/env bash\n{PASSTHROUGH_MARKER}\nset -euo pipefail\nrepo_root=\"$(git rev-parse --show-toplevel)\"\n{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\"\nfi\n"
+        "#!/usr/bin/env bash\n{PASSTHROUGH_MARKER}\nset -euo pipefail\nrepo_root=\"$(git rev-parse --show-toplevel)\"\n{before}{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\"\nfi\n"
     )
 }
 
+/// Puts `content` at `path` in one step, already executable: git may run the
+/// file while it is replaced, and half a hook, or one it cannot execute, lets the
+/// commit through.
 fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
-    std::fs::write(path, content)
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("could not chmod {}: {e}", path.display()))?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let new = path.with_file_name(format!(
+        ".{name}.{}-{}.new",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = std::fs::write(&new, content)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("could not chmod {}: {e}", path.display()))?;
+            }
+            std::fs::rename(&new, path)
+                .map_err(|e| format!("could not write {}: {e}", path.display()))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
     }
-
-    Ok(())
+    written
 }
 
 /// Materializes a Waylode shim hooks directory under `path_layout::state_dir()`
@@ -1127,6 +1361,18 @@ pub fn materialize_hooks_shim_dir(
     trusted_repo: &TrustedRepoRoot,
     hook_binary: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    materialize_shims(trusted_repo, hook_binary, false, false)
+}
+
+/// [`materialize_hooks_shim_dir`], with the secret scan when `secret_scan` or
+/// when the installation git runs now already has it.
+fn materialize_shims(
+    trusted_repo: &TrustedRepoRoot,
+    hook_binary: Option<&Path>,
+    secret_scan: bool,
+    installs: bool,
+) -> Result<PathBuf, String> {
+    let _writing = writing_hooks();
     let repo_root = trusted_repo.path();
     let shim_dir = shim_hooks_dir(repo_root)?;
     let legacy_dir = legacy_shim_hooks_dir(repo_root)?;
@@ -1145,7 +1391,7 @@ pub fn materialize_hooks_shim_dir(
         return Err(differs_from_shared(repo_root, &resolved_original));
     }
 
-    let record = if is_shim(&resolved_original) {
+    let mut record = if is_shim(&resolved_original) {
         // What was recorded stays as it was written, whichever checkout asks.
         recorded_original(repo_root, &resolved_original, &shim_dir, &legacy_dir)?
     } else {
@@ -1155,11 +1401,39 @@ pub fn materialize_hooks_shim_dir(
             version: 1,
             previous_local_hooks_path: shared,
             original_hooks_dir: Some(encode_original_hooks_dir(repo_root, &resolved_original)),
+            secret_scan: false,
+            hook_binary: None,
         }
     };
+    record.secret_scan |= secret_scan;
+    // What the files here run already, whether or not git is pointed at them.
+    let recorded = record
+        .hook_binary
+        .clone()
+        .or_else(|| find_record(&[&shim_dir]).ok()??.hook_binary)
+        .map(PathBuf::from)
+        .or_else(|| named_in_files(&shim_dir))
+        .or_else(|| named_in_files(&resolved_original).filter(|_| is_shim(&resolved_original)));
+    let offered = hook_binary.filter(|path| path.is_absolute());
+    let named = if installs || offered.is_none() {
+        offered.map(Path::to_path_buf).or(recorded)
+    } else {
+        match program_to_name(recorded.as_deref(), offered, record.secret_scan) {
+            Naming::Name(path) => Some(path),
+            Naming::NoProgram => recorded,
+            // The files stay as they are; opening the repository says why.
+            Naming::TooOld(_) | Naming::NoAnswer
+                if is_runnable_hook(&shim_dir.join("pre-push")) =>
+            {
+                return Ok(shim_dir);
+            }
+            Naming::TooOld(_) | Naming::NoAnswer => recorded,
+        }
+    };
+    record.name_hook_binary(named);
     ensure_owner_only_dir(&shim_dir)?;
     write_shim_metadata(&shim_dir, &record)?;
-    write_shim_scripts(&shim_dir, repo_root, &record, hook_binary)?;
+    write_shim_scripts(&shim_dir, repo_root, &record)?;
     Ok(shim_dir)
 }
 
@@ -1206,13 +1480,13 @@ fn write_shim_scripts(
     target: &Path,
     repo_root: &Path,
     record: &HooksShimMetadata,
-    hook_binary: Option<&Path>,
 ) -> Result<(), String> {
     let raw = record
         .original_hooks_dir
         .as_deref()
         .ok_or_else(|| lost_record(target))?;
     let original_hooks_dir = decode_original_hooks_dir(repo_root, raw);
+    let hook_binary = record.hook_binary.as_deref().map(Path::new);
     let mut sources = vec![original_hooks_dir.clone()];
     if let Some(main) = main_checkout(repo_root)? {
         sources.push(decode_original_hooks_dir(&main, raw));
@@ -1220,6 +1494,14 @@ fn write_shim_scripts(
 
     // Track which pass-through shims should exist so stale ones are removed.
     let mut active_passthroughs: HashSet<String> = HashSet::new();
+    if record.secret_scan {
+        for (name, mode) in git_hooks::COMMIT_HOOKS {
+            let scan = secret_scan_block(hook_binary, mode, "");
+            let shim = build_passthrough_shim(repo_root, &original_hooks_dir, name, &scan);
+            write_executable_script(&target.join(name), &shim)?;
+            active_passthroughs.insert(name.to_string());
+        }
+    }
     for source in &sources {
         let entries = match std::fs::read_dir(source) {
             Ok(entries) => entries,
@@ -1246,7 +1528,7 @@ fn write_shim_scripts(
             {
                 continue;
             }
-            let shim = build_passthrough_shim(repo_root, &original_hooks_dir, &name);
+            let shim = build_passthrough_shim(repo_root, &original_hooks_dir, &name, "");
             write_executable_script(&target.join(&name), &shim)?;
             active_passthroughs.insert(name);
         }
@@ -1259,7 +1541,8 @@ fn write_shim_scripts(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name == "pre-push" || active_passthroughs.contains(&name) {
+            // A dotted name is the record, or a file another process is writing.
+            if name == "pre-push" || name.starts_with('.') || active_passthroughs.contains(&name) {
                 continue;
             }
             let path = entry.path();
@@ -1272,7 +1555,12 @@ fn write_shim_scripts(
     }
 
     // The `pre-push` collision-gate shim, last: a folder that has it is whole.
-    let pre_push_script = build_pre_push_shim(repo_root, hook_binary, &original_hooks_dir);
+    let pre_push_script = build_pre_push_shim(
+        repo_root,
+        hook_binary,
+        &original_hooks_dir,
+        record.secret_scan,
+    );
     write_executable_script(&target.join("pre-push"), &pre_push_script)
 }
 
@@ -1288,7 +1576,7 @@ pub fn install_pre_push_hook(
     repo_root: &Path,
     hook_binary: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    install_pre_push_hook_with_options(repo_root, hook_binary, true)
+    install_pre_push_hook_with_options(repo_root, hook_binary, true, false)
 }
 
 /// Materializes the Waylode `pre-push` collision-gate shim directory under
@@ -1297,14 +1585,18 @@ pub fn install_pre_push_hook(
 /// hooks setting. An installation that still points into the runtime folder is
 /// moved over.
 ///
+/// `secret_scan` adds the secret scan of commits, commit messages and pushes. An
+/// active installation that has it keeps it until it is uninstalled.
+///
 /// Enforces repository trust via [`TrustedRepoRoot::require`].
 pub fn install_pre_push_hook_with_options(
     repo_root: &Path,
     hook_binary: Option<&Path>,
     activate: bool,
+    secret_scan: bool,
 ) -> Result<PathBuf, String> {
     let trusted = TrustedRepoRoot::require(repo_root).map_err(|e| e.into_message())?;
-    let shim_dir = materialize_hooks_shim_dir(&trusted, hook_binary)?;
+    let shim_dir = materialize_shims(&trusted, hook_binary, secret_scan, true)?;
     if activate {
         let shim_str = shim_dir.to_string_lossy().into_owned();
         let out = git_captured_with_stdin_timeout(
@@ -1364,9 +1656,11 @@ fn may_create_at(path: &Path) -> Result<(), String> {
 }
 
 /// Makes a missing Waylode hook folder again, at exactly the path
-/// `core.hooksPath` names, from what was recorded. Never writes git config: only
-/// a person's install or uninstall command moves an installation. `Ok(Some(_))`
-/// says what was done, `Ok(None)` that nothing was missing.
+/// `core.hooksPath` names, from what was recorded, and writes stale hook files
+/// again ([`hook_files_are_stale`]), naming the program [`program_to_name`]
+/// picks with `hook_binary` offered. Never writes git config: only a person's install or uninstall command moves an
+/// installation. `Ok(Some(_))` says what was done, `Ok(None)` that there was
+/// nothing to do.
 ///
 /// An installation of an earlier build is in the runtime folder, and its record
 /// goes with it at the next logout, so a copy is kept in the state folder. One
@@ -1375,12 +1669,7 @@ pub(crate) fn settle_hooks_folder(
     trusted_repo: &TrustedRepoRoot,
     hook_binary: Option<&Path>,
 ) -> Result<Option<String>, HooksProblem> {
-    // Two callers at once (the start scan and the repository being opened) would
-    // write the same files.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = writing_hooks();
     let repo_root = trusted_repo.path();
     let shim_dir = shim_hooks_dir(repo_root)?;
     let legacy_dir = legacy_shim_hooks_dir(repo_root)?;
@@ -1399,44 +1688,104 @@ pub(crate) fn settle_hooks_folder(
         ensure_owner_only_parent(&kept)?;
         write_record(&kept, record)
     };
+    let mut stale = false;
+    let mut scans = false;
+    let mut named = None;
     if is_runnable_hook(&active.join("pre-push")) {
         // Whole. Without a record there is nothing to keep, and its hooks run.
-        if let Some(record) = find_record(&[&active])? {
-            keep(&record)?;
+        let Some(record) = find_record(&[&active])? else {
+            return Ok(None);
+        };
+        keep(&record)?;
+        let recorded = record
+            .hook_binary
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| named_in_files(&active));
+        scans = record.secret_scan;
+        stale = hook_files_are_stale(&active, &record, recorded.as_deref(), hook_binary);
+        if !stale {
+            return Ok(None);
         }
-        return Ok(None);
+        let out_of_date = format!(
+            "the Git hook files in {} are out of date, so the secret scan can stop a commit or let one through unscanned",
+            active.display()
+        );
+        let reinstall = "run `waylode-hook install-pre-push --secret-scan`";
+        match program_to_name(recorded.as_deref(), hook_binary, scans) {
+            Naming::Name(path) => named = Some(path),
+            // The collision check alone says at the push that it did not run.
+            Naming::NoProgram if !scans => return Ok(None),
+            // A program that was only slow is tried again, with nothing to tell.
+            Naming::NoProgram if hook_binary.is_none() && claude_hook::helper_may_be_there() => {
+                return Err(format!("{out_of_date}; waylode-hook did not answer just now").into());
+            }
+            Naming::NoProgram => {
+                return Err(HooksProblem::ActNeeded(format!(
+                    "{out_of_date}. They are not written again, because no waylode-hook was found. Reinstall Waylode, then {reinstall}"
+                )));
+            }
+            Naming::TooOld(old) => {
+                return Err(HooksProblem::ActNeeded(format!(
+                    "{out_of_date}. They are not written again: {} is too old for the current hook files, and the running Waylode is a development build, which does not take over an installation. Update the installed Waylode, or to use this build {reinstall} with it",
+                    old.display()
+                )));
+            }
+            Naming::NoAnswer => {
+                return Err(format!("{out_of_date}; waylode-hook did not answer just now").into());
+            }
+        }
     }
+    let state = if stale { "out of date" } else { "missing" };
 
     let effective = resolve_hooks_dir(repo_root)?;
     if !same_path(&effective, &active) {
-        return Err(differs_from_shared(repo_root, &effective).into());
+        let message = differs_from_shared(repo_root, &effective);
+        return Err(if scans {
+            HooksProblem::ActNeeded(message)
+        } else {
+            message.into()
+        });
     }
-    let record = recorded_original(repo_root, &active, &shim_dir, &legacy_dir)?;
+    let mut record = recorded_original(repo_root, &active, &shim_dir, &legacy_dir)?;
+    // With the files gone, only the record says what they ran.
+    let named = named.or_else(|| {
+        let recorded = record.hook_binary.as_deref().map(Path::new);
+        match program_to_name(recorded, hook_binary, record.secret_scan) {
+            Naming::Name(path) => Some(path),
+            _ => None,
+        }
+    });
+    record.name_hook_binary(named);
     let tracked = record
         .original_hooks_dir
         .as_deref()
         .is_some_and(|raw| !Path::new(raw).is_absolute());
     if tracked && main_checkout(repo_root)?.is_none() {
-        return Err(format!(
-            "the hook folder {} is missing and is not made again: your hooks are tracked files, and this repository has no main checkout to take their names from. Run `waylode-hook install-pre-push` in the checkout that has them",
+        let message = format!(
+            "the hook folder {} is {state} and is not made again: your hooks are tracked files, and this repository has no main checkout to take their names from. Run `waylode-hook install-pre-push` in the checkout that has them",
             active.display()
-        )
-        .into());
+        );
+        return Err(if stale && !scans {
+            message.into()
+        } else {
+            HooksProblem::ActNeeded(message)
+        });
     }
     may_create_at(&active)?;
     keep(&record)?;
     ensure_owner_only_dir(&active)?;
     write_shim_metadata(&active, &record)?;
-    write_shim_scripts(&active, repo_root, &record, hook_binary)?;
+    write_shim_scripts(&active, repo_root, &record)?;
     Ok(Some(format!(
-        "the Git hook files of {} were missing and are in {} again",
+        "the Git hook files of {} were {state} and are written again in {}",
         repo_root.display(),
         active.display()
     )))
 }
 
 /// [`settle_hooks_folder`] for a repository somebody opened. What it returns is
-/// for them: until they act on it, git runs none of their hooks there. Anything
+/// for them: hooks that stay missing or out of date until they act. Anything
 /// that may pass by itself is only logged, and a repository that is not trusted
 /// is left as it is.
 #[cfg(feature = "gui")]
@@ -1446,7 +1795,9 @@ pub(crate) fn settle_opened_repo(repo_path: &Path) -> Option<String> {
     }
     let trusted = TrustedRepoRoot::require(repo_path).ok()?;
     match settle_and_log(&trusted) {
-        Err(HooksProblem::OriginalUnknown(problem)) => Some(problem),
+        Err(HooksProblem::OriginalUnknown(problem) | HooksProblem::ActNeeded(problem)) => {
+            Some(problem)
+        }
         Err(HooksProblem::NotNow(_)) | Ok(()) => None,
     }
 }
@@ -1465,8 +1816,10 @@ fn may_use_shims(repo_path: &Path) -> bool {
 }
 
 fn settle_and_log(trusted: &TrustedRepoRoot) -> Result<(), HooksProblem> {
-    let hook = crate::workbench::claude_hook::for_collision_guard("codex");
-    match settle_hooks_folder(trusted, hook.binary()) {
+    let hook = claude_hook::identified_binary()
+        .inspect_err(|why| log::warn!(target: "hooks", "no waylode-hook to name: {why}"))
+        .ok();
+    match settle_hooks_folder(trusted, hook.as_deref()) {
         Ok(None) => Ok(()),
         Ok(Some(done)) => {
             log::info!(target: "hooks", "{done}");
@@ -1561,6 +1914,7 @@ pub fn uninstall_pre_push_hook(repo_root: &Path) -> Result<Option<String>, Strin
 // Unix only, so Windows has no test coverage of this module.
 #[cfg(all(test, unix))]
 mod tests {
+    use super::git_hooks::SKIP_SCAN_ENV;
     use super::*;
     use crate::procguard::LockedSpawn;
     use crate::test_support::{git_in, git_repo};
@@ -1684,9 +2038,10 @@ mod tests {
         let first = std::fs::read_to_string(&installed).unwrap();
         assert!(first.contains(HOOK_MARKER_START), "{first}");
         assert!(
-            first.contains("'/opt/waylode/waylode-hook' pre-push"),
+            first.contains("waylode_hook='/opt/waylode/waylode-hook'\n"),
             "{first}"
         );
+        assert!(first.contains("\"$waylode_hook\" pre-push"), "{first}");
         assert!(first.contains("exec \"$orig_hook\" \"$@\""), "{first}");
 
         // Second install is idempotent.
@@ -1809,6 +2164,9 @@ mod tests {
         let passing_hook = trace_dir.path().join("waylode-hook-pass");
         std::fs::write(&passing_hook, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         std::fs::set_permissions(&passing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The hook files keep the program they name while it is there and only
+        // gives no answer, as this one does; one that is gone is replaced.
+        std::fs::remove_file(&failing_hook).unwrap();
 
         let shim_dir = materialize_hooks_shim_dir(&trusted, Some(&passing_hook)).unwrap();
         let ref_line = "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 0000000000000000000000000000000000000000\n";
@@ -2171,7 +2529,7 @@ mod tests {
 
         let fake_bin = Path::new("/opt/waylode/waylode-hook");
         let install_err =
-            install_pre_push_hook_with_options(untrusted.path(), Some(fake_bin), true)
+            install_pre_push_hook_with_options(untrusted.path(), Some(fake_bin), true, false)
                 .expect_err("install_pre_push_hook must refuse untrusted repo");
         assert!(
             install_err.contains(crate::repository_trust::REQUIRED),
@@ -2203,6 +2561,8 @@ mod tests {
             version: 1,
             previous_local_hooks_path: Some(".githooks".to_owned()),
             original_hooks_dir: Some(".githooks".to_owned()),
+            secret_scan: false,
+            hook_binary: None,
         };
         write_shim_metadata(&legacy_dir, &legacy_meta).unwrap();
         git_in(
@@ -2283,6 +2643,8 @@ mod tests {
                 version: 1,
                 previous_local_hooks_path: previous.map(str::to_owned),
                 original_hooks_dir: Some(original),
+                secret_scan: false,
+                hook_binary: None,
             };
             std::fs::write(
                 dir.join(SHIM_METADATA_FILE),
@@ -2466,6 +2828,8 @@ mod tests {
             version: 1,
             previous_local_hooks_path: Some(previous.to_owned()),
             original_hooks_dir: Some(previous.to_owned()),
+            secret_scan: false,
+            hook_binary: None,
         };
         write_record(&path, &record("old")).unwrap();
         let old = dir.path().join("old.json");
@@ -2653,5 +3017,423 @@ mod tests {
         assert_eq!(std::fs::read(record_beside(&shim_dir)).unwrap(), record);
         assert_eq!(both_configs(&linked), configs);
         assert!(own_hook_runs(root, &ran));
+    }
+
+    /// Runs git in `repo`, with the variable that leaves the scan out if `skip`.
+    fn git_output(repo: &Path, args: &[&str], skip: bool) -> std::process::Output {
+        let mut git = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut git);
+        git.current_dir(repo).args(args);
+        if skip {
+            git.env(SKIP_SCAN_ENV, "1");
+        }
+        git.output_locked().unwrap()
+    }
+
+    #[test]
+    fn the_secret_scan_is_installed_on_request_and_kept_until_uninstalled() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        git_in(root, &["config", "core.hooksPath", ".githooks"]);
+        let calls = folders.root.path().join("calls");
+        let hook = folders.root.path().join("waylode-hook");
+        let answer = |refused: &str| {
+            let body = format!(
+                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = {refused} ]; then echo \"waylode-secret-scan refused $1\"; exit 1; fi\necho \"waylode-secret-scan passed $1\"\n",
+                posix_single_quote(&calls.to_string_lossy())
+            );
+            write_executable_script(&hook, &body).unwrap();
+        };
+        let commit = ["commit", "--allow-empty", "-m", "try"];
+
+        // Without the flag there is no scan.
+        answer("git-pre-commit");
+        let shim = install_pre_push_hook(root, Some(&hook)).unwrap();
+        let folder = shim.parent().unwrap();
+        assert!(!folder.join("commit-msg").exists());
+        assert!(git_output(root, &commit, false).status.success());
+        assert!(!calls.exists());
+
+        install_pre_push_hook_with_options(root, Some(&hook), true, true).unwrap();
+        let _ = std::fs::remove_file(&ran);
+        assert!(!git_output(root, &commit, false).status.success());
+        assert!(!ran.exists(), "a refused commit runs none of their hooks");
+        assert!(git_output(root, &commit, true).status.success());
+        assert!(ran.exists(), "skipping the scan keeps their own hook");
+        answer("git-commit-msg");
+        assert!(!git_output(root, &commit, false).status.success());
+        let seen = std::fs::read_to_string(&calls).unwrap();
+        let message = seen.lines().last().unwrap();
+        assert!(message.starts_with("git-commit-msg --repo "), "{seen}");
+        assert!(message.ends_with("COMMIT_EDITMSG"), "{seen}");
+
+        // A later plain install and a rebuilt folder keep it.
+        install_pre_push_hook(root, Some(&hook)).unwrap();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        materialize_hooks_shim_dir(&trusted, Some(&hook)).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(settle_hooks_folder(&trusted, Some(&hook))
+            .unwrap()
+            .is_some());
+        assert!(!git_output(root, &commit, false).status.success());
+
+        // A push hands the scan git's arguments and ref lines.
+        answer("git-pre-push");
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "--bare", "-q"]);
+        let url = remote.path().to_str().unwrap();
+        git_in(root, &["remote", "add", "origin", url]);
+        let push = ["push", "origin", "HEAD:refs/heads/topic"];
+        assert!(!git_output(root, &push, false).status.success());
+        let seen = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            seen.lines()
+                .last()
+                .unwrap()
+                .ends_with(&format!(" origin {url}")),
+            "{seen}"
+        );
+
+        // A scan that cannot start refuses and says how to go on.
+        std::fs::remove_file(&hook).unwrap();
+        let refused = git_output(root, &commit, false);
+        assert!(!refused.status.success());
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains(SKIP_SCAN_ENV), "{said}");
+
+        uninstall_pre_push_hook(root).unwrap();
+        answer("git-pre-commit");
+        assert!(git_output(root, &commit, false).status.success());
+        install_pre_push_hook(root, Some(&hook)).unwrap();
+        assert!(!folder.join("commit-msg").exists(), "uninstalling ends it");
+        assert!(git_output(root, &commit, false).status.success());
+    }
+
+    /// Git goes on only when the program the hook files name says the scan
+    /// passed, and no program found on `PATH` stands in for it.
+    #[test]
+    fn git_goes_on_only_when_the_named_program_says_the_scan_passed() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "--bare", "-q"]);
+        git_in(
+            root,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        let dir = folders.root.path().join("it's \"a\" dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("waylode-hook");
+        let stand_in = |path: &Path, body: &str| {
+            write_executable_script(path, &format!("#!/bin/sh\n{body}\n")).unwrap();
+        };
+        let healthy = "echo \"waylode-secret-scan passed $1\"";
+        stand_in(&hook, healthy);
+        install_pre_push_hook_with_options(root, Some(&hook), true, true).unwrap();
+
+        let commit = ["commit", "--allow-empty", "-m", "try"];
+        let push = ["push", "origin", "HEAD:refs/heads/topic"];
+        let refused = |args: &[&str], why: &str| {
+            let output = git_output(root, args, false);
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{} went through: {said}", args[0]);
+            for part in [
+                "Stopped: the secret scan did not run.",
+                why,
+                "uninstall-pre-push",
+            ] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+        };
+        assert!(git_output(root, &commit, false).status.success());
+        assert!(git_output(root, &push, false).status.success());
+        git_in(root, &["commit", "--allow-empty", "-m", "more"]);
+
+        for old in ["echo 'unknown hook subcommand' >&2", "echo '{}'", "exit 0"] {
+            stand_in(&hook, old);
+            refused(&commit, "did not say that the scan passed");
+            refused(&push, "did not say that the scan passed");
+        }
+
+        // Gone, with a program of the name on PATH that would answer.
+        std::fs::remove_file(&hook).unwrap();
+        let on_path = folders.root.path().join("on-path");
+        std::fs::create_dir_all(&on_path).unwrap();
+        stand_in(&on_path.join("waylode-hook"), healthy);
+        let mut git = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut git);
+        git.current_dir(root)
+            .args(commit)
+            .env("PATH", crate::test_support::prepend_path_dir(&on_path));
+        let output = git.output_locked().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{said}");
+        assert!(said.contains("No program that can run is at"), "{said}");
+
+        // A program that does not finish the scan is said to, with the way out.
+        for broken in ["exit 3", "kill -9 $$"] {
+            stand_in(&hook, broken);
+            refused(&commit, "did not finish the scan");
+        }
+        write_executable_script(&hook, "#!/nonexistent/interpreter\n").unwrap();
+        refused(&commit, "did not finish the scan");
+        // A scan that refused has said why itself.
+        stand_in(
+            &hook,
+            "echo \"waylode-secret-scan refused $1\"; echo found-it >&2; exit 1",
+        );
+        let output = git_output(root, &commit, false);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && said.contains("found-it"),
+            "{said}"
+        );
+        assert!(!said.contains("did not run"), "{said}");
+
+        // A path that is not absolute would name a file of the checkout.
+        let block = secret_scan_block(Some(Path::new("waylode-hook")), "git-pre-commit", "");
+        assert!(block.contains("waylode_hook=''"), "{block}");
+    }
+
+    /// The collision check is advice: where it cannot run it says so in one line
+    /// and the push goes on, and no program on `PATH` is run in its place.
+    #[test]
+    fn a_collision_check_that_cannot_run_says_so_and_lets_the_push_go() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "--bare", "-q"]);
+        git_in(
+            root,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git_in(root, &["commit", "--allow-empty", "-m", "one"]);
+        let hook = folders.root.path().join("waylode-hook");
+        write_executable_script(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        install_pre_push_hook(root, Some(&hook)).unwrap();
+        std::fs::remove_file(&hook).unwrap();
+        let on_path = folders.root.path().join("on-path");
+        std::fs::create_dir_all(&on_path).unwrap();
+        write_executable_script(&on_path.join("waylode-hook"), "#!/bin/sh\nexit 1\n").unwrap();
+        let push = |branch: &str| {
+            let mut git = std::process::Command::new("git");
+            crate::test_support::pin_git(&mut git);
+            git.current_dir(root)
+                .args(["push", "origin", branch])
+                .env("PATH", crate::test_support::prepend_path_dir(&on_path));
+            git.output_locked().unwrap()
+        };
+        let output = push("HEAD:refs/heads/a");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        assert_eq!(
+            said.matches("the collision check did not run").count(),
+            1,
+            "{said}"
+        );
+        // One that answers with a conflict still stops it.
+        write_executable_script(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(!push("HEAD:refs/heads/b").status.success());
+    }
+
+    /// Hook files that do not say what they should, or name a program that is
+    /// gone, are written again; a rewrite that has no program keeps theirs, and
+    /// what cannot be put right is told.
+    #[test]
+    fn stale_hook_files_are_written_again_or_told() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let hook = folders.root.path().join("waylode-hook");
+        write_executable_script(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let shim = install_pre_push_hook_with_options(root, Some(&hook), true, true).unwrap();
+        let pre_commit = shim.parent().unwrap().join("pre-commit");
+        let current = std::fs::read_to_string(&pre_commit).unwrap();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        assert_eq!(settle_hooks_folder(&trusted, Some(&hook)), Ok(None));
+
+        write_executable_script(&pre_commit, "#!/bin/sh\nexit 0\n").unwrap();
+        let told = settle_hooks_folder(&trusted, None).unwrap_err();
+        assert!(matches!(told, HooksProblem::ActNeeded(_)), "{told:?}");
+        assert!(String::from(told).contains("not written again"));
+        let done = settle_hooks_folder(&trusted, Some(&hook)).unwrap().unwrap();
+        assert!(done.contains("out of date"), "{done}");
+        assert_eq!(std::fs::read_to_string(&pre_commit).unwrap(), current);
+
+        materialize_hooks_shim_dir(&trusted, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&pre_commit).unwrap(), current);
+
+        // The program moved: the files name the one that is running now.
+        let moved = folders.root.path().join("moved-waylode-hook");
+        std::fs::rename(&hook, &moved).unwrap();
+        assert!(settle_hooks_folder(&trusted, Some(&moved))
+            .unwrap()
+            .is_some());
+        let written = std::fs::read_to_string(&pre_commit).unwrap();
+        assert!(written.contains(&hook_word(Some(&moved))), "{written}");
+        assert_eq!(settle_hooks_folder(&trusted, Some(&moved)), Ok(None));
+    }
+
+    /// A `waylode-hook` at `path` that identifies itself, and either answers
+    /// the hook files or is from before they asked.
+    fn helper(path: &Path, answers: bool) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = if answers {
+            claude_hook_line()
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'waylode-hook 1\\nsubcommands: collision-guard, command-gate\\n{line}'; exit 0; fi\necho \"waylode-secret-scan passed $1\"\n"
+        );
+        write_executable_script(path, &body).unwrap();
+        path.to_path_buf()
+    }
+
+    fn claude_hook_line() -> String {
+        format!("{}\\n", crate::hooks::SCAN_ANSWER_LINE)
+    }
+
+    /// Leaves the hook files as an earlier build wrote them: the program named in
+    /// them only, and no pass line asked for.
+    fn as_an_earlier_build_left(folder: &Path, program: &Path) {
+        let word = hook_word(Some(program));
+        for name in ["pre-push", "pre-commit", "commit-msg"] {
+            write_executable_script(
+                &folder.join(name),
+                &format!("#!/bin/sh\n  waylode_hook={word}\nexit 0\n"),
+            )
+            .unwrap();
+        }
+        for path in [folder.join(SHIM_METADATA_FILE), record_beside(folder)] {
+            let mut record = read_record(&path).unwrap().unwrap();
+            record.hook_binary = None;
+            std::fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
+        }
+    }
+
+    /// A development build that is open must not take over an installation's
+    /// hook files: not when their form is renewed, and not at an agent start.
+    /// Installing with it does, and so does the program they name being gone.
+    #[test]
+    fn hook_files_keep_their_program_while_it_is_the_hook() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let base = folders.root.path();
+        let stable = helper(&base.join("installed/waylode-hook"), true);
+        let dev = helper(&base.join("repo/target/debug/waylode-hook"), true);
+        let shim = install_pre_push_hook_with_options(root, Some(&stable), true, true).unwrap();
+        let folder = shim.parent().unwrap().to_path_buf();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        let names = |program: &Path| {
+            let word = format!("waylode_hook={}\n", hook_word(Some(program)));
+            ["pre-push", "pre-commit", "commit-msg"].iter().all(|name| {
+                std::fs::read_to_string(folder.join(name))
+                    .unwrap()
+                    .contains(&word)
+            })
+        };
+
+        assert_eq!(settle_hooks_folder(&trusted, Some(&dev)), Ok(None));
+        materialize_hooks_shim_dir(&trusted, Some(&dev)).unwrap();
+        assert!(names(&stable), "an agent start took the files over");
+        as_an_earlier_build_left(&folder, &stable);
+        assert!(settle_hooks_folder(&trusted, Some(&dev)).unwrap().is_some());
+        assert!(names(&stable), "renewing the form took the files over");
+
+        // The person asks for it.
+        install_pre_push_hook(root, Some(&dev)).unwrap();
+        assert!(names(&dev));
+        install_pre_push_hook(root, Some(&stable)).unwrap();
+
+        std::fs::remove_file(&stable).unwrap();
+        assert!(settle_hooks_folder(&trusted, Some(&dev)).unwrap().is_some());
+        assert!(names(&dev), "a program that is gone is replaced");
+    }
+
+    /// A healthy program too old for the current hook files gives way only to an
+    /// installed app's, never to a build's.
+    #[test]
+    fn a_program_too_old_for_the_files_is_replaced_only_by_an_installed_one() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let base = folders.root.path();
+        let old = helper(&base.join("installed/waylode-hook"), false);
+        let dev = helper(&base.join("target-lane/debug/waylode-hook"), true);
+        let newer = helper(&base.join("newer/waylode-hook"), true);
+        let shim = install_pre_push_hook_with_options(root, Some(&old), true, true).unwrap();
+        let folder = shim.parent().unwrap().to_path_buf();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        as_an_earlier_build_left(&folder, &old);
+        let before = std::fs::read(folder.join("pre-commit")).unwrap();
+
+        let told = settle_hooks_folder(&trusted, Some(&dev)).unwrap_err();
+        assert!(matches!(told, HooksProblem::ActNeeded(_)), "{told:?}");
+        assert!(String::from(told).contains("is too old"));
+        materialize_hooks_shim_dir(&trusted, Some(&dev)).unwrap();
+        assert_eq!(std::fs::read(folder.join("pre-commit")).unwrap(), before);
+
+        assert!(settle_hooks_folder(&trusted, Some(&newer))
+            .unwrap()
+            .is_some());
+        let written = std::fs::read_to_string(folder.join("pre-commit")).unwrap();
+        assert!(written.contains(&hook_word(Some(&newer))), "{written}");
+    }
+
+    /// A program that did not answer this time is neither replaced nor reported
+    /// as missing.
+    #[test]
+    fn a_program_that_gives_no_answer_is_left_and_nothing_is_told() {
+        let folders = Folders::new();
+        let ran = folders.root.path().join("ran");
+        let repo = repo_with_own_hooks(&ran);
+        let root = repo.path();
+        let base = folders.root.path();
+        let slow = helper(&base.join("installed/waylode-hook"), true);
+        let dev = helper(&base.join("repo/target/debug/waylode-hook"), true);
+        let shim = install_pre_push_hook_with_options(root, Some(&slow), true, true).unwrap();
+        let folder = shim.parent().unwrap().to_path_buf();
+        let trusted = TrustedRepoRoot::require(root).unwrap();
+        as_an_earlier_build_left(&folder, &slow);
+        write_executable_script(&slow, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        let before = std::fs::read(folder.join("pre-commit")).unwrap();
+
+        let problem = settle_hooks_folder(&trusted, Some(&dev)).unwrap_err();
+        assert!(matches!(problem, HooksProblem::NotNow(_)), "{problem:?}");
+        materialize_hooks_shim_dir(&trusted, Some(&dev)).unwrap();
+        assert_eq!(std::fs::read(folder.join("pre-commit")).unwrap(), before);
+
+        // The app's own, not answering, is not "no waylode-hook was found",
+        // also where the program the files name is gone.
+        as_an_earlier_build_left(&folder, &base.join("gone/waylode-hook"));
+        let serial = crate::test_support::env::env_serial();
+        let env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &slow);
+        let problem = settle_hooks_folder(&trusted, None).unwrap_err();
+        assert!(matches!(problem, HooksProblem::NotNow(_)), "{problem:?}");
+        // Nor are the files written to name it before it has said what it is.
+        let before = std::fs::read(folder.join("pre-commit")).unwrap();
+        let problem = settle_and_log(&trusted).unwrap_err();
+        assert!(matches!(problem, HooksProblem::NotNow(_)), "{problem:?}");
+        assert_eq!(std::fs::read(folder.join("pre-commit")).unwrap(), before);
+        drop(env);
+    }
+
+    /// A record written before the scan existed says nothing about it.
+    #[test]
+    fn an_earlier_record_has_no_secret_scan() {
+        let raw = r#"{"version":1,"previous_local_hooks_path":null,"original_hooks_dir":"x"}"#;
+        let record: HooksShimMetadata = serde_json::from_str(raw).unwrap();
+        assert!(!record.secret_scan);
     }
 }

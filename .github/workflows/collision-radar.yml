@@ -51,16 +51,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Linux Build Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
-
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: '1.100.0'
 
+      # Both builds leave the desktop code out (no `gui` feature), so neither
+      # needs the GTK and WebKit packages.
       - name: Build waylode-worktree
         run: cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
 

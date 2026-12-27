@@ -90,7 +90,7 @@ export function agentRowActions(
       actions.push({
         kind: "terminal",
         label: "Show parent terminal",
-        ariaLabel: `Show the terminal of ${parent.session}, which ${row.session} runs under`,
+        ariaLabel: `Show parent terminal for ${parent.session}, which ${row.session} runs under`,
         title: `Shows ${parent.session}. This child process has no terminal of its own here.`,
         target: parent,
       });
@@ -99,7 +99,7 @@ export function agentRowActions(
       actions.push({
         kind: "task",
         label: "Open parent task",
-        ariaLabel: `Open the task of ${parent.session}, which ${row.session} runs under`,
+        ariaLabel: `Open parent task for ${parent.session}, which ${row.session} runs under`,
         title: `Opens the task ${parent.session} runs for.`,
         target: parent,
       });

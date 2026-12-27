@@ -85,6 +85,17 @@ export function isProvablyIdle(context: TerminalContext): boolean {
   return context.busy === false && context.jobs === false;
 }
 
+/**
+ * Whether a session's own program is a shell, by its file name. A program that
+ * is the terminal's process reads as an idle shell to `isProvablyIdle`, and a
+ * tab that took a session over has only the program's path to tell them apart.
+ * A name this does not know is not a shell: the session is then kept running.
+ */
+export function isShellProgram(path: string): boolean {
+  const name = path.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "") ?? "";
+  return /^(?:sh|bash|zsh|fish|dash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh|powershell|cmd)$/.test(name);
+}
+
 const MAX_FIELD = 4096;
 
 function optionalString(value: unknown): string | null | undefined {

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Organization controls - Waylode</title>
+<link rel="stylesheet" href="/console.css">
+<script src="/console.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Organization controls</h1>
+  <p id="about" class="muted">Served by Waylode on this machine only.</p>
+  <div role="tablist" aria-label="Sections">
+    <button role="tab" id="tab-status" aria-controls="status" aria-selected="true">This machine</button>
+    <button role="tab" id="tab-policy" aria-controls="policy" aria-selected="false" tabindex="-1">Policy editor</button>
+    <button role="tab" id="tab-activity" aria-controls="activity" aria-selected="false" tabindex="-1">Activity</button>
+  </div>
+</header>
+<main>
+  <p id="fatal" class="note danger" role="alert" hidden></p>
+
+  <section role="tabpanel" id="status" aria-labelledby="tab-status" tabindex="0">
+    <div class="row"><h2>In force on this machine</h2><button id="status-refresh">Refresh</button></div>
+    <div id="status-body"><p class="muted">Reading…</p></div>
+  </section>
+
+  <section role="tabpanel" id="policy" aria-labelledby="tab-policy" tabindex="0" hidden>
+    <div class="row">
+      <h2>Policy editor</h2>
+      <span class="actions">
+        <button id="start-installed">Start from installed</button>
+        <button id="start-file">Open a file…</button>
+        <button id="start-new">Clear</button>
+        <input id="file" type="file" accept=".json,application/json" aria-label="Policy file" hidden>
+      </span>
+    </div>
+    <p class="muted">Editing here changes nothing on this machine. Download the file, then install it with your management tool or the commands below.</p>
+    <p id="edit-error" class="note danger" role="alert" hidden></p>
+    <div class="columns">
+      <form id="form">
+        <fieldset id="updates"><legend>Updates</legend></fieldset>
+        <fieldset id="settings"><legend>Locked settings</legend></fieldset>
+        <fieldset id="features"><legend>Features turned off</legend>
+          <p class="muted">People can turn off more, not fewer.</p></fieldset>
+      </form>
+      <div id="result">
+        <div id="check" role="status"></div>
+        <div id="changes"></div>
+        <div class="row"><h3>policy.json</h3>
+          <span class="actions"><button id="copy-json">Copy</button><button id="download" class="primary" disabled>Download</button></span></div>
+        <pre id="json" tabindex="0" aria-label="policy.json"></pre>
+        <div id="install" hidden>
+          <div class="row"><h3>Install on one machine</h3><button id="copy-install">Copy</button></div>
+          <p class="muted">Download the file first, then run these in the folder it is in. An edit gives the file a new name, so an older download is not installed by mistake. The installed file must belong to root.</p>
+          <pre id="commands" tabindex="0" aria-label="Install commands"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section role="tabpanel" id="activity" aria-labelledby="tab-activity" tabindex="0" hidden>
+    <div class="row"><h2>Activity of isolated sessions</h2><button id="activity-refresh">Refresh</button></div>
+    <p class="muted">Kept in memory only: entries are gone when the process that runs the sessions ends. Export what you need to keep.</p>
+    <div class="filters">
+      <label>Log <select id="log"><option value="egress">Network requests</option><option value="signing">Signing requests</option></select></label>
+      <label>Show <select id="outcome"><option value="all">All</option><option value="refused">Refused only</option></select></label>
+      <label>Contains <input id="filter" type="search" autocomplete="off"></label>
+      <span class="actions"><button id="export-csv" disabled>Export CSV</button><button id="export-json" disabled>Export JSON</button></span>
+    </div>
+    <p id="activity-count" role="status" class="muted"></p>
+    <div id="activity-body" class="scroll"></div>
+  </section>
+</main>
+</body>
+</html>

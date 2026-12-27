@@ -391,7 +391,7 @@ fn a_repo_path_that_is_not_a_repository_fails_on_the_error_channel() {
         json!({ "repoPath": plain.path().to_string_lossy() }),
     )
     .expect_err("a non-repository must not report an empty status");
-    assert_eq!(error["kind"], "unclassified", "got {error}");
+    assert_eq!(error["kind"], "not_a_git_repository", "got {error}");
     assert!(
         error["message"]
             .as_str()

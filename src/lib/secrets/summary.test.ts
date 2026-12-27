@@ -54,6 +54,8 @@ function report(overrides: Partial<SecretsReport> = {}): SecretsReport {
     skipped_total: 0,
     skipped: [],
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    history_scanned: false,
+    commits_scanned: 0,
     ...overrides,
   };
 }
@@ -508,5 +510,44 @@ describe("the in-process engine", () => {
     expect(parsed.engine).toBe(IN_HOUSE);
     expect(parsed.skipped).toEqual([{ path: "a", reason: "could not be read", bytes: null }]);
     expect(verdict(parsed).tone).toBe("warn");
+  });
+});
+
+describe("commit history", () => {
+  it("says which commits were read only when the scan read them", () => {
+    expect(scopeNotes(inHouse()).join(" ")).toContain("commit history is not scanned");
+    const read = scopeNotes(inHouse({ history_scanned: true, commits_scanned: 1 })).join(" ");
+    expect(read).toContain("Commit history: read 1 commit reachable from HEAD, local branches and tags.");
+    expect(read).not.toContain("is not scanned");
+  });
+
+  it("names the unread commits of a history past the scan's bounds, and is not clean", () => {
+    const partial = verdict(
+      inHouse({
+        history_scanned: true,
+        commits_scanned: 2_000,
+        completeness: "partial",
+        skipped_total: 3_000,
+        skipped: [{ path: "3000 commits older than abc", reason: "past the scan's commit limit", bytes: null }],
+      }),
+    );
+    expect(partial.tone).toBe("warn");
+    expect(partial.detail).toContain("3000 commits older than abc (past the scan's commit limit)");
+    expect(partial.detail).toContain("This is not a clean result.");
+  });
+
+  it("ranks a committed secret beside a tracked one, and parses it strictly", () => {
+    expect(LOCATION_ORDER.indexOf("history")).toBe(LOCATION_ORDER.indexOf("tracked") + 1);
+    const parsed = parseSecretsReport({
+      ok: true,
+      completeness: "complete",
+      findings: [row({ location: "history", path: "abc123:key.txt" })],
+      history_scanned: true,
+      commits_scanned: 4,
+    });
+    expect(parsed.findings[0].location).toBe("history");
+    expect([parsed.history_scanned, parsed.commits_scanned]).toEqual([true, 4]);
+    const old = parseSecretsReport({ ok: true, completeness: "complete", findings: [], history_scanned: "yes" });
+    expect([old.history_scanned, old.commits_scanned]).toEqual([false, 0]);
   });
 });

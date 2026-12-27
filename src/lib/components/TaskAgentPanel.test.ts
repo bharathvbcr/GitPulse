@@ -69,6 +69,18 @@ describe("TaskAgentPanel checkout links", () => {
   });
 });
 
+describe("a delegated Mavi thread on the board", () => {
+  it("is opened in Mavi, and offered neither a terminal resume nor a message from here", () => {
+    const card = source.slice(source.indexOf("{#snippet runCard"));
+    expect(card).toContain('{#if run.kind === "mavi"}');
+    expect(card).toContain("showInMavi(run)");
+    // Its session id is Mavi's, not the provider's conversation, and a second
+    // process on the conversation would write to the same transcript.
+    expect(card).toContain('{#if run.kind !== "mavi" && (run.provider === "claude"');
+    expect(card).toContain('{#if run.kind !== "mavi" && SENDABLE.includes(run.state)}<SendToAgent');
+  });
+});
+
 describe("a history that could not be read is not an empty task", () => {
   it("the summary and the History empty state name the failed read before saying nothing exists", () => {
     const summary = source.slice(source.indexOf("const summary = $derived.by"));

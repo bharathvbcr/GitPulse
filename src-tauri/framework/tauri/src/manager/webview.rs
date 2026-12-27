@@ -28,7 +28,7 @@ use crate::{
   webview::PageLoadPayload,
 };
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 use crate::app::OnWebContentProcessTerminate;
 
 use super::{
@@ -76,7 +76,7 @@ pub struct WebviewManager<R: Runtime> {
   /// The permission request hook, invoked when the webview requests a permission.
   pub on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
   /// The web content process termination hook.
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  #[cfg(not(any(target_os = "windows", target_os = "android")))]
   pub on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
   /// The webview protocols available to all webviews.
   pub uri_scheme_protocols: Mutex<HashMap<String, Arc<UriSchemeProtocol<R>>>>,
@@ -344,7 +344,7 @@ impl<R: Runtime> WebviewManager<R> {
         }));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     if pending.on_web_content_process_terminate_handler.is_none() {
       let app_manager_ = manager.manager_owned();
       if app_manager_

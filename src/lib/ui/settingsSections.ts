@@ -17,6 +17,7 @@ export const SETTINGS_SECTION_IDS = [
   "views",
   "features",
   "mods",
+  "extensions",
   "terminal",
   "profiles",
   "graph",
@@ -24,6 +25,7 @@ export const SETTINGS_SECTION_IDS = [
   "analysis",
   "keybindings",
   "agents",
+  "integrations",
   "permissions",
   "hygiene",
   "awake",
@@ -67,6 +69,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
   },
   {
+    id: "extensions",
+    label: "VS Code extensions",
+    summary: "Themes, snippets and language settings from .vsix files. Waylode does not run extension code.",
+  },
+  {
     id: "terminal",
     label: "Terminal",
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
@@ -101,6 +108,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Agents",
     summary:
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+  },
+  {
+    id: "integrations",
+    label: "Integrations",
+    summary: "Tokens for GitLab, Bitbucket, Linear and Jira, kept in the system's credential store.",
   },
   {
     id: "permissions",

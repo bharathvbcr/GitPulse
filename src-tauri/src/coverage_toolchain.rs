@@ -41,6 +41,10 @@
 /// because it builds the command text from the very same slice.
 pub(crate) const PYTEST_PACKAGES: &[&str] = &["pytest", "pytest-cov"];
 
+/// The plugin that owns `--cov`, installed alone where pytest already is.
+/// Necessarily one of [`PYTEST_PACKAGES`].
+pub(crate) const PYTEST_COV_PACKAGE: &str = PYTEST_PACKAGES[1];
+
 /// The tail of `<venv python> -m pip install …`, rendered from
 /// [`PYTEST_PACKAGES`] rather than written out a second time.
 pub(crate) fn pytest_install_arguments() -> String {

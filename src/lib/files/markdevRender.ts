@@ -71,16 +71,20 @@ export const MAX_RENDER_BYTES = 128 * 1024;
  *
  * With a `location` the note's relative pictures are read from inside the
  * repository and embedded; without one (a commit message) nothing is read.
+ * `githubText` is for what people wrote on GitHub: its hidden comments and fold
+ * tags are taken out rather than shown.
  */
 export async function renderMarkDevMarkdown(
   markdown: string,
   location: MarkdownLocation | null = null,
+  githubText = false,
 ): Promise<RenderedMarkdown> {
   if (!markdown) return EMPTY_RENDER;
   return invoke<RenderedMarkdown>("cmd_markdown_render", {
     text: markdown,
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
+    ...(githubText ? { githubText } : {}),
   });
 }
 

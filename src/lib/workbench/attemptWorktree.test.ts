@@ -11,7 +11,7 @@ const askChoice = vi.fn();
 vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args), askChoice: (...args: unknown[]) => askChoice(...args) }));
 type Tab = { id: string; path: string; familyRoot: string | null; currentBranch: string | null };
 /** The slice of the active session the range review reads back from the store. */
-type Selection = { currentPath?: string | null; isLoading?: boolean; error?: string | null; selectionKind?: string; selectedFilePath?: string | null; selectedDiffTruncated?: boolean; selectedDiffTruncationReason?: string | null; selectedDiffError?: string | null };
+type Selection = { currentPath?: string | null; isLoading?: boolean; error?: string | null; selectionKind?: string; selectedRangeFrom?: string | null; selectedRangeTo?: string | null; selectedFilePath?: string | null; selectedDiffTruncated?: boolean; selectedDiffTruncationReason?: string | null; selectedDiffError?: string | null };
 const repoState = writable<{ openTabs: Tab[] } & Selection>({ openTabs: [] });
 const trustRepo = vi.fn(async (path: string) => path);
 const closeTab = vi.fn(async (_id: string) => {});
@@ -19,7 +19,7 @@ const previewUncommitted = vi.fn(async (_path: string) => {});
 /** What the store was asked to do to the repository view, in order. */
 const viewLog: string[] = [];
 /** What a range selection leaves in the active session; a test replaces it to model a diff that is cut, failed or overtaken. */
-let rangeAnswer: (from: string, to: string) => Selection = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
+let rangeAnswer: (from: string, to: string) => Selection = (from, to) => ({ selectionKind: "range", selectedRangeFrom: from, selectedRangeTo: to, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
 const openRepo = vi.fn(async (path: string, extras?: { onReady?: (path: string) => void }) => {
   viewLog.push(`open:${path}`);
   repoState.update((state) => ({ ...state, currentPath: path, isLoading: false, error: null }));
@@ -59,7 +59,7 @@ const listing = (dirty: number | null, branch = "gitpulse/fix-e42-wt0attem") => 
 beforeEach(() => {
   invoke.mockReset(); askConfirm.mockReset(); askChoice.mockReset(); trustRepo.mockClear(); closeTab.mockClear(); setGlobalSurface.mockClear(); previewUncommitted.mockClear();
   openRepo.mockClear(); selectRangeDiff.mockClear(); viewLog.length = 0;
-  rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
+  rangeAnswer = (from, to) => ({ selectionKind: "range", selectedRangeFrom: from, selectedRangeTo: to, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
   toastStore.clear();
   repoState.set({ openTabs: [] });
   fake.seen.length = 0; fake.opened.length = 0; fake.state.stillNamed = () => true; fake.state.openFails = false; fake.state.mainOpen = true;
@@ -430,7 +430,7 @@ describe("reviewing what an attempt committed", () => {
 
   it("surfaces a truncated range diff, saying the review covers the whole range", async () => {
     committedAttempt();
-    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: true, selectedDiffTruncationReason: "larger than GitPulse reads in one go", selectedDiffError: null });
+    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedRangeFrom: from, selectedRangeTo: to, selectedFilePath: null, selectedDiffTruncated: true, selectedDiffTruncationReason: "larger than GitPulse reads in one go", selectedDiffError: null });
     const opened = await openAttemptDiff(run(), reviewRecord() as never);
     expect(opened.truncated).toBe(true);
     expect(opened.notices[0]).toContain("Only part of this diff is shown");
@@ -441,7 +441,7 @@ describe("reviewing what an attempt committed", () => {
 
   it("says when the diff could not be read, or the view moved on before it was selected", async () => {
     committedAttempt();
-    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffError: "bad revision" });
+    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedRangeFrom: from, selectedRangeTo: to, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffError: "bad revision" });
     expect((await openAttemptDiff(run(), reviewRecord() as never)).notices.join(" ")).toContain("couldn't be read: bad revision");
     // Something else took the selection before this one's answer: the view must not be reported as showing the range.
     rangeAnswer = () => ({ selectionKind: "file", selectedFilePath: "other.txt", selectedDiffTruncated: false, selectedDiffError: null });

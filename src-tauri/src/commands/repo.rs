@@ -133,6 +133,17 @@ pub async fn cmd_grant_repository_trust(
     .await
 }
 
+/// Makes a folder that is not in a Git repository one, after the person agreed
+/// to it. Returns its canonical path; it is not trusted by this.
+#[tauri::command(async)]
+pub async fn cmd_init_repo(dir_path: String) -> Result<String, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&dir_path);
+        GitWriter::init_repo(&dir_path)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_revoke_repository_trust(repo_path: String) -> Result<(), IpcError> {
     off_thread(move || crate::repository_trust::revoke(&repo_path)).await
@@ -180,8 +191,8 @@ pub async fn cmd_revoke_trusted_folder(path: String) -> Result<(), IpcError> {
     off_thread(move || crate::repository_trust::folder::revoke(&path)).await
 }
 
-/// Emitted when a repository's own Git hooks cannot run because of a Waylode
-/// folder, with what the person has to do. Once per repository and launch.
+/// Emitted when a repository's Waylode hook folder leaves hooks missing or out
+/// of date until the person acts, with what to do. Once per repository and launch.
 const GIT_HOOKS_LOST_EVENT: &str = "git-hooks-lost";
 
 #[derive(Clone, serde::Serialize)]

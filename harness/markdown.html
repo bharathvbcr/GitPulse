@@ -36,6 +36,9 @@
     cmd_devcouncil_init: () => ({ repo: "/r/markdown", state_dir: "/r/markdown/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
     cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
     cmd_docs_backlinks: () => [],
+    // The editor's margin compares with the committed file. These documents were never committed.
+    cmd_get_file_blob: a => { throw new Error(`path '${a.filePath}' does not exist in '${a.commitId}'`); },
+    cmd_get_file_history: () => ({ entries: [], has_more: false }),
     // Code blocks and the source view highlight in Rust (Tree-sitter, then syntect); no spans
     // keeps the regex tokenizer, which is what these checks read.
     cmd_syntax_highlight: () => [],

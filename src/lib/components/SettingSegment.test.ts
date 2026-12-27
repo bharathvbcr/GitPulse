@@ -42,3 +42,14 @@ describe("SettingSegment size", () => {
     expect(segment).toContain('size="sm"');
   });
 });
+
+describe("SettingSegment options", () => {
+  it("disables one option on its own, leaving the rest usable", () => {
+    const { body } = render(SettingSegment, {
+      props: { ariaLabel: "Level", options: [{ value: "a", label: "A", disabled: true }, { value: "b", label: "B" }], value: "b" },
+    });
+    const [first, second] = body.split("<button").slice(1);
+    expect(first).toContain("disabled");
+    expect(second).not.toContain("disabled");
+  });
+});

@@ -7,7 +7,17 @@ import { get } from "svelte/store";
 vi.mock("./ptyBus.tauri", () => ({ ptyBus: { subscribe: () => () => {} } }));
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
-const { adoptDetachedSessions, handOverDetachedRun, keepDetached, parseListing, stopQuestion, DETACHED_STATUS, ENDING_STATUS } = await import("./detachedSessions");
+const {
+  adoptDetachedSessions,
+  handOverDetachedRun,
+  keepDetached,
+  parseListing,
+  peekAdoptedSession,
+  reclaimAdoptedSession,
+  stopQuestion,
+  DETACHED_STATUS,
+  ENDING_STATUS,
+} = await import("./detachedSessions");
 const { createSessionRegistry } = await import("./sessionRegistry");
 const { createHostedClaudeStore } = await import("./hostedClaude");
 const { taskTerminalRequests, consumeTaskTerminalRequest } = await import("./taskLaunches");
@@ -378,6 +388,72 @@ describe("isolation a reload would otherwise forget", () => {
   });
 });
 
+describe("a popout that closes or reloads lets its sessions go", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("lists the released sessions, and none twice", async () => {
+    const { bindDetachedSessions, SESSIONS_DETACHED_EVENT } = await import("./detachedSessions");
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    let listings = [row({ id: "term-before" })];
+    const deps = {
+      invoke: async <T,>(cmd: string) => (cmd === "cmd_terminal_sessions" ? listings : null) as T,
+      bus,
+      registry,
+      confirm: async () => true,
+    };
+    expect(await adoptDetachedSessions(deps)).toBe(1);
+
+    let fire = () => {};
+    let unlistened = false;
+    const errors: unknown[] = [];
+    const unlisten = await bindDetachedSessions(
+      async (event, handler) => {
+        expect(event).toBe(SESSIONS_DETACHED_EVENT);
+        fire = handler;
+        return () => { unlistened = true; };
+      },
+      (error) => errors.push(error),
+      deps,
+    );
+    listings = [
+      row({ id: "term-before" }),
+      row({ id: "term-popout" }),
+      row({ id: "term-shown", detached: false }),
+    ];
+    fire();
+    await flush();
+    expect(get(registry).map((r) => r.sessionId)).toEqual(["term-before", "term-popout"]);
+    expect(errors).toEqual([]);
+    unlisten();
+    expect(unlistened).toBe(true);
+  });
+
+  it("tries a failed listing again, and reports one that keeps failing", async () => {
+    const { bindDetachedSessions } = await import("./detachedSessions");
+    const { retryListing } = await import("./retryListing");
+    const { bus } = fakeBus();
+    let fire = () => {};
+    let tries = 0;
+    const errors: unknown[] = [];
+    await bindDetachedSessions(
+      async (_event, handler) => { fire = handler; return () => {}; },
+      (error) => errors.push(error),
+      {
+        invoke: async () => { tries += 1; throw new Error("host busy"); },
+        bus,
+        registry: createSessionRegistry(),
+        confirm: async () => true,
+      },
+      (attempt) => retryListing(attempt, { delays: [0], sleep: async () => {} }),
+    );
+    fire();
+    await flush();
+    expect(tries).toBe(2);
+    expect(errors.map(String)).toEqual(["Error: host busy"]);
+  });
+});
+
 describe("protection a reload would otherwise forget", () => {
   it("is read from the host listing, and the listing's absence of it clears it", async () => {
     const { protectedSessions } = await import("./protection");
@@ -405,5 +481,31 @@ describe("the adoption latches tell a failed listing from an empty one", () => {
     expect(await adoptDetachedSessions({ invoke: up, bus, registry: terminalSessions, confirm })).toBe(0);
     expect(get(detachedAdoptionSettled)).toBe(true);
     expect(get(detachedAdoptionFailed)).toBe(false);
+  });
+});
+
+describe("peekAdoptedSession and reclaimAdoptedSession", () => {
+  it("peeking keeps the record and its exit watcher; only reclaiming releases them", async () => {
+    const { registry, handlers, adopt } = setup([row({ id: "term-wt-1", repo: "/repos/app/.gitpulse/worktrees/feat" })]);
+    expect(await adopt()).toBe(1);
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    const peeked = peekAdoptedSession("term-wt-1", registry);
+    expect(peeked).toMatchObject({ sessionId: "term-wt-1", repoPath: "/repos/app/.gitpulse/worktrees/feat", launcher: "claude" });
+    expect(get(registry)).toHaveLength(1);
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    expect(reclaimAdoptedSession("term-wt-1", registry)).toEqual(peeked);
+    expect(get(registry)).toEqual([]);
+    expect(handlers.has("term-wt-1")).toBe(false);
+    expect(peekAdoptedSession("term-wt-1", registry)).toBeNull();
+  });
+
+  it("neither sees a task attempt's session, which its task's own launch takes over", async () => {
+    const { registry, adopt } = setup([row({ id: "term-task", run_id: "run-9" })]);
+    expect(await adopt()).toBe(1);
+    expect(peekAdoptedSession("term-task", registry)).toBeNull();
+    expect(reclaimAdoptedSession("term-task", registry)).toBeNull();
+    expect(get(registry)).toHaveLength(1);
   });
 });

@@ -111,6 +111,7 @@ describe("mergeVerifiedAttemptBatch", () => {
               error: null,
               conflict_paths: [],
               held_reason: null,
+              scan_note: "The secret scan could not read 1 input of this landing.",
             },
             {
               branch: "gitpulse/b",
@@ -149,7 +150,7 @@ describe("mergeVerifiedAttemptBatch", () => {
       ok: true,
       merged: {
         head: "headA",
-        message: "Merged gitpulse/a into main. The worktree was removed.",
+        message: "Merged gitpulse/a into main. The worktree was removed. The secret scan could not read 1 input of this landing.",
         beforeOid: "main0",
         afterOid: "main1",
       },

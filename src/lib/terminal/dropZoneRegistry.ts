@@ -7,14 +7,18 @@
  *
  * Why a registry exists:
  * - Tauri's native window drag-drop intercepts OS file drags at the `WKWebView`
- *   level, reporting physical-pixel coordinates without firing DOM `dragover` /
- *   `drop` on inner elements, and previously raised the full-window "Drop a Git
+ *   level, reporting window coordinates without firing DOM `dragover` / `drop`
+ *   on inner elements, and previously raised the full-window "Drop a Git
  *   repository" veil across the entire window.
  * - Registering visible terminal/split panes here lets `nativeShell.ts` hit-test
  *   the cursor in CSS pixels, suppress the repository-open veil while hovering
  *   the terminal dock, highlight center ("attach/paste") vs edge ("split & open
  *   file") regions, and route the drop into the exact pane.
  */
+
+import { writable, type Readable } from "svelte/store";
+import { readFileDrag } from "../files/fileDrag";
+import type { HostOS } from "../platform";
 
 export type DropRegion = "center" | "left" | "right" | "top" | "bottom";
 
@@ -29,39 +33,49 @@ export interface DropZoneTarget {
   id: string;
   getRect: () => DropRect | null;
   isVisible: () => boolean;
+  /**
+   * The zone's own node. With it, the zone takes a drop only where that node is
+   * what the reader sees: not under a dialog, a menu or a floating dock.
+   */
+  element?: () => Element | null;
+  /** Parts of `element` that take no drop, as a selector: the tree a drag came from. */
+  excludes?: string;
   /** Whether outer edges may offer a split-open file zone for `paths`. */
-  canSplitEdges?: (paths: readonly string[]) => boolean;
-  onHover?: (region: DropRegion | null, paths: readonly string[]) => void;
-  onDrop: (paths: string[], region: DropRegion) => boolean;
+  canSplitEdges?: (paths: readonly string[], filesOnly: boolean) => boolean;
+  onHover?: (region: DropRegion | null, paths: readonly string[], filesOnly: boolean) => void;
+  onDrop: (paths: string[], region: DropRegion, filesOnly: boolean) => boolean;
 }
 
-export interface InAppFileDrag {
+/** Where a drag of files began: a file tree or row, a dock tab, or another app. */
+export type FileDragOrigin = "files" | "dock" | "native";
+
+export interface FileDrag {
   paths: string[];
+  /** Every path is known to be a file; a folder is attached, never opened. */
   filesOnly: boolean;
+  origin: FileDragOrigin;
 }
 
 const EDGE_BAND_RATIO = 0.22;
 
 /**
- * Converts Tauri's physical-pixel webview cursor position into CSS pixels
- * matching `Element.getBoundingClientRect()`.
+ * Converts the position of a native drag event into CSS pixels matching
+ * `Element.getBoundingClientRect()`.
  *
- * `scaleFactor` converts physical backing pixels into window points, and
- * `pageZoom` converts window points into zoomed CSS pixels (inverse of
- * `toWindowPoints` in `browserSession.ts`).
+ * Tauri labels every such position physical, but only Windows sends backing
+ * pixels (`ScreenToClient`). AppKit's `draggingLocation` and GTK's drag signals
+ * are in window points already, and wry passes them on unscaled: dividing those
+ * by the scale factor put every drop on a Retina display at half its distance
+ * from the corner. `pageZoom` then converts window points into zoomed CSS
+ * pixels (inverse of `toWindowPoints` in `browserSession.ts`).
  */
-export function physicalToCssPoint(
-  physical: { x: number; y: number },
-  scaleFactor: number,
-  zoom: number,
+export function nativeDropToCssPoint(
+  position: { x: number; y: number },
+  host: { os: HostOS; scaleFactor: number; zoom: number },
 ): { x: number; y: number } {
-  const sf = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
-  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  const divisor = sf * z;
-  return {
-    x: physical.x / divisor,
-    y: physical.y / divisor,
-  };
+  const positive = (value: number) => (Number.isFinite(value) && value > 0 ? value : 1);
+  const divisor = (host.os === "windows" ? positive(host.scaleFactor) : 1) * positive(host.zoom);
+  return { x: position.x / divisor, y: position.y / divisor };
 }
 
 /**
@@ -104,39 +118,81 @@ export interface DropZoneRegistry {
   hoverCssPoint: (
     point: { x: number; y: number },
     paths: readonly string[],
+    filesOnly?: boolean,
   ) => { id: string; region: DropRegion } | null;
   clearHover: () => void;
-  dropAtCssPoint: (point: { x: number; y: number }, paths: readonly string[]) => boolean;
-  beginInAppDrag: (paths: readonly string[], filesOnly?: boolean) => void;
-  currentInAppDrag: () => InAppFileDrag | null;
+  dropAtCssPoint: (
+    point: { x: number; y: number },
+    paths: readonly string[],
+    filesOnly?: boolean,
+  ) => boolean;
+  /**
+   * Picks what a drop at `point` lands on now, for a caller that has to wait
+   * before it knows what was dropped: the page may change under the wait.
+   */
+  aimAtCssPoint: (point: { x: number; y: number }) => (paths: readonly string[], filesOnly?: boolean) => boolean;
+  /** A dialog is what the reader sees at `point`, so nothing behind it may act. */
+  blockedAt: (point: { x: number; y: number }) => boolean;
+  beginInAppDrag: (
+    paths: readonly string[],
+    filesOnly?: boolean,
+    origin?: Exclude<FileDragOrigin, "native">,
+  ) => void;
+  currentInAppDrag: () => FileDrag | null;
   endInAppDrag: () => void;
+  /** Tells the page that another app's files are over the window, or `null` that they left. */
+  setNativeDrag: (paths: readonly string[] | null) => void;
+  /** The drag in progress, for surfaces that appear only while there is one. */
+  drag: Readable<FileDrag | null>;
 }
 
+const MODAL = '[aria-modal="true"], [data-dialog-scrim], [data-modal-backdrop], .gp-scrim';
+
 export function createDropZoneRegistry(options?: {
-  isPointOccluded?: (point: { x: number; y: number }) => boolean;
+  /** The topmost element at a point; `null` where there is no page to ask. */
+  elementAt?: (point: { x: number; y: number }) => Element | null;
+  /** Runs once, when the first zone registers. */
+  onFirstZone?: () => void;
 }): DropZoneRegistry {
   const targets = new Map<string, DropZoneTarget>();
+  const drag = writable<FileDrag | null>(null);
   let hoveredId: string | null = null;
   let hoveredRegion: DropRegion | null = null;
-  let inAppDrag: InAppFileDrag | null = null;
+  let hoveredFilesOnly = false;
+  let inAppDrag: FileDrag | null = null;
+  let onFirstZone = options?.onFirstZone;
+
+  /**
+   * Published a task late: surfaces mount on it, and a browser abandons a drag
+   * whose page changes while its `dragstart` is still running.
+   */
+  function publish() {
+    setTimeout(() => {
+      if (inAppDrag) drag.set(inAppDrag);
+    }, 0);
+  }
 
   function resolveHit(
     point: { x: number; y: number },
     paths: readonly string[],
+    filesOnly: boolean,
   ): { target: DropZoneTarget; region: DropRegion } | null {
-    if (options?.isPointOccluded?.(point)) return null;
-    // Iterate in reverse registration order so later/topmost panes win if overlapping.
-    const list = [...targets.values()];
-    for (let i = list.length - 1; i >= 0; i--) {
-      const target = list[i];
+    const top = options?.elementAt?.(point) ?? null;
+    let best: { target: DropZoneTarget; region: DropRegion; element: Element | null } | null = null;
+    // Later registrations win a tie, and a zone inside another wins over it.
+    for (const target of [...targets.values()].reverse()) {
       if (!target.isVisible()) continue;
       const rect = target.getRect();
       if (!rect) continue;
-      const allowEdges = target.canSplitEdges ? target.canSplitEdges(paths) : true;
+      const element = target.element?.() ?? null;
+      if (top && element && !element.contains(top)) continue;
+      if (top && target.excludes && top.closest(target.excludes)) continue;
+      if (best && !(element && best.element?.contains(element))) continue;
+      const allowEdges = target.canSplitEdges ? target.canSplitEdges(paths, filesOnly) : true;
       const region = classifyDropRegion(point, rect, allowEdges);
-      if (region) return { target, region };
+      if (region) best = { target, region, element };
     }
-    return null;
+    return best;
   }
 
   function clearHover() {
@@ -144,12 +200,29 @@ export function createDropZoneRegistry(options?: {
       const prev = targets.get(hoveredId);
       hoveredId = null;
       hoveredRegion = null;
-      prev?.onHover?.(null, []);
+      prev?.onHover?.(null, [], false);
     }
   }
 
+  function aimAtCssPoint(point: { x: number; y: number }) {
+    // Which zone it is does not depend on the paths; which part of it does.
+    const target = resolveHit(point, [], false)?.target ?? null;
+    const rect = target?.getRect() ?? null;
+    clearHover();
+    return (paths: readonly string[], filesOnly = true): boolean => {
+      const clean = paths.filter((p) => p.length > 0);
+      if (!target || !rect || clean.length === 0 || targets.get(target.id) !== target) return false;
+      const region = classifyDropRegion(point, rect, target.canSplitEdges ? target.canSplitEdges(clean, filesOnly) : true);
+      return region !== null && target.onDrop(clean, region, filesOnly);
+    };
+  }
+
   return {
+    drag: { subscribe: drag.subscribe },
+    aimAtCssPoint,
     register(target) {
+      onFirstZone?.();
+      onFirstZone = undefined;
       targets.set(target.id, target);
       return () => {
         if (hoveredId === target.id) {
@@ -161,75 +234,121 @@ export function createDropZoneRegistry(options?: {
         }
       };
     },
-    hoverCssPoint(point, paths) {
-      const hit = resolveHit(point, paths);
+    hoverCssPoint(point, paths, filesOnly = true) {
+      const hit = resolveHit(point, paths, filesOnly);
       if (!hit) {
         clearHover();
         return null;
       }
-      if (hoveredId !== hit.target.id) {
-        if (hoveredId !== null) {
-          targets.get(hoveredId)?.onHover?.(null, []);
-        }
+      if (hoveredId !== hit.target.id) clearHover();
+      // What another app drags is learned a moment after it enters, and changes what a drop does.
+      if (hoveredId !== hit.target.id || hoveredRegion !== hit.region || hoveredFilesOnly !== filesOnly) {
         hoveredId = hit.target.id;
         hoveredRegion = hit.region;
-        hit.target.onHover?.(hit.region, paths);
-      } else if (hoveredRegion !== hit.region) {
-        hoveredRegion = hit.region;
-        hit.target.onHover?.(hit.region, paths);
+        hoveredFilesOnly = filesOnly;
+        hit.target.onHover?.(hit.region, paths, filesOnly);
       }
       return { id: hit.target.id, region: hit.region };
     },
     clearHover,
-    dropAtCssPoint(point, paths) {
-      const clean = paths.filter((p) => p.length > 0);
-      if (clean.length === 0) {
-        clearHover();
-        return false;
-      }
-      const hit = resolveHit(point, clean);
-      clearHover();
-      if (!hit) return false;
-      return hit.target.onDrop(clean, hit.region);
+    dropAtCssPoint(point, paths, filesOnly = true) {
+      return aimAtCssPoint(point)(paths, filesOnly);
     },
-    beginInAppDrag(paths, filesOnly = true) {
+    blockedAt(point) {
+      return Boolean(options?.elementAt?.(point)?.closest(MODAL));
+    },
+    beginInAppDrag(paths, filesOnly = true, origin = "files") {
       const clean = paths.filter((p) => p.length > 0);
-      inAppDrag = clean.length > 0 ? { paths: clean, filesOnly } : null;
+      inAppDrag = clean.length > 0 ? { paths: clean, filesOnly, origin } : null;
+      if (inAppDrag) publish();
+      else drag.set(null);
     },
     currentInAppDrag() {
       return inAppDrag;
     },
     endInAppDrag() {
+      // Linux tells the page about another app's drag too; that one is the window's to end.
+      if (!inAppDrag) return;
       inAppDrag = null;
+      drag.set(null);
       clearHover();
+    },
+    setNativeDrag(paths) {
+      // A drag of the page's own outranks what the window reports about it.
+      if (inAppDrag) return;
+      drag.set(paths && paths.length > 0 ? { paths: [...paths], filesOnly: false, origin: "native" } : null);
     },
   };
 }
 
-function isPointCoveredByBodyPortal(point: { x: number; y: number }): boolean {
-  if (typeof document === "undefined" || !document.body) return false;
-  const appRoot = document.getElementById("app");
-  for (const child of document.body.children) {
-    if (child === appRoot || !(child instanceof HTMLElement)) continue;
-    const role = child.getAttribute("role");
-    if (role !== "dialog" && role !== "alertdialog" && !child.hasAttribute("data-modal-backdrop")) {
-      continue;
+/**
+ * Routes the page's own file drags to the registered zones, so a zone is
+ * written once and takes files from Finder, the trees and the dock alike.
+ *
+ * On the window and in the bubble phase: a surface with handlers of its own (a
+ * chat's composer) has already claimed the event by then, and is left alone.
+ */
+export function routePageFileDrags(win: Window, registry: DropZoneRegistry): () => void {
+  const pointOf = (event: DragEvent) => ({ x: event.clientX, y: event.clientY });
+  // On Linux the window reports another app's files and the page hears of them
+  // as well. What the window highlighted is not this router's to clear.
+  let hovering = false;
+  const clear = () => {
+    if (hovering) registry.clearHover();
+    hovering = false;
+  };
+  const onDragOver = (event: DragEvent) => {
+    const dragged = event.defaultPrevented ? null : readFileDrag(event.dataTransfer, registry);
+    if (!dragged || !registry.hoverCssPoint(pointOf(event), dragged.paths, dragged.filesOnly)) {
+      clear();
+      return;
     }
-    const rect = child.getBoundingClientRect();
-    if (
-      rect.width >= 4 &&
-      rect.height >= 4 &&
-      point.x >= rect.left &&
-      point.x <= rect.left + rect.width &&
-      point.y >= rect.top &&
-      point.y <= rect.top + rect.height
-    ) {
-      return true;
-    }
-  }
-  return false;
+    hovering = true;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  };
+  const onDragLeave = (event: DragEvent) => {
+    if (event.relatedTarget === null) clear();
+  };
+  const onDrop = (event: DragEvent) => {
+    const dragged = event.defaultPrevented ? null : readFileDrag(event.dataTransfer, registry);
+    if (dragged && registry.dropAtCssPoint(pointOf(event), dragged.paths, dragged.filesOnly)) event.preventDefault();
+    clear();
+    registry.endInAppDrag();
+  };
+  const onDragEnd = () => {
+    clear();
+    registry.endInAppDrag();
+  };
+  // A surface that takes a drop stops the event, and a source the drop removed
+  // sends no `dragend`: either way the drag is over once the handlers have run.
+  const onAnyDrop = () => setTimeout(onDragEnd, 0);
+  // Where the browser runs the drag itself, a preview's frame would keep the
+  // events: app.css makes frames let them through while this is set.
+  const stopMarking = registry.drag.subscribe((dragged) => {
+    win.document?.documentElement.toggleAttribute("data-file-drag", dragged !== null);
+  });
+  win.addEventListener("drop", onAnyDrop, true);
+  win.addEventListener("dragover", onDragOver);
+  win.addEventListener("dragleave", onDragLeave);
+  win.addEventListener("drop", onDrop);
+  win.addEventListener("dragend", onDragEnd);
+  return () => {
+    stopMarking();
+    win.removeEventListener("drop", onAnyDrop, true);
+    win.removeEventListener("dragover", onDragOver);
+    win.removeEventListener("dragleave", onDragLeave);
+    win.removeEventListener("drop", onDrop);
+    win.removeEventListener("dragend", onDragEnd);
+  };
 }
 
-export const terminalDropZones = createDropZoneRegistry({
-  isPointOccluded: isPointCoveredByBodyPortal,
+export const terminalDropZones: DropZoneRegistry = createDropZoneRegistry({
+  elementAt: (point) =>
+    typeof document === "undefined" ? null : document.elementFromPoint(point.x, point.y),
+  onFirstZone: () => {
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      routePageFileDrags(window, terminalDropZones);
+    }
+  },
 });

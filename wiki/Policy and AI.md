@@ -34,7 +34,7 @@ The harness decides one of three actions (`allow`, `warn`, `deny`). Waylode then
 
 Each rule also has a severity: `hard` rules can never be cleared by a grant; `soft` rules can be demoted by posture or cleared by a grant.
 
-Asymmetric degradation: a wedged sidecar fails closed in the sense that the UI does not pretend the gate passed. Settings → Agents → Manvi policy shows posture; Work → Overview → Policy activity shows recent verdicts and grants.
+Asymmetric degradation: a wedged sidecar fails closed in the sense that the UI does not pretend the gate passed. Settings → Agents → Manvi policy shows posture; Work → Dashboard → Policy activity shows recent verdicts and grants.
 
 ## Local AI
 

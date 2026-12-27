@@ -16,6 +16,8 @@
 //! argument and refuses first-wins when more than one store is in scope.
 
 use crate::ipc_error::CommandError;
+use devmap_query::contract::{with_repository_output, RepositoryAttribution};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::codeintel::{NameQueryOptions, WalkBounds, MCP_DEFAULT_WALK_DEPTH};
@@ -123,6 +125,23 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::one_of(
+            "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
+            &["exact", "structural", "near"],
+        ),
+        min_nodes: Option<u32> = Spec::int(
+            "Leave out groups whose smallest member has fewer syntax nodes than this",
+            1,
+            u64::from(u32::MAX),
+        ),
+        path: Option<String> = path_spec("Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused"),
     }
 }
 
@@ -261,11 +280,59 @@ fn envelope_schema(item: Value) -> Value {
             "shown": { "type": "integer", "minimum": 0 },
             "truncated": { "type": "boolean" },
             "walk_incomplete": { "type": "string" },
+            "note": { "type": "string" },
             "rungs": { "type": "object" },
             "scope": { "type": "object" }
         },
         "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
     })
+}
+
+/// `envelope` with the fields only one query sets.
+fn with_fields(mut envelope: Value, fields: Value) -> Value {
+    if let (Some(properties), Value::Object(fields)) =
+        (envelope["properties"].as_object_mut(), fields)
+    {
+        properties.extend(fields);
+    }
+    envelope
+}
+
+/// `devmap_impact`: the callers found, and the call sites that may be callers.
+fn impact_output_schema() -> Value {
+    with_fields(
+        envelope_schema(edge_schema()),
+        json!({
+            "unresolved_namesakes": {
+                "type": "object",
+                "description": "Call sites that name the target and could not be bound to it. Candidates to check before calling it unused, not callers. `names` were looked up; `names_not_checked` and `sites_omitted` count what is not listed.",
+                "properties": {
+                    "generation_id": { "type": "integer", "minimum": 0 },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "names_not_checked": { "type": "integer", "minimum": 0 },
+                    "sites": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source_file": { "type": "string" },
+                                "source_symbol": { "type": "string" },
+                                "callee_name": { "type": "string" },
+                                "receiver": { "type": "string" },
+                                "classification": { "type": "string" },
+                                "withheld": { "type": "string" }
+                            },
+                            "required": ["source_file", "source_symbol", "callee_name", "classification"]
+                        }
+                    },
+                    "sites_omitted": { "type": "integer", "minimum": 0 },
+                    "other_language_sites": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["generation_id", "names", "sites", "truncated"]
+            }
+        }),
+    )
 }
 
 fn edge_schema() -> Value {
@@ -326,7 +393,40 @@ fn status_output_schema() -> Value {
         "properties": {
             "available": { "type": "boolean" },
             "db_path": { "type": "string" },
-            "reason": { "type": ["string", "null"] }
+            "reason": { "type": ["string", "null"] },
+            "coverage_gaps": {
+                "type": ["object", "null"],
+                "description": "Files the indexed generation could not read, or read only in part, counted by kind. A fresh index is still missing what these count, so a symbol in such a file can be absent from every answer. Null when no generation was read. `devmap status --json` lists the paths.",
+                "properties": {
+                    "discovery_refused": { "type": "integer", "minimum": 0 },
+                    "parse_failed": { "type": "integer", "minimum": 0 },
+                    "pattern_recovered": { "type": "integer", "minimum": 0 },
+                    "call_blind": { "type": "integer", "minimum": 0 },
+                    "import_blind": { "type": "integer", "minimum": 0 },
+                    "not_parsed": { "type": "integer", "minimum": 0 },
+                    "partial_parse": { "type": "integer", "minimum": 0 },
+                    "resolution_budget": { "type": "integer", "minimum": 0 },
+                    "over_limit": { "type": "integer", "minimum": 0 },
+                    "excluded_by_policy": { "type": "integer", "minimum": 0 }
+                },
+                "required": [
+                    "discovery_refused",
+                    "parse_failed",
+                    "pattern_recovered",
+                    "call_blind",
+                    "import_blind",
+                    "not_parsed",
+                    "partial_parse",
+                    "resolution_budget",
+                    "over_limit",
+                    "excluded_by_policy"
+                ]
+            },
+            "quarantined_count": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Changed files the indexer has given up retrying; the map holds them as they were."
+            }
         },
         "required": ["available", "db_path"]
     })
@@ -351,17 +451,76 @@ fn search_output_schema() -> Value {
 }
 
 fn dead_symbols_output_schema() -> Value {
-    envelope_schema(json!({
+    let rows = envelope_schema(json!({
         "type": "object",
         "properties": {
             "symbol_name": { "type": "string" },
             "file_path": { "type": "string" },
             "confidence": { "type": "number" },
             "is_exempt": { "type": "boolean" },
-            "exemption_reason": { "type": ["string", "null"] }
+            "exemption_reason": { "type": ["string", "null"] },
+            "evidence": {
+                "type": "object",
+                "description": "Unresolved call sites naming the symbol: the row may be live code.",
+                "properties": {
+                    "sites": { "type": "integer", "minimum": 0 },
+                    "first_path": { "type": "string" },
+                    "first_byte": { "type": "integer", "minimum": 0 },
+                    "first_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["sites"]
+            },
+            "test_reachability": { "type": "string", "enum": ["unreferenced", "tested_only"], "description": "`tested_only`: tests still reach it, so deleting it breaks them." },
+            "test_caller_count": { "type": "integer", "minimum": 0 }
         },
         "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
-    }))
+    }));
+    with_fields(
+        rows,
+        json!({
+            "dead_clusters": {
+                "type": "array",
+                "description": "Groups of symbols that reference only each other. Empty: the scan found none; absent: it did not run (`dead_clusters_incomplete` says why).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "cluster_id": { "type": "integer", "minimum": 0 },
+                        "members": { "type": "array", "items": { "type": "string" } },
+                        "size": { "type": "integer", "minimum": 0, "description": "The real member count; `members` is capped." },
+                        "confidence": { "type": "number" },
+                        "reason": { "type": "string" },
+                        "test_reachability": { "type": "string" },
+                        "test_caller_count": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["cluster_id", "members", "size", "confidence", "reason"]
+                }
+            },
+            "dead_clusters_truncated": { "type": "integer", "minimum": 0, "description": "Clusters found and not listed." },
+            "dead_clusters_incomplete": { "type": "string" },
+            "excluded": {
+                "type": "object",
+                "description": "Uncalled symbols not listed, counted by language and reason: `not_examined` were spared for being exported or public, `exempt` for evidence that something reaches them. A short list is not a clean one while these are high.",
+                "properties": {
+                    "not_examined": { "type": "integer", "minimum": 0 },
+                    "exempt": { "type": "integer", "minimum": 0 },
+                    "languages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "language": { "type": "string" },
+                                "not_examined": { "type": "integer", "minimum": 0 },
+                                "exempt": { "type": "integer", "minimum": 0 },
+                                "by_reason": { "type": "object" }
+                            },
+                            "required": ["language", "not_examined", "exempt", "by_reason"]
+                        }
+                    }
+                },
+                "required": ["not_examined", "exempt", "languages"]
+            }
+        }),
+    )
 }
 
 fn clones_output_schema() -> Value {
@@ -556,16 +715,34 @@ fn blast_output_schema() -> Value {
     })
 }
 
+/// `answer` with the `repository` it was read from, which `with_repository_output`
+/// declares. An answer that already names one (the `devmap preview` CLI's) keeps
+/// it: replacing it would hide a program that answered about another checkout.
+pub(super) fn attributed(repo_path: &str, mut answer: Value) -> Value {
+    if let Some(object) = answer.as_object_mut() {
+        let named = object
+            .get("repository")
+            .is_some_and(|own| RepositoryAttribution::deserialize(own).is_ok());
+        if !named {
+            object.insert(
+                "repository".into(),
+                crate::codeintel::repository_attribution(repo_path).to_json(),
+            );
+        }
+    }
+    answer
+}
+
 /// Tool definitions for the DevMap-parity surface, each requiring `repo_path`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "devmap_status",
             "DevMap status",
-            "Index health for a repository: generation, node/edge counts, freshness. Call first when another DevMap tool returns an empty or surprising answer.",
+            "Index health for a repository: generation, node/edge counts, freshness, and how many files the index could not read. Call first when another DevMap tool returns an empty or surprising answer.",
             RepoArgs::properties(),
             &RepoArgs::required(),
-            status_output_schema(),
+            with_repository_output(status_output_schema()),
         ),
         tool(
             "devmap_search",
@@ -573,7 +750,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Find symbols by name across the indexed repository.",
             SearchArgs::properties(),
             &SearchArgs::required(),
-            search_output_schema(),
+            with_repository_output(search_output_schema()),
         ),
         tool(
             "devmap_dependencies",
@@ -581,7 +758,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Outgoing edges from a file in the code graph. These are the file's direct edges, so there is no depth to bound.",
             DependenciesArgs::properties(),
             &DependenciesArgs::required(),
-            envelope_schema(edge_schema()),
+            with_repository_output(envelope_schema(edge_schema())),
         ),
         tool(
             "devmap_impact",
@@ -589,7 +766,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Downstream blast radius / affected callers for a symbol or file.",
             ImpactArgs::properties(),
             &ImpactArgs::required(),
-            envelope_schema(edge_schema()),
+            with_repository_output(impact_output_schema()),
         ),
         tool(
             "devmap_trace",
@@ -597,7 +774,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Shortest edge path between two symbols in the code graph.",
             TraceArgs::properties(),
             &TraceArgs::required(),
-            envelope_schema(edge_schema()),
+            with_repository_output(envelope_schema(edge_schema())),
         ),
         tool(
             "devmap_neighbors",
@@ -605,23 +782,23 @@ pub fn tool_definitions() -> Vec<Value> {
             "Callers and callees for up to 16 targets in one exchange.",
             NeighborsArgs::properties(),
             &NeighborsArgs::required(),
-            neighbors_output_schema(),
+            with_repository_output(neighbors_output_schema()),
         ),
         tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
-            "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
+            "Unreferenced symbols, the groups that only reference each other, and counts of what was not listed. Read `evidence` and `excluded` before deleting. Unavailable is reported; an empty list never means the check did not run.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
-            dead_symbols_output_schema(),
+            with_repository_output(dead_symbols_output_schema()),
         ),
         tool(
             "devmap_clones",
             "DevMap clones",
-            "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
-            clones_output_schema(),
+            "Duplicate and structurally similar code groups, optionally of one kind, size or path.",
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
+            with_repository_output(clones_output_schema()),
         ),
         tool(
             "devmap_preview",
@@ -629,7 +806,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Speculative edit preview: proxies to `devmap preview --json` in a repository a person approved when `devmap` is available on PATH, and otherwise answers `available: false` with the reason (the binary is missing, or the repository is readable without an approval but running devmap in it needs one).",
             PreviewArgs::properties(),
             &PreviewArgs::required(),
-            preview_output_schema(),
+            with_repository_output(preview_output_schema()),
         ),
         tool(
             "devmap_explore",
@@ -637,7 +814,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Definitions matching a query plus callers, callees, and layered blast radius.",
             ExploreArgs::properties(),
             &ExploreArgs::required(),
-            explore_output_schema(),
+            with_repository_output(explore_output_schema()),
         ),
         tool(
             "devmap_affected_tests",
@@ -645,7 +822,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Test files reachable through the inbound blast radius of the given targets.",
             AffectedTestsArgs::properties(),
             &AffectedTestsArgs::required(),
-            affected_tests_output_schema(),
+            with_repository_output(affected_tests_output_schema()),
         ),
         tool(
             "devmap_ask_evidence",
@@ -653,7 +830,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Plain-language behaviour query returning ranked files with verbatim source, call relations between hits, and reachable test files.",
             AskEvidenceArgs::properties(),
             &AskEvidenceArgs::required(),
-            ask_evidence_output_schema(),
+            with_repository_output(ask_evidence_output_schema()),
         ),
         tool(
             "devmap_blast",
@@ -661,7 +838,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Forward change-set blast radius over a revision range (`since`) or explicit location (`at`), returning impacted symbols, files, modules, affected tests, and unattributed ranges.",
             BlastArgs::properties(),
             &BlastArgs::required(),
-            blast_output_schema(),
+            with_repository_output(blast_output_schema()),
         ),
     ]
 }
@@ -682,7 +859,10 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
     match name {
         "devmap_status" => {
             let a: RepoArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::status(&a.repo_path)))
+            Ok(attributed(
+                &a.repo_path,
+                json!(crate::codeintel::status(&a.repo_path)),
+            ))
         }
         "devmap_search" => {
             let a: SearchArgs = parse(name, arguments)?;
@@ -695,77 +875,99 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 false,
             );
-            Ok(json!(crate::codeintel::search_with(
+            Ok(attributed(
                 &a.repo_path,
-                &a.query,
-                a.budget,
-                &options
-            )))
+                json!(crate::codeintel::search_with(
+                    &a.repo_path,
+                    &a.query,
+                    a.budget,
+                    &options
+                )),
+            ))
         }
         "devmap_dependencies" => {
             let a: DependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies_at_rung(
+            Ok(attributed(
                 &a.repo_path,
-                &a.target,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(None, a.min_confidence),
-                None
-            )))
+                json!(crate::codeintel::dependencies_at_rung(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(None, a.min_confidence),
+                    None
+                )),
+            ))
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact_at_rung(
+            Ok(attributed(
                 &a.repo_path,
-                &a.target,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+                json!(crate::codeintel::impact_at_rung(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                )),
+            ))
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between_at_rung(
+            Ok(attributed(
                 &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+                json!(crate::codeintel::trace_between_at_rung(
+                    &a.repo_path,
+                    &a.from,
+                    &a.to,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                )),
+            ))
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::neighbors_envelope(
-                crate::codeintel::neighbors(
-                    &a.repo_path,
-                    &a.targets,
-                    a.budget,
-                    None,
-                    bounds(a.depth, a.min_confidence)
-                )
-            )))
+            Ok(attributed(
+                &a.repo_path,
+                json!(crate::codeintel::neighbors_envelope(
+                    crate::codeintel::neighbors(
+                        &a.repo_path,
+                        &a.targets,
+                        a.budget,
+                        None,
+                        bounds(a.depth, a.min_confidence)
+                    )
+                )),
+            ))
         }
         "devmap_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
+            Ok(attributed(
                 &a.repo_path,
-                a.budget
-            )))
+                json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget)),
+            ))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let a: ClonesArgs = parse(name, arguments)?;
+            Ok(attributed(
+                &a.repo_path,
+                json!(crate::codeintel::clones(
+                    &a.repo_path,
+                    a.budget,
+                    a.kind.as_deref(),
+                    a.min_nodes,
+                    a.path.as_deref()
+                )),
+            ))
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
-            Ok(proxy_devmap_preview(
+            Ok(attributed(
                 &a.repo_path,
-                &a.file,
-                &a.content,
-                a.budget,
+                proxy_devmap_preview(&a.repo_path, &a.file, &a.content, a.budget),
             ))
         }
         "devmap_explore" => {
@@ -779,37 +981,46 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 true,
             );
-            Ok(json!(crate::codeintel::explore_with(
+            Ok(attributed(
                 &a.repo_path,
-                &a.query,
-                a.budget,
-                a.limit,
-                bounds(a.depth, a.min_confidence),
-                &options
-            )))
+                json!(crate::codeintel::explore_with(
+                    &a.repo_path,
+                    &a.query,
+                    a.budget,
+                    a.limit,
+                    bounds(a.depth, a.min_confidence),
+                    &options
+                )),
+            ))
         }
         "devmap_affected_tests" => {
             let a: AffectedTestsArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::affected_tests(
+            Ok(attributed(
                 &a.repo_path,
-                &a.targets,
-                a.budget,
-                bounds(a.depth, a.min_confidence)
-            )))
+                json!(crate::codeintel::affected_tests(
+                    &a.repo_path,
+                    &a.targets,
+                    a.budget,
+                    bounds(a.depth, a.min_confidence)
+                )),
+            ))
         }
         "devmap_ask_evidence" => {
             let a: AskEvidenceArgs = parse(name, arguments)?;
             let paths = a.paths.unwrap_or_default();
             let languages = a.languages.unwrap_or_default();
-            Ok(json!(crate::codeintel::ask_evidence_with(
+            Ok(attributed(
                 &a.repo_path,
-                &a.query,
-                a.budget,
-                a.min_confidence,
-                &paths,
-                &languages,
-                true,
-            )))
+                json!(crate::codeintel::ask_evidence_with(
+                    &a.repo_path,
+                    &a.query,
+                    a.budget,
+                    a.min_confidence,
+                    &paths,
+                    &languages,
+                    true,
+                )),
+            ))
         }
         "devmap_blast" => {
             let a: BlastArgs = parse(name, arguments)?;
@@ -833,12 +1044,15 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 }
                 _ => {}
             }
-            Ok(json!(crate::codeintel::blast::blast_report(
+            Ok(attributed(
                 &a.repo_path,
-                since,
-                at,
-                a.depth
-            )))
+                json!(crate::codeintel::blast::blast_report(
+                    &a.repo_path,
+                    since,
+                    at,
+                    a.depth
+                )),
+            ))
         }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
@@ -1201,6 +1415,184 @@ mod tests {
         );
     }
 
+    /// Adds `links` as `(source file id, source, target file id, target, confidence)`.
+    fn add_links(root: &str, links: &[(i64, &str, i64, &str, f64)]) {
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(root))
+            .expect("open fixture db");
+        for (id, link) in (100i64..).zip(links) {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', ?6, 1, NULL)",
+                (id, link.0, link.2, link.1, link.3, link.4),
+            )
+            .expect("insert link");
+        }
+        conn.close().expect("close fixture db");
+    }
+
+    fn trace_to_island(root: &str, extra: Value) -> Value {
+        let mut args = json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        ask("devmap_trace", args)
+    }
+
+    fn assert_counts_match_the_items(out: &Value) {
+        let items = out["items"].as_array().expect("items").len();
+        assert_eq!(out["total"], items, "{out}");
+        assert_eq!(out["shown"], items, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_never_returns_part_of_a_weaker_path() {
+        let (_dir, root) = two_hop_repo();
+        for rung in ["high", "deterministic"] {
+            let out = trace_to_island(&root, json!({ "min_rung": rung }));
+            assert_eq!(out["available"], false, "{rung}: {out}");
+            assert_counts_match_the_items(&out);
+            assert_eq!(out["total"], 0, "{rung}: {out}");
+            let reason = out["reason"].as_str().expect("reason");
+            assert!(reason.starts_with("no indexed path from"), "{reason}");
+            assert!(
+                reason.contains(&format!("min_rung {rung}"))
+                    && reason.contains("a path of 2 link(s) exists through weaker ones"),
+                "a weaker path must not read as unrelated: {reason}"
+            );
+        }
+        // The same path, whole, once its weak link is allowed.
+        let out = trace_to_island(&root, json!({ "min_rung": "speculative" }));
+        assert_eq!(edge_symbols(&out).len(), 2, "{out}");
+        assert_counts_match_the_items(&out);
+        assert_eq!(out["rungs"]["speculative"], 1, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_takes_a_longer_path_made_of_strong_links() {
+        let (_dir, root) = two_hop_repo();
+        // 0.7 is the floor of `high` itself.
+        add_links(
+            &root,
+            &[
+                (2, "probe_callee", 2, "probe_bridge", 0.7),
+                (2, "probe_bridge", 3, "probe_island", 1.0),
+            ],
+        );
+        assert_eq!(edge_symbols(&trace_to_island(&root, json!({}))).len(), 2);
+
+        let out = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(
+            edge_symbols(&out),
+            [
+                ("probe_caller".to_string(), "probe_callee".to_string()),
+                ("probe_callee".to_string(), "probe_bridge".to_string()),
+                ("probe_bridge".to_string(), "probe_island".to_string()),
+            ]
+        );
+        assert_counts_match_the_items(&out);
+        assert_eq!(out["rungs"]["filtered_out"], 0, "{out}");
+
+        // Too deep for the walk: unknown, not "no path".
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "depth": 2 }));
+        assert_eq!(out["available"], false, "{out}");
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("whether a path exists is unknown")
+                && reason.contains("; only links at min_rung high or stronger were followed"),
+            "{reason}"
+        );
+
+        // Too long for the budget: counted, and marked as cut.
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "budget": 60 }));
+        assert_eq!(
+            (&out["available"], &out["total"], &out["shown"]),
+            (&json!(true), &json!(3), &json!(0)),
+            "{out}"
+        );
+        assert_eq!(out["truncated"], true, "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_still_refuses_an_ambiguous_name() {
+        let (_dir, root) = two_hop_repo();
+        // A second `probe_island`, reachable through a strong link only.
+        add_links(&root, &[(2, "probe_callee", 1, "probe_island", 0.9)]);
+        let plain = trace_to_island(&root, json!({}));
+        assert_eq!(plain["available"], false, "{plain}");
+        assert!(
+            plain["reason"].as_str().unwrap().contains("ambiguous"),
+            "{plain}"
+        );
+        let narrowed = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(narrowed["available"], false, "{narrowed}");
+        assert_eq!(narrowed["reason"], plain["reason"]);
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_says_when_the_weaker_links_were_not_all_searched() {
+        let (_dir, root) = two_hop_repo();
+        let out = trace_to_island(&root, json!({ "min_rung": "high", "depth": 1 }));
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(reason.starts_with("no indexed path from"), "{reason}");
+        assert!(
+            reason.contains("whether weaker ones connect the two is unknown"),
+            "{reason}"
+        );
+
+        // A rung that leaves out nothing does not claim that it did.
+        let any = trace_to_island(&root, json!({ "min_rung": "speculative", "depth": 1 }));
+        let plain = trace_to_island(&root, json!({ "depth": 1 }));
+        assert_eq!(any["available"], false, "{any}");
+        assert_eq!(any["reason"], plain["reason"]);
+    }
+
+    /// With no strong link to follow, the narrowed walk visits nothing and so
+    /// cannot see the calls in `from` that were never resolved.
+    #[test]
+    fn a_trace_at_a_rung_keeps_the_note_about_unresolved_calls() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
+            .expect("open fixture db");
+        conn.execute_batch(
+            r#"UPDATE edge_rows SET confidence = 0.3;
+               UPDATE generations SET analysis_json = json_set(analysis_json,
+                 '$.unresolved_calls', 1,
+                 '$.resolution_rate', json('{"unresolved_sites":1,"explained_sites":0}'));
+               INSERT INTO unresolved_texts (id, text) VALUES (900, 'unresolved');
+               INSERT INTO unresolved_rows
+                 (unresolved_id, source_file_id, source_symbol, callee_name,
+                  reason_id, classification_id, receiver, valid_from, valid_to)
+               VALUES (1, 1, 'probe_caller', 'probe_lost', 900, 900, NULL, 1, NULL);"#,
+        )
+        .expect("weaken every link and leave one call unresolved");
+        conn.close().expect("close fixture db");
+        let plain = trace_to_island(&root, json!({}));
+        assert!(
+            plain["walk_incomplete"]
+                .as_str()
+                .is_some_and(|note| note.contains("probe_lost")),
+            "{plain}"
+        );
+        let out = trace_to_island(&root, json!({ "min_rung": "high" }));
+        assert_eq!(out["available"], false, "{out}");
+        assert_eq!(out["walk_incomplete"], plain["walk_incomplete"], "{out}");
+    }
+
+    #[test]
+    fn a_trace_at_a_rung_says_so_when_nothing_connects_the_two() {
+        let (_dir, root) = two_hop_repo();
+        let out = ask(
+            "devmap_trace",
+            json!({ "repo_path": root, "from": "probe_island", "to": "probe_caller", "min_rung": "high" }),
+        );
+        assert_eq!(out["available"], false, "{out}");
+        let reason = out["reason"].as_str().expect("reason");
+        assert!(!reason.contains("weaker"), "{reason}");
+    }
+
     #[test]
     fn explore_honours_depth_and_min_confidence() {
         let (_dir, root) = two_hop_repo();
@@ -1442,6 +1834,38 @@ mod tests {
             .as_array()
             .expect("callers");
         assert_eq!(callers.len(), 3, "{neighbors}");
+        assert!(
+            neighbors["walk_incomplete"].is_string(),
+            "the cut is not disclosed on the whole answer: {neighbors}"
+        );
+    }
+
+    /// An answer about several symbols is only as good as its worst one: a
+    /// caller that reads `available` must not take one unresolved name for
+    /// "nothing calls it".
+    #[test]
+    fn neighbors_says_when_one_of_several_targets_was_not_found() {
+        let (_dir, root) = caller_chain_repo();
+        let about = |targets: Value| {
+            ask(
+                "devmap_neighbors",
+                json!({ "repo_path": root, "targets": targets, "budget": 20000 }),
+            )
+        };
+        assert_eq!(about(json!(["chain_0"]))["available"], true);
+        let mixed = about(json!(["chain_0", "no_such_symbol"]));
+        assert_eq!(mixed["available"], false, "{mixed}");
+        assert!(
+            mixed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no_such_symbol")),
+            "{mixed}"
+        );
+        assert_eq!(
+            mixed["items"].as_array().map(Vec::len),
+            Some(2),
+            "the symbol that was found is still answered: {mixed}"
+        );
     }
 
     #[test]
@@ -1809,5 +2233,352 @@ mod tests {
                 .any(|s| s["qualified_name"] == "src/caller.rs::caller")),
             "expected caller in at blast: {by_at}"
         );
+    }
+
+    /// One call per tool that answers from `root`'s code map.
+    fn a_call_per_codeintel_tool(root: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("devmap_status", json!({ "repo_path": root })),
+            (
+                "devmap_search",
+                json!({ "repo_path": root, "query": "probe" }),
+            ),
+            (
+                "devmap_dependencies",
+                json!({ "repo_path": root, "target": "src/caller.rs" }),
+            ),
+            (
+                "devmap_impact",
+                json!({ "repo_path": root, "target": "probe_island" }),
+            ),
+            (
+                "devmap_trace",
+                json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island" }),
+            ),
+            (
+                "devmap_neighbors",
+                json!({ "repo_path": root, "targets": ["probe_caller"] }),
+            ),
+            ("devmap_dead_symbols", json!({ "repo_path": root })),
+            ("devmap_clones", json!({ "repo_path": root })),
+            (
+                "devmap_preview",
+                json!({ "repo_path": root, "file": "src/caller.rs", "content": "" }),
+            ),
+            (
+                "devmap_explore",
+                json!({ "repo_path": root, "query": "probe_caller" }),
+            ),
+            (
+                "devmap_affected_tests",
+                json!({ "repo_path": root, "targets": ["probe_island"] }),
+            ),
+            (
+                "devmap_ask_evidence",
+                json!({ "repo_path": root, "query": "probe" }),
+            ),
+            (
+                "devmap_blast",
+                json!({ "repo_path": root, "at": "src/caller.rs" }),
+            ),
+            (
+                "waylode_codeintel_search",
+                json!({ "repo_path": root, "query": "probe" }),
+            ),
+            (
+                "waylode_codeintel_impact",
+                json!({ "repo_path": root, "target": "probe_island" }),
+            ),
+            (
+                "waylode_codeintel_dependencies",
+                json!({ "repo_path": root, "file_path": "src/caller.rs" }),
+            ),
+            (
+                "waylode_codeintel_trace",
+                json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island" }),
+            ),
+            (
+                "waylode_codeintel_dead_symbols",
+                json!({ "repo_path": root }),
+            ),
+            (
+                "waylode_codeintel_suspects",
+                json!({ "repo_path": root, "symptom": "probe_island", "since": "HEAD" }),
+            ),
+            (
+                "waylode_codeintel_blast",
+                json!({ "repo_path": root, "at": "src/caller.rs" }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_codeintel_answer_names_the_repository_it_was_read_from() {
+        let (dir, root) = two_hop_repo();
+        let canonical = dir.path().canonicalize().unwrap();
+        let expected = json!({
+            "root": canonical.to_string_lossy(),
+            "store": devmap_query::paths::store_path(&canonical).to_string_lossy(),
+            "resolved_from": "repo_path",
+        });
+        let calls = a_call_per_codeintel_tool(&root);
+        let definitions = crate::mcp::tools();
+        let mut advertised = 0;
+        for tool in &definitions {
+            let name = tool["name"].as_str().unwrap();
+            if !name.starts_with("devmap_") && !name.starts_with("waylode_codeintel_") {
+                continue;
+            }
+            advertised += 1;
+            let (_, arguments) = calls
+                .iter()
+                .find(|(called, _)| *called == name)
+                .unwrap_or_else(|| panic!("{name} is not checked here"));
+            let out = crate::mcp::handle_tool_call(name, arguments)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let schema = &tool["outputSchema"];
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("repository")),
+                "{name} does not promise it: {schema}"
+            );
+            let violations: Vec<String> = super::super::validate::validate(&out, schema)
+                .iter()
+                .map(super::super::validate::Violation::render)
+                .collect();
+            assert!(violations.is_empty(), "{name}: {violations:?}\n{out}");
+            // With `devmap` on PATH the preview answer carries the program's own.
+            if name != "devmap_preview" {
+                assert_eq!(out["repository"], expected, "{name}");
+            }
+        }
+        assert_eq!(advertised, calls.len());
+    }
+
+    #[test]
+    fn a_refused_path_is_not_named_as_a_repository_that_was_read() {
+        let out = ask("devmap_status", json!({ "repo_path": "/no/such/repo" }));
+        assert_eq!(out["available"], false, "{out}");
+        assert_eq!(
+            out["repository"],
+            json!({ "root": "", "store": null, "resolved_from": "unresolved" })
+        );
+
+        let unbuilt = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(unbuilt.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(unbuilt.path());
+        let out = ask(
+            "devmap_search",
+            json!({ "repo_path": unbuilt.path().to_string_lossy(), "query": "probe" }),
+        );
+        assert_eq!(out["available"], false, "{out}");
+        assert_eq!(
+            out["repository"]["root"],
+            json!(unbuilt.path().canonicalize().unwrap().to_string_lossy())
+        );
+        assert_eq!(out["repository"]["store"], Value::Null, "{out}");
+    }
+
+    #[test]
+    fn a_program_that_names_its_own_repository_is_not_overruled() {
+        let own = json!({ "root": "/elsewhere", "store": null, "resolved_from": "cwd" });
+        let kept = attributed(
+            "/no/such/repo",
+            json!({ "available": true, "repository": own }),
+        );
+        assert_eq!(kept["repository"], own);
+        // A shape that is not an attribution would break the declared schema.
+        let replaced = attributed("/no/such/repo", json!({ "repository": "elsewhere" }));
+        assert_eq!(replaced["repository"]["resolved_from"], "unresolved");
+    }
+
+    #[test]
+    fn devmap_status_says_a_generation_is_missing_files_it_could_not_parse() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+             VALUES (1, 'parse_failed', 'src/broken.rs', 'syntax')",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let out = ask("devmap_status", json!({ "repo_path": root }));
+        assert_eq!(out["coverage_gaps"]["parse_failed"], 1, "{out}");
+        assert_eq!(out["coverage_gaps"]["over_limit"], 0, "{out}");
+        assert_eq!(out["quarantined_count"], 0, "{out}");
+        let violations: Vec<String> =
+            super::super::validate::validate(&out, &with_repository_output(status_output_schema()))
+                .iter()
+                .map(super::super::validate::Violation::render)
+                .collect();
+        assert!(violations.is_empty(), "{violations:?}\n{out}");
+    }
+
+    fn assert_meets(schema: Value, out: &Value) {
+        let violations: Vec<String> =
+            super::super::validate::validate(out, &with_repository_output(schema))
+                .iter()
+                .map(super::super::validate::Violation::render)
+                .collect();
+        assert!(violations.is_empty(), "{violations:?}\n{out}");
+    }
+
+    #[test]
+    fn dead_symbols_say_what_was_left_out_and_why_a_row_may_be_live() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO generation_dead_symbols
+               (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
+                exemption_reason, evidence_sites, evidence_path, evidence_byte,
+                test_reachability, test_caller_count)
+             VALUES (1, 0, 'src/callee.rs', 'probe_callee', 0.4, 0,
+                     'unresolved_namesake', 2, 'src/caller.rs', 4, 'tested_only', 3),
+                    (1, 1, 'src/island.rs', 'probe_island', 0.0, 1, NULL, NULL, NULL, NULL,
+                     NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_clusters', json(?1))",
+            [json!({
+                "clusters": [{
+                    "cluster_id": 0,
+                    "members": ["probe_callee", "probe_island"],
+                    "size": 2,
+                    "confidence": 0.5,
+                    "reason": "reached by nothing outside the component"
+                }],
+                "unreachable_files": [],
+                "truncated_clusters": 1,
+                "refused_oversized_graph": false
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        let out = ask("devmap_dead_symbols", json!({ "repo_path": root }));
+        assert_eq!(out["items"][0]["evidence"]["sites"], 2, "{out}");
+        assert_eq!(
+            out["items"][0]["evidence"]["first_path"], "src/caller.rs",
+            "{out}"
+        );
+        assert_eq!(out["items"][0]["test_reachability"], "tested_only", "{out}");
+        assert_eq!(out["items"][0]["test_caller_count"], 3, "{out}");
+        assert_eq!(out["dead_clusters"][0]["size"], 2, "{out}");
+        assert_eq!(out["dead_clusters_truncated"], 1, "{out}");
+        assert_eq!(out["excluded"]["languages"][0]["language"], "rust", "{out}");
+        assert_eq!(out["excluded"]["not_examined"], 1, "{out}");
+        assert_meets(dead_symbols_output_schema(), &out);
+    }
+
+    #[test]
+    fn impact_lists_the_call_sites_that_may_be_callers() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_texts (text) VALUES ('uninferred_receiver')
+             ON CONFLICT(text) DO NOTHING",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_rows
+               (source_file_id, source_symbol, callee_name, reason_id, classification_id,
+                receiver, valid_from, valid_to)
+             SELECT 3, 'probe_island', 'probe_caller', id, id, 'job', 1, NULL
+               FROM unresolved_texts WHERE text = 'uninferred_receiver'",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        let out = ask(
+            "devmap_impact",
+            json!({ "repo_path": root, "target": "probe_caller" }),
+        );
+        let namesakes = &out["unresolved_namesakes"];
+        assert_eq!(namesakes["names"], json!(["probe_caller"]), "{out}");
+        assert_eq!(
+            namesakes["sites"][0]["source_symbol"], "probe_island",
+            "{out}"
+        );
+        assert_meets(impact_output_schema(), &out);
+    }
+
+    #[test]
+    fn clones_are_narrowed_by_kind_size_and_path() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        // The same body in all three files: one exact group of 40 nodes.
+        conn.execute(
+            "UPDATE payload_nodes SET body_exact = 7, body_structural = 7, body_nodes = 40",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let groups = |filter: Value| {
+            let mut arguments = json!({ "repo_path": root });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(filter.as_object().unwrap().clone());
+            let out = ask("devmap_clones", arguments);
+            assert_meets(clones_output_schema(), &out);
+            out
+        };
+        let shown = |filter: Value| {
+            let out = groups(filter);
+            assert_eq!(out["available"], true, "{out}");
+            out["groups"]["items"].as_array().unwrap().len()
+        };
+        assert_eq!(shown(json!({})), 1);
+        assert_eq!(shown(json!({ "kind": "exact", "min_nodes": 40 })), 1);
+        assert_eq!(shown(json!({ "kind": "structural" })), 0);
+        assert_eq!(shown(json!({ "min_nodes": 41 })), 0);
+        assert_eq!(shown(json!({ "path": "src/island.rs" })), 1);
+
+        let nowhere = groups(json!({ "path": "lib/absent" }));
+        assert_eq!(nowhere["available"], false, "{nowhere}");
+        // An unknown kind is refused, not answered unfiltered.
+        let unknown = groups(json!({ "kind": "similar" }));
+        assert_eq!(unknown["available"], false, "{unknown}");
+        assert!(
+            unknown["reason"].as_str().unwrap().contains("similar"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn a_clone_answer_says_when_near_comparison_was_skipped() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        // More symbols with one sketch than a bucket is compared pair by pair for.
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 257)
+             INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end,
+                is_exported, body_exact, body_structural, body_nodes, body_sketch)
+             SELECT 1, 1000 + i, 'alike_' || i, 'alike_' || i, 'Function', i * 10, i * 10 + 5,
+                    0, 1000 + i, 5000 + i, 40, zeroblob(128)
+               FROM n",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let gap = |arguments: Value| {
+            let out = ask("devmap_clones", arguments);
+            assert_eq!(out["available"], true, "{out}");
+            assert_meets(clones_output_schema(), &out);
+            out["groups"]["walk_incomplete"].to_string()
+        };
+        let all = gap(json!({ "repo_path": root }));
+        assert!(all.contains("257 symbol(s)"), "{all}");
+        let exact = gap(json!({ "repo_path": root, "kind": "exact" }));
+        assert!(!exact.contains("too alike"), "{exact}");
     }
 }

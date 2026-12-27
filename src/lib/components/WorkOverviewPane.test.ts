@@ -108,7 +108,7 @@ vi.mock("../diff/conflictSession", async (importOriginal) => {
 const never = () => new Promise<never>(() => {});
 const pane = () => render(WorkOverviewPane, { props: { loadConflict: never } }).body;
 const EDITOR = 'aria-label="Loading the conflict editor"';
-const OVERVIEW = 'aria-label="Overview"';
+const OVERVIEW = 'aria-label="Dashboard"';
 const DRAFTS = 'data-testid="work-retained-drafts"';
 
 afterEach(() => {
@@ -210,7 +210,7 @@ describe("WorkOverviewPane", () => {
       expect(scrollerStart).toBeGreaterThan(barStart);
       const bar = body.slice(barStart, scrollerStart);
       expect(bar).toContain("Conflicts");
-      expect(bar).toContain("Overview");
+      expect(bar).toContain("Dashboard");
       expect(bar).not.toContain("Hide");
     }
   });

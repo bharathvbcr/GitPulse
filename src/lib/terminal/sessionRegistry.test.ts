@@ -350,8 +350,9 @@ describe("runningAgents", () => {
       { ...base, key: "b", launcher: "shell", sessionId: "s3" },
       { ...base, key: "c", sessionId: "s4" },
       { ...base, key: "d", launcher: "claude", status: "starting" },
+      { ...base, key: "e", launcher: "shell", customLauncher: true, sessionId: "s5" },
     ];
-    expect(runningAgents(records).map((r) => r.key)).toEqual(["a", "detached:s2"]);
+    expect(runningAgents(records).map((r) => r.key)).toEqual(["a", "detached:s2", "e"]);
     expect(runningAgents([])).toEqual([]);
   });
 });

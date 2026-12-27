@@ -15,7 +15,7 @@
    * only what is mounted and whether the pane is shown.
    */
   const load = () => import("./PanelStub.svelte");
-  const items = Array.from({ length: 4000 }, (_, index) => index);
+  let items = $state.raw(Array.from({ length: 4000 }, (_, index) => index));
 
   let dockOpen = $state(false);
   let paneHidden = $state(false);
@@ -24,6 +24,9 @@
 
   export function setDockOpen(next: boolean) {
     dockOpen = next;
+  }
+  export function setItems(next: number[]) {
+    items = next;
   }
   export function setPaneHidden(next: boolean) {
     paneHidden = next;

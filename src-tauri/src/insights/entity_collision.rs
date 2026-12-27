@@ -6,8 +6,10 @@
 //! The porcelain collision scan stays path-only and cheap. This module runs
 //! *after* that scan names a path, and only then: each worktree's old-side
 //! diff line ranges are joined to DevMap symbol spans when that worktree's
-//! index `head_sha` equals its `HEAD`. Disjoint symbols are a distinct notice,
-//! not a merge promise. A mismatch, missing store, or untracked file stays
+//! index `head_sha` equals its `HEAD`. When the parties' HEADs hold different
+//! versions of the file, their lines are compared at the merge base instead, and
+//! what each has committed since counts too ([`comparable`]). Disjoint symbols
+//! are a distinct notice, not a merge promise. A mismatch, missing store, or untracked file stays
 //! today's file-level notice plus why.
 
 use crate::codeintel::{self, CodeintelFileSymbol};
@@ -18,8 +20,9 @@ use crate::engine::validate_repo_git_safe;
 use crate::insights::{CollisionItem, CollisionParty};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// How the symbol join classified one overlapping path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,8 +35,8 @@ pub enum EntityCollisionKind {
     ContendedLine,
     /// Both sides resolved symbols, none overlap, and no two parties' edits
     /// touch (adjacent or overlapping old-side lines, which git conflicts) —
-    /// file overlap only. The touch rule compares old-side line numbers, so it
-    /// is meaningful only when the parties share a HEAD.
+    /// file overlap only. The touch rule compares old-side line numbers, so the
+    /// parties are first put on one version of the file ([`comparable`]).
     DisjointSymbols,
     /// Index / diff / trackability could not support a symbol join.
     FileLevel,
@@ -48,7 +51,8 @@ pub struct EntityCollisionVerdict {
     pub reason: String,
     /// Symbol names shared across parties when `kind` is [`SharedSymbol`].
     pub shared_symbols: Vec<String>,
-    /// Closed intervals [s, e + 1] in line-boundary coordinates where edits touch or overlap.
+    /// Closed intervals [s, e + 1] in line-boundary coordinates where edits touch or overlap,
+    /// in the version of the file the parties were compared on.
     #[serde(default)]
     pub contended_lines: Vec<(u64, u64)>,
     /// Set when the head_sha check failed for every party that failed. Never
@@ -86,6 +90,14 @@ impl PartyFailure {
             reason: reason.into(),
             stale: false,
             cancelled: false,
+        }
+    }
+
+    /// The same failure, naming the party it is about.
+    fn of(self, party: &str) -> Self {
+        Self {
+            reason: format!("{party}: {}", self.reason),
+            ..self
         }
     }
 
@@ -263,6 +275,35 @@ pub fn party_edits(
     symbols: &[CodeintelFileSymbol],
     hunks: &[OldSideHunk],
 ) -> Result<PartyEdits, String> {
+    Ok(PartyEdits {
+        keys: touched_keys(path, symbols, hunks, true)?,
+        footprint: footprint_of(hunks)?,
+    })
+}
+
+/// Where each hunk sits, sorted by start.
+fn footprint_of(hunks: &[OldSideHunk]) -> Result<Vec<(u64, u64)>, String> {
+    let mut footprint = hunks
+        .iter()
+        .map(|hunk| match *hunk {
+            OldSideHunk::Modified(range) => Ok((u64::from(range.start), u64::from(range.end) + 1)),
+            OldSideHunk::Insertion { after } => Ok((u64::from(after) + 1, u64::from(after) + 1)),
+            OldSideHunk::Unparsed => Err(unplaced(hunk)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    footprint.sort_unstable();
+    Ok(footprint)
+}
+
+/// The join keys `hunks` touch. With `every_hunk`, one that is not wholly in
+/// symbols is an error, as [`symbols_touching_ranges`] says; without it, such a
+/// hunk gives the keys it does touch, for a caller that compares its lines too.
+fn touched_keys(
+    path: &str,
+    symbols: &[CodeintelFileSymbol],
+    hunks: &[OldSideHunk],
+    every_hunk: bool,
+) -> Result<BTreeSet<String>, String> {
     let spans: Vec<Span<'_>> = symbols
         .iter()
         .filter(|s| s.kind != FILE_KIND && s.span_start_line != 0 && s.span_end_line != 0)
@@ -298,11 +339,9 @@ pub fn party_edits(
         .collect();
 
     let mut out = BTreeSet::new();
-    let mut footprint = Vec::with_capacity(hunks.len());
     for hunk in hunks {
         match *hunk {
             OldSideHunk::Modified(range) => {
-                footprint.push((u64::from(range.start), u64::from(range.end) + 1));
                 let mut covered = 0u64;
                 let mut touched = Vec::new();
                 for (first, last, owners) in &segments {
@@ -312,19 +351,18 @@ pub fn party_edits(
                     covered += u64::from(range.end.min(*last) - range.start.max(*first)) + 1;
                     touched.extend(owners.iter().copied());
                 }
-                if covered != u64::from(range.end - range.start) + 1 {
+                if every_hunk && covered != u64::from(range.end - range.start) + 1 {
                     return Err(unplaced(hunk));
                 }
                 out.extend(touched.into_iter().map(key_of));
             }
             OldSideHunk::Insertion { after } => {
-                footprint.push((u64::from(after) + 1, u64::from(after) + 1));
                 let candidates: Vec<&Span<'_>> = spans
                     .iter()
                     .filter(|s| after >= 1 && s.contains_lines(after, after.saturating_add(1)))
                     .collect();
                 let owners = innermost(&candidates);
-                if owners.is_empty() {
+                if every_hunk && owners.is_empty() {
                     return Err(unplaced(hunk));
                 }
                 out.extend(owners.into_iter().map(key_of));
@@ -332,11 +370,7 @@ pub fn party_edits(
             OldSideHunk::Unparsed => return Err(unplaced(hunk)),
         }
     }
-    footprint.sort_unstable();
-    Ok(PartyEdits {
-        keys: out,
-        footprint,
-    })
+    Ok(out)
 }
 
 /// The first line where two parties' footprints touch or overlap, if any.
@@ -396,9 +430,20 @@ pub fn classify_party_symbols(
 /// parties' symbol sets are intersected, and a Disjoint split is downgraded to
 /// FileLevel when two parties' edits touch on the old side, because git
 /// conflicts touching edits whichever symbols own them.
+#[cfg(test)]
 pub fn classify_parties(
     path: &str,
     parties: &[PartyEdits],
+    failures: &[PartyFailure],
+) -> EntityCollisionVerdict {
+    classify_groups(path, &[parties.to_vec()], failures)
+}
+
+/// [`classify_parties`] over parties that do not all share one version of the
+/// file: each group does, and only parties of one group are compared.
+fn classify_groups(
+    path: &str,
+    groups: &[Vec<PartyEdits>],
     failures: &[PartyFailure],
 ) -> EntityCollisionVerdict {
     let file_level = |reason: String, stale: bool| EntityCollisionVerdict {
@@ -413,7 +458,16 @@ pub fn classify_parties(
         let reasons: Vec<&str> = failures.iter().map(|f| f.reason.as_str()).collect();
         return file_level(reasons.join("; "), failures.iter().all(|f| f.stale));
     }
-    if parties.len() < 2 {
+    let pairs: Vec<(&PartyEdits, &PartyEdits)> = groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .iter()
+                .enumerate()
+                .flat_map(move |(i, a)| group[i + 1..].iter().map(move |b| (a, b)))
+        })
+        .collect();
+    if pairs.is_empty() {
         return file_level(
             "fewer than two worktrees produced symbol sets for this path".into(),
             false,
@@ -424,10 +478,8 @@ pub fn classify_parties(
     // so this is the union of the pairwise intersections, not the symbols every
     // party touched.
     let mut shared = BTreeSet::new();
-    for (i, a) in parties.iter().enumerate() {
-        for b in &parties[i + 1..] {
-            shared.extend(a.keys.intersection(&b.keys).cloned());
-        }
+    for (a, b) in &pairs {
+        shared.extend(a.keys.intersection(&b.keys).cloned());
     }
     if !shared.is_empty() {
         let names: Vec<String> = shared.into_iter().collect();
@@ -443,20 +495,16 @@ pub fn classify_parties(
             stale: false,
         };
     }
-    let contact = parties.iter().enumerate().find_map(|(i, a)| {
-        parties[i + 1..]
-            .iter()
-            .find_map(|b| first_contact(&a.footprint, &b.footprint))
-    });
+    let contact = pairs
+        .iter()
+        .find_map(|(a, b)| first_contact(&a.footprint, &b.footprint));
     if let Some(line) = contact {
         let mut contended = Vec::new();
-        for (i, a) in parties.iter().enumerate() {
-            for b in &parties[i + 1..] {
-                for &(s1, e1) in &a.footprint {
-                    for &(s2, e2) in &b.footprint {
-                        if s1.max(s2) <= e1.min(e2) {
-                            contended.push((s1.max(s2), e1.min(e2)));
-                        }
+        for (a, b) in &pairs {
+            for &(s1, e1) in &a.footprint {
+                for &(s2, e2) in &b.footprint {
+                    if s1.max(s2) <= e1.min(e2) {
+                        contended.push((s1.max(s2), e1.min(e2)));
                     }
                 }
             }
@@ -490,10 +538,10 @@ pub fn classify_parties(
 /// Classify one overlapping path already reported by the porcelain scan.
 ///
 /// Opens each party's own DevMap store and diffs that worktree against its
-/// own HEAD. Does not run inside [`super::collision_from_list`].
+/// own HEAD, or the merge base where HEADs differ on the file. Does not run inside [`super::collision_from_list`].
 pub fn classify_overlapping_path(item: &CollisionItem) -> EntityCollisionVerdict {
-    let (parties, failures) = gather_overlapping(item);
-    classify_parties(&item.path, &parties, &failures)
+    let (groups, failures) = gather_overlapping(item);
+    classify_groups(&item.path, &groups, &failures)
 }
 
 /// [`classify_overlapping_path`] for a caller that keeps what it gets: a verdict
@@ -502,27 +550,86 @@ pub fn classify_overlapping_path(item: &CollisionItem) -> EntityCollisionVerdict
 pub fn try_classify_overlapping_path(
     item: &CollisionItem,
 ) -> Result<EntityCollisionVerdict, CommandError> {
-    let (parties, failures) = gather_overlapping(item);
+    let (groups, failures) = gather_overlapping(item);
     if failures.iter().any(|failure| failure.cancelled) {
         return Err(read_cancel::cancelled());
     }
-    Ok(classify_parties(&item.path, &parties, &failures))
+    Ok(classify_groups(&item.path, &groups, &failures))
 }
 
-fn gather_overlapping(item: &CollisionItem) -> (Vec<PartyEdits>, Vec<PartyFailure>) {
-    let mut parties = Vec::new();
-    let mut failures = Vec::new();
+fn gather_overlapping(item: &CollisionItem) -> (Vec<Vec<PartyEdits>>, Vec<PartyFailure>) {
+    gather(&item.path, item.worktrees.iter().map(|party| (party, None)))
+}
 
-    for party in &item.worktrees {
-        match party_old_side_symbols(&item.path, party, None) {
-            Ok(edits) => parties.push(edits),
-            Err(failure) => failures.push(PartyFailure {
-                reason: format!("{}: {}", short_party(party), failure.reason),
-                ..failure
-            }),
+/// Reads every party, then puts them on common versions of the file.
+fn gather<'a>(
+    path: &str,
+    parties: impl Iterator<Item = (&'a CollisionParty, Option<&'a [String]>)>,
+) -> (Vec<Vec<PartyEdits>>, Vec<PartyFailure>) {
+    let mut read = Vec::new();
+    let mut failures = Vec::new();
+    for (party, incoming) in parties {
+        match read_party(path, party, incoming) {
+            Ok(party) => read.push(party),
+            Err(failure) => failures.push(failure.of(&short_party(party))),
         }
     }
-    (parties, failures)
+    if !failures.is_empty() {
+        return (Vec::new(), failures);
+    }
+    match comparable(path, read) {
+        Ok(groups) => (groups, failures),
+        Err(failure) => (Vec::new(), vec![failure]),
+    }
+}
+
+/// Groups `parties` so that every group's footprints are lines of one version
+/// of the file.
+///
+/// Each party was read against its own HEAD. While those HEADs hold the same
+/// content for `path`, whatever else they differ in, the line numbers are the
+/// same lines and all of them are one group. Otherwise a line of one is another
+/// line of the other, so an edit of the very same code could read as far apart:
+/// each pair whose content differs is numbered again on its own merge base,
+/// which is what git merges over. Pairs, not one base for all, because two
+/// parties that share a commit the third lacks would look like they both made
+/// it.
+fn comparable(path: &str, parties: Vec<Party<'_>>) -> Result<Vec<Vec<PartyEdits>>, PartyFailure> {
+    let mut versions = Vec::with_capacity(parties.len());
+    if parties.windows(2).any(|w| w[0].head != w[1].head) {
+        for party in &parties {
+            let blob = git_text(&party.repo, &["rev-parse", &party.at_head(path)])
+                .map_err(|error| PartyFailure::read(error).of(&party.name))?;
+            versions.push(blob.trim().to_string());
+        }
+    }
+    if versions.windows(2).all(|w| w[0] == w[1]) {
+        return Ok(vec![parties.into_iter().map(|p| p.edits).collect()]);
+    }
+    let mut groups = Vec::new();
+    // Many branches part at one commit; each is read there once, not per pair.
+    let mut numbered: BTreeMap<(usize, String), PartyEdits> = BTreeMap::new();
+    for (i, a) in parties.iter().enumerate() {
+        for (j, b) in parties.iter().enumerate().skip(i + 1) {
+            if versions[i] == versions[j] {
+                groups.push(vec![a.edits.clone(), b.edits.clone()]);
+                continue;
+            }
+            let base = git_text(&a.repo, &["merge-base", &a.head, &b.head]).map_err(|error| {
+                PartyFailure::read(error.wrap(|e| format!("no common commit with {}: {e}", b.name)))
+                    .of(&a.name)
+            })?;
+            let mut pair = Vec::with_capacity(2);
+            for (at, party) in [(i, a), (j, b)] {
+                pair.push(match numbered.entry((at, base.trim().to_string())) {
+                    Entry::Occupied(known) => known.get().clone(),
+                    Entry::Vacant(new) => new.insert(party.since(path, base.trim())?).clone(),
+                });
+            }
+            groups.push(pair);
+        }
+    }
+    Ok(groups)
 }
 
 fn short_party(party: &CollisionParty) -> String {
@@ -533,16 +640,60 @@ fn short_party(party: &CollisionParty) -> String {
         .to_string()
 }
 
+/// One party as read against its own HEAD, and what it takes to number its
+/// edits against another commit.
+struct Party<'a> {
+    name: String,
+    repo: PathBuf,
+    head: String,
+    /// The file's symbols at `head`.
+    symbols: Vec<CodeintelFileSymbol>,
+    incoming: Option<&'a [String]>,
+    /// The edits not committed yet, in `head`'s lines.
+    edits: PartyEdits,
+}
+
+impl Party<'_> {
+    fn at_head(&self, path: &str) -> String {
+        format!("{}:{path}", self.head)
+    }
+
+    /// Everything this party changed since `base`, committed or not, with its
+    /// lines numbered in `base`.
+    ///
+    /// Symbols still come from the party's own index, which describes its HEAD:
+    /// the lines a commit since `base` left at HEAD are looked up there, so no
+    /// index of `base` is needed. A committed change outside every symbol (an
+    /// import) names none and does not fail the party, as the same edit
+    /// uncommitted would: on a long-lived branch that would ask about every
+    /// edit, and its lines are compared either way.
+    fn since(&self, path: &str, base: &str) -> Result<PartyEdits, PartyFailure> {
+        let edits = || -> Result<PartyEdits, PartyFailure> {
+            let hunks = party_hunks(&self.repo, path, base, self.incoming)?;
+            let committed =
+                committed_hunks(&self.repo, path, base, &self.head).map_err(PartyFailure::read)?;
+            let mut keys = touched_keys(path, &self.symbols, &committed, false)
+                .map_err(PartyFailure::other)?;
+            keys.extend(self.edits.keys.iter().cloned());
+            Ok(PartyEdits {
+                keys,
+                footprint: footprint_of(&hunks).map_err(PartyFailure::other)?,
+            })
+        };
+        edits().map_err(|failure| failure.of(&self.name))
+    }
+}
+
 /// One party's edits to `file_path`, joined to its symbols. With `incoming`,
 /// the text the tool call is about to replace is folded into the party's
 /// hunks first: the edit is this party's too, and a party whose dirty edits
 /// are elsewhere would otherwise read as disjoint from a symbol it is about to
 /// change.
-fn party_old_side_symbols(
+fn read_party<'a>(
     file_path: &str,
     party: &CollisionParty,
-    incoming: Option<&[String]>,
-) -> Result<PartyEdits, PartyFailure> {
+    incoming: Option<&'a [String]>,
+) -> Result<Party<'a>, PartyFailure> {
     let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
     let repo_str = repo.to_string_lossy();
 
@@ -605,31 +756,84 @@ fn party_old_side_symbols(
         return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
     }
 
-    let (mut hunks, head_diff) = old_side_diff(&repo, file_path).map_err(PartyFailure::read)?;
-    if let Some(replaced) = incoming {
-        let content = read_working_text(&repo, file_path).map_err(PartyFailure::other)?;
-        for old in replaced {
-            hunks.push(incoming_hunk(&content, old, &head_diff).map_err(PartyFailure::other)?);
-        }
-        hunks.sort();
-        hunks.dedup();
-    }
+    let hunks = party_hunks(&repo, file_path, "HEAD", incoming)?;
     if hunks.is_empty() {
         return Err(PartyFailure::other(
             "no hunks in the worktree diff (binary, mode-only or empty)",
         ));
     }
-    party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+    let edits = party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)?;
+    Ok(Party {
+        name: short_party(party),
+        repo,
+        head,
+        symbols: spans.items,
+        incoming,
+        edits,
+    })
 }
 
-/// Old-side hunks of the worktree against HEAD: the union of the staged and
-/// the working-tree edits.
+/// The worktree's hunks against `base`, the `incoming` replacements included.
+fn party_hunks(
+    repo: &Path,
+    file_path: &str,
+    base: &str,
+    incoming: Option<&[String]>,
+) -> Result<Vec<OldSideHunk>, PartyFailure> {
+    let (mut hunks, base_diff) =
+        old_side_diff(repo, file_path, base).map_err(PartyFailure::read)?;
+    if let Some(replaced) = incoming {
+        let content = read_working_text(repo, file_path).map_err(PartyFailure::other)?;
+        for old in replaced {
+            hunks.push(incoming_hunk(&content, old, &base_diff).map_err(PartyFailure::other)?);
+        }
+        hunks.sort();
+        hunks.dedup();
+    }
+    Ok(hunks)
+}
+
+/// What the commits from `base` to `head` did to the file, as places in
+/// `head`'s lines: the diff's new side, with a pure deletion read as the point
+/// between the two lines it left.
+fn committed_hunks(
+    repo: &Path,
+    file_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<OldSideHunk>, CommandError> {
+    let spec = format!(":(literal){file_path}");
+    let text = git_text(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--no-textconv",
+            "--unified=0",
+            // The old side is the one the parser numbers, and that is `head`.
+            head,
+            base,
+            "--",
+            spec.as_str(),
+        ],
+    )
+    .map_err(|e| e.wrap(|e| format!("git diff against the merge base failed: {e}")))?;
+    let hunks = parse_old_side_ranges(&text);
+    if hunks.len() > MAX_HUNKS_PER_PARTY {
+        return Err(format!("too many hunks (more than {MAX_HUNKS_PER_PARTY})").into());
+    }
+    Ok(hunks)
+}
+
+/// Old-side hunks of the worktree against `base`, a party's `HEAD` or its merge
+/// base with another: the union of the staged and the working-tree edits.
 ///
-/// Both diffs are taken against `HEAD`, so every hunk is numbered against the
-/// same HEAD blob the index map describes. A plain `git diff` would number the
+/// Both diffs are taken against `base`, so every hunk is numbered against one
+/// blob: for `HEAD`, the one the index map describes. A plain `git diff` would number the
 /// unstaged hunks against the index, which a staged line-count change has
 /// already shifted. The union is needed because each half alone misses edits:
-/// `git diff HEAD` cannot see a change staged and then reverted in the working
+/// `git diff <base>` cannot see a change staged and then reverted in the working
 /// tree, though the index still carries it into the next commit. A hunk both
 /// show is counted once. HEAD missing (an unborn branch) makes git fail, which
 /// fails the party.
@@ -638,37 +842,41 @@ fn party_old_side_symbols(
 /// (a binary or mode-only change, or an empty diff) means: with no incoming
 /// edit there is nothing to place, so no clean split to report.
 ///
-/// The text of the `git diff HEAD` half comes back with the hunks: it is the
+/// The text of the `git diff <base>` half comes back with the hunks: it is the
 /// only one that also numbers the working-tree side, which is what places an
-/// incoming edit in HEAD's coordinates.
-fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, String), CommandError> {
+/// incoming edit in `base`'s coordinates.
+fn old_side_diff(
+    repo: &Path,
+    file_path: &str,
+    base: &str,
+) -> Result<(Vec<OldSideHunk>, String), CommandError> {
     // `:(literal)` stops `*?[` in a filename from widening the pathspec.
     // `--no-textconv` keeps a configured textconv filter from rewriting the
     // diff into something whose line numbers are not the file's.
     let spec = format!(":(literal){file_path}");
     let mut hunks = Vec::new();
-    let mut head_diff = String::new();
+    let mut base_diff = String::new();
     for staged in [true, false] {
         let mut args = vec!["-c", "core.quotepath=off", "diff"];
         if staged {
             args.push("--cached");
         }
-        args.extend(["--no-textconv", "--unified=0", "HEAD", "--", spec.as_str()]);
+        args.extend(["--no-textconv", "--unified=0", base, "--", spec.as_str()]);
         let text = git_text(repo, &args)
-            .map_err(|e| e.wrap(|e| format!("git diff against HEAD failed: {e}")))?;
+            .map_err(|e| e.wrap(|e| format!("git diff against {base} failed: {e}")))?;
         // A diff that says the file differs but prints no hunk header (binary,
         // or anything this parser was not written for) is not "no edits": the
         // working lines cannot be numbered, so no edit can be placed against
         // HEAD. It fails the party, which asks.
         if !text.trim().is_empty() && !text.lines().any(|line| line.starts_with("@@")) {
-            return Err(
-                "the diff against HEAD has no hunks to number lines by (binary or unparsed), so the edit cannot be placed"
-                    .into(),
-            );
+            return Err(format!(
+                "the diff against {base} has no hunks to number lines by (binary or unparsed), so the edit cannot be placed"
+            )
+            .into());
         }
         hunks.extend(parse_old_side_ranges(&text));
         if !staged {
-            head_diff = text;
+            base_diff = text;
         }
     }
     hunks.sort();
@@ -676,7 +884,7 @@ fn old_side_diff(repo: &Path, file_path: &str) -> Result<(Vec<OldSideHunk>, Stri
     if hunks.len() > MAX_HUNKS_PER_PARTY {
         return Err(format!("too many hunks (more than {MAX_HUNKS_PER_PARTY})").into());
     }
-    Ok((hunks, head_diff))
+    Ok((hunks, base_diff))
 }
 
 /// The largest working file an incoming edit is located in. A source file past
@@ -852,22 +1060,14 @@ pub fn classify_incoming(
         }
         IncomingEdit::Replacing(replaced) => replaced.as_slice(),
     };
-    let mut parties = Vec::new();
-    let mut failures = Vec::new();
-    for (party, edit) in others
-        .iter()
-        .map(|party| (party, None))
-        .chain(std::iter::once((here, Some(replaced))))
-    {
-        match party_old_side_symbols(path, party, edit) {
-            Ok(edits) => parties.push(edits),
-            Err(failure) => failures.push(PartyFailure {
-                reason: format!("{}: {}", short_party(party), failure.reason),
-                ..failure
-            }),
-        }
-    }
-    classify_parties(path, &parties, &failures)
+    let (groups, failures) = gather(
+        path,
+        others
+            .iter()
+            .map(|party| (party, None))
+            .chain(std::iter::once((here, Some(replaced)))),
+    );
+    classify_groups(path, &groups, &failures)
 }
 
 /// Parse every `@@ -old_start[,old_lines] +… @@` header into one old-side hunk.
@@ -2738,4 +2938,5 @@ class C:
 
     mod adv_w6_entity_tests;
     mod adversarial_interval_tests;
+    mod diverged_head_tests;
 }

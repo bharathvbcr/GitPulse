@@ -13,7 +13,8 @@ import type { FileStatusScope } from "./fileQuery";
 import type { StatusLike } from "../repos/statusPoll";
 export type { StatusLike };
 
-export type FileChangeKind = "clean" | "staged" | "unstaged" | "untracked" | "conflict";
+/** `partial` is staged with further edits on top (porcelain `MM`): it is on both sides. */
+export type FileChangeKind = "clean" | "staged" | "partial" | "unstaged" | "untracked" | "conflict";
 
 export interface StatusDashboard {
   staged: number;
@@ -67,7 +68,7 @@ export function classifyFileChange(status: StatusLike | null | undefined): FileC
   if (!status) return "clean";
   if (status.is_conflicted) return "conflict";
   if (isUntrackedStatusCode(status.status_code)) return "untracked";
-  if (status.is_staged) return "staged";
+  if (status.is_staged) return hasUnstagedChanges(status) ? "partial" : "staged";
   return "unstaged";
 }
 
@@ -77,7 +78,7 @@ export function statusMatchesScope(status: StatusLike | undefined, scope: FileSt
   const kind = classifyFileChange(status);
   switch (scope) {
     case "staged":
-      return kind === "staged";
+      return kind === "staged" || kind === "partial";
     case "unstaged":
       return kind !== "conflict" && kind !== "untracked" && hasUnstagedChanges(status);
     case "untracked":
@@ -207,6 +208,7 @@ export function statusBadgeClass(kind: FileChangeKind): string {
       return "bg-ok/15 text-ok";
     case "untracked":
       return "bg-info/15 text-info";
+    case "partial":
     case "unstaged":
       return "bg-warn/15 text-warn";
     default:
@@ -224,6 +226,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
         return "Conflict";
       case "staged":
         return "Staged";
+      case "partial":
+        return "Staged, more edits";
       case "untracked":
         return "Untracked";
       case "unstaged":
@@ -237,6 +241,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
       return "!C";
     case "staged":
       return "S";
+    case "partial":
+      return "S·M";
     case "untracked":
       return "U";
     case "unstaged":

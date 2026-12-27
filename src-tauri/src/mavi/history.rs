@@ -46,6 +46,8 @@ pub(crate) struct History {
     pub lines: Vec<String>,
     /// Prompts seen, so the next turn continues the numbering.
     pub turns: u32,
+    /// Whether the transcript exceeded `MAX_READ_BYTES` or `MAX_LINES`.
+    pub truncated: bool,
     /// The conversation being resumed, when this is a resume.
     pub resumed: Option<String>,
 }
@@ -226,6 +228,8 @@ pub(crate) enum RemoteLoad {
     /// Claude Code saved the conversation for another directory on the host,
     /// where alone it resumes.
     Elsewhere,
+    /// Claude Code saved no transcript with this id on the host.
+    Absent,
 }
 
 /// How long each ssh read of a remote resume may take.
@@ -252,9 +256,7 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
     let path = match pick_remote_transcript(&String::from_utf8_lossy(&bytes), conversation)? {
         RemoteTranscript::Found(path) => path,
         RemoteTranscript::Elsewhere => return Ok(RemoteLoad::Elsewhere),
-        RemoteTranscript::Absent => {
-            return Err("Claude Code saved no conversation with this id on the host.".into())
-        }
+        RemoteTranscript::Absent => return Ok(RemoteLoad::Absent),
     };
     let (ok, bytes, over) = ssh::run_remote(
         host,
@@ -424,6 +426,13 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
                         if !prompt.attachments.is_empty() {
                             obj["attachments"] = json!(prompt.attachments);
                         }
+                        // The host sent this turn (`mavi::delegate`). The
+                        // transcript records it as a prompt like any other, and
+                        // other agents' output must not come back as the
+                        // person's words.
+                        if prompt.text.starts_with(super::delegate::RESULTS_HEADER) {
+                            obj["origin"] = json!("delegation");
+                        }
                         obj
                     };
                     if let Some(at) = timestamp_ms(&entry) {
@@ -475,6 +484,7 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
     History {
         lines,
         turns,
+        truncated,
         resumed: None,
     }
 }
@@ -487,6 +497,7 @@ pub(crate) fn unavailable(reason: &str) -> History {
             json!({"available": false, "reason": reason}),
         )],
         turns: 0,
+        truncated: false,
         resumed: None,
     }
 }
@@ -526,6 +537,28 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn delegated_results_do_not_come_back_as_the_persons_words() {
+        let sent = format!(
+            "{}\n\n### Fix it [completed] (delegation dlg-1)\nResult:\n> Done.\n",
+            crate::mavi::delegate::RESULTS_HEADER
+        );
+        let transcript = [sent.as_str(), "Now merge it"]
+            .map(|text| {
+                json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": text}})
+                    .to_string()
+            })
+            .join("\n");
+        let turns: Vec<Value> = parsed(&convert(&transcript, false))
+            .into_iter()
+            .filter(|line| line["type"] == "mavi_user")
+            .collect();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[0]["origin"], "delegation");
+        assert_eq!(turns[0]["text"], sent.trim_end());
+        assert!(turns[1].get("origin").is_none(), "{:?}", turns[1]);
     }
 
     #[test]

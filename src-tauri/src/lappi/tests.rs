@@ -195,7 +195,7 @@ fn no_socket_is_socket_not_found() {
 fn a_socket_nobody_listens_on_is_connect_refused() {
     let dir = socket_dir();
     let path = dir.path().join("stale.sock");
-    drop(crate::procguard::with_inheritance_lock(|| UnixListener::bind(&path)).expect("bind"));
+    crate::test_support::dead_socket(&path);
     assert!(path.exists(), "the stale socket file stays behind");
     assert_eq!(
         client::ask(&path, &request_line(), DEADLINE),
@@ -1913,6 +1913,17 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
 
     struct OkGates;
     impl PrMutationGates for OkGates {
+        fn target(
+            &mut self,
+            _repo_path: &str,
+            _named: Option<&str>,
+        ) -> Result<crate::github::GitHubRepoRef, crate::ipc_error::CommandError> {
+            Ok(crate::github::GitHubRepoRef {
+                host: "github.com".into(),
+                owner: "acme".into(),
+                name: "app".into(),
+            })
+        }
         fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
             Ok(())
         }

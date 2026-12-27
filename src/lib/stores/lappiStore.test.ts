@@ -97,8 +97,9 @@ describe("Lappi switches in the app", () => {
       transport_supported: true,
     };
     invokeMock.mockResolvedValue(answer);
+    const before = get(lappi).settings;
     await expect(saveLappi(ON)).resolves.toEqual(answer);
-    expect(invokeMock).toHaveBeenCalledWith("cmd_lappi_settings_save", { settings: ON });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_lappi_settings_save", { settings: ON, base: before });
     expect(get(lappi).settings.record_caller_data).toBe(false);
   });
 

@@ -5,6 +5,9 @@
 //! silent-line heartbeat byte watchdog, and interactive `ControlMaster`
 //! sign-in helper command builder.
 //!
+//! Only the auth backoff ladder ([`auth_backoff_delay`]) is used, by the
+//! runner tick. The rest is not wired into any production path (spec 004 T-13).
+//!
 //! # Key invariants
 //!
 //! - **Typed state machine:** `Connecting`, `Connected`, `NeedsLogin`,

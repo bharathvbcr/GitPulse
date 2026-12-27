@@ -67,12 +67,11 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Absolute path override for the `firebase` binary.
 ///
-/// `gui_launch_fallback_dirs` covers Homebrew, `/usr/local/bin`, `~/.local/bin`
-/// and the Go and Cargo roots — and nothing else. `firebase-tools` is normally
-/// `npm i -g` under nvm, fnm or volta, whose bin directories are version-scoped
-/// (`~/.nvm/versions/node/v22.x/bin`) and appear in none of them. A GUI launch
-/// therefore cannot see it even though a terminal can, which is exactly the
-/// failure already recorded for `gh`. This is the escape hatch.
+/// `firebase-tools` is normally `npm i -g` under nvm, fnm or volta.
+/// `gui_launch_fallback_dirs` knows their default locations and the login-shell
+/// probe adds what the user's profile exports, but a version manager installed
+/// elsewhere and set up only in an interactive rc file is still invisible to a
+/// GUI launch. This is the escape hatch.
 const FIREBASE_BIN_ENV: &str = "GITPULSE_FIREBASE_BIN";
 
 /// Whether the `firebase` CLI answered, and why not when it did not.

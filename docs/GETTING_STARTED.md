@@ -55,7 +55,7 @@ deferred tour or replays a finished one.
 
 | Question | Go to | Shortcut |
 | --- | --- | --- |
-| What is in flight, blocked, or ready to push? | **Work → Overview / Remote / Tasks** | `F10` |
+| What is in flight, blocked, or ready to push? | **Work → Dashboard / Remote / Tasks** | `F10` |
 | How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Shift+4` |
 | Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
 | What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
@@ -80,7 +80,7 @@ Selective patch staging is available in the diff. Check the staged result before
 committing; a failed or partially completed operation needs its reported recovery
 step, not an assumption that everything succeeded.
 
-For a parked merge or rebase, open **Work → Overview**, which leads with the conflict
+For a parked merge or rebase, open **Work → Dashboard**, which leads with the conflict
 editor while one is parked. Review the conflict chunks
 and remaining operation state before continuing. See the [feature reference](FEATURES.md)
 for stash, worktree, stack, and recovery controls.
@@ -125,7 +125,7 @@ not guard.
    form tells you when a checkout already holds an agent and selects a new worktree
    for you.
 5. **Watch them.** The Agents plane (`⌘⇧A`) shows the checkouts, terminals and task attempts
-   in one tree. **Work → Overview** shows one row per
+   in one tree. **Work → Dashboard** shows them as a card, and its **Work in flight** card has one row per
    worktree and sorts blocked ones first.
 6. **Check for overlap.** If both tasks touch the same file, the collision radar and
    the edit hook warn the agent that edits it second. The agents can also send each

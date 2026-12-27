@@ -132,6 +132,10 @@ const fixture={
   return finish();
  },
 };
+window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+// The Dashboard's tasks card reads these beside the editor.
+fixture.cmd_git_identity??=()=>({name:null,email:null});
+fixture.cmd_workbench_request??=()=>JSON.stringify({ok:true,items:[],total:0,shown:0,has_more:false,next_cursor:null});
 window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{calls.push(cmd);if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
@@ -163,7 +167,7 @@ if(params.has("check")){
   check("overview leads with the conflict editor at full pane height, the workspace below",()=>scroller&&Math.abs(page.getBoundingClientRect().height-scroller.clientHeight)<=2&&overview.getBoundingClientRect().top>=page.getBoundingClientRect().bottom-1);
   check("pane bar offers Conflicts and Overview jumps without Hide while live",()=>{
    const bar=host.querySelector("[data-testid='work-conflicts-bar']");
-   return bar&&bar.textContent.includes("Conflicts")&&bar.textContent.includes("Overview")&&!bar.textContent.includes("Hide");
+   return bar&&bar.textContent.includes("Conflicts")&&bar.textContent.includes("Dashboard")&&!bar.textContent.includes("Hide");
   });
   scroller.scrollTop=scroller.scrollHeight;await settle();
   check("overview scrolls as one pane down to the workspace",()=>scroller.scrollTop>0&&overview.getBoundingClientRect().top<host.getBoundingClientRect().bottom);
@@ -173,8 +177,8 @@ if(params.has("check")){
   const editorSection=host.querySelector("#work-conflicts");
   check("a conflict door scrolls back to the editor and focuses it",()=>Math.abs(editorSection.getBoundingClientRect().top-scroller.getBoundingClientRect().top)<=2&&document.activeElement===editorSection);
   // Clicking Overview / Conflicts in the pane bar navigates between both sections.
-  [...host.querySelectorAll("[data-testid='work-conflicts-bar'] button")].find(b=>b.textContent.trim()==="Overview").click();await settle();
-  check("pane bar Overview jump focuses Overview and brings it on screen",()=>overview.getBoundingClientRect().top<host.getBoundingClientRect().bottom&&document.activeElement===host.querySelector("[aria-label='Overview']"));
+  [...host.querySelectorAll("[data-testid='work-conflicts-bar'] button")].find(b=>b.textContent.trim()==="Dashboard").click();await settle();
+  check("pane bar Overview jump focuses Overview and brings it on screen",()=>overview.getBoundingClientRect().top<host.getBoundingClientRect().bottom&&document.activeElement===host.querySelector("[aria-label='Dashboard']"));
   [...host.querySelectorAll("[data-testid='work-conflicts-bar'] button")].find(b=>b.textContent.trim()==="Conflicts").click();await settle();
   check("pane bar Conflicts jump scrolls back to the editor and focuses it",()=>Math.abs(editorSection.getBoundingClientRect().top-scroller.getBoundingClientRect().top)<=2&&document.activeElement===editorSection);
   // The merge finishes under the reader (an agent's doing): the editor goes,

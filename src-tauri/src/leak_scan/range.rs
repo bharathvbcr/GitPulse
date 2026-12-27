@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Secret scan of what a push sends, and the push gate on it.
+//! Secret scan of what a push sends, and the push gate on it. [`guard_land`]
+//! is the same scan for a branch landing on a target.
 //!
 //! A push sends every commit reachable from the refs it updates that the
 //! remote does not already have. For each of those commits this reads what
@@ -48,13 +49,23 @@
 //! scan, plus [`super::staged`]'s blob budgets. Each bound reached is a
 //! counted skip, and a skip refuses the push like a finding does.
 //!
-//! **Not covered.** Commit messages and tag messages; a push GitPulse does
-//! not run (a shell or an agent's `git push`, the console's argv); and a ref
-//! that moves between this scan and the push, which sends what the ref then
-//! holds. Missing objects are not fetched from a promisor remote: a commit
-//! whose objects are not all here fails the scan.
+//! **Messages.** The full message of every commit in range is read, and the
+//! body (message and signature) of every annotated tag object the refs above
+//! name. A remote's tags have no tracking refs, so a push that sends every tag
+//! reads the messages of tags the remote already has too.
+//!
+//! **Not covered.** The message of a tag git adds to a branch push by itself
+//! (`push.followTags`); a push GitPulse does not run (a shell or an agent's
+//! `git push`, the console's argv), unless the repository has the scan as a git
+//! hook ([`crate::hooks::git_hooks`]); and a ref that moves between this scan and
+//! the push, which sends what the ref then holds. Missing objects are not
+//! fetched from a promisor remote: a commit whose objects are not all here
+//! fails the scan.
 
-use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
+use super::staged::{
+    refusal, refuse_unless_shown, scan_blobs, scan_diff_into, scan_message, Gate, Policy,
+    ScanFailure,
+};
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
     Tally, ENGINE,
@@ -92,6 +103,13 @@ impl RangeLimits {
         patch_bytes: 256 * 1024 * 1024,
         time: Duration::from_secs(60),
     };
+
+    /// What a landing is scanned within. Less time than a push: the lanes
+    /// behind it wait, and reaching a bound does not refuse a landing.
+    pub const LAND: Self = Self {
+        time: Duration::from_secs(20),
+        ..Self::DEFAULT
+    };
 }
 
 /// Commits read per `git log` run. A batch whose patch overflows the
@@ -118,6 +136,8 @@ pub struct PushRange {
     pub exclude: Vec<String>,
     /// Refs the push would send that do not point at a commit.
     pub non_commits: Vec<String>,
+    /// Annotated tag objects the push would send: (name, tag object id).
+    pub tags: Vec<(String, String)>,
 }
 
 /// A completed scan of a push's commits.
@@ -134,7 +154,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// A git read whose non-zero exit is an answer ("not set"), not a failure.
-fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
+pub(super) fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
     let run = git_captured(repo, args)
         .map_err(|_| ScanFailure("git could not read which refs the push sends".into()))?;
     if run.incomplete.is_some() {
@@ -154,12 +174,14 @@ fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
 }
 
 /// Commit ids the refs matching `patterns` point at, peeled through tags;
-/// refs that do not end at a commit go to `non_commits`.
-fn ref_commits(
+/// refs that do not end at a commit go to `non_commits`. The annotated tag
+/// objects peeled through go to `tags`.
+pub(super) fn ref_commits(
     repo: &Path,
     patterns: &[&str],
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    tags: &mut Vec<(String, String)>,
 ) -> Result<(), ScanFailure> {
     let mut args = vec![
         "for-each-ref",
@@ -180,7 +202,10 @@ fn ref_commits(
         };
         match (kind.as_str(), peeled_kind.as_str()) {
             ("commit", _) => include.push(oid.clone()),
-            ("tag", "commit") => include.push(peeled.clone()),
+            ("tag", "commit") => {
+                tags.push((name.clone(), oid.clone()));
+                include.push(peeled.clone());
+            }
             _ => non_commits.push(name.clone()),
         }
     }
@@ -194,11 +219,18 @@ fn named_commit(
     name: &str,
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    tags: &mut Vec<(String, String)>,
 ) -> Result<(), ScanFailure> {
     if let Some(oid) = optional(repo, &["rev-parse", "--verify", "--quiet", name])? {
         let peeled = format!("{oid}^{{commit}}");
         match optional(repo, &["rev-parse", "--verify", "--quiet", &peeled])? {
-            Some(commit) => include.push(commit),
+            Some(commit) => {
+                // Only a tag object peels to a commit other than itself.
+                if commit != oid {
+                    tags.push((name.to_string(), oid));
+                }
+                include.push(commit);
+            }
             None => non_commits.push(name.to_string()),
         }
     }
@@ -214,6 +246,7 @@ fn refspec_commits(
     refspec: &str,
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    tags: &mut Vec<(String, String)>,
 ) -> Result<(), ScanFailure> {
     let spec = refspec.trim_start_matches('+');
     if spec.starts_with('^') {
@@ -221,7 +254,13 @@ fn refspec_commits(
         return Ok(());
     }
     if spec == ":" {
-        return ref_commits(repo, &["refs/heads/", "refs/tags/"], include, non_commits);
+        return ref_commits(
+            repo,
+            &["refs/heads/", "refs/tags/"],
+            include,
+            non_commits,
+            tags,
+        );
     }
     let source = spec.split_once(':').map_or(spec, |(source, _)| source);
     if source.is_empty() {
@@ -234,9 +273,9 @@ fn refspec_commits(
                 Some(slash) => &prefix[..=slash],
                 None => "refs/",
             };
-            ref_commits(repo, &[prefix], include, non_commits)
+            ref_commits(repo, &[prefix], include, non_commits, tags)
         }
-        None => named_commit(repo, source, include, non_commits),
+        None => named_commit(repo, source, include, non_commits, tags),
     }
 }
 
@@ -276,13 +315,14 @@ pub fn resolve_push(
 
     let mut include = Vec::new();
     let mut non_commits = Vec::new();
+    let mut tags = Vec::new();
     match refs {
         PushRefs::Tag(tag) => {
             let pattern = format!("refs/tags/{tag}");
-            ref_commits(repo, &[&pattern], &mut include, &mut non_commits)?;
+            ref_commits(repo, &[&pattern], &mut include, &mut non_commits, &mut tags)?;
         }
         PushRefs::Branch(Some(branch)) => {
-            named_commit(repo, branch, &mut include, &mut non_commits)?;
+            named_commit(repo, branch, &mut include, &mut non_commits, &mut tags)?;
         }
         PushRefs::Branch(None) => {
             let refspecs = optional(
@@ -303,10 +343,10 @@ pub fn resolve_push(
             if mirror.as_deref() == Some("true") {
                 // `--mirror` sends every ref under refs/, not only branches
                 // and tags: backups, snapshots, notes, other remotes' refs.
-                ref_commits(repo, &["refs/"], &mut include, &mut non_commits)?;
+                ref_commits(repo, &["refs/"], &mut include, &mut non_commits, &mut tags)?;
             } else if let Some(refspecs) = refspecs {
                 for refspec in refspecs.lines().map(str::trim).filter(|r| !r.is_empty()) {
-                    refspec_commits(repo, refspec, &mut include, &mut non_commits)?;
+                    refspec_commits(repo, refspec, &mut include, &mut non_commits, &mut tags)?;
                 }
             } else if default.as_deref() == Some("matching") {
                 ref_commits(
@@ -314,12 +354,13 @@ pub fn resolve_push(
                     &["refs/heads/", "refs/tags/"],
                     &mut include,
                     &mut non_commits,
+                    &mut tags,
                 )?;
             } else {
                 let branch = current.ok_or_else(|| {
                     ScanFailure("a push of the current branch needs a checked-out branch".into())
                 })?;
-                ref_commits(repo, &[branch], &mut include, &mut non_commits)?;
+                ref_commits(repo, &[branch], &mut include, &mut non_commits, &mut tags)?;
             }
         }
     }
@@ -365,6 +406,7 @@ pub fn resolve_push(
         include,
         exclude,
         non_commits,
+        tags,
     })
 }
 
@@ -531,6 +573,130 @@ fn split_listing<'a>(
     Ok(bodies)
 }
 
+/// Scan the full message of every commit in `commits`, reported as
+/// `<commit>:commit-message`.
+fn scan_commit_messages(
+    repo: &Path,
+    commits: &[Commit],
+    deadline: Instant,
+    tally: &mut Tally,
+) -> Result<(), ScanFailure> {
+    let mut left: Vec<&Commit> = commits.iter().collect();
+    while !left.is_empty() {
+        let batch = &left[..left.len().min(BATCH_COMMITS)];
+        let mut args = vec![
+            "log",
+            "--no-walk=unsorted",
+            "--no-color",
+            "--no-notes",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--format=%x00C %H%n%B",
+        ];
+        args.extend(batch.iter().map(|c| c.oid.as_str()));
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(DEFAULT_TIMEOUT);
+        let run = if timeout.is_zero() {
+            Run::TimedOut
+        } else {
+            run_log(repo, &args, timeout)?
+        };
+        match run {
+            Run::Done(out) => {
+                for (commit, body) in batch.iter().zip(split_listing(&out, batch, false)?) {
+                    scan_message(&format!("{}:commit-message", commit.short()), body, tally);
+                }
+            }
+            Run::OverCap => tally.skip_many(
+                &format!(
+                    "{} commit messages from {} on",
+                    batch.len(),
+                    batch[0].short()
+                ),
+                SkipReason::Oversized,
+                None,
+                batch.len() as u64,
+            ),
+            Run::TimedOut => {
+                tally.skip_many(
+                    &format!("{} commit messages from {} on", left.len(), left[0].short()),
+                    SkipReason::TimeLimit,
+                    None,
+                    left.len() as u64,
+                );
+                break;
+            }
+        }
+        let read = batch.len();
+        left.drain(..read);
+    }
+    Ok(())
+}
+
+/// Scan the body of every annotated tag object in `tags`, and of the tag
+/// objects those point at, reported as `tag:<name>`.
+fn scan_tag_messages(
+    repo: &Path,
+    tags: &[(String, String)],
+    tally: &mut Tally,
+) -> Result<(), ScanFailure> {
+    let unexpected =
+        || ScanFailure("git returned an annotated tag of this push in an unexpected form".into());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut pending = tags.to_vec();
+    loop {
+        pending.retain(|(_, oid)| seen.insert(oid.clone()));
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut request = Vec::new();
+        for (_, oid) in &pending {
+            request.extend_from_slice(oid.as_bytes());
+            request.push(b'\n');
+        }
+        let out = without_lazy_fetch(|| git_with_stdin(repo, &["cat-file", "--batch"], &request))
+            .map_err(|_| {
+            ScanFailure("git could not read the annotated tags this push would send".into())
+        })?;
+        let mut rest = out.as_slice();
+        let mut nested = Vec::new();
+        for (name, oid) in pending {
+            // `<oid> tag <size>`, the object, then one newline.
+            let header_end = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or_else(unexpected)?;
+            let header = String::from_utf8_lossy(&rest[..header_end]);
+            let size: usize = header
+                .strip_prefix(&format!("{oid} tag "))
+                .and_then(|size| size.parse().ok())
+                .ok_or_else(unexpected)?;
+            let object = rest
+                .get(header_end + 1..)
+                .and_then(|body| body.get(..size))
+                .ok_or_else(unexpected)?;
+            rest = rest.get(header_end + 1 + size + 1..).unwrap_or_default();
+            // The header lines (`object`, `type`, `tag`, `tagger`) end at the
+            // first blank line; a tag without one has no message.
+            let split = object.windows(2).position(|w| w == b"\n\n");
+            let (fields, body) = match split {
+                Some(at) => (&object[..at], &object[at + 2..]),
+                None => (object, &[][..]),
+            };
+            let short = name.strip_prefix("refs/tags/").unwrap_or(&name);
+            scan_message(&format!("tag:{short}"), body, tally);
+            let fields = String::from_utf8_lossy(fields);
+            let mut lines = fields.lines();
+            let target = lines.next().and_then(|line| line.strip_prefix("object "));
+            if let (Some(target), Some("type tag")) = (target, lines.next()) {
+                nested.push((name, target.to_string()));
+            }
+        }
+        pending = nested;
+    }
+}
+
 /// Scan the push's commits, newest first, within `limits`.
 pub fn scan_range(
     repo: &Path,
@@ -538,8 +704,24 @@ pub fn scan_range(
     limits: RangeLimits,
 ) -> Result<RangeScan, ScanFailure> {
     let started = Instant::now();
-    let deadline = started + limits.time;
     let mut tally = Tally::default();
+    let commits_scanned = scan_range_into(repo, range, limits, &mut tally)?;
+    Ok(RangeScan {
+        tally,
+        commits_scanned,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// [`scan_range`] adding to `tally`, so that what was found before a failure
+/// is still there for the caller. Returns how many commits' diffs were read.
+fn scan_range_into(
+    repo: &Path,
+    range: &PushRange,
+    limits: RangeLimits,
+    tally: &mut Tally,
+) -> Result<u64, ScanFailure> {
+    let deadline = Instant::now() + limits.time;
     for name in &range.non_commits {
         tally.skip(name, SkipReason::Unsupported, None);
     }
@@ -571,6 +753,7 @@ pub fn scan_range(
 
     let mut patch_bytes = 0u64;
     let mut commits_scanned = 0u64;
+    let mut timed_out = false;
     let mut blobs: Vec<RawEntry> = Vec::new();
     let mut seen_blobs: HashSet<String> = HashSet::new();
     while let Some(batch) = queue.pop() {
@@ -580,6 +763,7 @@ pub fn scan_range(
         let now = Instant::now();
         if now >= deadline || patch_bytes >= limits.patch_bytes {
             let reason = if now >= deadline {
+                timed_out = true;
                 SkipReason::TimeLimit
             } else {
                 SkipReason::BudgetExhausted
@@ -628,6 +812,7 @@ pub fn scan_range(
                 continue;
             }
             Err(Run::TimedOut | Run::Done(_)) => {
+                timed_out = true;
                 let left = unread(&queue, &batch);
                 tally.skip_many(
                     &format!("{left} commits from {} on", batch[0].short()),
@@ -693,22 +878,23 @@ pub fn scan_range(
             }
         }
     }
+    // Out of time, the skip counted above already refuses the push.
+    if !timed_out {
+        scan_commit_messages(repo, &commits, deadline, tally)?;
+    }
+    scan_tag_messages(repo, &range.tags, tally)?;
     if !blobs.is_empty() {
         let refs: Vec<&RawEntry> = blobs.iter().collect();
-        without_lazy_fetch(|| scan_blobs(repo, &refs, &mut tally))?;
+        without_lazy_fetch(|| scan_blobs(repo, &refs, tally))?;
     }
     note_scan_completed();
-    Ok(RangeScan {
-        tally,
-        commits_scanned,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    Ok(commits_scanned)
 }
 
-/// The push gate. `Ok` means every commit the push would send was scanned
-/// and is clean, or a person overrode the gate. Run it under the repository
-/// lock, just before the push, so GitPulse's own writes cannot move the refs
-/// in between.
+/// The push gate. `Ok` means every commit the push would send, and every tag
+/// message it is known to, was scanned and is clean, or holds only what a
+/// person was shown and let through. Run it under the repository lock, just
+/// before the push, so GitPulse's own writes cannot move the refs in between.
 pub fn guard_push(
     repo: &Path,
     remote: Option<&str>,
@@ -726,13 +912,6 @@ pub fn guard_push_within(
     policy: Policy,
     limits: RangeLimits,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "push proceeds past the secret scan on a person's explicit override"
-        );
-        return Ok(());
-    }
     let scan = resolve_push(repo, remote, refs).and_then(|range| scan_range(repo, &range, limits));
     match scan {
         Ok(scan) if scan.tally.is_clean() => {
@@ -747,9 +926,121 @@ pub fn guard_push_within(
             );
             Ok(())
         }
-        Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
-        Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+        Ok(scan) => refuse_unless_shown(Gate::Push, &policy, Some(&scan.tally), None),
+        Err(failure) => refuse_unless_shown(Gate::Push, &policy, None, Some(&failure)),
     }
+}
+
+/// Whether one scan of everything `sources` add to `onto` is complete and finds
+/// nothing, so [`guard_land`] would refuse none of them: a batch of clean lanes
+/// then costs one scan, not one each. A finding, or input left unread, says
+/// `false` without saying whose it is; ask [`guard_land`] for each source then.
+/// A squash is covered too: the lines of its net change were added by the
+/// commits read here.
+pub fn lands_clean(repo: &Path, sources: &[&str], onto: &str) -> bool {
+    let range = PushRange {
+        remote: String::new(),
+        include: sources.iter().map(|source| source.to_string()).collect(),
+        exclude: vec![onto.to_string()],
+        non_commits: Vec::new(),
+        tags: Vec::new(),
+    };
+    scan_range(repo, &range, RangeLimits::LAND).is_ok_and(|scan| scan.tally.is_clean())
+}
+
+/// What the landing gate could say about a landing it did not refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a landing that was not scanned must not look like a clean one"]
+pub enum LandScan {
+    /// Everything the landing adds was read and holds no credential.
+    Clean,
+    /// This many inputs were not read; the rest holds no credential.
+    PartlyUnscanned(u64),
+    /// The scan reached no verdict, for this reason.
+    NotScanned(String),
+}
+
+impl LandScan {
+    /// The sentence a landing carries, `None` for a clean scan.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Clean => None,
+            Self::PartlyUnscanned(1) => Some(
+                "The secret scan could not read 1 input of this landing; it found no \
+                 credential in the rest."
+                    .to_string(),
+            ),
+            Self::PartlyUnscanned(inputs) => Some(format!(
+                "The secret scan could not read {inputs} inputs of this landing; it found no \
+                 credential in the rest."
+            )),
+            Self::NotScanned(why) => Some(format!(
+                "This landing was not scanned for secrets: {}.",
+                why.trim_end_matches('.')
+            )),
+        }
+    }
+}
+
+/// The landing gate, for merges built in the object database, where no commit
+/// hook runs. Refuses when what `source` adds to `onto` (a commit or a full
+/// ref name) holds a credential: in any of its commits, or for a squash,
+/// which leaves those commits out of the target's history, in the net change.
+///
+/// Unlike the commit and push gates, only a finding refuses. Input that could
+/// not be read does not stop the landing: a landing stays in this repository,
+/// no one can override it here, and [`guard_push`] still refuses to send what
+/// it cannot read. The [`LandScan`] says so, and the landing has to carry it.
+pub fn guard_land(
+    repo: &Path,
+    source: &str,
+    onto: &str,
+    squash: bool,
+) -> Result<LandScan, CommandError> {
+    guard_land_within(repo, source, onto, squash, RangeLimits::LAND)
+}
+
+/// [`guard_land`] within `limits` rather than the default ones.
+fn guard_land_within(
+    repo: &Path,
+    source: &str,
+    onto: &str,
+    squash: bool,
+    limits: RangeLimits,
+) -> Result<LandScan, CommandError> {
+    let mut tally = Tally::default();
+    let scanned = if squash {
+        without_lazy_fetch(|| scan_diff_into(repo, &format!("{onto}...{source}"), &[], &mut tally))
+    } else {
+        let range = PushRange {
+            remote: String::new(),
+            include: vec![source.to_string()],
+            exclude: vec![onto.to_string()],
+            non_commits: Vec::new(),
+            tags: Vec::new(),
+        };
+        scan_range_into(repo, &range, limits, &mut tally).map(drop)
+    };
+    // A finding refuses whatever else went wrong, before or after it.
+    if tally.hits_total > 0 {
+        return Err(refusal(Gate::Land, Some(&tally), scanned.err().as_ref()));
+    }
+    let found = match scanned {
+        Err(failure) => LandScan::NotScanned(failure.0),
+        Ok(()) if tally.skipped_total > 0 => LandScan::PartlyUnscanned(tally.skipped_total),
+        Ok(()) => LandScan::Clean,
+    };
+    match found.note() {
+        Some(note) => log::warn!(target: "leak_scan", "{note}"),
+        None => log::info!(
+            target: "leak_scan",
+            "landing scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes",
+            tally.inputs_scanned,
+            tally.lines_scanned,
+            tally.bytes_scanned
+        ),
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

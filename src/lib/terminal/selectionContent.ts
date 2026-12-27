@@ -13,7 +13,7 @@
 
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { detectLanguageFromPath } from "../files/syntaxHighlight";
-import { safeBlock, safeText } from "./agentPromptText";
+import { fenceFor, safeBlock, safeText } from "./agentPromptText";
 
 const encoder = new TextEncoder();
 const byteLength = (text: string) => encoder.encode(text).length;
@@ -50,13 +50,6 @@ export interface SelectionContent {
 /** What a lone surrogate becomes: the character it would be encoded as on its way to the terminal anyway. */
 const REPLACEMENT = String.fromCharCode(0xfffd);
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
-
-/** A fence longer than any run of backticks in `body`, so the body cannot close it. */
-function fenceFor(body: string): string {
-  let longest = 0;
-  for (const run of body.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
-  return "`".repeat(Math.max(3, longest + 1));
-}
 
 /**
  * The fenced block for a selection, within `AGENT_MESSAGE_MAX_BYTES` counting

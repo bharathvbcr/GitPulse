@@ -246,7 +246,7 @@
     },
     "git.worktrees": {
       "status": "partial",
-      "note": "A menu item creates and opens a worktree; removing one is documented only as a Git command.",
+      "note": "A menu item makes a Tab Config for a new worktree; the page does not describe removing one.",
       "quote": "create a worktree-based Tab Config directly from the",
       "sources": [
         "tabcfg"

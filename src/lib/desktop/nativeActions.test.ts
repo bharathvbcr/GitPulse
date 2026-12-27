@@ -62,6 +62,7 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     focusFilter: () => calls.push("focusFilter"),
     openRecent: (path) => calls.push(`recent:${path}`),
     openRepo: (path) => calls.push(`repo:${path}`),
+    openDropped: (paths) => calls.push(`dropped:${paths.join(",")}`),
     closeRepoTab: () => calls.push("closeTab"),
     nextRepoTab: () => calls.push("nextTab"),
     prevRepoTab: () => calls.push("prevTab"),
@@ -291,7 +292,7 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     // A handler added without a route here would otherwise go unnoticed; the
     // path-taking and error handlers are routed separately below.
     const routed = new Set(ROUTES.map(([, handler]) => handler));
-    const exempt = new Set(["setTab", "activateRepo", "focusAgent", "openRecent", "openRepo", "openError", "setDropActive", "jumpRepoTab"]);
+    const exempt = new Set(["setTab", "activateRepo", "focusAgent", "openRecent", "openRepo", "openDropped", "openError", "setDropActive", "jumpRepoTab"]);
     const declared = Object.keys(handlers()).filter((k) => k !== "calls");
     const unrouted = declared.filter((k) => !routed.has(k) && !exempt.has(k));
     expect(unrouted).toEqual([]);
