@@ -20,6 +20,7 @@
  * place that owns it says so (the sidebar's stash section; the Agents pill,
  * which turns "unknown" when the collision scan was partial).
  */
+import { overlapScanIncomplete } from "../insights/collisionScan";
 import type { CollisionRisk } from "../insights/types";
 import { ciFact, pullRequestLine } from "../github/prPresentation";
 import type { PullRequestInfo } from "../github/types";
@@ -107,7 +108,7 @@ export function overlapGlance(
   now: number,
 ): Glance | null {
   if (!facet || !facet.ok || facet.overlapping_files <= 0) return null;
-  const floor = facet.truncated || facet.unscanned_worktrees > 0 || facet.failed_worktrees > 0;
+  const floor = overlapScanIncomplete(facet);
   const n = facet.overlapping_files;
   const files = floor ? `At least ${count(n, "file", "files")}` : count(n, "file", "files");
   const others = facet.worktrees_involved > 1 ? ` across ${facet.worktrees_involved} worktrees` : "";

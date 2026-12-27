@@ -539,6 +539,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   account or key to use. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
   where to turn it off. The Work view's reads have no setting for that, and the notice
   says so.
+- **The terminal dock no longer looks clear after an overlap check that stopped short.**
+  With more than 128 worktrees, or more than 2,048 changed files in one, the check
+  leaves some out. With no overlap found, the dock and its Console now say
+  "Collisions unverified" and the tooltip says what was left out. They say so too
+  when the check itself failed. An overlap it did find shows as a minimum,
+  such as "3+ cross-worktree collisions".
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
