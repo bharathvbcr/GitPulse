@@ -34,6 +34,10 @@ The commands the policy console shows for Windows make these folders with the ri
 permissions. They do not repair one that is there already: if its permissions differ,
 they stop without changing it.
 
+Before the first install, look whether `Waylode` is already in `ProgramData`. If an
+ordinary user made it, delete it first: that user could swap it for a link while the
+commands run, and send the policy file or the permissions to another folder.
+
 ## `policy.json`
 
 ```json
