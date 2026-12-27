@@ -650,7 +650,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  blobs["icons/mark.svg"]={mime:"image/svg+xml",oldText:svgOld,newText:svgNew};
  await openAs("icons/mark.svg",svgPatch);
  await until(()=>Boolean(preview.querySelector('[data-testid="diff-svg-visual"][aria-pressed="true"]')),"svg visual active before Cmd+F");
- window.dispatchEvent(new KeyboardEvent("keydown",{key:"f",metaKey:true,bubbles:true,cancelable:true}));
+ window.dispatchEvent(new KeyboardEvent("keydown",{key:"f",...primary,bubbles:true,cancelable:true}));
  await until(()=>document.activeElement===preview.querySelector('input[aria-label="Find in this diff"]'),"Cmd+F switches SVG diff to Code and focuses Find");
  check("Cmd+F from SVG Visual diff switches to Code view and focuses Find input",()=>
   Boolean(preview.querySelector('[data-testid="diff-svg-code"][aria-pressed="true"]'))&&

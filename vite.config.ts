@@ -200,6 +200,8 @@ export function evaluateBundleBudget(
 export function gitpulseManualChunk(id: string): string | undefined {
   const normalized = id.replaceAll("\\", "/");
   if (!normalized.includes("/node_modules/")) return undefined;
+  // Off by default, and it brings a font parser: it loads when someone turns it on.
+  if (normalized.includes("/node_modules/@xterm/addon-ligatures/")) return "vendor-xterm-ligatures";
   if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
   if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
   if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
