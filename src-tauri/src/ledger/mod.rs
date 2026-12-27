@@ -1755,9 +1755,12 @@ fn checked_state_file_metadata_with(
     // all, however often it comes back, and as many looks as well, because a machine
     // that stalls can use the time up between two of them. One that is still there
     // then is refused with its own error. Callers hold their locks meanwhile.
+    // Where somebody waits for the answer only until a set time (`answer_due`), half
+    // of what is left of it is the most: the refusal has to reach them, and what they
+    // read next can meet a denial too.
     const DENIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
     const BETWEEN_DENIALS: std::time::Duration = std::time::Duration::from_millis(5);
-    let mut first_denied = None;
+    let mut denied = None;
     let (mut looks, mut tries) = (0, 0);
     while looks < LOOKS {
         match look_at_state_file(path, allowed_root, &mut resolve)? {
@@ -1769,9 +1772,15 @@ fn checked_state_file_metadata_with(
                 }
             }
             StateFileLook::Denied(refusal) => {
-                let since = first_denied.get_or_insert_with(std::time::Instant::now);
+                let (since, at_most) = denied.get_or_insert_with(|| {
+                    let left = crate::deadline::time_to_answer();
+                    (std::time::Instant::now(), left.map(|left| left / 2))
+                });
+                let waited = since.elapsed();
                 tries += 1;
-                if tries > LOOKS && since.elapsed() >= DENIED_FOR {
+                if (tries > LOOKS && waited >= DENIED_FOR)
+                    || at_most.is_some_and(|at_most| waited >= at_most)
+                {
                     return Err(refusal);
                 }
                 if tries >= AT_ONCE {

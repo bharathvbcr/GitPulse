@@ -676,6 +676,34 @@ fn a_stall_does_not_use_up_the_looks_at_a_deletion() {
     assert_eq!(looks, 4);
 }
 
+/// Somebody who waits for the answer only until a set time gets the refusal before it:
+/// at once when none is left, else after half of what is left. It is the same refusal,
+/// never "absent".
+#[cfg(windows)]
+#[test]
+fn a_denial_is_refused_while_somebody_still_waits_for_the_answer() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let looks_within = |left: std::time::Duration| {
+        let mut looks = 0;
+        let found = crate::deadline::answer_due(std::time::Instant::now() + left, || {
+            checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+                looks += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            })
+        });
+        let error = found.unwrap_err();
+        assert_eq!(error.code, "state_path_unreadable", "{error:?}");
+        looks
+    };
+    assert_eq!(looks_within(std::time::Duration::ZERO), 1);
+    // 100 ms with 5 ms between two looks; without a set time there are more than 64.
+    let looks = looks_within(std::time::Duration::from_millis(200));
+    assert!(looks < 64, "{looks}");
+}
+
 /// Windows answers with a name of its own for a file that is deleted while its path
 /// is resolved. That file is gone; the next look says what is there now. A path that
 /// only looks similar is outside the repository like any other.
