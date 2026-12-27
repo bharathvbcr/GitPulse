@@ -1065,3 +1065,21 @@ describe("the public keys for signed helper downloads", () => {
     expect(refused.stdout).not.toContain("went on");
   });
 });
+
+// In bash's double quotes `\$` is a dollar sign and nothing more, so `\${ASSET}`
+// reached PowerShell unexpanded and the zip landed beside the folder.
+it.skipIf(process.platform === "win32")("writes every zip inside the folder that is uploaded", () => {
+  const dir = new URL("../.github/workflows/", import.meta.url);
+  const lines = readdirSync(dir)
+    .filter((name) => name.endsWith(".yml"))
+    .flatMap((name) => readFileSync(new URL(name, dir), "utf8").split("\n"))
+    .filter((line) => !/^\s*#/.test(line) && line.includes("Compress-Archive"));
+  expect(lines.length).toBeGreaterThanOrEqual(2);
+  for (const line of lines) {
+    const ran = spawnSync("bash", ["-c", `powershell() { printf '%s' "$3"; }\n${line.trim()}`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, STAGE_DIR: "S", OUT_DIR: "O", ASSET: "a.zip" },
+    });
+    expect(ran.stdout, line.trim()).toBe("Compress-Archive -Path 'S\\*' -DestinationPath 'O\\a.zip' -Force");
+  }
+});
