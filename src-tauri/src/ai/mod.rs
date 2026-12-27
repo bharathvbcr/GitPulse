@@ -56,6 +56,7 @@ pub mod commit_brief;
 pub mod discovery;
 pub mod http;
 pub mod prompt;
+pub mod review;
 
 use crate::ipc_error::CommandError;
 use std::collections::{HashMap, VecDeque};
@@ -261,6 +262,8 @@ pub enum Feature {
     /// instead of inheriting dependency-plan estimates.
     CoverageReport,
     SessionSummary,
+    /// Findings about a diff ([`review`]).
+    Review,
 }
 
 impl Feature {
@@ -272,12 +275,15 @@ impl Feature {
             Feature::HealthFix => "health-fix",
             Feature::CoverageReport => "coverage-report",
             Feature::SessionSummary => "session-summary",
+            Feature::Review => "review",
         }
     }
 
     fn max_output_tokens(self) -> i64 {
         match self {
-            Feature::HealthFix | Feature::CoverageReport => MAX_ADVISORY_OUTPUT_TOKENS,
+            Feature::HealthFix | Feature::CoverageReport | Feature::Review => {
+                MAX_ADVISORY_OUTPUT_TOKENS
+            }
             Feature::CommitMessage
             | Feature::ExplainCommit
             | Feature::BranchName

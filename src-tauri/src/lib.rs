@@ -1330,6 +1330,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_ai_suggest_branch_name,
             cmd_ai_fix_health,
             cmd_ai_coverage_report,
+            cmd_ai_review,
             cmd_terminal_spawn,
             cmd_terminal_write,
             cmd_terminal_deliver_peer,

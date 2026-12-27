@@ -361,6 +361,33 @@ pub async fn cmd_ai_suggest_branch_name(
     .await
 }
 
+/// Reviews one diff with the model the AI features run on. `target` names the
+/// diff; this side reads it. `confirmed_model` is the cloud model the person
+/// was shown and agreed to: a request that would leave this machine for any
+/// other one is refused before the diff is read.
+#[tauri::command(async)]
+pub async fn cmd_ai_review(
+    repo_path: String,
+    target: crate::ai::review::ReviewTarget,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::ai::review::AiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let (route, warning) = route_for(base_url, model, &workbench)?;
+        crate::ai::review::require_confirmed(&route, confirmed_model.as_deref())?;
+        crate::ai::review::review(&repo_path, &target, route).map(|mut review| {
+            if let Some(warning) = warning {
+                review.generation.warnings.insert(0, warning);
+            }
+            review
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod assist_tests {
     use super::*;

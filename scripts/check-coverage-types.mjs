@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
- * 650 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 237 contracts over
+ * 652 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -153,6 +153,7 @@ export const CONTRACTS = Object.freeze([
   // `cmd_terminal_session_ledger*` / typed `cmd_terminal_spawn` resume arg).
   { label: "terminal-session-ledger", rustPath: rust("terminal", "session_ledger.rs"), tsPath: ts("terminal", "sessionLedger.ts"), structs: ["TerminalResume", "SessionLedgerOffer", "SessionLedgerView", "SessionReopenCheck"] },
   { label: "ai", rustPath: rust("ai", "mod.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["AiGeneration", "AiStatus"] },
+  { label: "ai-review", rustPath: rust("ai", "review.rs"), tsPath: ts("diff", "aiReview.ts"), structs: ["AiReview", "AiReviewFinding"] },
   // Apple Intelligence crosses IPC as four structs, and the error is one of
   // them on purpose: the frontend branches on `code`, so a rename there would
   // silently turn "busy" into an unrecognized failure.
