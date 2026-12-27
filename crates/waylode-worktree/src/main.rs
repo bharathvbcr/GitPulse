@@ -149,6 +149,7 @@ SUBCOMMANDS:
       --task-id <id>     Optional task ID for local scope inference
 
     plan-wave            Partition up to 20 candidate tasks into conflict-free parallel waves
+                         (--candidates or --candidates-file is required)
       --repo <path>      Repository checkout path (required)
       --max-batch-size <n> Maximum candidates per wave (default: 4, clamped 1..=20)
       --candidates <json> Inline JSON array of WaveBatchCandidate objects
@@ -911,6 +912,13 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     json_mode,
                     "plan-wave accepts either --candidates or --candidates-file, not both"
                         .to_string(),
+                ));
+            }
+            // An empty plan would read as "nothing collides".
+            if candidates_file.is_none() && candidates_json.is_none() {
+                return Err((
+                    json_mode,
+                    "plan-wave requires --candidates or --candidates-file".to_string(),
                 ));
             }
             Subcommand::PlanWave {
@@ -4434,6 +4442,10 @@ mod tests {
         ]))
         .expect_err("invalid u64 must fail");
         assert!(err_bad_seq.1.contains("--since-seq"));
+
+        let err_no_candidates = parse_cli(&vec_str(&["plan-wave", "--repo", "/tmp/repo"]))
+            .expect_err("a wave plan without candidates must fail");
+        assert!(err_no_candidates.1.contains("--candidates-file"));
 
         let err_unknown = parse_cli(&vec_str(&["radar", "--repo", "/tmp/r", "--bogus"]))
             .expect_err("unknown flag must fail");
