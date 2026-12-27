@@ -2496,11 +2496,24 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
 
     for table in &tables {
         let lower = table.to_ascii_lowercase();
-        let cols = sqlite_table_columns(&conn, table);
-        if matches!(
+        let lists_repositories = matches!(
             lower.as_str(),
             "repositories" | "repos" | "projects" | "workspaces" | "projection_projects"
-        ) {
+        );
+        if !lists_repositories && !matches!(lower.as_str(), "mcp_servers" | "mcpservers") {
+            continue;
+        }
+        let cols = match sqlite_table_columns(&conn, table) {
+            Ok(cols) => cols,
+            Err(e) => {
+                acc.push_warning_for(
+                    source,
+                    format!("Could not read {table} in {}: {e}", path.display()),
+                );
+                continue;
+            }
+        };
+        if lists_repositories {
             let path_col = [
                 "path",
                 "root_path",
@@ -2531,49 +2544,30 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
             } else {
                 ""
             };
-            let query = format!(
-                "SELECT \"{path_col}\", {}, {} FROM \"{}\"{live} LIMIT {}",
-                name_col
-                    .map(|c| format!("\"{c}\""))
-                    .unwrap_or_else(|| "NULL".to_owned()),
-                group_col
-                    .map(|c| format!("\"{c}\""))
-                    .unwrap_or_else(|| "NULL".to_owned()),
-                table.replace('"', "\"\""),
-                MAX_IMPORT_DB_ROWS + 1
+            let (rows, problems) = read_client_rows(
+                &conn,
+                path,
+                table,
+                [Some(path_col), name_col, group_col],
+                live,
+                MAX_IMPORT_DB_ROWS,
             );
-            if let Ok(mut stmt) = conn.prepare(&query) {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                }) {
-                    for (index, row) in rows.flatten().enumerate() {
-                        if index == MAX_IMPORT_DB_ROWS {
-                            acc.push_warning_for(
-                                source,
-                                format!(
-                                    "Only the first {MAX_IMPORT_DB_ROWS} entries of {table} in {} are listed",
-                                    path.display()
-                                ),
-                            );
-                            break;
-                        }
-                        if let Some(raw_path) = row.0 {
-                            let gid = row.2.as_deref().map(|g| composite_group_id(path, g));
-                            acc.push_repo(
-                                &raw_path,
-                                row.1.as_deref(),
-                                source,
-                                row.2.as_deref().zip(gid.as_deref()),
-                            );
-                        }
-                    }
-                }
+            for problem in problems {
+                acc.push_warning_for(source, problem);
             }
-        } else if matches!(lower.as_str(), "mcp_servers" | "mcpservers") {
+            for [raw_path, name, group] in rows {
+                let Some(raw_path) = raw_path else {
+                    continue;
+                };
+                let gid = group.as_deref().map(|g| composite_group_id(path, g));
+                acc.push_repo(
+                    &raw_path,
+                    name.as_deref(),
+                    source,
+                    group.as_deref().zip(gid.as_deref()),
+                );
+            }
+        } else {
             let name_col = ["name", "id"]
                 .iter()
                 .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
@@ -2589,46 +2583,106 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
                 .iter()
                 .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
                 .copied();
-            let query = format!(
-                "SELECT \"{name_col}\", \"{cmd_col}\", {} FROM \"{}\" LIMIT 128",
-                args_col
-                    .map(|c| format!("\"{c}\""))
-                    .unwrap_or_else(|| "NULL".to_owned()),
-                table.replace('"', "\"\"")
+            let (rows, problems) = read_client_rows(
+                &conn,
+                path,
+                table,
+                [Some(name_col), Some(cmd_col), args_col],
+                "",
+                MAX_IMPORTED_MCP_SERVERS,
             );
-            if let Ok(mut stmt) = conn.prepare(&query) {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                }) {
-                    for row in rows.flatten() {
-                        if let (Some(name), Some(cmd)) = (row.0, row.1) {
-                            let args = row
-                                .2
-                                .as_deref()
-                                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                                .unwrap_or_default();
-                            acc.push_mcp(&name, &cmd, args, source);
-                        }
-                    }
-                }
+            for problem in problems {
+                acc.push_warning_for(source, problem);
+            }
+            let mut without_args = 0;
+            for [name, command, args] in rows {
+                let (Some(name), Some(command)) = (name, command) else {
+                    continue;
+                };
+                let args = match args.as_deref().map(str::trim) {
+                    None | Some("") => Vec::new(),
+                    Some(raw) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
+                        without_args += 1;
+                        Vec::new()
+                    }),
+                };
+                acc.push_mcp(&name, &command, args, source);
+            }
+            if without_args > 0 {
+                acc.push_warning_for(
+                    source,
+                    format!(
+                        "{without_args} entries of {table} in {} are listed without their arguments, which could not be read",
+                        path.display()
+                    ),
+                );
             }
         }
     }
 }
 
-fn sqlite_table_columns(conn: &Connection, table: &str) -> Vec<String> {
+/// Reads up to `limit` rows of three text columns; a column the table does not
+/// have is `None`. Also says what was left out, so that a table that could not
+/// be read does not look like an empty one.
+fn read_client_rows(
+    conn: &Connection,
+    path: &Path,
+    table: &str,
+    columns: [Option<&str>; 3],
+    filter: &str,
+    limit: usize,
+) -> (Vec<[Option<String>; 3]>, Vec<String>) {
+    let [first, second, third] =
+        columns.map(|c| c.map_or_else(|| "NULL".to_owned(), |c| format!("\"{c}\"")));
+    let query = format!(
+        "SELECT {first}, {second}, {third} FROM \"{}\"{filter} LIMIT {}",
+        table.replace('"', "\"\""),
+        limit + 1
+    );
+    let mut found: Vec<[Option<String>; 3]> = Vec::new();
+    let mut seen = 0;
+    let mut unreadable = 0;
+    let mut truncated = false;
+    let outcome = conn.prepare(&query).and_then(|mut stmt| {
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if seen == limit {
+                truncated = true;
+                break;
+            }
+            seen += 1;
+            match (row.get(0), row.get(1), row.get(2)) {
+                (Ok(a), Ok(b), Ok(c)) => found.push([a, b, c]),
+                _ => unreadable += 1,
+            }
+        }
+        Ok(())
+    });
+    let mut problems = Vec::new();
+    if let Err(e) = outcome {
+        problems.push(format!("Could not read {table} in {}: {e}", path.display()));
+    }
+    if truncated {
+        problems.push(format!(
+            "Only the first {limit} entries of {table} in {} are listed",
+            path.display()
+        ));
+    }
+    if unreadable > 0 {
+        problems.push(format!(
+            "{unreadable} entries of {table} in {} could not be read and are not listed",
+            path.display()
+        ));
+    }
+    (found, problems)
+}
+
+fn sqlite_table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     let escaped = table.replace('"', "\"\"");
     let query = format!("PRAGMA table_info(\"{escaped}\")");
-    conn.prepare(&query)
-        .and_then(|mut stmt| {
-            stmt.query_map([], |row| row.get::<_, String>(1))
-                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        })
-        .unwrap_or_default()
+    let mut stmt = conn.prepare(&query)?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    names.collect()
 }
 
 #[cfg(test)]
@@ -3489,6 +3543,76 @@ mod tests {
         assert_eq!(found.repositories.len(), MAX_IMPORT_DB_ROWS);
         assert_eq!(found.warnings.len(), 1);
         assert!(found.warnings[0].contains("Only the first"));
+    }
+
+    #[test]
+    fn database_entries_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.sqlite");
+        {
+            let mut conn = Connection::open(&file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (path TEXT);
+                 INSERT INTO projects VALUES (x'00ff'), ('/code/good');
+                 CREATE TABLE mcp_servers (name TEXT, command TEXT, args TEXT);
+                 INSERT INTO mcp_servers VALUES ('odd', 'srv', '--port 80');",
+            )
+            .unwrap();
+            let batch = conn.transaction().unwrap();
+            for index in 0..MAX_IMPORTED_MCP_SERVERS {
+                batch
+                    .execute(
+                        "INSERT INTO mcp_servers VALUES (?1, 'srv', '[]')",
+                        [format!("srv-{index}")],
+                    )
+                    .unwrap();
+            }
+            batch.commit().unwrap();
+        }
+        let found =
+            preview_workspace_imports_with_roots(None, None, ImportSourceFilter::All, Some(&file))
+                .unwrap();
+        assert_eq!(found.repositories.len(), 1);
+        assert_eq!(found.repositories[0].path, "/code/good");
+        assert_eq!(found.mcp_servers.len(), MAX_IMPORTED_MCP_SERVERS);
+        for expected in [
+            "1 entries of projects",
+            "Only the first 128 entries of mcp_servers",
+            "listed without their arguments",
+        ] {
+            assert!(
+                found.warnings.iter().any(|w| w.contains(expected)),
+                "{expected}: {:?}",
+                found.warnings
+            );
+        }
+        assert_eq!(found.warnings.len(), 3, "{:?}", found.warnings);
+    }
+
+    #[test]
+    fn a_damaged_table_is_not_taken_for_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("damaged.sqlite");
+        {
+            let conn = Connection::open(&file).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE projects (path TEXT);
+                 INSERT INTO projects VALUES ('/code/one');",
+            )
+            .unwrap();
+        }
+        // The first page holds the schema, the rows come after it.
+        let mut bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.len() > 4096);
+        bytes[4096..].fill(0xff);
+        std::fs::write(&file, bytes).unwrap();
+        let found =
+            preview_workspace_imports_with_roots(None, None, ImportSourceFilter::All, Some(&file))
+                .unwrap();
+        assert!(found.repositories.is_empty());
+        assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+        assert!(found.warnings[0].contains("Could not read projects"));
     }
 
     #[test]
