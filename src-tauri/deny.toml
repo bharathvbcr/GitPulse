@@ -34,6 +34,14 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; upstream tauri plugins require zbus 5" },
+  # zbus before 6.9.0 stops reading its D-Bus connection at a message with an
+  # unknown header field. There is no 5.x fix, and every release of the two
+  # plugins, their 3.0 alphas included, requires ^5.9. Linux only, and denial of
+  # service only: a program on the person's own session bus can cut the running
+  # app off from it, so a second launch no longer reaches the app until it is
+  # restarted. It gives no access and changes no message. Remove this once both
+  # plugins take zbus 6.
+  { id = "RUSTSEC-2026-0724", reason = "no fix in zbus 5, which upstream tauri plugins require; local session-bus denial of service, Linux only" },
   # bincode 1.3.3 is unmaintained (no vulnerability). It reaches this graph only
   # through syntect, whose `parsing` feature always enables its dump loader; the
   # only bytes it decodes are syntect's own syntax set compiled into the binary

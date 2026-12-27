@@ -17,3 +17,7 @@ reason = "zbus_names merged into zbus 6 (unmaintained notice, no vulnerability);
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0372"
 reason = "zvariant_derive merged into zbus 6 (unmaintained notice, no vulnerability); reached only on Linux via gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0, whose accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+reason = "zbus 5 has no fix, and accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 require it; denial of service from the own session bus, Linux only, in a crate that is not shipped. zbus 6.6.0 in this lockfile moves to the fixed 6.9.0 once that is old enough for the resolver"
