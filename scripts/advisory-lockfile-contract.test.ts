@@ -454,3 +454,21 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     }
   });
 });
+
+/**
+ * Dependabot runs Cargo on a copy that holds the manifests and none of the build
+ * scripts. Cargo then rejects a manifest that has `links` and leaves the script
+ * to be found by name, and with it every update of a lockfile that reaches it.
+ */
+describe("Dependabot can load every manifest", () => {
+  const withLinks = (manifest: string) => /^\s*links\s*=/m.test(manifest);
+  const namesBuildScript = (manifest: string) => /^\s*build\s*=\s*["'][^"']+["']/m.test(manifest);
+
+  it("names the build script wherever a manifest has links", () => {
+    const linked = repoFiles("*Cargo.toml").filter((p) => withLinks(readFileSync(join(REPO, p), "utf8")));
+    expect(linked, "found the manifest that has links").toContain("src-tauri/framework/tauri/Cargo.toml");
+    for (const path of linked) {
+      expect(namesBuildScript(readFileSync(join(REPO, path), "utf8")), `${path} has links, so it needs build = "build.rs"`).toBe(true);
+    }
+  });
+});

@@ -1,3 +1,13 @@
+--- a/tauri/Cargo.toml
++++ b/tauri/Cargo.toml
+@@ -4,6 +4,7 @@
+ description = "Make tiny, secure apps for all desktop platforms with Tauri"
+ exclude = ["/test", "/.scripts", "CHANGELOG.md", "/target"]
+ links = "Tauri"
++build = "build.rs"
+ authors = ["Tauri Programme within The Commons Conservancy"]
+ homepage = "https://tauri.app/"
+ repository = "https://github.com/tauri-apps/tauri"
 --- a/tauri/mobile/android/build.gradle.kts
 +++ b/tauri/mobile/android/build.gradle.kts
 @@ -36,10 +36,10 @@
