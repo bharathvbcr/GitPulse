@@ -35,6 +35,7 @@
     PICKED_SOURCES_NOTE,
     suggestedMcpRename,
     WIZARD_STEPS,
+    WIZARD_SUMMARY,
     type McpConflictOverride,
     type WizardStep,
   } from "../../settings/workspaceImportWizard";
@@ -234,7 +235,7 @@
             Import from Cursor / VS Code / GitKraken &amp; more
           </h2>
           <p class="text-micro text-textMuted">
-            Read-only migration wizard for repositories, workspace groups, and redacted MCP servers
+            {WIZARD_SUMMARY}
           </p>
         </div>
         <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>

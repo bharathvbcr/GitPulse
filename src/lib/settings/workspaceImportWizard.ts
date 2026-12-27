@@ -25,6 +25,10 @@ export const WIZARD_STEPS: readonly WizardStepMeta[] = [
   { step: 4, label: "Receipt", heading: "Step 4: Import receipt" },
 ] as const;
 
+/** Under the window title. Storing MCP definitions writes Waylode's own file. */
+export const WIZARD_SUMMARY =
+  "Finds repositories, workspace groups and MCP servers in your other tools, and never changes their files. Nothing is added to Waylode until you import it.";
+
 export interface ImportSourceOption {
   value: string;
   label: string;
