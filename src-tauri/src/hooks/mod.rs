@@ -16558,19 +16558,12 @@ done
                 |_, _| Ok(()),
                 INJECTED_TRANSPORT,
             );
-            // The hook leaves the write running once its 200 ms are up.
-            let mut turn_state = String::new();
-            crate::test_support::env::wait_until(Duration::from_secs(30), || {
-                turn_state = crate::engine::agent_bus::list_reconciled_peers(&repo_b_str)
-                    .unwrap()
-                    .into_iter()
-                    .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
-                    .unwrap()
-                    .record
-                    .turn_state;
-                turn_state == "exited"
-            });
-            assert_eq!(turn_state, "exited");
+            let after_end = crate::engine::agent_bus::list_reconciled_peers(&repo_b_str).unwrap();
+            let ended_peer = after_end
+                .iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(AGY_SESSION))
+                .unwrap();
+            assert_eq!(ended_peer.record.turn_state, "exited");
         }
 
         #[test]
