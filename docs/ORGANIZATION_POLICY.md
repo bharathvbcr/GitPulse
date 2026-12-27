@@ -30,13 +30,11 @@ or is not valid, is **rejected**. One exception: on Windows a file that does not
 belong to an administrator is ignored, so a user cannot refuse the policy for everyone.
 Waylode lists such a file as not in force.
 
-The commands the policy console shows for Windows make these folders with the right
-permissions. They do not repair one that is there already: if its permissions differ,
-they stop without changing it.
-
-Before the first install, look whether `Waylode` is already in `ProgramData`. If an
-ordinary user made it, delete it first: that user could swap it for a link while the
-commands run, and send the policy file or the permissions to another folder.
+`wl policy install <file>` puts a policy there with the right permissions. Run it as
+an administrator, or with `sudo`. It does not install a policy that would be rejected,
+and it does not repair folders: if others can change one that is there already, or
+users cannot open it, it stops without changing it. `wl` is part of the command line
+tools in the `waylode-cli` archive of a release; the desktop app does not install it.
 
 ## `policy.json`
 

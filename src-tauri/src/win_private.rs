@@ -56,6 +56,19 @@ const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 /// `WRITE_OWNER`, `GENERIC_ALL` and `GENERIC_WRITE`.
 #[cfg(any(windows, test))]
 const WRITE_ACCESS: u32 = 0x500D_0156;
+/// The part of [`WRITE_ACCESS`] that lets someone move, remove or take over what
+/// is already in a directory, as opposed to adding to it: `FILE_DELETE_CHILD`,
+/// `DELETE`, `WRITE_DAC`, `WRITE_OWNER` and `GENERIC_ALL`.
+#[cfg(any(windows, test))]
+const TAKEOVER_ACCESS: u32 = 0x100D_0040;
+/// `S-1-5-32-545` BUILTIN\Users, `S-1-1-0` Everyone and `S-1-5-11` Authenticated
+/// Users: an entry for one of these is for every user of the machine.
+#[cfg(any(windows, test))]
+const ALL_USERS_SIDS: [&[u8]; 3] = [
+    &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0],
+    &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+    &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0],
+];
 
 /// The SID at the start of `bytes`, by its own header: a revision byte of 1,
 /// a sub-authority count of 1 to 15, a six-byte authority and that many
@@ -96,6 +109,32 @@ pub(crate) fn admin_owned_non_writable(owner: &[u8], dacl: Option<&[u8]>) -> boo
                 admin_owner(sid) || sid == OWNER_RIGHTS_SID
             })
         })
+}
+
+/// Whether a directory with this owner and DACL is an administrator's, and no
+/// one else can replace what an administrator puts in it. Others may add to it,
+/// as they may to `ProgramData`.
+#[cfg(any(windows, test))]
+pub(crate) fn admin_owned_contents_kept(owner: &[u8], dacl: Option<&[u8]>) -> bool {
+    admin_owner(owner)
+        && dacl.is_some_and(|acl| {
+            acl_grants_only(acl, TAKEOVER_ACCESS, |sid| {
+                admin_owner(sid) || sid == OWNER_RIGHTS_SID
+            })
+        })
+}
+
+/// Whether every user can read who owns the object with this DACL and who may
+/// change it: `READ_CONTROL` and `FILE_READ_ATTRIBUTES`, which the check of a
+/// managed directory needs. Only for a DACL that passed one of the checks above,
+/// which refuse one that cannot be read.
+#[cfg(any(windows, test))]
+pub(crate) fn all_users_can_examine(dacl: Option<&[u8]>) -> bool {
+    dacl.is_none_or(|acl| {
+        [0x0002_0000, 0x80]
+            .iter()
+            .all(|bit| !acl_grants_only(acl, *bit, |sid| !ALL_USERS_SIDS.contains(&sid)))
+    })
 }
 
 /// Whether `owner` is the Administrators group or SYSTEM, which own what an
@@ -646,6 +685,49 @@ mod tests {
         assert!(!admin_owner(&EVERYONE));
         assert!(!admin_owner(&OWNER_RIGHTS_SID));
         assert!(!admin_owner(&[]));
+    }
+
+    /// The DACL Windows gives `ProgramData`: users may add to it, no more.
+    #[test]
+    fn what_is_in_program_data_can_only_be_replaced_by_administrators() {
+        const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+        let users = ALL_USERS_SIDS[0];
+        let program_data = |extra: u32| {
+            acl(&[
+                ace(0, 3, FILE_ALL_ACCESS, &SYSTEM_SID),
+                ace(0, 3, FILE_ALL_ACCESS, &ADMINISTRATORS_SID),
+                ace(0, INHERIT_ONLY | 3, 0x1000_0000, &CREATOR_OWNER),
+                ace(0, 3, 0x0012_00A9, users),
+                ace(0, 2, 0x116 | extra, users),
+            ])
+        };
+        let usual = program_data(0);
+        assert!(admin_owned_contents_kept(&SYSTEM_SID, Some(&usual)));
+        assert!(!admin_owned_non_writable(&SYSTEM_SID, Some(&usual)));
+        assert!(!admin_owned_contents_kept(&USER, Some(&usual)));
+        assert!(!admin_owned_contents_kept(&SYSTEM_SID, None));
+        for takeover in [0x40, 0x1_0000, 0x4_0000, 0x8_0000, 0x1000_0000] {
+            let dacl = program_data(takeover);
+            assert!(!admin_owned_contents_kept(&SYSTEM_SID, Some(&dacl)));
+        }
+    }
+
+    #[test]
+    fn only_a_folder_all_users_can_examine_is_one() {
+        let admins = ace(0, 3, FILE_ALL_ACCESS, &ADMINISTRATORS_SID);
+        for sid in ALL_USERS_SIDS {
+            let dacl = acl(&[admins.clone(), ace(0, 3, 0x0012_00A9, sid)]);
+            assert!(all_users_can_examine(Some(&dacl)));
+            for part in [0x0002_0000, 0x80] {
+                let dacl = acl(&[admins.clone(), ace(0, 3, part, sid)]);
+                assert!(!all_users_can_examine(Some(&dacl)));
+            }
+            let children_only = ace(0, INHERIT_ONLY | 3, 0x0012_00A9, sid);
+            let dacl = acl(&[admins.clone(), children_only]);
+            assert!(!all_users_can_examine(Some(&dacl)));
+        }
+        let one_user = ace(0, 3, 0x0012_00A9, &USER);
+        assert!(!all_users_can_examine(Some(&acl(&[admins, one_user]))));
     }
 
     #[test]
