@@ -178,7 +178,9 @@ jobs:
           fi
 
           # Sign nested helper binaries first, then the outer .app bundle with Hardened Runtime.
-          find "$APP_PATH/Contents/MacOS" -type f -perm +111 -print0 | while IFS= read -r -d '' bin; do
+          # The main program is left to the bundle's own signature: codesign takes it for the
+          # bundle and refuses while any helper beside it is still unsigned.
+          find "$APP_PATH/Contents/MacOS" -type f -perm +111 ! -name waylode -print0 | while IFS= read -r -d '' bin; do
             codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
           done
           codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
@@ -189,7 +191,8 @@ jobs:
           ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
           notarize "$APP_ZIP"
           xcrun stapler staple "$APP_PATH"
-          tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
+          # COPYFILE_DISABLE keeps ._ (AppleDouble) entries out; unpacked as files they break the seal.
+          COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
 
           # Build, sign, notarize, and staple the universal DMG.
           DMG_STAGING="$WORK_DIR/dmg-staging"
