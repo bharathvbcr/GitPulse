@@ -1272,13 +1272,56 @@ pub fn gate_app_start(repo: &str, session_id: &str) -> Result<Option<String>, Re
 pub fn gate_app_start_fresh(repo: &str, session_id: &str) -> Result<Option<String>, Refusal> {
     let config_dir = effective_config_dir();
     if matches!(load_enforcement_in_dir(config_dir.as_deref()), Ok(Some(_))) {
-        if let Some(root) = resolve_git_root_from_path(repo) {
-            if crate::engine::git_cli::validate_repo(&root).is_ok() {
-                let _ = crate::ingest::catch_up_coalesced(&root);
-            }
-        }
+        catch_up(repo);
     }
     gate_app_start(repo, session_id)
+}
+
+fn catch_up(repo: &str) {
+    if let Some(root) = resolve_git_root_from_path(repo) {
+        if crate::engine::git_cli::validate_repo(&root).is_ok() {
+            let _ = crate::ingest::catch_up_coalesced(&root);
+        }
+    }
+}
+
+/// Why a turn nobody is there to send may not go to `repo` now, if it may not.
+/// Held to the caps whether or not agents are stopped at them, and refused when
+/// they are on and cannot be checked. `live_cost_usd` is what the agent itself
+/// reported. Catches up on the usage first, which can take seconds.
+pub fn unattended_refusal(repo: &str, session_id: &str, live_cost_usd: f64) -> Option<String> {
+    let config_dir = effective_config_dir();
+    let settings = breaker_settings_in_dir(config_dir.as_deref());
+    let cfg = settings.config;
+    if !cfg.enabled {
+        return None;
+    }
+    if settings.problem.is_some() {
+        return Some("The saved spend limits can't be used.".into());
+    }
+    if let Some(refusal) = session_refusal(&cfg, live_cost_usd) {
+        return Some(without_way_out(&refusal));
+    }
+    catch_up(repo);
+    match judge(&cfg, repo, "", session_id, config_dir.as_deref()) {
+        Gate::Pass => None,
+        Gate::Notice(why) => Some(why),
+        Gate::Refuse(refusal) if refusal.code == TRIPPED => Some(without_way_out(&refusal)),
+        Gate::Refuse(refusal) => {
+            log::warn!(target: "spend", "an unattended turn was not sent: {}", refusal.reason);
+            Some("What was spent today couldn't be worked out.".into())
+        }
+    }
+}
+
+/// The reason alone: [`WAY_OUT`] is about a switch that may be off.
+fn without_way_out(refusal: &Refusal) -> String {
+    let reason = refusal.reason.as_str();
+    reason
+        .strip_suffix(WAY_OUT)
+        .unwrap_or(reason)
+        .trim_end()
+        .to_owned()
 }
 
 pub fn spend_summary(repo_path: &str) -> Result<SpendSummary, CommandError> {

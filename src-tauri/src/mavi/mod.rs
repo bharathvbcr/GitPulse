@@ -41,6 +41,7 @@ pub mod session;
 mod spend_gate;
 pub mod ssh;
 pub mod summary;
+mod usage_limit;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
@@ -1635,6 +1636,27 @@ pub async fn cmd_mavi_interrupt(
         Ok(())
     })
     .await
+}
+
+/// Has a thread that hit its usage limit continue by itself once the limit has
+/// reset. This once: whether every thread does is a setting.
+#[tauri::command(async)]
+pub async fn cmd_mavi_schedule_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.schedule_resume()?)).await
+}
+
+/// Calls off the turn a thread would send itself after its usage limit.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cancel_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_resume())).await
 }
 
 /// Changes a running thread's permission mode live over the control stream.

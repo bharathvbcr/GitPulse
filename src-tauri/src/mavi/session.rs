@@ -16,6 +16,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::usage_limit::{self, MaviResume};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use crate::campaigns::runner::ReplyCollector;
@@ -183,6 +184,13 @@ pub struct MaviSummary {
     pub parent_key: Option<String>,
     /// The custom ACP agent's launcher profile, when it runs one.
     pub launcher_id: Option<String>,
+    /// The last turn failed at a usage limit that resets then, and the thread
+    /// can be asked to continue once it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_resets_at_ms: Option<u64>,
+    /// The turn the thread will send itself after that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<MaviResume>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,6 +360,7 @@ struct Core {
     /// The agent is saying something in a turn nobody here sent (see
     /// `turn_ends`): the phase stays `Idle`, but it is not between turns.
     own_turn: bool,
+    limit: usage_limit::Limit,
 }
 
 /// How long a turn of the agent's own may be silent before it is taken for
@@ -1241,6 +1250,7 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
@@ -1415,6 +1425,7 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
@@ -1740,6 +1751,8 @@ impl Session {
             thread_key: self.ties.thread_key.clone(),
             parent_key: self.ties.parent_key.clone(),
             launcher_id: self.ties.launcher_id.clone(),
+            limit_resets_at_ms: core.limit.resets_at_ms(),
+            resume: core.limit.shown(),
         }
     }
 
@@ -2136,6 +2149,17 @@ impl Session {
         }
     }
 
+    /// The id this thread's usage is recorded under, and what the agent itself
+    /// says it cost.
+    fn usage_of(&self, core: &Core) -> (String, f64) {
+        let conversation = core
+            .conversation_id
+            .clone()
+            .or_else(|| self.resumed.clone())
+            .unwrap_or_else(|| self.id.clone());
+        (conversation, core.cost_usd)
+    }
+
     /// Refuses a turn the spend caps don't allow, before anything is copied or
     /// sent for it, and says so in the timeline. Off unless the person turned on
     /// stopping agents at the caps. Holds no lock while it reads the usage.
@@ -2153,12 +2177,7 @@ impl Session {
                     Ok(())
                 };
             }
-            let conversation = core
-                .conversation_id
-                .clone()
-                .or_else(|| self.resumed.clone())
-                .unwrap_or_else(|| self.id.clone());
-            (conversation, core.cost_usd)
+            self.usage_of(&core)
         };
         let answer = super::spend_gate::check(&self.target, &conversation, cost, by_person);
         let mut said = self.spend_said.lock().unwrap_or_else(|p| p.into_inner());
@@ -2224,7 +2243,179 @@ impl Session {
         core.interrupting = false;
         core.reply = ReplyTracker::default();
         core.last_activity_ms = now_ms();
+        core.limit.turn_began(
+            host.is_some_and(|host| host.origin == Some(usage_limit::ORIGIN)),
+            host.is_none(),
+        );
         Ok(core.turns)
+    }
+
+    /// Whether this thread may continue by itself after a usage limit. Not one
+    /// another thread delegated: that one decides. Not one on an SSH host: what
+    /// it spends isn't recorded here, so nothing could hold it to the caps.
+    fn may_continue_itself(&self) -> bool {
+        self.backend != MaviBackend::Acp
+            && self.ties.parent_key.is_none()
+            && matches!(self.target, MaviTarget::Local { .. })
+    }
+
+    /// After a turn that failed at a usage limit: waits for the reset, if the
+    /// person turned that on. Returns whether the summary changed.
+    fn wait_for_reset(&self) -> bool {
+        let limited = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.limit.resets_at_ms().is_some()
+        };
+        if !limited || !crate::tool_config::continue_after_usage_limit() {
+            return false;
+        }
+        let now = now_ms();
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        match usage_limit::plan(core.limit.resets_at_ms(), now, core.limit.tries()) {
+            usage_limit::Plan::At(at) => {
+                core.limit.wait_until(usage_limit::book(at, now), false);
+                true
+            }
+            usage_limit::Plan::No(why) => {
+                drop(core);
+                if why == usage_limit::Reason::TriesUsed {
+                    self.say_not_continued("It hit the limit again after every try.");
+                }
+                false
+            }
+        }
+    }
+
+    /// The person asks that this thread continue once its usage limit has reset.
+    pub(crate) fn schedule_resume(&self) -> Result<MaviSummary, String> {
+        let now = now_ms();
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            Self::may_start_turn(&core)?;
+            let resets = core.limit.resets_at_ms();
+            match usage_limit::plan(resets, now, 0) {
+                usage_limit::Plan::At(_) if core.limit.waiting().is_some() => {}
+                usage_limit::Plan::At(at) => {
+                    core.limit.wait_until(usage_limit::book(at, now), true);
+                }
+                usage_limit::Plan::No(usage_limit::Reason::AlreadyReset) => {
+                    return Err(
+                        "The usage limit has already reset. Send a message to continue.".into(),
+                    );
+                }
+                usage_limit::Plan::No(_) => {
+                    return Err("This thread is not waiting for a usage limit.".into());
+                }
+            }
+        }
+        self.emit_status();
+        Ok(self.summary())
+    }
+
+    /// The person calls off what the thread would have sent itself.
+    pub(crate) fn cancel_resume(&self) -> MaviSummary {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .limit
+            .call_off();
+        self.emit_status();
+        self.summary()
+    }
+
+    /// Continues the thread when its time has come. Asked over and over by the
+    /// processor.
+    fn look_at_resume(self: &Arc<Self>) {
+        let (waiting, round) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.limit.waiting() {
+                Some(waiting) => (waiting, core.limit.round()),
+                None => return,
+            }
+        };
+        if !waiting.once && !crate::tool_config::continue_after_usage_limit() {
+            self.give_up_resume(round, None);
+            return;
+        }
+        let now = now_ms();
+        if waiting.sending || now < waiting.at_ms {
+            return;
+        }
+        if usage_limit::too_late(waiting.at_ms, now) {
+            self.give_up_resume(
+                round,
+                Some("Its time passed while this computer was asleep or busy."),
+            );
+            return;
+        }
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.limit.round() != round {
+                return;
+            }
+            core.limit.sending();
+        }
+        let me = Arc::clone(self);
+        let work = AtWork::begin(&self.at_work);
+        let started = crate::supervisor::spawn_one_of_many("mavi-resume", SUBSYSTEM, move || {
+            let _work = work;
+            me.continue_after_reset(round);
+        });
+        if let Err(why) = started {
+            self.give_up_resume(round, Some(&why.to_string()));
+        }
+    }
+
+    /// Sends the turn waited for in `round`, unless it was called off or the
+    /// spend caps are reached.
+    fn continue_after_reset(&self, round: u64) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let ((conversation, cost), token) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            (self.usage_of(&core), core.limit.token())
+        };
+        if let Some(why) = crate::insights::spend::unattended_refusal(root, &conversation, cost) {
+            self.give_up_resume(round, Some(&why));
+            return;
+        }
+        let sent = self.send_turn(
+            usage_limit::TEXT,
+            &[],
+            Some(HostTurn {
+                origin: Some(usage_limit::ORIGIN),
+                proceed: &|| token.load(std::sync::atomic::Ordering::Acquire) == round,
+                confirmed: true,
+            }),
+            None,
+        );
+        if let Err(why) = sent {
+            // Nothing to say once the turn began or somebody called it off.
+            self.give_up_resume(round, Some(&why));
+        }
+    }
+
+    /// Stops waiting, if `round` is still what is waited for, and says why.
+    fn give_up_resume(&self, round: u64, why: Option<&str>) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.limit.round() != round {
+                return;
+            }
+            core.limit.call_off();
+        }
+        if let Some(why) = why {
+            self.say_not_continued(why);
+        }
+        self.emit_status();
+    }
+
+    fn say_not_continued(&self, why: &str) {
+        self.note(
+            "mavi_notice",
+            json!({"text": format!("Waylode didn't continue this thread after its usage limit. {why}")}),
+        );
     }
 
     /// [`Session::answer_asked`] for the request now open under `request_id`.
@@ -2661,7 +2852,11 @@ impl Session {
         if self.has_exited() {
             return;
         }
-        self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.stopped = true;
+            core.limit.clear();
+        }
         if self.has_backend_ctrl() {
             return;
         }
@@ -2921,7 +3116,12 @@ impl Session {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
+        let mut looked = std::time::Instant::now();
         loop {
+            if looked.elapsed() >= usage_limit::LOOK_EVERY {
+                looked = std::time::Instant::now();
+                self.look_at_resume();
+            }
             let wait = window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
             let msg = match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
                 Ok(msg) => Some(msg),
@@ -2943,6 +3143,7 @@ impl Session {
                         self.judge_request(job);
                     }
                     if let Some((baseline, turn)) = outcome.turn_ended {
+                        status_dirty |= self.wait_for_reset();
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
                     } else if flush_now {
@@ -3077,6 +3278,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.limit.clear();
                         core.close_requests();
                         // The turn it died in did not end well, whatever the one
                         // before it did.
@@ -3302,6 +3504,8 @@ impl Session {
                     }
                     .to_owned(),
                 );
+                let limited = !succeeded && !core.interrupting && self.may_continue_itself();
+                core.limit.turn_ended(succeeded, limited, now_ms());
                 core.interrupting = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
@@ -3438,6 +3642,8 @@ impl Session {
                     confirmed_mode = Some(mapped.to_owned());
                 }
             }
+            Signal::UsageLimit { resets_at_ms } => core.limit.reported(*resets_at_ms),
+            Signal::UsageLimitLifted => core.limit.lifted(),
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
@@ -4391,6 +4597,294 @@ done"#,
         assert_eq!(refusals[0]["advisory"], false);
         assert_eq!(refusals[0]["reason"], why.as_str());
         session.stop();
+    }
+
+    /// A local Claude thread whose agent answers each message with the lines in
+    /// the file `say`, and the settings it reads.
+    #[cfg(unix)]
+    struct Limited {
+        session: Arc<Session>,
+        seen: Seen,
+        dir: tempfile::TempDir,
+        config: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    const RESULT_OK: &str = r#"{"type":"result","subtype":"success"}"#;
+    #[cfg(unix)]
+    const RESULT_FAILED: &str =
+        r#"{"type":"result","subtype":"success","is_error":true,"total_cost_usd":0.1}"#;
+
+    #[cfg(unix)]
+    fn limit_line(resets_at_ms: u64) -> String {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": resets_at_ms / 1000, "rateLimitType": "five_hour"
+        }})
+        .to_string()
+    }
+
+    #[cfg(unix)]
+    impl Limited {
+        /// Runs `check` with the setting as given.
+        fn with(on: bool, ties: ThreadTies, check: impl FnOnce(&Limited)) {
+            let serial = crate::test_support::env::env_serial();
+            let config = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(
+                    crate::tool_config::TOOL_CONFIG_ENV,
+                    config.path().join("tools.json"),
+                )
+                .invalidating(crate::tool_config::invalidate_cache);
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    r#"while read line; do echo "$line" >> got; cat say; done"#,
+                ])
+                .current_dir(dir.path());
+            let (emit, seen) = collector();
+            let session = Session::spawn_with_reconnect(
+                "t".into(),
+                MaviTarget::Local {
+                    root: dir.path().to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                None,
+                command,
+                emit,
+                super::super::history::History::default(),
+                None,
+                ties,
+            )
+            .unwrap();
+            let thread = Limited {
+                session,
+                seen,
+                dir,
+                config,
+            };
+            thread.setting(on);
+            check(&thread);
+            thread.session.stop();
+        }
+
+        fn setting(&self, on: bool) {
+            let saved = json!({"version": 1, "continue_after_usage_limit": on});
+            std::fs::write(self.config.path().join("tools.json"), saved.to_string()).unwrap();
+            crate::tool_config::invalidate_cache();
+        }
+
+        /// The person sends a message, which the agent answers with `lines`.
+        fn turn(&self, lines: &[&str]) {
+            std::fs::write(self.dir.path().join("say"), lines.join("\n") + "\n").unwrap();
+            let sent = self.got().len();
+            self.session.send("go").unwrap();
+            self.settled(sent + 1);
+        }
+
+        /// The agent got `sent` messages and answered the last.
+        fn settled(&self, sent: usize) {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || {
+                    let core = self.session.core.lock().unwrap();
+                    self.got().len() == sent && core.phase == MaviPhase::Idle && !core.finishing
+                }),
+                "the agent got {:?}",
+                self.got()
+            );
+        }
+
+        fn fails_at_a_limit(&self) -> u64 {
+            let resets = (now_ms() / 1000 + 3600) * 1000;
+            self.turn(&[&limit_line(resets), RESULT_FAILED]);
+            resets
+        }
+
+        fn got(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("got"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The turn the thread waits to send itself.
+        fn waits(&self) -> MaviResume {
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || self.session.summary().resume.is_some()
+            ));
+            self.session.summary().resume.unwrap()
+        }
+
+        fn time_comes(&self, late_ms: u64) {
+            self.waits();
+            let mut core = self.session.core.lock().unwrap();
+            core.limit.move_to(now_ms() - late_ms);
+        }
+
+        fn stops_waiting(&self) {
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || self.session.summary().resume.is_none()
+            ));
+        }
+
+        fn lines(&self, kind: &str) -> Vec<Value> {
+            lines_of(&self.seen.lock().unwrap())
+                .into_iter()
+                .filter(|line| line["type"] == kind)
+                .collect()
+        }
+
+        fn says(&self, words: &str) {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || {
+                    self.lines("mavi_notice")
+                        .iter()
+                        .any(|line| line["text"].as_str().is_some_and(|t| t.contains(words)))
+                }),
+                "{:?}",
+                self.lines("mavi_notice")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_thread_sends_nothing_by_itself_until_the_person_asks() {
+        Limited::with(false, ThreadTies::default(), |thread| {
+            let resets = thread.fails_at_a_limit();
+            let summary = thread.session.summary();
+            assert_eq!(summary.last_turn.as_deref(), Some("failed"));
+            assert_eq!(summary.limit_resets_at_ms, Some(resets));
+            assert_eq!(summary.resume, None);
+
+            // Asked for on the thread, and called off again.
+            let waiting = thread.session.schedule_resume().unwrap().resume.unwrap();
+            assert!(waiting.at_ms >= resets + 60_000);
+            assert_eq!((waiting.attempt, waiting.max), (1, 3));
+            assert_eq!(thread.session.cancel_resume().resume, None);
+            assert_eq!(thread.got().len(), 1);
+
+            // Asked for again: it goes out once, and not in the person's name.
+            thread.session.schedule_resume().unwrap();
+            std::fs::write(thread.dir.path().join("say"), format!("{RESULT_OK}\n")).unwrap();
+            thread.time_comes(0);
+            thread.settled(2);
+            assert!(thread.got()[1].contains(usage_limit::TEXT));
+            let sent = thread.lines("mavi_user");
+            assert_eq!(sent.last().unwrap()["origin"], usage_limit::ORIGIN);
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+            assert!(thread.session.schedule_resume().is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_setting_on_a_limited_thread_continues_once_and_only_so_often() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            thread.fails_at_a_limit();
+            for attempt in 1..=3 {
+                assert_eq!(thread.waits().attempt, attempt);
+                let sent = thread.got().len();
+                assert_eq!(sent, attempt as usize, "each is sent once");
+                thread.time_comes(0);
+                thread.settled(sent + 1);
+            }
+            thread.says("after every try");
+            assert_eq!(thread.session.summary().resume, None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_person_or_the_setting_calls_off_a_waiting_turn() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            thread.fails_at_a_limit();
+            thread.setting(false);
+            thread.stops_waiting();
+            assert_eq!(thread.got().len(), 1);
+
+            thread.setting(true);
+            thread.fails_at_a_limit();
+            thread.waits();
+            thread.turn(&[RESULT_OK]);
+            assert_eq!(thread.session.summary().resume, None);
+            assert_eq!(thread.got().len(), 3);
+
+            // A computer that slept through it.
+            thread.fails_at_a_limit();
+            thread.time_comes(31 * 60 * 1000);
+            thread.stops_waiting();
+            thread.says("asleep");
+            assert_eq!(thread.got().len(), 4);
+
+            thread.fails_at_a_limit();
+            thread.session.stop();
+            assert_eq!(thread.session.summary().resume, None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_failed_turn_at_a_reported_limit_waits() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            let resets = now_ms() + 3_600_000;
+            // Covered by extra usage: the turn went through.
+            thread.turn(&[&limit_line(resets), RESULT_OK]);
+            assert_eq!(thread.session.summary().resume, None);
+            // Words are not a limit.
+            thread.turn(&[
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"usage limit"}]}}"#,
+                RESULT_FAILED,
+            ]);
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+        });
+        let delegated = ThreadTies {
+            parent_key: Some("parent".into()),
+            ..ThreadTies::default()
+        };
+        Limited::with(true, delegated, |thread| {
+            thread.fails_at_a_limit();
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+            assert!(thread.session.schedule_resume().is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reached_or_unreadable_spend_cap_stops_a_waiting_turn_but_not_the_person() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            let caps = thread.config.path();
+            crate::insights::spend::save_breaker_config_in_dir(
+                caps,
+                &crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: None,
+                    session_cap_usd: Some(0.05),
+                    enforce: false,
+                },
+            )
+            .unwrap();
+            thread.fails_at_a_limit();
+            thread.time_comes(0);
+            thread.stops_waiting();
+            thread.says("per-session AI spend cap");
+            assert_eq!(thread.got().len(), 1);
+
+            std::fs::write(caps.join("spend-breakers.json"), "{ not json").unwrap();
+            thread.fails_at_a_limit();
+            assert_eq!(thread.got().len(), 2, "the person's own send goes out");
+            thread.time_comes(0);
+            thread.stops_waiting();
+            thread.says("can't be used");
+            assert_eq!(thread.got().len(), 2);
+        });
     }
 
     /// A fake agent that asks `AskUserQuestion` (two questions, one multi

@@ -338,6 +338,12 @@ function limitNotice(limit: UsageLimit): string {
   return `${text} It resets ${at}.`;
 }
 
+/** `resets` is in Unix seconds, as the agents send it. */
+function reportLimit(state: ThreadState, type: string | null, resets: number | null): void {
+  state.usageLimit = { type, resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
+  push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
+}
+
 /** The text and thinking items of one API message, in arrival order. */
 function unfinished<K extends "assistant" | "thinking">(
   state: ThreadState,
@@ -793,6 +799,10 @@ function onMavi(state: ThreadState, line: Json): void {
         push(state, { kind: "notice", id: `auto:${turn}:${uid(state)}`, turn, tone: "info", text: "A background task reported back, and the agent continued." });
         break;
       }
+      if (line.origin === "auto_resume") {
+        push(state, { kind: "notice", id: `resume:${turn}:${uid(state)}`, turn, tone: "info", text: "The usage limit reset, and Waylode asked the agent to continue." });
+        break;
+      }
       const attachments = parseUserAttachments(line.attachments);
       push(state, {
         kind: "user",
@@ -988,6 +998,10 @@ function onMavi(state: ThreadState, line: Json): void {
       if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text });
       break;
     }
+    // What the Codex bridge makes of the limit its agent reported.
+    case "mavi_usage_limit":
+      reportLimit(state, null, num(line.resets_at));
+      break;
     case "mavi_guardrail_refusal": {
       const text = str(line.reason)?.trim();
       const tone = line.advisory === true ? "warn" : "error";
@@ -1051,12 +1065,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       const info = obj(json.rate_limit_info);
       const status = str(info?.status);
       if (status === "allowed" || status === "allowed_warning") state.usageLimit = null;
-      else if (status) {
-        // Claude Code sends `resetsAt` in Unix seconds.
-        const resets = num(info?.resetsAt);
-        state.usageLimit = { type: str(info?.rateLimitType), resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
-      }
+      else if (status) reportLimit(state, str(info?.rateLimitType), num(info?.resetsAt));
       return;
     }
     default:

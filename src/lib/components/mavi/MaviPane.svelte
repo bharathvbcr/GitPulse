@@ -76,6 +76,7 @@
   import type { DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import MaviProgress from "./MaviProgress.svelte";
+  import MaviUsageLimit from "./MaviUsageLimit.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
@@ -970,6 +971,17 @@
         onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
       />
       {#if running}
+        {#if summary?.limit_resets_at_ms}
+          {#key summary.limit_resets_at_ms}
+            <MaviUsageLimit
+              resetsAt={summary.limit_resets_at_ms}
+              resume={summary.resume}
+              onLater={() => maviStore.setResume(record.key, true)}
+              onNow={() => maviStore.send(record.key, "Continue from where you left off.")}
+              onCancel={() => maviStore.setResume(record.key, false)}
+            />
+          {/key}
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer

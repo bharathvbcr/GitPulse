@@ -372,6 +372,8 @@
     "allow-cmd-mavi-history",
     "allow-cmd-mavi-inspect-attachments",
     "allow-cmd-mavi-interrupt",
+    "allow-cmd-mavi-schedule-resume",
+    "allow-cmd-mavi-cancel-resume",
     "allow-cmd-mavi-list",
     "allow-cmd-mavi-list-commands",
     "allow-cmd-mavi-pick-files",

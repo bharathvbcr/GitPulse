@@ -2859,6 +2859,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub manvi_pr_review: bool,
+    /// Whether a Mavi thread that hit its usage limit continues by itself once
+    /// the limit has reset. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub continue_after_usage_limit: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3161,6 +3169,7 @@ impl Default for ToolConfig {
             cursor_command_gate: false,
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
+            continue_after_usage_limit: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -5443,6 +5452,9 @@ pub fn save_confirmed_from(
             if next.turn_checkpoints == base.turn_checkpoints {
                 next.turn_checkpoints = own.turn_checkpoints.clone();
             }
+            if next.continue_after_usage_limit == base.continue_after_usage_limit {
+                next.continue_after_usage_limit = own.continue_after_usage_limit;
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.ai_review_ended_runs = own
@@ -5978,6 +5990,12 @@ pub fn cursor_command_gate_shown() -> Option<bool> {
 /// be read is "no".
 pub fn manvi_pr_review() -> bool {
     load().is_ok_and(|cfg| cfg.manvi_pr_review)
+}
+
+/// Whether a Mavi thread that hit its usage limit continues by itself. A file
+/// that cannot be read is "no".
+pub fn continue_after_usage_limit() -> bool {
+    load().is_ok_and(|cfg| cfg.continue_after_usage_limit)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7281,6 +7299,35 @@ mod tests {
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(load().unwrap().cursor_command_gate);
             assert!(!manvi_pr_review(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn threads_continue_after_a_usage_limit_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!continue_after_usage_limit());
+            for (raw, on) in [
+                (r#"{"version":1,"continue_after_usage_limit":true}"#, true),
+                (r#"{"version":1,"continue_after_usage_limit":"yes"}"#, false),
+                (r#"{"version":1,"continue_after_usage_limit":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(continue_after_usage_limit(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"continue_after_usage_limit":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!continue_after_usage_limit(), "an old copy turned it on");
+            // The page's own change is kept.
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.continue_after_usage_limit = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(continue_after_usage_limit());
         });
     }
 

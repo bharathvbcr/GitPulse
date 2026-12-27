@@ -44,6 +44,18 @@ export interface MaviSummary {
   readonly parent_key: string | null;
   /** The custom launcher profile an ACP thread runs. */
   readonly launcher_id: string | null;
+  /** The last turn failed at a usage limit that resets then (Unix ms), and the thread can wait for it. */
+  readonly limit_resets_at_ms?: number;
+  /** The turn it will send itself after that. */
+  readonly resume?: MaviResume;
+}
+
+/** `MaviResume` in usage_limit.rs. */
+export interface MaviResume {
+  readonly at_ms: number;
+  /** Which try this will be, from 1. */
+  readonly attempt: number;
+  readonly max: number;
 }
 
 export interface MaviEntry {

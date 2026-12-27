@@ -170,6 +170,8 @@ export interface ToolConfigView {
     agent_starts?: AgentStartsBlock;
     /** Whether pull requests offer a review by Manvi; absent is off. */
     manvi_pr_review?: boolean;
+    /** Whether a Mavi thread continues by itself after a usage limit; absent is off. */
+    continue_after_usage_limit?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

@@ -94,6 +94,8 @@ vi.mock("./client", () => ({
       return summary(id, { model, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
+    scheduleResume: vi.fn(async (id: string) => summary(id, { resume: { at_ms: 9, attempt: 1, max: 3 } })),
+    cancelResume: vi.fn(async (id: string) => summary(id)),
     stop: vi.fn(async () => {}),
   },
 }));
@@ -927,6 +929,15 @@ describe("maviStore", () => {
     store.forget(key);
     expect(store.draftAttachments[key]).toBeUndefined();
     expect(store.queuedAttachments[key]).toBeUndefined();
+  });
+
+  it("shows at once whether a thread at its limit will continue", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    await store.setResume(key, true);
+    expect(store.summaries.s1?.resume).toEqual({ at_ms: 9, attempt: 1, max: 3 });
+    await store.setResume(key, false);
+    expect(store.summaries.s1?.resume).toBeUndefined();
   });
 
   it("updates permission mode live on running threads, locally on ended threads, and syncs from mavi-status", async () => {

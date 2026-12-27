@@ -96,6 +96,9 @@ export const maviClient = {
   /** `null` is the agent's own default. */
   setModel: (id: string, model: string | null) => invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
+  /** Continues by itself once its usage limit has reset, this once. */
+  scheduleResume: (id: string) => invoke<MaviSummary>("cmd_mavi_schedule_resume", { id }),
+  cancelResume: (id: string) => invoke<MaviSummary>("cmd_mavi_cancel_resume", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),

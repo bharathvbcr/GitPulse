@@ -301,6 +301,8 @@ mod tests {
             thread_key: None,
             parent_key: None,
             launcher_id: None,
+            limit_resets_at_ms: None,
+            resume: None,
         }
     }
 

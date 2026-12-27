@@ -201,6 +201,27 @@ tab holding the conversation.
 - Your unsent draft moves too. Attachments move only to Claude Code.
 - Both threads stay in the list and link to each other.
 
+### After a usage limit
+
+When a turn fails at a usage limit and the agent says when that resets, the
+thread shows the time. **Continue then** sends "Continue from where you left
+off." a minute after the reset, this once. **Settings → Agents → Continue Mavi
+threads after a usage limit resets** does it for every thread; it is off by
+default.
+
+- It runs with nobody present, in the thread's own permission mode, and uses
+  your quota. A thread in a mode that does not ask acts with nobody watching.
+- At most 3 times in a row, only for a limit that resets within 6 hours, and
+  threads go one after the other, 30 seconds apart.
+- It stops at the caps under **Spend circuit breakers**, whether or not agents
+  are stopped at them, and when what was spent can't be worked out. Your own
+  messages, **Continue now** among them, are not held to that.
+- Sending a message, **Cancel**, stopping the thread or turning the setting off
+  calls it off. So does more than 30 minutes of delay, as when the computer
+  slept, and quitting Waylode.
+- Only local Claude Code and Codex threads, and not ones another thread
+  delegated.
+
 ### The Agents window
 
 Mavi threads are listed under the plane's rows (checkouts, terminals, task

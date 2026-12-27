@@ -91,6 +91,10 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent is held by a usage limit, which resets then if it said.
+    UsageLimit { resets_at_ms: Option<u64> },
+    /// The agent reported its usage and is not held.
+    UsageLimitLifted,
     /// Nothing for the host to do.
     None,
 }
@@ -106,6 +110,14 @@ fn sanitize_control_error(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
 }
 
+/// A time in Unix seconds, in milliseconds.
+fn seconds_to_ms(seconds: Option<&Value>) -> Option<u64> {
+    seconds
+        .and_then(Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(1000))
+}
+
 /// Classifies one complete line. A line that is not JSON is `None`. The page
 /// still gets it and shows it as unparsed output.
 pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
@@ -118,6 +130,20 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         .unwrap_or_default();
     let signal = match kind {
         "result" => Signal::TurnEnded,
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info");
+            match info.and_then(|i| i.get("status")).and_then(Value::as_str) {
+                Some("allowed" | "allowed_warning") => Signal::UsageLimitLifted,
+                Some(_) => Signal::UsageLimit {
+                    resets_at_ms: seconds_to_ms(info.and_then(|i| i.get("resetsAt"))),
+                },
+                None => Signal::None,
+            }
+        }
+        // From the Codex bridge (`super::codex`); a process cannot print one.
+        "mavi_usage_limit" => Signal::UsageLimit {
+            resets_at_ms: seconds_to_ms(value.get("resets_at")),
+        },
         "control_request"
             if value.pointer("/request/subtype").and_then(Value::as_str)
                 == Some("can_use_tool") =>
@@ -1814,6 +1840,48 @@ mod tests {
         assert_eq!(result["structuredPatch"][0]["lines"][1], "+b");
         let text = edit["message"]["content"][0]["content"].as_str().unwrap();
         assert!(text.len() < MAX_RESULT_TEXT + 100 && text.ends_with("more bytes not shown]"));
+    }
+
+    #[test]
+    fn only_a_structured_limit_event_is_a_usage_limit() {
+        let event = |info: Value| {
+            classify(&json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string()).0
+        };
+        assert_eq!(
+            event(
+                json!({"status": "rejected", "resetsAt": 1_800_000_000, "rateLimitType": "five_hour"})
+            ),
+            Signal::UsageLimit {
+                resets_at_ms: Some(1_800_000_000_000)
+            }
+        );
+        for resets in [
+            json!(0),
+            json!(-5),
+            json!("soon"),
+            json!(u64::MAX),
+            Value::Null,
+        ] {
+            assert_eq!(
+                event(json!({"status": "rejected", "resetsAt": resets})),
+                Signal::UsageLimit { resets_at_ms: None }
+            );
+        }
+        for status in ["allowed", "allowed_warning"] {
+            assert_eq!(
+                event(json!({"status": status, "resetsAt": 1_800_000_000})),
+                Signal::UsageLimitLifted
+            );
+        }
+        assert_eq!(event(Value::Null), Signal::None);
+        for said in [
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "usage limit reached, resets at 5pm"}]}}),
+            json!({"type": "system", "subtype": "notice", "text": "rate_limit_event"}),
+        ] {
+            assert_eq!(classify(&said.to_string()).0, Signal::None);
+        }
+        let printed = synthetic("mavi_usage_limit", json!({"resets_at": 1_800_000_000}));
+        assert_eq!(from_process(printed), None, "only this host may say so");
     }
 
     #[test]

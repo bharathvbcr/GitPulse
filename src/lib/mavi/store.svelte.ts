@@ -1433,6 +1433,14 @@ class MaviStore {
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
   }
 
+  /** Whether a thread at its usage limit continues by itself after it, this once. */
+  async setResume(key: string, wanted: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const answer = wanted ? maviClient.scheduleResume : maviClient.cancelResume;
+    this.#takeSwitched(key, await answer(record.sessionId));
+  }
+
   async stop(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.stop(record.sessionId);
