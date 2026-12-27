@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it, vi } from "vitest";
-import { searchable, searchMessages, searchTimeline } from "./messageSearch";
+import { searchable, searchMessages, searchSaved, searchTimeline } from "./messageSearch";
 import { applyAll, emptyThread } from "./reduce";
 import type { ThreadRecord } from "./threads";
-import type { MaviMessageHit } from "./types";
+import type { MaviMessageHit, MaviSearchSessionsRequest, MaviSessionSearchHit } from "./types";
 
 const line = (value: object) => JSON.stringify(value);
 const said = (text: string, turn: number, at: number) => line({ type: "mavi_user", text, turn, at });
@@ -90,6 +90,16 @@ describe("every thread", () => {
     const result = await searchMessages("x", Array.from({ length: 61 }, (_, i) => rec(`t${i}`)), () => null, ask);
     expect(ask.mock.calls[0]![0].threads).toHaveLength(60);
     expect(result.partial).toBe(true);
+  });
+
+  it("leaves out saved sessions that are threads here, which were searched as such", async () => {
+    const hit = (resumeId: string, backend: "claude" | "codex"): MaviSessionSearchHit => ({
+      resumeId, backend, repoRoot: "/repo/a", title: "T", sourcePath: resumeId, updatedAtMs: 1, turnCount: 1, model: null, snippet: "[[x]]", score: 1,
+    });
+    const ask = vi.fn(async (_request: MaviSearchSessionsRequest) => [hit("ID-A", "claude"), hit("id-a", "codex"), hit("new", "claude")]);
+    const found = await searchSaved(" x ", "/repo/a", [rec("a")], ask);
+    expect(ask).toHaveBeenCalledExactlyOnceWith({ query: "x", repoPath: "/repo/a" });
+    expect(found.map((h) => [h.backend, h.resumeId])).toEqual([["codex", "id-a"], ["claude", "new"]]);
   });
 
   it("needs two characters and takes at most 200", () => {

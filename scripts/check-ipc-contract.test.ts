@@ -538,6 +538,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 640 with cmd_mavi_revoke_rule and cmd_mavi_clear_rules (a thread's session rules).
     // 642 with cmd_mavi_mcp_action and cmd_mavi_mcp_context (the MCP panel of a Mavi thread).
     // 635 with cmd_workspace_import_apply (batch repository validation and MCP import).
+    // 637 with cmd_mavi_discover_sessions, cmd_mavi_search_sessions and
+    // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
     expect(found.size).toBe(642);
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);
@@ -600,6 +602,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
+    expect(found.has("cmd_mavi_discover_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_search_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_delete_session_index")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {
       expect(found.has(`cmd_manvi_steward_${steward}`)).toBe(true);

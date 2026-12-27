@@ -2,21 +2,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { readable } from "svelte/store";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import MaviMcpStatus from "./MaviMcpStatus.svelte";
 import MaviMessageSearch from "./MaviMessageSearch.svelte";
+import MaviRail from "./MaviRail.svelte";
 import MaviView from "./MaviView.svelte";
 import { maviPrefs } from "../../mavi/prefs.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import { maviStore } from "../../mavi/store.svelte";
 
+vi.mock("../../stores/repoStore", async (original) => ({
+  ...(await original<typeof import("../../stores/repoStore")>()),
+  currentRepoPath: readable("/repo"),
+}));
+
 const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
 const offer = (query: string) => render(MaviMessageSearch, { props: { query, onOpenHit: () => {} } }).body;
 
 describe("searching messages from the thread filter", () => {
-  it.each(["MaviMessageSearch", "MaviMcpStatus"])("%s compiles without warnings", (name) => {
+  it.each(["MaviMessageSearch", "MaviRail", "MaviMcpStatus"])("%s compiles without warnings", (name) => {
     expect(compile(read(`./${name}.svelte`), { generate: "client", filename: `${name}.svelte` }).warnings).toEqual([]);
   });
 
@@ -28,6 +35,30 @@ describe("searching messages from the thread filter", () => {
     // The search has no effect or timer of its own to start it.
     const source = read("./MaviMessageSearch.svelte");
     expect(source).not.toMatch(/\$effect|setTimeout|\{@html/);
+  });
+
+  it("keeps one search field: it asks for saved sessions only with their index on, and opening one starts no agent", () => {
+    const rail = (on: boolean) => {
+      maviStore.conversationIndex = on;
+      try {
+        return render(MaviRail, { props: { onNew: () => {}, onOpen: () => {}, onOpenHit: () => {} } }).body;
+      } finally {
+        maviStore.conversationIndex = false;
+      }
+    };
+    // Without the index the field still waits for six threads.
+    expect(rail(false)).not.toMatch(/aria-label="Filter threads"|mavi-discovered-sessions/);
+    const on = rail(true);
+    expect(on.match(/<input/g)).toHaveLength(1);
+    expect(on).toContain('data-testid="mavi-discovered-sessions"');
+    // The list is closed, so nothing was read for it.
+    expect(on).toContain('aria-expanded="false"');
+    const search = read("./MaviMessageSearch.svelte");
+    expect(search).toContain("if (maviStore.conversationIndex && repoPath) void runSaved(asked, repoPath);");
+    for (const source of [search, read("./MaviRail.svelte")]) {
+      expect(source).toContain("maviStore.threadForSaved(");
+      expect(source).not.toMatch(/\.(adopt|resume|startThread)\(/);
+    }
   });
 
   it("opens a hit's thread with its find field on the words, once", () => {

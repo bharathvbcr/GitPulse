@@ -525,3 +525,45 @@ export interface ThreadWorkSummary {
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
 }
+
+/** `MaviDiscoverSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoverSessionsRequest {
+  readonly repoPath: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+  /** Read new and changed transcripts first; left out, only the index is asked. */
+  readonly refresh?: boolean;
+}
+
+/** `MaviSearchSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSearchSessionsRequest {
+  readonly query: string;
+  readonly repoPath: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+}
+
+/** `MaviDiscoveredSession` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoveredSession {
+  readonly resumeId: string;
+  readonly backend: MaviBackend;
+  readonly repoRoot: string | null;
+  readonly title: string;
+  readonly sourcePath: string;
+  readonly updatedAtMs: number;
+  readonly turnCount: number;
+  readonly model: string | null;
+}
+
+/** `MaviDiscoveredSessions` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoveredSessions {
+  readonly sessions: MaviDiscoveredSession[];
+  /** Not every transcript was read: there may be more. */
+  readonly partial: boolean;
+}
+
+/** `MaviSessionSearchHit` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSessionSearchHit extends MaviDiscoveredSession {
+  readonly snippet: string;
+  readonly score: number;
+}

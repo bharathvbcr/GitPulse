@@ -174,6 +174,8 @@ export interface ToolConfigView {
     manvi_pr_review?: boolean;
     /** Whether a Mavi thread continues by itself after a usage limit; absent is off. */
     continue_after_usage_limit?: boolean;
+    /** Whether saved agent conversations are read into a searchable index; absent is off. */
+    mavi_conversation_index?: boolean;
     /** Whether Mavi offers threads that Manvi runs; absent is off. */
     mavi_manvi_threads?: boolean;
     /** Whether a commit in an agent terminal gets a local session note; absent is off. */

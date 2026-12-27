@@ -51,10 +51,12 @@ import {
   type DelegateRequest,
   type Delegation,
 } from "./delegation";
+import { isSavedAs } from "./rail";
 import type {
   MaviApprovalDecision,
   MaviAttachmentDraft,
   MaviBackend,
+  MaviDiscoveredSession,
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
@@ -246,6 +248,14 @@ class MaviStore {
   /** Whether the host's list has been read. Until then "no delegations" is not known. */
   delegationsState = $state<"loading" | "ready" | "failed">("loading");
   delegationsError = $state<string | null>(null);
+  /** Whether the person turned on the index of saved conversations. The host refuses without it too. */
+  conversationIndex = $state(false);
+  /** What agents saved for the checkout `savedFor`, once the person asked for the list. */
+  savedSessions = $state<readonly MaviDiscoveredSession[]>([]);
+  savedFor = $state<string | null>(null);
+  savedState = $state<"reading" | "ready" | "partial" | "failed">("ready");
+  savedError = $state<string | null>(null);
+  #savedSerial = 0;
   /** Counts `mavi-delegation` events, so an answer older than the newest event never overwrites it. */
   #delegationSerial = 0;
   #delegationSeen = new Map<string, number>();
@@ -335,6 +345,68 @@ class MaviStore {
     if (this.viewing) {
       void this.hydrateVisiblePanes();
     }
+  }
+
+  setConversationIndex(on: boolean): void {
+    this.conversationIndex = on;
+    if (!on) this.closeSaved();
+  }
+
+  /** Reads what agents saved for `repoPath` into the index and lists it. Only for a click: it reads conversations. */
+  async listSaved(repoPath: string): Promise<void> {
+    if (!this.conversationIndex) return;
+    const serial = ++this.#savedSerial;
+    this.savedFor = repoPath;
+    this.savedSessions = [];
+    this.savedState = "reading";
+    this.savedError = null;
+    try {
+      const found = await maviClient.discoverSessions({ repoPath, refresh: true });
+      if (serial !== this.#savedSerial) return;
+      this.savedSessions = found.sessions;
+      this.savedState = found.partial ? "partial" : "ready";
+    } catch (error) {
+      if (serial !== this.#savedSerial) return;
+      this.savedState = "failed";
+      this.savedError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  closeSaved(): void {
+    this.#savedSerial += 1;
+    this.savedFor = null;
+    this.savedSessions = [];
+    this.savedState = "ready";
+    this.savedError = null;
+  }
+
+  /**
+   * The thread of a conversation saved outside Mavi, made as a stopped one when
+   * there is none. No agent starts: that is the thread's own Resume, with the
+   * checks every resume has.
+   */
+  threadForSaved(session: MaviDiscoveredSession): string | null {
+    const root = session.repoRoot;
+    if (!root) return null;
+    const known = this.records.find((r) => isSavedAs(r, session));
+    if (known) return known.key;
+    const record: ThreadRecord = {
+      key: newKey(),
+      sessionId: null,
+      title: session.title.slice(0, 200) || "Untitled thread",
+      target: { kind: "local", root },
+      mode: "ask",
+      model: null,
+      conversationId: session.backend === "claude" ? session.resumeId.toLowerCase() : session.resumeId,
+      createdAt: session.updatedAtMs,
+      lastActivityAt: session.updatedAtMs,
+      seenAt: Date.now(),
+      movedToTerminalAt: null,
+      ...(session.backend === "claude" ? {} : { backend: session.backend }),
+    };
+    this.records = [record, ...this.records];
+    this.#persist();
+    return record.key;
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {

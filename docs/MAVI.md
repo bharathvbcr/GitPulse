@@ -331,9 +331,31 @@ are read with the bounds and redaction above (`cmd_mavi_search_messages`). Only
 your prompts and the agent's answers are searched, not tool output or thinking.
 A search shows the three newest matches of a thread, stops after five seconds or
 128 MiB, and says so when it stopped early. It keeps no index and writes
-nothing. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
+nothing; the index below is a separate choice. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
 counted as not searched. Choosing a match opens the thread with its find field
 on the same words.
+
+**Saved sessions.** **Settings → Agents → Index saved agent conversations**, off
+by default, adds a list of the Claude Code and Codex conversations saved for the
+open repository, those you started in a terminal included. They are read when you
+open the list, never at start or while you type: Claude Code's from `~/.claude`
+(or `CLAUDE_CONFIG_DIR`; other account folders are left out) and Codex's from its
+sessions folder, where the first line of each file is read to tell which
+repository it is of. Waylode keeps a redacted copy of your prompts and the
+agents' answers, up to 512 KB a conversation, in
+`mavi-transcript-index.sqlite` in its state folder, which only you can read. A
+pass stops after 30 seconds and says when there is more. The thread filter's
+**Search messages** then also finds conversations in that copy, as it was when you
+last opened the list. The host refuses both commands
+(`cmd_mavi_discover_sessions`, `cmd_mavi_search_sessions`) while the setting is
+off. Turning it off in Settings, or **Delete index**, deletes the copy. If you turn
+it off by editing `tools.json` yourself, the copy stays, unread, until you press
+**Delete index**.
+
+Opening a saved session makes it a stopped thread and starts no agent; **Resume**
+does, in **Ask first**. Codex's earlier turns are not shown. End the conversation
+where it ran before you resume it: Waylode refuses while one of its own Claude Code
+tabs runs it, but does not see a terminal outside Waylode.
 
 A transcript shared into another thread, or given to the work summary, is cut
 at 24,000 characters. A longer one keeps its first message and its newest

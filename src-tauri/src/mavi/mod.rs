@@ -45,6 +45,7 @@ pub mod session;
 mod spend_gate;
 pub mod ssh;
 pub mod summary;
+pub mod transcript_index;
 mod usage_limit;
 pub(crate) mod wire;
 pub(crate) mod worktree;
@@ -2300,6 +2301,36 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// The conversations Claude Code and Codex saved for a checkout, from the index
+/// ([`transcript_index`]), read into it first when `refresh` is set.
+///
+/// Refused unless the person turned the index on. Not gated on repository
+/// trust, as [`cmd_mavi_history`] is not: no agent and no git runs, and the
+/// transcripts are only read.
+#[tauri::command(async)]
+pub async fn cmd_mavi_discover_sessions(
+    request: transcript_index::MaviDiscoverSessionsRequest,
+) -> Result<transcript_index::MaviDiscoveredSessions, IpcError> {
+    off_thread(move || transcript_index::discover_sessions(request).map_err(CommandError::plain))
+        .await
+}
+
+/// Looks for words in the index of [`cmd_mavi_discover_sessions`]. Reads no
+/// transcript, and is refused unless the person turned the index on.
+#[tauri::command(async)]
+pub async fn cmd_mavi_search_sessions(
+    request: transcript_index::MaviSearchSessionsRequest,
+) -> Result<Vec<transcript_index::MaviSessionSearchHit>, IpcError> {
+    off_thread(move || transcript_index::search_sessions(request).map_err(CommandError::plain))
+        .await
+}
+
+/// Deletes that index, whether or not it is on. Answers whether there was one.
+#[tauri::command(async)]
+pub async fn cmd_mavi_delete_session_index() -> Result<bool, IpcError> {
+    off_thread(|| transcript_index::delete_index().map_err(CommandError::plain)).await
 }
 
 #[cfg(test)]

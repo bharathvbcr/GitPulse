@@ -62,6 +62,9 @@ describe("maviClient", () => {
     await maviClient.mcpAction("s", "reload_plugins");
     await maviClient.mcpAction("s", "reconnect", "github");
     await maviClient.mcpContext("/r");
+    await maviClient.discoverSessions({ repoPath: "/r", backend: "codex", limit: 25 });
+    await maviClient.searchSessions({ query: "deadlock", repoPath: "/r", limit: 10 });
+    await maviClient.deleteSessionIndex();
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -95,6 +98,9 @@ describe("maviClient", () => {
       ["cmd_mavi_mcp_action", { id: "s", action: "reload_plugins", serverName: null }],
       ["cmd_mavi_mcp_action", { id: "s", action: "reconnect", serverName: "github" }],
       ["cmd_mavi_mcp_context", { repoPath: "/r" }],
+      ["cmd_mavi_discover_sessions", { request: { repoPath: "/r", backend: "codex", limit: 25 } }],
+      ["cmd_mavi_search_sessions", { request: { query: "deadlock", repoPath: "/r", limit: 10 } }],
+      ["cmd_mavi_delete_session_index", undefined],
     ]);
   });
 

@@ -89,6 +89,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   true`, off by default, does it with each fetch and branch push of that repository.
   Notes are scanned for secrets before they are sent, and local transcript paths are
   left out.
+- **Find conversations you started outside Waylode.** **Settings → Agents → Index
+  saved agent conversations**, off by default, lists the Claude Code and Codex
+  conversations saved for the open repository in Mavi, and searches them with the
+  thread filter. They are read when you open the list, and a redacted copy is kept in
+  a private file that **Delete index**, or turning the setting off, deletes. Opening
+  one starts no agent. Mavi's list also keeps up to 500 threads instead of 60.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.

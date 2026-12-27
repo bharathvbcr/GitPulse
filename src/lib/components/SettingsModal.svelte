@@ -188,6 +188,7 @@
   import MaviClaudeSettings from "./MaviClaudeSettings.svelte";
   import MaviManviSetting from "./MaviManviSetting.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
+  import ConversationIndexSetting from "./ConversationIndexSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
   import AgentGitWrapperSetting from "./AgentGitWrapperSetting.svelte";
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
@@ -2187,7 +2188,7 @@
                     <LaunchGuardSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "mavi-claude", "agent-starts", "compiler-cache", "spend-breakers"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "conversation-index", "mavi-manvi-threads", "mavi-claude", "agent-starts", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2233,6 +2234,9 @@
                   </div>
                   <div data-setting="usage-limit-resume" hidden={!shown("usage-limit-resume")}>
                     <UsageLimitResumeSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="conversation-index" hidden={!shown("conversation-index")}>
+                    <ConversationIndexSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="agent-starts" hidden={!shown("agent-starts")}>
                     <AgentStartSettings active={isOpen && activeSection === "agents"} />

@@ -2958,6 +2958,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub continue_after_usage_limit: bool,
+    /// Whether Waylode reads the conversations agents saved for a checkout and
+    /// keeps a searchable copy of them. Off by default; only a real `true` turns
+    /// it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_conversation_index: bool,
     /// Whether Mavi offers threads that Manvi runs, on the model it is set to
     /// use. Off by default; only a real `true` turns it on.
     #[serde(
@@ -3296,6 +3305,7 @@ impl Default for ToolConfig {
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
+            mavi_conversation_index: false,
             mavi_manvi_threads: false,
             agent_git_wrapper: false,
             mavi_mcp_actions: false,
@@ -5596,6 +5606,9 @@ pub fn save_confirmed_from(
             if next.continue_after_usage_limit == base.continue_after_usage_limit {
                 next.continue_after_usage_limit = own.continue_after_usage_limit;
             }
+            if next.mavi_conversation_index == base.mavi_conversation_index {
+                next.mavi_conversation_index = own.mavi_conversation_index;
+            }
             if next.mavi_manvi_threads == base.mavi_manvi_threads {
                 next.mavi_manvi_threads = own.mavi_manvi_threads;
             }
@@ -6200,6 +6213,12 @@ pub fn manvi_pr_review() -> bool {
 /// that cannot be read is "no".
 pub fn continue_after_usage_limit() -> bool {
     load().is_ok_and(|cfg| cfg.continue_after_usage_limit)
+}
+
+/// Whether saved conversations may be read into the index of
+/// `mavi::transcript_index`. A file that cannot be read is "no".
+pub fn mavi_conversation_index() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_conversation_index)
 }
 
 /// Whether Mavi offers threads that Manvi runs. A file that cannot be read is
@@ -7601,6 +7620,29 @@ mod tests {
             next.cursor_command_gate = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(!agent_git_wrapper(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn conversations_are_indexed_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!mavi_conversation_index());
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_conversation_index":true}"#, true),
+                (r#"{"version":1,"mavi_conversation_index":"yes"}"#, false),
+                (r#"{"version":1,"mavi_conversation_index":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(mavi_conversation_index(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"mavi_conversation_index":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!mavi_conversation_index(), "an old copy turned it on");
         });
     }
 
