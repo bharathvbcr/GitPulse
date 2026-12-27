@@ -1535,6 +1535,49 @@ fn the_windows_wait_ends_when_the_child_exits_not_when_its_step_does() {
     );
 }
 
+/// A child's pipes close a moment before it can be reaped. A poll that landed
+/// in that gap had nothing left to wake it and slept its whole step, by then
+/// the 15 ms ceiling, after a git that ran for 3. The ramp has to start again
+/// once the last pipe has closed, and once only, so a child that closes its
+/// output and keeps running is not polled hard.
+#[cfg(unix)]
+#[test]
+fn the_ramp_starts_again_once_when_the_last_pipe_closes() {
+    // Quiet for long enough to reach the ceiling (about 16 ms of waits), then
+    // the pipes close under a child that is still running for as long again.
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "sleep 2; printf last; exec 1>&- 2>&-; sleep 2; exit 0",
+    ]);
+    let (result, waits) = super::runner::poll_waits_during(|| {
+        run_bounded(command, "sh", Duration::from_secs(60), None)
+    });
+    let output = result.expect("the child runs");
+    assert!(output.success);
+    assert_eq!(output.stdout, b"last", "output written before the close");
+
+    let closed = waits
+        .iter()
+        .position(|(open, _)| !open)
+        .expect("a wait after the pipes closed");
+    let (before, after) = waits.split_at(closed);
+    assert!(
+        before.iter().any(|(_, step)| *step == POLL_BACKOFF_MAX),
+        "the ramp never reached its ceiling before the close: {waits:?}"
+    );
+    assert!(after.iter().all(|(open, _)| !open), "{waits:?}");
+    let mut expected = POLL_BACKOFF_START;
+    for (_, step) in after {
+        assert_eq!(*step, expected, "{waits:?}");
+        expected = next_poll_backoff(expected);
+    }
+    assert!(
+        after.iter().any(|(_, step)| *step == POLL_BACKOFF_MAX),
+        "a child that outlives its pipes goes back to the ceiling: {waits:?}"
+    );
+}
+
 #[test]
 fn reaching_the_ceiling_costs_a_bounded_number_of_polls() {
     // The whole ramp must be cheap: if getting to the ceiling took

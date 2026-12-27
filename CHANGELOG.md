@@ -524,6 +524,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Stopping a runner session holds.** The desktop app now retries a stop that could
   not reach its host, and a session stopped while it is being sent never starts its
   agent. One slow runner no longer holds up the list for the others.
+- **Reading a repository no longer waits up to 15 ms after git has finished** (macOS
+  and Linux). When git closed its output a moment before it exited, Waylode could
+  sleep out a full step before it noticed.
 - **Personal ssh settings no longer change runner connections.** Shared connections
   and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
   key follows `HostKeyAlias`.
