@@ -188,9 +188,9 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   press(document.body, "Escape"); await until(() => !card(), "the card closes");
   const viewer = () => editor().querySelector('[aria-label="Code viewer"]');
   viewer().focus(); press(viewer(), "F5", { altKey: true }); await wait(80);
-  press(viewer(), "F5", { altKey: true }); await wait(80);
+  press(viewer(), "F5", { altKey: true }); await until(() => /Ln 13,/.test(editor().textContent) && /Change 2 of/.test(editor().textContent), "the second change");
   check("Alt+F5 steps through the changes and says where it is", () => /Ln 13,/.test(editor().textContent) && /Change 2 of \d/.test(editor().textContent));
-  press(viewer(), "F5", { altKey: true, shiftKey: true }); await wait(80);
+  press(viewer(), "F5", { altKey: true, shiftKey: true }); await until(() => /Ln 4,/.test(editor().textContent), "the first change again");
   check("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
   // `click()` is a click without a pointer, as Enter makes it, so the card takes the keyboard.
   await scrollsOver(); mark("2 lines deleted").click(); await cardHasKeyboard("the keyboard in the card of the third change");
