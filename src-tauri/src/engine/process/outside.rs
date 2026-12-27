@@ -525,17 +525,19 @@ impl Boundary {
 
     /// Takes in a folder made where a root in no repository was. The one that was there
     /// stays inside as long as this reading is used: moved, it can still be put on `PATH`.
-    /// `false` when what is there cannot be told, so that everything is read again.
+    /// Where the path cannot be looked at, that is all there is to do: reading again could
+    /// not place the root either, and nothing behind such a path gets started.
     #[cfg(unix)]
-    fn follow(&mut self) -> bool {
+    fn follow(&mut self) {
         for (path, last) in &mut self.alone {
-            let now = match disk::symlink_metadata(path) {
-                // A link put there leads to another name, which is asked about anew.
-                Ok(meta) if meta.is_dir() => id_of(&meta),
-                Ok(_) => continue,
-                Err(error) if missing(&error) => continue,
-                Err(_) => return false,
+            let Ok(meta) = disk::symlink_metadata(path) else {
+                continue;
             };
+            // A link put there leads to another name, which is asked about anew.
+            if !meta.is_dir() {
+                continue;
+            }
+            let now = id_of(&meta);
             if now == *last {
                 continue;
             }
@@ -546,13 +548,10 @@ impl Boundary {
                 self.judged.clear();
             }
         }
-        true
     }
 
     #[cfg(windows)]
-    fn follow(&mut self) -> bool {
-        true
-    }
+    fn follow(&mut self) {}
 
     /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
@@ -838,9 +837,11 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
     if let Some(known) = known {
         let fresh = {
             let mut known = lock(&known);
-            known.at.elapsed() < BOUNDARY_AGE
-                && known.boundary.unchanged()
-                && known.boundary.follow()
+            let fresh = known.at.elapsed() < BOUNDARY_AGE && known.boundary.unchanged();
+            if fresh {
+                known.boundary.follow();
+            }
+            fresh
         };
         if fresh {
             return Ok(known);

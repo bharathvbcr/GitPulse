@@ -622,6 +622,28 @@ fn a_root_that_was_moved_away_stays_inside() {
     }
 }
 
+/// Nor when the path of the root can no longer be looked at: reading it all again could
+/// not place the root either, and would forget the folder that was moved.
+#[cfg(unix)]
+#[test]
+fn a_root_behind_a_file_does_not_forget_the_folder_that_was_there() {
+    let disk = Disk::new();
+    let (moved, outside) = (disk.at("old/bin"), disk.at("usr/bin"));
+    tool_in(&disk.at("work/project/bin"));
+    tool_in(&outside);
+    let ask = |dirs: &[PathBuf]| find(&disk.at("work/project"), dirs);
+    assert_found(
+        &ask(std::slice::from_ref(&outside)),
+        &outside,
+        std::slice::from_ref(&outside),
+    );
+    std::fs::rename(disk.at("work/project"), disk.at("old")).unwrap();
+    std::fs::remove_dir(disk.at("work")).unwrap();
+    write(&disk.at("work"), "");
+    let dirs = [moved, outside.clone()];
+    assert_found(&ask(&dirs), &outside, std::slice::from_ref(&outside));
+}
+
 /// A folder judged outside and then made the root is judged anew when it has left again.
 #[cfg(unix)]
 #[test]
