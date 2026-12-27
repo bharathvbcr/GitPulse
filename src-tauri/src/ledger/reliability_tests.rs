@@ -652,7 +652,9 @@ fn a_deletion_that_takes_a_while_is_waited_for() {
     assert!(found.unwrap().is_none());
 }
 
-/// A machine that stands still between two looks has not looked for long.
+/// The two seconds alone do not end the wait: a stall longer than that between two looks
+/// is followed by further looks. That the looks alone do not end it either is what
+/// [`a_deletion_that_takes_a_while_is_waited_for`] checks.
 #[cfg(windows)]
 #[test]
 fn a_stall_does_not_use_up_the_looks_at_a_deletion() {
