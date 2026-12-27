@@ -28,7 +28,7 @@ env:
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
+  MANVI_REV: 45ccdd18e863be9d8e64c0000fbc6ba9ba4b020c
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
