@@ -1414,6 +1414,20 @@ lockfiles that carry it and the `deny.toml` exception was removed;
 `scripts/advisory-lockfile-contract.test.ts` fails if any of them returns below
 0.10.3 or to curve25519-dalek 4.
 
+On 2026-12-27, RUSTSEC-2026-0724 in `zbus` was excepted for `src-tauri`. This one
+is a real flaw, accepted until upstream moves: `zbus` before 6.9.0 stops reading
+its D-Bus connection at a message with an unknown header field (or, before 6.0, an
+unknown header flag). There is no fixed 5.x release, and no release of
+`tauri-plugin-opener` or `tauri-plugin-single-instance` accepts `zbus` 6. On Linux,
+another program on the person's own session bus can therefore cut a running Waylode
+off from it. From reading the code, each later launch then waits, without a window,
+until the running app exits, and what it was asked to open is lost. No data is
+exposed and no message is changed. macOS and Windows builds do not contain `zbus`.
+Remove the exception when both plugins accept `zbus` 6.9; look again by 2027-03-27.
+`scripts/advisory-lockfile-contract.test.ts` fails after that date, and fails if
+any other crate in that lockfile starts to need `zbus` 5. The `waylode-gpui-*`
+prototypes are not excepted, because the `zbus` 6 they also hold can be updated.
+
 OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over each lockfile and
 reads neither `deny.toml` nor `audit.toml`; it honours only an `osv-scanner.toml`
 in the lockfile's own directory. The reasoned Rust exceptions above are
@@ -1437,19 +1451,6 @@ and `crates/waylode-worktree/Cargo.lock` now carry that line; `scripts/advisory-
 fails if either returns to `heapless` 0.8. The same change moves `crates/waylode-worktree`
 `rustix` to 1.1.6 (RUSTSEC-2026-0486). `chrono` (RUSTSEC-2026-0543, unmaintained)
 has no replacement release and stays.
-
-On 2026-12-27, RUSTSEC-2026-0724 (zbus stops reading from its connection at a
-message with a header field or flag it does not know) is excepted for the app.
-It is a real flaw: on Linux, another program of the same user can cut Waylode
-off from the session bus. Until Waylode is restarted, a second launch does not
-reach the running window and, read from the single-instance plugin's code (not
-run), stays running without a window: it waits, with no time limit of its own,
-for an answer that does not come. Links and files still open, and no data is
-read or changed. No zbus 5 release has the fix (6.9.0 has it), and
-`tauri-plugin-opener` and `tauri-plugin-single-instance` still require zbus 5.
-The exception is removed when both accept zbus 6.9. The three
-`crates/waylode-gpui-*` prototype lockfiles also hold a zbus 6 that an update
-fixes, so they carry no OSV ignore for it and stay reported.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no
