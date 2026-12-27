@@ -64,8 +64,12 @@ export interface FeatureStore extends Readable<FeatureState> {
   recordError(error: string): void;
   /** Writes the user's disabled set; resolves false when it was refused. */
   save(disabled: readonly string[]): Promise<boolean>;
-  /** As `save`, but records only what differs, so a policy's ids stay the policy's. */
-  saveDifference(disabled: readonly string[]): Promise<boolean>;
+  /**
+   * Replaces what the person turned off, and leaves alone what an organization
+   * policy did, as it stands when the write runs: a policy lifted a moment ago
+   * must not leave its ids behind as the person's own choice.
+   */
+  saveOwn(disabled: readonly string[]): Promise<boolean>;
   /**
    * Turns one feature on or off against the set as it stands when the write
    * runs, so quick toggles in different panes never drop one another.
@@ -133,7 +137,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     },
     // A preset or a profile asks for exactly this set, so there is no `base`.
     save: (disabled) => serial(() => saveNow(() => disabled, false)),
-    saveDifference: (disabled) => serial(() => saveNow(() => disabled)),
+    saveOwn: (disabled) => serial(() => saveNow(() => [...disabled, ...get(state).managed])),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),
   };

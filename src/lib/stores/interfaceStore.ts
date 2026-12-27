@@ -1103,8 +1103,9 @@ function readPrefs(): InterfacePrefs {
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+/** False when there is storage and it did not take the preferences. */
+function persist(prefs: InterfacePrefs): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return true;
   try {
     const payload = {
       ...preservedUnknownKeys,
@@ -1112,8 +1113,10 @@ function persist(prefs: InterfacePrefs) {
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
   } catch {
-    /* ignore quota / private-mode failures */
+    /* quota or private mode: the preferences still hold until the app closes */
+    return false;
   }
 }
 
@@ -1131,7 +1134,8 @@ function createInterfaceStore() {
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
   const { subscribe, set } = writable<InterfacePrefs>(current);
-  const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
+  let saved = true;
+  const pendingSave = createDeferredWrite(() => { saved = persist(current); }, INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1148,7 +1152,7 @@ function createInterfaceStore() {
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
     current = next;
-    persist(next);
+    saved = persist(next);
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
@@ -1184,8 +1188,14 @@ function createInterfaceStore() {
 
   return {
     subscribe,
-    /** Saves a pending change now; the page-hide handler does the same. */
-    flush: () => pendingSave.flush(),
+    /**
+     * Saves a pending change now; the page-hide handler does the same. False
+     * when the preferences as they are now could not be saved.
+     */
+    flush: (): boolean => {
+      pendingSave.flush();
+      return saved;
+    },
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),

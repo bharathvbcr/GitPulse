@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { canonical, type SettingConflict } from "./folderSync";
+import { PROFILE_KEYBINDINGS_KEY } from "./profiles";
 
 const LABELS: Record<string, string> = {
   accent: "Accent colour",
@@ -64,8 +65,22 @@ export interface SettingDifference {
   file: string;
 }
 
+/**
+ * Shortcuts with the preset and leader key that using them would set, which
+ * `applySyncedSettings` takes from two places. Showing only what is written
+ * would let a file change the leader key with nothing in the list.
+ */
+function inEffect(key: string, value: unknown): unknown {
+  if (key !== PROFILE_KEYBINDINGS_KEY || value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const { keys, leaderKey, preset } = value as { keys?: { leader_key?: unknown } | null; leaderKey?: unknown; preset?: unknown };
+  const outer = typeof leaderKey === "string" ? leaderKey.trim() : "";
+  return { ...value, preset: preset || "default", leaderKey: keys?.leader_key === "" ? "" : outer || "Space" };
+}
+
 /** Everything that differs. Nothing is left out: the person is agreeing to it. */
-export function describeSetting({ local, file }: SettingConflict): SettingDifference[] {
+export function describeSetting(conflict: SettingConflict): SettingDifference[] {
+  const local = inEffect(conflict.key, conflict.local);
+  const file = inEffect(conflict.key, conflict.file);
   const nested = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
   if (!nested(local) || !nested(file)) return [{ name: "", local: plain(local), file: plain(file) }];
   const here = leaves(local);

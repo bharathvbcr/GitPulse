@@ -17,7 +17,6 @@ import {
   type SettingsFolderCommit,
   type SettingsFolderStatus,
 } from "./folderSync";
-import { reconcileDisabled } from "../features/clamp";
 import {
   PROFILE_FEATURES_KEY,
   PROFILE_KEYBINDINGS_KEY,
@@ -59,6 +58,7 @@ export async function applySyncedSettings(settings: SettingValues): Promise<Appl
   const wanted = Object.fromEntries(Object.entries(settings).filter(([key]) => key !== "zenMode"));
   const checked = validateProfileImport({ schema: PROFILE_SCHEMA_ID, name: "Settings folder", settings: wanted });
   if (!checked.ok) throw new Error(checked.errors.join("; "));
+  const [interfaceBefore, keymapBefore] = [get(interfaceStore), keymapStore.getState()];
   interfaceStore.applySettingsPatch(checked.patch);
   if (checked.keybindings) {
     const { keys, preset, leaderKey } = checked.keybindings;
@@ -74,10 +74,28 @@ export async function applySyncedSettings(settings: SettingValues): Promise<Appl
   for (const key of Object.keys(settings)) if (key !== PROFILE_FEATURES_KEY && has(now, key)) values[key] = now[key];
   const refused = [...checked.skippedFields];
   let problem: string | null = null;
+  // Only what is on disk counts as taken. Noted down as agreed without being
+  // saved, the old value would look like a new choice after a restart, and be
+  // sent out over the file's. So what could not be saved is put back.
+  const patched = Object.keys(checked.patch) as (keyof typeof checked.patch & keyof typeof interfaceBefore)[];
+  if (patched.length > 0 && !interfaceStore.flush()) {
+    interfaceStore.applySettingsPatch(Object.fromEntries(patched.map((key) => [key, interfaceBefore[key]])));
+    for (const key of patched) delete values[key];
+    problem = "Couldn't save the interface settings.";
+  }
+  if (checked.keybindings && !(await keymapStore.saved())) {
+    const { configDir = "", fileExists, leaderKey, revision } = keymapBefore;
+    keymapStore.applySnapshot({
+      config_dir: configDir, file_exists: fileExists, ui: { leader_key: leaderKey }, keys: serializeKeymapStateToFile(keymapBefore),
+      errors: [], migrated: false, revision,
+    });
+    delete values[PROFILE_KEYBINDINGS_KEY];
+    problem = "Couldn't save the keyboard shortcuts.";
+  }
   if (checked.disabledFeatures !== null) {
-    const { managed } = get(featureStore);
     // One save for all of it, so a failure leaves none of it half done.
-    const saved = await featureStore.saveDifference(reconcileDisabled([...checked.disabledFeatures, ...managed]));
+    const saved = await featureStore.saveOwn(checked.disabledFeatures);
+    const { managed } = get(featureStore);
     if (saved) values[PROFILE_FEATURES_KEY] = ownDisabled();
     else problem = get(featureStore).error ?? "Couldn't save the feature settings.";
     for (const id of checked.disabledFeatures) {

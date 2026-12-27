@@ -9,8 +9,10 @@
 //! merged, is `src/lib/settings/folderSync.ts`.
 //!
 //! - `<folder>/waylode-settings.json` is shared. It is replaced only if it is
-//!   still what the caller last read, so a change that arrived in between is
-//!   merged and not lost.
+//!   still what the caller last read, looked at again just before the
+//!   replacement. A file cannot be compared and replaced in one step, so a sync
+//!   app can still land a copy in the instant between. The computer that wrote
+//!   that copy then finds its write missing from the file's history, and asks.
 //! - `<state>/settings-folder.json` is this computer's own: which folder, and
 //!   what both sides held when they last agreed. It is kept with the state and
 //!   not with the settings, which people put in a dotfiles repository: two
@@ -92,7 +94,7 @@ fn read_small(path: &Path) -> Result<Option<String>, String> {
         Ok(_) => {}
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    open_plain(path)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|error| format!("{shown} could not be read: {error}"))?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -103,6 +105,26 @@ fn read_small(path: &Path) -> Result<Option<String>, String> {
         .map_err(|_| format!("{shown} is not text."))
 }
 
+/// Opens a plain file, and nothing that took its place since it was looked at.
+///
+/// Windows has no such flag that is safe here: the one that does not follow
+/// links also stops OneDrive from fetching a file it keeps online only.
+fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Not waiting: a pipe put here would hold the open for ever.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a plain file"));
+    }
+    Ok(file)
+}
+
 fn new_name() -> Result<String, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|error| format!("no random numbers: {error}"))?;
@@ -110,13 +132,19 @@ fn new_name() -> Result<String, String> {
 }
 
 /// Puts `bytes` at `path` in one step, so that nobody reads half a file.
+/// `still_wanted` is asked last, once the bytes are safely on disk: writing them
+/// is the slow part. False, with nothing changed, when it says no.
 ///
 /// Not `devmap_query::write_atomic`: that refuses to pass through a link, and on
 /// Windows through the folders OneDrive and iCloud make, and those are where
 /// people keep this file. Here the folder is the person's own choice, so how it
 /// is reached is theirs too. What is in it is not trusted: the temporary name
 /// cannot be guessed, and an existing one is never opened.
-fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    still_wanted: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(format!(".{}.tmp", new_name()?));
@@ -128,12 +156,19 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path));
-    written.map_err(|error| {
+        });
+    let failed = |error| format!("{} could not be written: {error}", path.display());
+    let done = written.map_err(failed).and_then(|()| {
+        let wanted = still_wanted()?;
+        if wanted {
+            std::fs::rename(&temporary, path).map_err(failed)?;
+        }
+        Ok(wanted)
+    });
+    if done != Ok(true) {
         let _ = std::fs::remove_file(&temporary);
-        format!("{} could not be written: {error}", path.display())
-    })
+    }
+    done
 }
 
 /// The shared file's text, or why it cannot be used. `Ok(None)` is a folder
@@ -177,7 +212,7 @@ fn save_record(state: &Path, record: &Record) -> Result<(), String> {
     if body.len() as u64 > MAX_BYTES {
         return Err("The settings are too large to sync.".to_string());
     }
-    replace_file(&path, &body)
+    replace_file(&path, &body, || Ok(true)).map(|_| ())
 }
 
 fn status_of(record: Record) -> SettingsFolderStatus {
@@ -268,7 +303,14 @@ pub fn commit(
     if let Some(text) = text {
         check_shared(text)?;
         let path = Path::new(folder).join(SHARED_FILE);
-        replace_file(&path, text.as_bytes())?;
+        let unchanged =
+            || Ok(read_small(&path)?.as_deref().map(revision_of).as_deref() == revision);
+        if !replace_file(&path, text.as_bytes(), unchanged)? {
+            return Ok(SettingsFolderCommit {
+                stale: true,
+                status: status(state)?,
+            });
+        }
     }
     let record = Record {
         folder: Some(folder.to_string()),
@@ -421,6 +463,37 @@ mod tests {
         assert!(seen.problem.is_some() && seen.text.is_none());
         assert!(place.publish("a", None, TWO).is_err());
         assert_eq!(std::fs::read_to_string(&other).unwrap(), ONE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_pipe_that_takes_the_files_place_is_not_opened() {
+        // As if it had been swapped in after the file was looked at.
+        let place = Place::new();
+        let other = place.base.join("other.json");
+        std::fs::write(&other, ONE).unwrap();
+        std::os::unix::fs::symlink(&other, place.file()).unwrap();
+        assert!(open_plain(&place.file()).is_err());
+        assert!(open_plain(&other).is_ok());
+        let pipe = place.base.join("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(open_plain(&pipe).is_err());
+    }
+
+    #[test]
+    fn a_copy_that_lands_while_ours_is_being_written_is_kept() {
+        let place = Place::new();
+        std::fs::write(place.file(), ONE).unwrap();
+        let done = replace_file(&place.file(), b"ours", || {
+            std::fs::write(place.file(), TWO).unwrap();
+            Ok(std::fs::read_to_string(place.file()).unwrap() == ONE)
+        });
+        assert_eq!(done, Ok(false));
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), TWO);
+        let names: Vec<_> = std::fs::read_dir(place.shared()).unwrap().collect();
+        assert_eq!(names.len(), 1, "no temporary file is left");
     }
 
     #[cfg(unix)]

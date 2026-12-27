@@ -327,6 +327,53 @@ describe("settings through a folder", () => {
     expect([a.settings.tabWidth, a.state().conflicts]).toEqual([159, []]);
   });
 
+  it("does not give two writes one number, after the sync app put an older file back", async () => {
+    const { drive, a, b } = await pair();
+    a.settings.density = "spacious";
+    await a.sync.sync();
+    const doc = JSON.parse(drive.text!);
+    const [name, count] = Object.entries(doc.history.density as Record<string, number>).sort((x, y) => y[1] - x[1])[0]!;
+    // The same value, from a copy that has not seen the last write.
+    drive.text = JSON.stringify({ ...doc, history: { ...doc.history, density: { [name]: count - 1 } } });
+    await a.sync.sync();
+    a.settings.density = "comfortable";
+    await a.sync.sync();
+    // Now the file of the write before that comes back.
+    drive.text = JSON.stringify(doc);
+    await a.sync.sync();
+    expect(a.settings.density).toBe("comfortable");
+    expect(a.state().conflicts).toEqual([{ key: "density", local: "comfortable", file: "spacious" }]);
+    // Having taken the file's side, an ordinary change is not asked about.
+    await a.sync.resolve(a.state().conflicts, "file");
+    await b.sync.sync();
+    b.settings.density = "compact";
+    await b.sync.sync();
+    await a.sync.sync();
+    expect([a.settings.density, a.state().conflicts]).toEqual(["compact", []]);
+  });
+
+  it("says what it cannot use for as long as the file holds it, over a restart too", async () => {
+    const { drive } = await pair();
+    const c = computer(drive, START, { refuses: ["density"] });
+    await c.sync.sync();
+    const put = (density: string) => {
+      const doc = JSON.parse(drive.text!);
+      drive.text = JSON.stringify({ ...doc, settings: { ...doc.settings, density } });
+    };
+    put("newer");
+    // Another computer writes at that moment, so it is merged in two rounds.
+    c.beforeCommit = () => { drive.text = `${drive.text} `; };
+    await c.sync.sync();
+    expect(c.state().notUsed).toEqual(["density"]);
+    const again = computer(drive, START, { refuses: ["density"] });
+    again.base = c.base;
+    await again.sync.sync();
+    expect(again.state().notUsed).toEqual(["density"]);
+    put("compact");
+    await again.sync.sync();
+    expect(again.state().notUsed).toEqual([]);
+  });
+
   it("settles whatever two or three computers do, in any order, and loses nothing unseen", async () => {
     let seed = 7;
     const pick = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
@@ -356,5 +403,13 @@ describe("settings through a folder", () => {
       { name: "global Ctrl+1", local: "fetch", file: "not set" },
       { name: "global Ctrl+2", local: "not set", file: "fetch" },
     ]);
+  });
+
+  it("describes the leader key that would be used, wherever the file says it", () => {
+    const keys = (outer: string | undefined, inner: string) => ({ preset: "default", leaderKey: outer, keys: { version: 2, leader_key: inner } });
+    const said = (file: unknown) => describeSetting({ key: "keybindings", local: keys("Ctrl+K", "Ctrl+K"), file });
+    expect(said(keys("Ctrl+K", ""))).toEqual([{ name: "leaderKey", local: "Ctrl+K", file: "not set" }]);
+    expect(said(keys(undefined, "Ctrl+K"))).toEqual([{ name: "leaderKey", local: "Ctrl+K", file: "Space" }]);
+    expect(said(keys("Ctrl+K", "Alt+X"))).toEqual([]);
   });
 });

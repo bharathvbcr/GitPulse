@@ -69,10 +69,10 @@ export function initKeybindingsBridge(): () => void {
   const enqueueWrite = (
     keys: UserKeysConfig,
     options?: { force?: boolean; migrated?: boolean },
-  ) => {
-    writeChain = writeChain
+  ): Promise<boolean> => {
+    const written = writeChain
       .then(async () => {
-        if (disposed) return;
+        if (disposed) return false;
         const snap = await invoke<UserConfigSnapshot>("cmd_keybindings_write", {
           keys,
           force: options?.force ?? false,
@@ -81,10 +81,12 @@ export function initKeybindingsBridge(): () => void {
         if (!disposed) {
           keymapStore.applySnapshot(snap);
         }
+        return true;
       })
-      .catch(() => {
-        // Backend refused (e.g. malformed file on disk); keep current in-memory state and errors.
-      });
+      // Backend refused (e.g. malformed file on disk); keep current in-memory state and errors.
+      .catch(() => false);
+    writeChain = written.then(() => undefined);
+    return written;
   };
 
   keymapStore.setPersistenceHandler(enqueueWrite);
@@ -111,7 +113,7 @@ export function initKeybindingsBridge(): () => void {
         // overrides (waylode.keymap.v1) into keybindings.json.
         const hadLocalKeymap = Boolean(globalThis.localStorage?.getItem("waylode.keymap.v1"));
         const fileDoc = serializeKeymapStateToFile(keymapStore.getState());
-        enqueueWrite(fileDoc, { force: false, migrated: hadLocalKeymap });
+        void enqueueWrite(fileDoc, { force: false, migrated: hadLocalKeymap });
       }
     } catch {
       // Fall back to localStorage state if IPC is unavailable.

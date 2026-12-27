@@ -505,7 +505,7 @@
     },
     "foldersync": {
       "kind": "repo",
-      "title": "Settings sync through a folder",
+      "title": "Settings sync through a folder (added after f6c00e7f)",
       "path": "src/lib/settings/folderSync.ts",
       "checked": "2026-12-27"
     },
@@ -1136,7 +1136,7 @@
     },
     "platform.settings_sync": {
       "status": "partial",
-      "note": "Appearance, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository; other settings move by export and import.",
+      "note": "Most appearance settings, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository. Some other settings move by export and import; the light or dark theme and session alerts do not.",
       "sources": [
         "foldersync",
         "profiles",

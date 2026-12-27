@@ -114,6 +114,34 @@ describe("applying", () => {
     expect(get(interfaceStore).density).toBe("spacious");
   });
 
+  it("does not take what could not be saved, and puts it back", async () => {
+    const before = readSyncedSettings();
+    const shortcuts = { ...(before.keybindings as object), leaderKey: "Alt+Space" };
+    keymapStore.setPersistenceHandler(async () => false);
+    vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => { throw new Error("full"); } } });
+    try {
+      const { values, problem } = await applySyncedSettings({ keybindings: shortcuts, density: "spacious" });
+      expect(values).toEqual({});
+      expect(problem).toMatch(/Couldn't save/);
+      expect(canonical(readSyncedSettings())).toBe(canonical(before));
+    } finally {
+      vi.unstubAllGlobals();
+      keymapStore.setPersistenceHandler(null);
+    }
+  });
+
+  it("does not make a policy's choice the person's when the policy goes first", async () => {
+    const all = ["bg:ci-watch", "surface:fleet"];
+    featureStore.hydrate({ ...features(all), managed: ["surface:fleet"] });
+    // The answer to a save that is still running when this one is asked.
+    invoke.mockImplementationOnce(async () => features(["bg:ci-watch"]));
+    const earlier = featureStore.setFeature("bg:ci-watch", false);
+    const applied = applySyncedSettings({ disabledFeatures: ["view:mavi"] });
+    await earlier;
+    expect((await applied).values).toEqual({ disabledFeatures: ["view:mavi"] });
+    expect(invoke.mock.calls.at(-1)![1]).toEqual({ disabled: ["view:mavi"], base: ["bg:ci-watch"] });
+  });
+
   it("neither passes on what an organization policy turned off, nor tries to turn it on", async () => {
     featureStore.hydrate({ ...features(["bg:ci-watch", "surface:fleet"]), managed: ["surface:fleet"] });
     expect(readSyncedSettings().disabledFeatures).toEqual(["bg:ci-watch"]);

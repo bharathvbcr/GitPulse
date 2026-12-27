@@ -506,7 +506,7 @@ export interface KeymapState {
 export type KeymapPersistenceHandler = (
   keys: UserKeysConfig,
   options?: { force?: boolean; migrated?: boolean },
-) => void;
+) => void | Promise<boolean>;
 
 function cloneScopedOverrides(src: ScopedKeyOverrides | undefined): ScopedKeyOverrides | undefined {
   if (!src) return undefined;
@@ -950,6 +950,7 @@ function createKeymapStore() {
   };
   let leaderTimer: ReturnType<typeof setTimeout> | null = null;
   let persistenceHandler: KeymapPersistenceHandler | null = null;
+  let lastSave: Promise<boolean> = Promise.resolve(true);
   const { subscribe, set } = writable<KeymapState>(state);
 
   function publish(
@@ -965,10 +966,12 @@ function createKeymapStore() {
         !options?.skipFilePersist &&
         (next.errors.length === 0 || options?.force)
       ) {
-        persistenceHandler(serializeKeymapStateToFile(next), {
-          force: options?.force,
-          migrated: options?.migrated,
-        });
+        lastSave = Promise.resolve(
+          persistenceHandler(serializeKeymapStateToFile(next), {
+            force: options?.force,
+            migrated: options?.migrated,
+          }),
+        ).then((saved) => saved !== false);
       }
     }
     set(next);
@@ -1253,6 +1256,8 @@ function createKeymapStore() {
   return {
     subscribe,
     getState: () => state,
+    /** Whether the shortcuts file took the last change that was sent to it. */
+    saved: (): Promise<boolean> => lastSave,
     setPersistenceHandler: (handler: KeymapPersistenceHandler | null) => {
       persistenceHandler = handler;
     },
