@@ -4129,7 +4129,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.getElementById(`terminal-tab-${tabB}`).click();
           await waitFor(() => paneBox(tabB)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"));
+          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"), () => {
+            const at = document.activeElement;
+            return JSON.stringify({ at: `${at?.tagName} ${at?.id} ${at?.className}`, pane: at?.closest("[data-pane-id]")?.getAttribute("data-pane-id"), wanted: tabB, active: paneBox(tabB)?.getAttribute("data-split-active"), textarea: Boolean(paneBox(tabB)?.querySelector("textarea.xterm-helper-textarea")), windowFocused: document.hasFocus() });
+          });
 
           // Broadcast: never into a pane that waits for an answer, and a paste in the form each pane takes.
           document.getElementById(`terminal-tab-${tabA}`).click();

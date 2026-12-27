@@ -767,9 +767,16 @@ pub(super) fn search(
     let boundary = &mut held.boundary;
     boundary.walked.clear();
     let (mut folders, mut left_out, mut unclear) = (Vec::new(), Vec::new(), Vec::new());
+    // A folder that is not there holds no program, and each name asked for in it would
+    // cost another access.
+    let mut gone = HashSet::new();
     for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
         match boundary.place(dir) {
-            Place::Outside | Place::Missing => folders.push(dir.clone()),
+            Place::Outside => folders.push(dir.clone()),
+            Place::Missing => {
+                gone.insert(dir.clone());
+                folders.push(dir.clone());
+            }
             Place::Inside => left_out.push(dir.clone()),
             Place::Unreadable => unclear.push(dir.clone()),
         }
@@ -783,11 +790,11 @@ pub(super) fn search(
         let mut kept = Vec::with_capacity(folders.len());
         for dir in std::mem::take(&mut folders) {
             let candidate = match found {
-                None => names
+                None if !gone.contains(&dir) => names
                     .iter()
                     .map(|name| dir.join(name))
                     .find(|candidate| there(candidate)),
-                Some(_) => None,
+                _ => None,
             };
             match candidate.map(|candidate| (boundary.place(&candidate), candidate)) {
                 None => kept.push(dir),

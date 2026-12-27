@@ -909,6 +909,35 @@ fn a_second_question_does_not_read_the_repository_again() {
     assert_eq!(second, 3 + parts + 2);
 }
 
+/// No program is looked for in a folder that is not there, however many names it could
+/// have; the folder stays on the `PATH` for what gets started.
+#[test]
+fn a_missing_folder_is_not_searched_for_programs() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (missing, outside) = (disk.at("missing"), disk.at("usr/bin"));
+    tool_in(&outside);
+    let dirs = [missing.clone(), outside.clone()];
+    let asked = std::cell::RefCell::new(Vec::new());
+    let found = search(
+        &dirs,
+        &[vec!["other".into(), tool_file()]],
+        &[disk.at("repo")],
+        None,
+        |path| {
+            asked.borrow_mut().push(path.to_path_buf());
+            path.is_file()
+        },
+    );
+    assert_found(&found, &outside, &dirs);
+    let asked = asked.into_inner();
+    assert!(!asked.is_empty());
+    assert!(
+        !asked.iter().any(|path| path.starts_with(&missing)),
+        "{asked:?}"
+    );
+}
+
 /// The folders of `PATH` are walked where a command is put together. The runner, which
 /// gives a `PATH` to one that has none, does not walk them again.
 #[test]
