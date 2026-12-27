@@ -941,21 +941,28 @@ fn joined(folders: &[PathBuf]) -> OsString {
     }
 }
 
-/// The value for a child's `PATH` when only `folders` were let through, or `None` to let it
-/// inherit. That is for Windows, where the inherited one stays unless a folder has to go.
+/// The value for a child's `PATH` when only `folders` were let through. On Windows the
+/// inherited one stays, word for word, unless a folder has to go. It is still set then: a
+/// command without a `PATH` has every folder judged once more by [`default_child_path`]
+/// right before it starts. `None` only where Windows has none to inherit.
+///
 /// Setting `PATH` there replaces a `Path`: std compares the names of variables without
 /// regard to case (`EnvKey` in `library/std/src/sys/process/windows.rs`).
 fn child_path_of(folders: &[PathBuf], path_var: Option<&OsStr>) -> Option<OsString> {
     if !cfg!(windows) {
         return Some(joined(folders));
     }
-    let inherited: Vec<PathBuf> = std::env::split_paths(path_var?).collect();
+    let path_var = path_var?;
+    let inherited: Vec<PathBuf> = std::env::split_paths(path_var).collect();
     let kept: Vec<PathBuf> = inherited
         .iter()
         .filter(|folder| folders.contains(folder))
         .cloned()
         .collect();
-    (kept.len() != inherited.len()).then(|| joined(&kept))
+    if kept.len() == inherited.len() {
+        return Some(path_var.to_os_string());
+    }
+    Some(joined(&kept))
 }
 
 /// A program from outside the repositories a command is about.
@@ -964,7 +971,7 @@ pub(crate) struct OutsideProgram {
     /// Its path, always absolute. When there is none, one where nothing is; starting that
     /// fails, and [`refused_program_message`] knows what to say.
     pub(crate) program: PathBuf,
-    /// The `PATH` for what it starts, or `None` to let it inherit.
+    /// The `PATH` for what it starts, or `None` where there is none to inherit.
     pub(crate) child_path: Option<OsString>,
 }
 
@@ -1051,7 +1058,7 @@ pub(crate) fn none_is_inside_known_repositories<P: AsRef<Path>>(paths: &[P]) -> 
 }
 
 /// The `PATH` for a child that works on every repository that is open, without the folders
-/// inside any of them. `None` lets it inherit.
+/// inside any of them. `None` where there is none to inherit.
 pub(crate) fn companion_child_path() -> Option<OsString> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -1144,9 +1151,11 @@ pub(super) fn default_child_path_with_env(
     if Path::new(cmd.get_program()).components().count() <= 1 {
         return;
     }
+    // On Windows a command whose environment was put together from the inherited one has it
+    // as `Path`. Not seen, a `PATH` that was cut would be replaced by the whole one.
     if cmd
         .get_envs()
-        .any(|(key, _)| key == std::ffi::OsStr::new("PATH"))
+        .any(|(key, _)| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")))
     {
         return;
     }
