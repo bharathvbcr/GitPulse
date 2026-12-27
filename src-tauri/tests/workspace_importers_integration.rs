@@ -324,9 +324,29 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
     assert_eq!(second.imported_mcp_servers.len(), 1);
     assert_eq!(second.imported_mcp_servers[0].name, "waylode-codex");
 
-    let saved = saved_mcp_servers();
+    let saved = saved_mcp_servers().unwrap();
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].name, "waylode");
     assert_eq!(saved[0].command, "waylode-mcp");
     assert_eq!(saved[1].name, "waylode-codex");
+
+    // A stored list this version cannot read is refused, and stays as it was.
+    let mut stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    stored["imported_mcp_servers"] = serde_json::json!({ "version": 2, "servers": ["kept"] });
+    let stored = serde_json::to_string_pretty(&stored).unwrap();
+    std::fs::write(&cfg_path, &stored).unwrap();
+    let refused = apply_workspace_import(WorkspaceImportApplyRequest {
+        repositories: vec![],
+        mcp_servers: vec![McpImportItem {
+            name: "another".to_owned(),
+            target_name: None,
+            command: "another-mcp".to_owned(),
+            args: vec![],
+            source: "codex".to_owned(),
+            on_conflict: McpConflictPolicy::Skip,
+        }],
+    });
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), stored);
 }

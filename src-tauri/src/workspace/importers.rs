@@ -313,16 +313,35 @@ fn is_short_secret_flag(flag: &str) -> bool {
 }
 
 /// Reads previously imported MCP server definitions from Waylode's `tools.json`.
-pub fn saved_mcp_servers() -> Vec<SavedMcpServerEntry> {
-    let cfg = crate::tool_config::load_or_default();
+pub fn saved_mcp_servers() -> Result<Vec<SavedMcpServerEntry>, String> {
+    let cfg = crate::tool_config::load()?;
     saved_mcp_servers_from_config(&cfg)
 }
 
-fn saved_mcp_servers_from_config(cfg: &crate::tool_config::ToolConfig) -> Vec<SavedMcpServerEntry> {
+/// A list that is there but cannot be read is an error, not an empty list:
+/// the next import would replace it.
+fn saved_mcp_servers_from_config(
+    cfg: &crate::tool_config::ToolConfig,
+) -> Result<Vec<SavedMcpServerEntry>, String> {
     let Some(raw) = cfg.unknown.get(IMPORTED_MCP_SERVERS_KEY) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    serde_json::from_value::<Vec<SavedMcpServerEntry>>(raw.clone()).unwrap_or_default()
+    serde_json::from_value::<Vec<SavedMcpServerEntry>>(raw.clone()).map_err(|e| {
+        format!(
+            "The MCP servers already stored in tools.json could not be read, so they were left as they are. Correct or remove \"{IMPORTED_MCP_SERVERS_KEY}\" there first: {e}"
+        )
+    })
+}
+
+/// Fills in the names that are taken, or warns that they are not known.
+fn add_existing_mcp_names(
+    preview: &mut WorkspaceImportPreview,
+    saved: Result<Vec<SavedMcpServerEntry>, String>,
+) {
+    match saved {
+        Ok(saved) => preview.existing_mcp_names = saved.into_iter().map(|s| s.name).collect(),
+        Err(e) => preview.warnings.push(e),
+    }
 }
 
 /// Validates selected repositories and persists selected MCP servers into
@@ -341,7 +360,7 @@ pub fn apply_workspace_import(
         return Ok(receipt);
     }
     let mcp_outcome = crate::tool_config::update(|cfg| {
-        let mut existing = saved_mcp_servers_from_config(cfg);
+        let mut existing = saved_mcp_servers_from_config(cfg)?;
         let outcome = apply_mcp_imports_in_memory(&mut existing, &request.mcp_servers);
         if !outcome.0.is_empty() {
             let val = serde_json::to_value(&existing)
@@ -586,7 +605,7 @@ pub fn preview_workspace_imports(
         filter,
         custom_path.map(Path::new),
     )?;
-    preview.existing_mcp_names = saved_mcp_servers().into_iter().map(|s| s.name).collect();
+    add_existing_mcp_names(&mut preview, saved_mcp_servers());
     Ok(preview)
 }
 
@@ -3519,6 +3538,24 @@ mod tests {
             root.dict_get("name").and_then(PlistValue::as_str),
             Some("App")
         );
+    }
+
+    #[test]
+    fn a_stored_server_list_that_cannot_be_read_is_not_an_empty_one() {
+        let mut cfg = crate::tool_config::ToolConfig::default();
+        assert_eq!(saved_mcp_servers_from_config(&cfg), Ok(Vec::new()));
+        cfg.unknown.insert(
+            IMPORTED_MCP_SERVERS_KEY.to_owned(),
+            serde_json::json!([{ "name": "kept", "command": 7 }]),
+        );
+        let saved = saved_mcp_servers_from_config(&cfg);
+        assert!(saved.is_err(), "{saved:?}");
+
+        let mut preview = Accumulator::default().finish();
+        add_existing_mcp_names(&mut preview, saved);
+        assert!(preview.existing_mcp_names.is_empty());
+        assert_eq!(preview.warnings.len(), 1);
+        assert!(preview.warnings[0].contains(IMPORTED_MCP_SERVERS_KEY));
     }
 
     /// None of these values has a prefix that gives it away.
