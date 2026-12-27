@@ -191,6 +191,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   diffSyntaxHighlight: boolean;
   /** Whether fenced code in rendered Markdown is coloured and names its language. */
   markdownCodeColors: boolean;
+  /** Whether formulas in rendered Markdown are typeset instead of shown as LaTeX. */
+  markdownMath: boolean;
   /** Whether a newly opened repository ignores whitespace-only changes. */
   diffIgnoreWhitespace: boolean;
   /** Columns a literal tab advances to, everywhere code is drawn. */
@@ -711,6 +713,7 @@ const DEFAULTS: InterfacePrefs = {
   diffWordWrap: false,
   diffSyntaxHighlight: true,
   markdownCodeColors: false,
+  markdownMath: false,
   diffIgnoreWhitespace: false,
   tabWidth: DEFAULT_TAB_WIDTH,
   showLanguageBar: true,
@@ -963,6 +966,7 @@ function readPrefs(): InterfacePrefs {
         DEFAULTS.diffSyntaxHighlight,
       ),
       markdownCodeColors: bool(parsed.markdownCodeColors, DEFAULTS.markdownCodeColors),
+      markdownMath: bool(parsed.markdownMath, DEFAULTS.markdownMath),
       diffIgnoreWhitespace: bool(
         parsed.diffIgnoreWhitespace,
         DEFAULTS.diffIgnoreWhitespace,
@@ -1286,6 +1290,7 @@ function createInterfaceStore() {
     setDiffWordWrap: (wrap: boolean) => patch({ diffWordWrap: wrap }),
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
     setMarkdownCodeColors: (on: boolean) => patch({ markdownCodeColors: on }),
+    setMarkdownMath: (on: boolean) => patch({ markdownMath: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
     setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),

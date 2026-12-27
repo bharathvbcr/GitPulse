@@ -51,6 +51,7 @@
   import FindField from "../FindField.svelte";
   import CodeViewer from "./CodeViewer.svelte";
   import MarkDevLogo from "./MarkDevLogo.svelte";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import MarkdownContent from "../MarkdownContent.svelte";
   import ScrollCue from "../ScrollCue.svelte";
 
@@ -162,6 +163,8 @@
     repoPath && filePath ? { repoPath, path: filePath } : null,
   );
 
+  const typesetMath = $derived($interfaceStore.markdownMath);
+
   /**
    * How long typing must pause before the preview re-renders. A render reads
    * and re-encodes the note's pictures, so one per keystroke would queue
@@ -175,9 +178,10 @@
     const content = rawContent;
     const file = filePath;
     const location = note ? { repoPath: note.repoPath, filePath: note.path } : null;
+    const math = typesetMath;
     let cancelled = false;
     const run = () => {
-      renderMarkDevMarkdown(content, location)
+      renderMarkDevMarkdown(content, location, false, math)
         .then((result) => {
           if (cancelled) return;
           rendered = result;

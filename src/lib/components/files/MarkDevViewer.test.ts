@@ -34,7 +34,7 @@ describe("MarkDevViewer", () => {
   });
 
   it("renders markdown through renderMarkDevMarkdown and inserts it via MarkdownContent", () => {
-    expect(source).toContain("renderMarkDevMarkdown(content, location)");
+    expect(source).toContain("renderMarkDevMarkdown(content, location, false, math)");
     expect(source).toContain("<MarkdownContent");
     expect(source).not.toContain("{@html");
   });

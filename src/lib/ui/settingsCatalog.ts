@@ -631,6 +631,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "markdown readme fence code block syntax highlighting colour color language label notes",
   },
   {
+    id: "markdown-math",
+    section: "diff",
+    label: "Typeset math in Markdown",
+    keywords: "markdown readme math latex tex formula equation mathml typeset notes",
+  },
+  {
     id: "auto-github-alerts",
     section: "analysis",
     label: "Check GitHub alerts on launch",
@@ -968,7 +974,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "graphOrder", "graphLaneLayout", "showGraphAvatars", "showGithubAvatars"],
-  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth", "markdownCodeColors"],
+  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth", "markdownCodeColors", "markdownMath"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };

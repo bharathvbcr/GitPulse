@@ -252,6 +252,34 @@
         fixture.cmd_syntax_highlight = () => [];
       }
 
+      // --- typeset math, off until the reader asks ---------------------------
+      {
+        const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
+        const wide = "<mi>x</mi><mo>+</mo>".repeat(200);
+        // What `markdown::with_typeset_math` returns for a formula, a wide one, a deep one and an array with rules.
+        const typeset = `<p class="math math-display"><math display="block"><mfrac><mn>1</mn><mn>3</mn></mfrac></math></p><p class="math math-display"><math display="block">${wide}</math></p><p class="math math-display"><math display="block">${"<msqrt>".repeat(1000)}<mi>x</mi>${"</msqrt>".repeat(1000)}</math></p><p class="math math-display"><math display="block"><mtable class="menv-arraylike"><mtr class="menv-hline"><mtd class="cell-right menv-right-solid"><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr></mtable></math></p>`;
+        const usual = answer;
+        answer = a => a.typesetMath === true ? { ...rendered, html: typeset } : usual(a);
+        check("with the setting off no render asks for typeset math", () => renders.length > 0 && renders.every(a => !("typesetMath" in a)));
+        interfaceStore.setMarkdownMath(true);
+        await until(() => page().querySelector("mfrac") && commit().querySelector("mfrac"), 3000);
+        check("turned on, a note and a commit body render again with typeset math", () =>
+          page().querySelector("mfrac")?.getBoundingClientRect().height > 0 && !!commit().querySelector("mfrac") && !!page().querySelector("msqrt"));
+        check("a wide formula scrolls inside its own block", () => {
+          const block = page().querySelectorAll(".math-display")[1];
+          return block.scrollWidth > block.clientWidth + 1 && css(block, "overflow-x") === "auto" && page().scrollWidth <= page().clientWidth + 1;
+        });
+        check("an array keeps its rules and which way its columns lean", () => {
+          const cell = page().querySelector("mtd.menv-right-solid"), row = page().querySelector("mtr.menv-hline");
+          return px(cell, "border-right-width") > 0 && px(row, "border-top-width") > 0 && css(cell, "text-align").endsWith("right");
+        });
+        interfaceStore.setMarkdownMath(false);
+        await until(() => !page().querySelector("math") && page().querySelector("h1") && commit().querySelector("h1"), 3000);
+        check("turned off, the source is back", () => !target.querySelector("math"));
+        answer = usual;
+        await settle();
+      }
+
       // --- the outline -----------------------------------------------------
       const outlineButton = [...viewer().querySelectorAll("button")].find(b => b.textContent.includes("Outline"));
       outlineButton.click(); await settle();
@@ -264,7 +292,7 @@
       // --- the commit body -----------------------------------------------
       clickable(linkByText(commit(), "relative link")); await settle();
       check("a commit message's relative link is refused, with the reason", () => /nothing to resolve against/.test(notice(commit())));
-      check("a commit message renders compact", () => commit().classList.contains("gp-markdown-compact") && px(commit().querySelector("h1"), "font-size") < px(h1, "font-size"));
+      check("a commit message renders compact", () => commit().classList.contains("gp-markdown-compact") && px(commit().querySelector("h1"), "font-size") < px(page().querySelector("h1"), "font-size"));
 
       // --- a table wider than the page ------------------------------------
       // One prose column beside single-word ones, cells holding links, code

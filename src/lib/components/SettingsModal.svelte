@@ -2087,7 +2087,7 @@
                   </div>
                   </section>
 
-                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["markdown-code-colors"])}>
+                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["markdown-code-colors", "markdown-math"])}>
                     <h3 class="gp-label mb-1">Markdown</h3>
                     <div data-setting="markdown-code-colors" hidden={!shown("markdown-code-colors")}>
                       <SettingToggle
@@ -2096,6 +2096,15 @@
                         ariaLabel="Color code in Markdown"
                         checked={$interfaceStore.markdownCodeColors}
                         onchange={(next) => interfaceStore.setMarkdownCodeColors(next)}
+                      />
+                    </div>
+                    <div data-setting="markdown-math" hidden={!shown("markdown-math")}>
+                      <SettingToggle
+                        label="Typeset math in Markdown"
+                        description="Shows LaTeX between dollar signs and in math blocks as formulas. Off, or when one can't be typeset, you see its LaTeX source."
+                        ariaLabel="Typeset math in Markdown"
+                        checked={$interfaceStore.markdownMath}
+                        onchange={(next) => interfaceStore.setMarkdownMath(next)}
                       />
                     </div>
                   </section>
