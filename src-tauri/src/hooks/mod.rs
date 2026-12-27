@@ -1968,7 +1968,67 @@ pub fn collision_facts(
 /// timeout, so two checks each given the full budget could add up to a silent
 /// skip.
 pub fn run_collision_guard(input: &HookInput) -> HookOutput {
+    let spend = spend_gate(input);
+    if signal_guard::refuses(&spend) {
+        return spend;
+    }
+    merge_outputs(spend, collision_guard_live(input))
+}
+
+/// [`run_collision_guard`] without the spend caps.
+fn collision_guard_live(input: &HookInput) -> HookOutput {
     collision_guard_with(input, BUDGET, |job| within_budget(BUDGET, job))
+}
+
+/// What a hook may spend working out today's AI spend, inside
+/// [`TOTAL_BUDGET`] and beside the check that follows it.
+const SPEND_BUDGET: Duration = Duration::from_secs(2);
+
+/// Refuses a call once the person's AI spend caps are reached, if they turned
+/// on stopping agents at them (`insights::spend`). Off, this is one look for a
+/// settings file. Not passed through [`under_bypass`].
+///
+/// Settings that cannot be read are logged and never said here: this runs on
+/// every command, and the person may not have the caps on. The settings card
+/// shows the problem.
+fn spend_gate(input: &HookInput) -> HookOutput {
+    use crate::insights::spend::{self, Gate};
+    let config_dir = spend::effective_config_dir();
+    let caps = match spend::load_enforcement_in_dir(config_dir.as_deref()) {
+        Ok(Some(caps)) => caps,
+        Ok(None) => return HookOutput::silent(),
+        Err(why) => {
+            log::warn!(target: "hooks", "spend caps not applied: {why}");
+            return HookOutput::silent();
+        }
+    };
+    let (cwd, file, session) = (
+        input.cwd.clone(),
+        input.file_path.clone(),
+        input.session_id.clone(),
+    );
+    let judged = within_budget(SPEND_BUDGET, move || {
+        spend::judge(&caps, &cwd, &file, &session, config_dir.as_deref())
+    });
+    match judged {
+        Some(Gate::Pass) => HookOutput::silent(),
+        // A standing condition, said once a session.
+        Some(Gate::Notice(why)) if first_notice_in_session(&input.session_id, &input.cwd, &why) => {
+            HookOutput::notice(why)
+        }
+        Some(Gate::Notice(_)) => HookOutput::silent(),
+        Some(Gate::Refuse(refusal)) => HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                refusal.to_string(),
+            )),
+            system_message: None,
+        },
+        None => HookOutput::notice(
+            "Waylode couldn't work out today's AI spend in time, so this call was not held to the spend caps.",
+        ),
+    }
 }
 
 /// The `permission_mode` Claude Code sends while the person has told it to stop
@@ -1990,14 +2050,15 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// that passed.
 ///
 /// One exception, and it is deliberate: the host-load refusal
-/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode and a collision in
-/// a chat thread nobody is watching ([`refuse_unwatched`]) are **not**
-/// passed through here. The refusals above are permission questions, which
+/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode, a collision in
+/// a chat thread nobody is watching ([`refuse_unwatched`]) and a reached AI
+/// spend cap ([`spend_gate`]) are **not** passed through here. The refusals above are permission questions, which
 /// bypass mode exists to stop asking. A load refusal protects the machine from
 /// every session at once, and `shared_checkout_guard = enforce` protects
 /// concurrent agents in a shared checkout from overwriting one another's
 /// active (< 5 min) edits, not a permission the person waived. A person turns
-/// either down in Settings / `tools.json`.
+/// either down in Settings / `tools.json`. A spend cap is money, which bypass
+/// mode does not speak about, and it stops nothing until the person says so.
 ///
 /// The host is documented to enforce a hook `deny` in this mode: "A hook deny
 /// applies even in `bypassPermissions` mode."
@@ -3332,11 +3393,17 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// which refuses one whose reach includes an agent session or GitPulse; a
 /// refusal there is final, and anything else is combined with the harness's
 /// answer. Bypass mode waives both, and says what each found
-/// ([`under_bypass`]).
+/// ([`under_bypass`]). A reached spend cap ([`spend_gate`]) refuses first, and
+/// bypass mode does not waive that.
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
-    command_gate_call(input, |job| {
+    let spend = spend_gate(input);
+    if signal_guard::refuses(&spend) {
+        return spend;
+    }
+    let gate = command_gate_call(input, |job| {
         gate_wait(&input.command, within_budget_typed(BUDGET, job))
-    })
+    });
+    merge_outputs(spend, gate)
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -3504,10 +3571,12 @@ fn judge_command_for_approval_with(
 }
 
 /// [`run_collision_guard`]'s judgement of a write that waits for a person's
-/// answer. With no session named it records no claim. Judged as a `Write`: a
-/// request can be for a file that does not exist yet, which an `Edit` never is.
+/// answer, without the spend caps: they are about the agent's next work, not
+/// about whether this write is sound. With no session named it records no
+/// claim. Judged as a `Write`: a request can be for a file that does not exist
+/// yet, which an `Edit` never is.
 pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
-    ApprovalVerdict::of(run_collision_guard(&write_for_approval(cwd, file)))
+    ApprovalVerdict::of(collision_guard_live(&write_for_approval(cwd, file)))
 }
 
 fn write_for_approval(cwd: &str, file: &Path) -> HookInput {
@@ -18894,5 +18963,97 @@ mod report_guard_tests {
         ] {
             assert!(!reports_by_hand(command), "{command:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod spend_gate_tests {
+    use super::*;
+    use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+    use crate::ledger::{append, ActorKind, Draft, Outcome};
+
+    /// A repository where the session `busy` spent $1.35 today.
+    fn repo_with_spend() -> (tempfile::TempDir, String) {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().canonicalize().unwrap();
+        let path = path.to_string_lossy().into_owned();
+        append(Draft {
+            repo_path: path.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("busy".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        (repo, path)
+    }
+
+    fn call(repo: &str, session: &str) -> HookInput {
+        HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo.to_string(),
+            session_id: session.to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            command: "echo hi".to_string(),
+            file_path: format!("{repo}/lib.rs"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reached_cap_denies_commands_and_edits_even_under_bypass_once_turned_on() {
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (_repo, repo) = repo_with_spend();
+        let save = |enforce: bool, session_cap_usd: Option<f64>| {
+            let caps = SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(50.0),
+                session_cap_usd,
+                enforce,
+            };
+            save_breaker_config_in_dir(config.path(), &caps).unwrap();
+        };
+
+        save(false, Some(1.0));
+        assert!(spend_gate(&call(&repo, "busy")).is_silent());
+
+        save(true, Some(1.0));
+        assert!(spend_gate(&call(&repo, "fresh")).is_silent());
+        for subcommand in ["command-gate", "collision-guard"] {
+            let output = dispatch(subcommand, None, &call(&repo, "busy")).unwrap();
+            let specific = output.hook_specific_output.expect("a decision");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "{subcommand}"
+            );
+            let reason = specific.permission_decision_reason.unwrap();
+            assert!(reason.starts_with("spend_breaker_tripped"), "{reason}");
+        }
+        // Settings that cannot be read must not talk on every command.
+        std::fs::write(
+            config
+                .path()
+                .join(crate::insights::spend::SPEND_BREAKERS_FILE),
+            "{",
+        )
+        .unwrap();
+        assert!(spend_gate(&call(&repo, "busy")).is_silent());
     }
 }

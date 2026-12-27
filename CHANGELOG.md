@@ -13,6 +13,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Stop agents at your spend caps.** The spend circuit breakers only turned an
+  indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
+  now refuses new agent runs and follow-ups, and an agent's commands and file edits,
+  once a cap is reached. Bypass mode does not waive it. Costs are estimates from the
+  usage read so far. The caps can also be changed with no repository open.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a

@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviSummary } from "../mavi/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
-import { computeLiveSpendHud, spendApi, type SpendBreakerConfig } from "./spendHud";
+import { computeLiveSpendHud, spendApi, startSpendCatchUp, type SpendBreakerConfig } from "./spendHud";
 
 function mavi(overrides: Partial<MaviSummary>): MaviSummary {
   return {
@@ -45,10 +46,37 @@ describe("spendApi", () => {
   });
 
   it("saves breaker caps and returns what the backend stored", async () => {
-    const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 20, session_cap_usd: null };
+    const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 20, session_cap_usd: null, enforce: false };
     invoke.mockResolvedValue({ ...config, daily_cap_usd: 25 });
     await expect(spendApi.saveBreakers(config)).resolves.toEqual({ ...config, daily_cap_usd: 25 });
     expect(invoke).toHaveBeenCalledWith("cmd_spend_breakers_save", { config });
+  });
+});
+
+describe("reading usage while the caps stop agents", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("catches up every minute, then refreshes, even after a failed pass, until stopped", async () => {
+    vi.useFakeTimers();
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("busy"));
+    const refresh = vi.fn();
+    const stop = startSpendCatchUp("/repo", refresh);
+    expect(invoke).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(invoke).toHaveBeenCalledWith("cmd_catch_up", { repoPath: "/repo" });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    stop();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs in the indicator only while enforcing", () => {
+    const src = readFileSync(new URL("../components/LiveSpendHud.svelte", import.meta.url), "utf8");
+    expect(src).toContain("summary.breakers.enabled && summary.breakers.enforce");
+    expect(src).toContain('if (!repo || !enforcing || variant === "terminal" || !isTauri()) return;');
   });
 });
 

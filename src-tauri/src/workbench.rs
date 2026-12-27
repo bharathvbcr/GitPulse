@@ -133,6 +133,12 @@ impl WorkbenchError {
     }
 }
 
+impl From<crate::insights::spend::Refusal> for WorkbenchError {
+    fn from(refusal: crate::insights::spend::Refusal) -> Self {
+        Self::new(refusal.code, refusal.reason)
+    }
+}
+
 impl From<dc_store::workbench::Error> for WorkbenchError {
     fn from(error: dc_store::workbench::Error) -> Self {
         Self::new(error.code, error.message)

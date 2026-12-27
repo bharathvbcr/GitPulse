@@ -1299,6 +1299,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_revoke_capability_grant,
             cmd_list_capability_grants,
             cmd_spend_summary,
+            cmd_spend_breakers_get,
             cmd_spend_breakers_save,
             cmd_ai_status,
             cmd_manvi_use,

@@ -10,6 +10,14 @@ export interface SpendBreakerConfig {
   enabled: boolean;
   daily_cap_usd: number | null;
   session_cap_usd: number | null;
+  /** Whether a reached cap stops agents. It does nothing while `enabled` is off. */
+  enforce: boolean;
+}
+
+/** The saved caps, and what is wrong with the file they came from. */
+export interface SpendBreakerSettings {
+  config: SpendBreakerConfig;
+  problem?: string;
 }
 
 export interface SessionSpendRow {
@@ -121,9 +129,37 @@ export const SPEND_BREAKERS_UPDATED_EVENT = "waylode:spend-breakers-updated";
 export const spendApi = {
   summary: async (repoPath: string): Promise<SpendSummary> =>
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
+  /** The saved caps alone: needs no repository and no readable ledger. */
+  breakers: async (): Promise<SpendBreakerSettings> =>
+    invoke<SpendBreakerSettings>("cmd_spend_breakers_get"),
   saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
 };
+
+/** How often usage is read again while the caps stop agents. */
+export const SPEND_CATCH_UP_MS = 60_000;
+
+/**
+ * Every minute, reads the usage agents have added in `repoPath` and then calls
+ * `refresh`, until the returned function is called. The caps are judged on
+ * recorded usage, so this runs only while they stop agents, and goes on while
+ * the window is hidden, because agents do too.
+ */
+export function startSpendCatchUp(repoPath: string, refresh: () => void): () => void {
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void invoke("cmd_catch_up", { repoPath })
+      // What was recorded before a failed pass still counts.
+      .catch(() => {})
+      .finally(() => {
+        running = false;
+        refresh();
+      });
+  }, SPEND_CATCH_UP_MS);
+  return () => clearInterval(timer);
+}
 
 /**
  * Waits for `cmd_main_ready` before invoking `cmd_spend_summary` so the

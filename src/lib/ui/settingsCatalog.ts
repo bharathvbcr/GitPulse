@@ -110,7 +110,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
   { id: "agent-delegation", section: "agents", label: "Let agents start other agent threads", keywords: "delegate delegation thread sub-agent subagent child spawn waylode_thread money spend tools.json mcp opt in" },
   { id: "compiler-cache", section: "agents", label: "Compiler cache for agent terminals", keywords: "compiler cache rust cargo rustc wrapper sccache build dependencies disk clear worktree" },
-  { id: "spend-breakers", section: "agents", label: "Spend circuit breakers", keywords: "spend budget cost usd dollars cap daily session circuit breaker runaway limit tokens" },
+  { id: "spend-breakers", section: "agents", label: "Spend circuit breakers", keywords: "spend budget cost usd dollars cap daily session circuit breaker runaway limit tokens stop agents enforce block" },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },

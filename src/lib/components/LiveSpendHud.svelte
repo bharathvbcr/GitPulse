@@ -11,6 +11,7 @@
     formatCompactTokens,
     formatUsd,
     SPEND_BREAKERS_UPDATED_EVENT,
+    startSpendCatchUp,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
@@ -78,6 +79,17 @@
       cancelIdle();
       window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     };
+  });
+
+  const enforcing = $derived(summary !== null && summary.breakers.enabled && summary.breakers.enforce);
+
+  // The terminal indicator names the status bar's repository, which asks for both.
+  $effect(() => {
+    const repo = repoPath;
+    if (!repo || !enforcing || variant === "terminal" || !isTauri()) return;
+    return startSpendCatchUp(repo, () => {
+      void refreshSpend(repo);
+    });
   });
 
   const maviSummaries = $derived(maviSummary.summaries());

@@ -1135,6 +1135,10 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
+            // Before the window is asked: a managed kickoff meets the same caps
+            // in `runs.prepare_managed`.
+            let spend_notice = crate::insights::spend::gate_app_start(repo, "")
+                .map_err(|refusal| refusal.to_string())?;
             let payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
@@ -1167,7 +1171,7 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 }
                 "queued_for_main_wake"
             };
-            Ok(serde_json::json!({
+            let mut answer = serde_json::json!({
                 "ok": true,
                 "spawn": "terminal",
                 "provider": chosen_provider,
@@ -1176,7 +1180,11 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "permission_mode": permission_mode,
                 "auto_wake": true,
                 "delivery_outcome": outcome,
-            }))
+            });
+            if let Some(why) = spend_notice {
+                answer["spend_notice"] = serde_json::json!(why);
+            }
+            Ok(answer)
         }
         "managed" => {
             let tid = task_id
@@ -2760,6 +2768,55 @@ mod tests {
             drained.as_slice(),
             [hibernate::PendingMainEvent::AgentKickoff(_)]
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_kickoff_is_refused_at_the_spend_caps_before_the_window_is_asked() {
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        crate::insights::spend::save_breaker_config_in_dir(
+            config.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enforce: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        let ledger = crate::ledger::ledger_path(&repo);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, b"not a database").unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+
+        let refused = serve_kickoff_spawn(
+            app.handle(),
+            &repo,
+            "req-1",
+            "terminal",
+            Some("claude"),
+            None,
+            Some("inspect"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(refused.starts_with("spend_breaker_unreadable"), "{refused}");
+        assert_eq!(desktop.hibernation.pending_len(), 0);
     }
 
     #[cfg(unix)]

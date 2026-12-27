@@ -662,6 +662,15 @@ pub async fn cmd_spend_summary(
     off_thread(move || crate::insights::spend::spend_summary(&repo_path)).await
 }
 
+/// The saved spend caps and what is wrong with their file, without a repository
+/// or a ledger to read.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_spend_breakers_get(
+) -> Result<crate::insights::spend::SpendBreakerSettings, IpcError> {
+    off_thread(move || Ok(crate::insights::spend::breaker_settings())).await
+}
+
 /// Persist solo daily & per-session USD runaway circuit breakers locally.
 #[tauri::command(async)]
 #[allow(dead_code)]

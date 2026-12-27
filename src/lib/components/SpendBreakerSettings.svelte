@@ -28,6 +28,7 @@
   let { active = true, repoPath = null, onSaved }: Props = $props();
 
   let enabled = $state(false);
+  let enforce = $state(false);
   // `<input type="number">` binds a number, or null once cleared.
   let dailyCapText = $state<string | number | null>("");
   let sessionCapText = $state<string | number | null>("");
@@ -38,30 +39,49 @@
   let loaded = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
+  /** What is wrong with the saved settings, or with today's usage. */
+  let problem = $state<string | null>(null);
+  let summaryError = $state<string | null>(null);
   let savedNotice = $state<string | null>(null);
 
   let loadSeq = 0;
 
   function applyConfig(cfg: SpendBreakerConfig) {
     enabled = cfg.enabled;
+    enforce = cfg.enforce;
     dailyCapText = cfg.daily_cap_usd !== null ? String(cfg.daily_cap_usd) : "";
     sessionCapText = cfg.session_cap_usd !== null ? String(cfg.session_cap_usd) : "";
   }
 
   export async function load() {
-    if (!isTauri() || !repoPath) {
+    if (!isTauri()) {
       loading = false;
       return;
     }
     const mine = ++loadSeq;
     loading = true;
     error = null;
+    summaryError = null;
     try {
-      const next = await spendApi.summary(repoPath);
+      // The caps first and on their own, so they can be changed, and stopping
+      // agents turned off, with no repository open or its usage unreadable.
+      const saved = await spendApi.breakers();
       if (mine !== loadSeq) return;
-      summary = next;
-      applyConfig(next.breakers);
+      applyConfig(saved.config);
+      problem = saved.problem ?? null;
       loaded = true;
+      if (!repoPath) {
+        summary = null;
+        return;
+      }
+      try {
+        const next = await spendApi.summary(repoPath);
+        if (mine === loadSeq) summary = next;
+      } catch (cause) {
+        if (mine !== loadSeq) return;
+        summary = null;
+        summaryError = describeError(cause, "settings");
+      }
     } catch (cause) {
       if (mine !== loadSeq) return;
       error = describeError(cause, "settings");
@@ -88,19 +108,22 @@
       enabled,
       daily_cap_usd: daily.value,
       session_cap_usd: session.value,
+      enforce,
     };
     saving = true;
     try {
       const saved = await spendApi.saveBreakers(payload);
       applyConfig(saved);
-      savedNotice = saved.enabled
-        ? "Spend circuit breakers saved and armed."
-        : "Spend circuit breakers saved (disabled).";
+      savedNotice = !saved.enabled
+        ? "Spend circuit breakers saved (disabled)."
+        : saved.enforce && (saved.daily_cap_usd !== null || saved.session_cap_usd !== null)
+          ? "Saved. Agents stop at these caps."
+          : "Spend circuit breakers saved and armed.";
       onSaved?.(saved);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent(SPEND_BREAKERS_UPDATED_EVENT, { detail: saved }));
       }
-      if (repoPath && isTauri()) {
+      if (isTauri()) {
         await load();
       }
     } catch (cause) {
@@ -112,8 +135,8 @@
 
   $effect(() => {
     const isActive = active;
-    const repo = repoPath;
-    if (!isActive || !repo) return;
+    void repoPath;
+    if (!isActive) return;
     untrack(() => {
       void load();
     });
@@ -128,7 +151,7 @@
         <span>Spend circuit breakers</span>
       </h3>
       <p class="text-micro text-textMuted mt-0.5">
-        Local daily and per-session AI spend caps, counted from this repository's usage today. When armed and reached, the live spend indicator turns red. Nothing is blocked.
+        Local daily and per-session AI spend caps, counted from this repository's usage today. When armed and reached, the live spend indicator turns red.{#if !(enabled && enforce)}{" "}Nothing is blocked.{/if}
       </p>
     </div>
     {#if repoPath}
@@ -178,6 +201,17 @@
     }}
   />
 
+  <SettingToggle
+    label="Stop agents at these caps"
+    description="Off by default. On, Waylode refuses new agent runs and follow-ups, and an agent's commands and file edits, once a cap is reached, even in bypass mode. A terminal you open yourself still opens; its agent is stopped at its next command or edit, if it runs Waylode's hooks. Costs are list-price estimates from usage read so far, for this repository today, so a subscription may show more than you pay and an agent can overshoot. If the usage record can't be read, agents are stopped too, and told why."
+    checked={enforce}
+    disabled={!loaded || !enabled}
+    onchange={(next) => {
+      enforce = next;
+      savedNotice = null;
+    }}
+  />
+
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
     <label class="flex flex-col gap-1 text-micro text-textMuted">
       <span>Daily cap (USD)</span>
@@ -211,7 +245,7 @@
 
   {#if !repoPath}
     <p class="text-micro text-textMuted" data-testid="spend-breakers-no-repo">
-      Open a repository to read and change the spend caps.
+      Open a repository to see what was spent today.
     </p>
   {/if}
 
@@ -234,6 +268,20 @@
       </span>
     {/if}
   </div>
+
+  {#if problem}
+    <div class="gp-notice" data-tone="warn" role="status" data-testid="spend-breakers-problem">
+      <AlertTriangle size={13} class="shrink-0" />
+      <span>{problem}</span>
+    </div>
+  {/if}
+
+  {#if summaryError}
+    <div class="gp-notice" data-tone="warn" role="status" data-testid="spend-breakers-usage-error">
+      <AlertTriangle size={13} class="shrink-0" />
+      <span>Today's usage couldn't be read: {summaryError}</span>
+    </div>
+  {/if}
 
   {#if error}
     <div class="gp-notice" data-tone="danger" role="alert" data-testid="spend-breakers-error">
