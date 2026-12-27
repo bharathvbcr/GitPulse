@@ -885,6 +885,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
   root certificates, and the error shown when none could be used, held the key's bytes.
   They now name the kind of problem only.
+- **Release installers are built without a shared cache.** The build and attestation
+  jobs could restore the Bun executable from a cache that any job on `main` can write.
+  They now download it, and the installer builds restore no Rust cache either.
 - **Landing a branch scans it for credentials.** The land queue and lane merges
   that Waylode builds without a checkout run no commit hook, and nothing scanned
   what they added. A branch whose commits hold a credential is now refused, with

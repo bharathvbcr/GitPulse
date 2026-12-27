@@ -594,6 +594,9 @@ it("attaches checksums and SBOMs after every installer is published and before f
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
   expect(attest).toContain("upload-release-assets: false");
+  // The SBOMs and attestations are made with this Bun: never one restored from a shared cache.
+  expect(job("attest").match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(1);
+  expect(job("attest")).toMatch(/^ {10}no-cache: true$/m);
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
   expect(attest).toContain("RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256");
@@ -694,8 +697,6 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   const arch = buildJob("macos-arch");
   expect(arch).toContain("triple: [aarch64-apple-darwin, x86_64-apple-darwin]");
   expect(arch).toContain("targets: ${{ matrix.triple }}");
-  // The Rust cache of one architecture is no use to the other.
-  expect(arch).toContain("key: ${{ matrix.triple }}");
   expect(arch).not.toMatch(/bun run build$/m);
   expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
   expect(arch).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
@@ -897,22 +898,70 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
   // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
-  // The installer builds live in build-installers.yml, which release.yml calls.
-  const steps = [workflow, buildWorkflow].flatMap((text) => text.split("uses: Swatinem/rust-cache@").slice(1));
-  expect(steps.length).toBeGreaterThanOrEqual(2);
+  // The tests job is the only one left with a Rust cache: the installer builds hold none (next test).
+  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(steps).toHaveLength(1);
   for (const step of steps) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
   }
 });
 
-it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
+/**
+ * Every step of a workflow that can restore a GitHub Actions cache. Only the
+ * actions listed here are known to restore none, so an action that is new to the
+ * file is a problem until someone has read whether it caches by default.
+ */
+function cacheRestoreProblems(yaml: string): string[] {
+  const noCacheActions = new Set([
+    "actions/checkout", "actions/setup-node", "actions/upload-artifact", "actions/download-artifact",
+    "dtolnay/rust-toolchain", "tauri-apps/tauri-action",
+  ]);
+  const problems: string[] = [];
+  for (const name of jobNamesOf(yaml)) {
+    for (const step of jobIn(yaml, name).replace(/^\s*#.*$/gm, "").split(/\n(?= {6}- )/).slice(1)) {
+      const label = `${name} / ${/- name: (.+)/.exec(step)?.[1] ?? "unnamed step"}`;
+      const action = /^\s+(?:- )?uses: ([^@\s]+)/m.exec(step)?.[1];
+      if (action === "oven-sh/setup-bun") {
+        // setup-bun restores the bun executable from a cache unless told not to.
+        if (!/^ {10}no-cache: true$/m.test(step)) problems.push(`${label}: setup-bun without no-cache: true`);
+      } else if (action !== undefined && !noCacheActions.has(action)) {
+        problems.push(`${label}: ${action} is not known to restore no cache`);
+      }
+      if (/^ {10}(?:cache|package-manager-cache): (?!false$)/m.test(step)) problems.push(`${label}: turns a cache on`);
+    }
+  }
+  return problems;
+}
+
+it("restores no cache into an installer build", () => {
+  // Any job that runs on main can write a cache entry, and tag pushes, dispatches and nightlies
+  // read main's entries. One restored here would be compiled into installers that are then signed.
+  expect(buildJobNames).toEqual(["build", "macos-frontend", "macos-arch", "macos-bundle"]);
+  expect(cacheRestoreProblems(buildWorkflow)).toEqual([]);
+  expect(buildWorkflow.match(/uses: oven-sh\/setup-bun@/g)).toHaveLength(4);
+  // setup-node caches on its own only when package.json names npm as the package manager.
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { packageManager?: string; devEngines?: unknown };
+  expect(manifest.packageManager).toMatch(/^bun@/);
+  expect(manifest.devEngines).toBeUndefined();
+
+  // The check itself: each way a cache could come back is reported, in the job it came back to.
+  const withStep = (step: string) => buildWorkflow.replace("      - name: Setup Bun\n", `${step}      - name: Setup Bun\n`);
+  expect(cacheRestoreProblems(withStep("      - name: Rust Cache\n        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n")))
+    .toEqual(["build / Rust Cache: Swatinem/rust-cache is not known to restore no cache"]);
+  expect(cacheRestoreProblems(withStep("      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n")))
+    .toEqual(["build / unnamed step: actions/cache/restore is not known to restore no cache"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", ""))).toEqual(["build / Setup Bun: setup-bun without no-cache: true"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          no-cache: true\n", "          no-cache: false\n"))).toEqual(["build / Setup Bun: setup-bun without no-cache: true"]);
+  expect(cacheRestoreProblems(buildWorkflow.replace("          node-version: 22\n", "          node-version: 22\n          cache: npm\n")))
+    .toEqual(["build / Setup Node.js: turns a cache on"]);
+});
+
+it("verifies per-leg installer names, macOS app bundle integrity, and release waylode-ptyd symbols", () => {
   const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = buildJob("build");
-  expect(release).toContain("cache-on-failure: true");
-  expect(buildJob("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
   expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
   expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
