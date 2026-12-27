@@ -34,6 +34,7 @@ export const IPC_ERROR_KINDS = [
   "remote_cancelled",
   "not_a_git_repository",
   "pre_remove_hook_failed",
+  "host_pressure",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

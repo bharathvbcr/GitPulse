@@ -548,6 +548,89 @@ fn skip_options(words: &[String], mut at: usize, value_flags: &[&str]) -> usize 
     at
 }
 
+/// Where the command that the wrapper at `at` runs begins, or `None` when the
+/// word there is no wrapper of `table`. Always past `at`.
+fn past_wrapper(words: &[String], at: usize, table: &[Wrapper]) -> Option<usize> {
+    let base = base_name(words.get(at)?);
+    let wrapper = table.iter().find(|w| {
+        w.name == base
+            && (w.verbs.is_empty()
+                || words
+                    .get(skip_options(words, at + 1, w.value_flags))
+                    .is_some_and(|verb| w.verbs.contains(&verb.as_str())))
+    })?;
+    let mut next = skip_options(words, at + 1, wrapper.value_flags);
+    if !wrapper.verbs.is_empty() {
+        // Options of the verb come before its operands:
+        // `rustup run --install stable cargo test`.
+        next = skip_options(words, next + 1, wrapper.value_flags);
+    }
+    Some(next + wrapper.operands)
+}
+
+/// Programs that run another command as another user. Not in [`WRAPPERS`]: the
+/// load gate does not judge what they run.
+const ELEVATORS: &[Wrapper] = &[
+    Wrapper {
+        name: "sudo",
+        value_flags: &["-u", "-g", "-p", "-C", "-D", "-h", "-R", "-T", "-U"],
+        verbs: &[],
+        operands: 0,
+    },
+    Wrapper {
+        name: "doas",
+        value_flags: &["-u", "-C"],
+        verbs: &[],
+        operands: 0,
+    },
+];
+
+/// The most wrappers looked through ahead of one program.
+const MAX_WRAPPERS: usize = 8;
+
+/// Every command `command` runs, as its words: without the keywords and
+/// assignments ahead of the program, once as written and once more for each
+/// wrapper (`env`, `nohup`, `sudo` …) looked through, and the commands of a
+/// `bash -c` script. A part that cannot be read adds nothing, so an empty
+/// answer does not mean that nothing runs.
+pub(super) fn commands_run(command: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    collect_commands_run(command, 0, &mut out);
+    out
+}
+
+fn collect_commands_run(command: &str, depth: usize, out: &mut Vec<Vec<String>>) {
+    for words in command_words(command).unwrap_or_default() {
+        let mut at = 0;
+        for _ in 0..=MAX_WRAPPERS {
+            while words
+                .get(at)
+                .is_some_and(|word| is_assignment(word) || KEYWORDS.contains(&word.as_str()))
+            {
+                at += 1;
+            }
+            let Some(rest) = words.get(at..).filter(|rest| !rest.is_empty()) else {
+                break;
+            };
+            out.push(rest.to_vec());
+            let next =
+                past_wrapper(&words, at, WRAPPERS).or_else(|| past_wrapper(&words, at, ELEVATORS));
+            match next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        let runs_a_shell = words
+            .get(at)
+            .is_some_and(|program| SHELLS.contains(&base_name(program)));
+        if runs_a_shell && depth < MAX_SHELL_DEPTH {
+            if let Some(script) = shell_script(&words[at + 1..]) {
+                collect_commands_run(script, depth + 1, out);
+            }
+        }
+    }
+}
+
 fn classify_words(words: &[String], depth: usize, out: &mut Classified) {
     let mut at = 0;
     // `RUSTFLAGS=-Cinstrument-coverage` ahead of the program (or of `env`).
@@ -571,23 +654,8 @@ fn classify_words(words: &[String], depth: usize, out: &mut Classified) {
         if HOLDERS.contains(&base) {
             return;
         }
-        let wrapper = WRAPPERS.iter().find(|w| {
-            w.name == base
-                && (w.verbs.is_empty()
-                    || words
-                        .get(skip_options(words, at + 1, w.value_flags))
-                        .is_some_and(|verb| w.verbs.contains(&verb.as_str())))
-        });
-        match wrapper {
-            Some(w) => {
-                at = skip_options(words, at + 1, w.value_flags);
-                if !w.verbs.is_empty() {
-                    // Options of the verb come before its operands:
-                    // `rustup run --install stable cargo test`.
-                    at = skip_options(words, at + 1, w.value_flags);
-                }
-                at += w.operands;
-            }
+        match past_wrapper(words, at, WRAPPERS) {
+            Some(next) => at = next,
             None => break base,
         }
     };

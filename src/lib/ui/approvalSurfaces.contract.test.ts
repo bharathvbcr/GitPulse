@@ -28,6 +28,7 @@ const ASKS = [
 const ASKS_ELSEWHERE: Record<string, string> = {
   "lib/components/TaskHandoffForm.svelte": "Admit anyway is answered in a system dialog",
   "lib/components/health/HostLoadSection.svelte": "Admit anyway is answered in a system dialog",
+  "lib/components/mavi/MaviNewThread.svelte": "Admit anyway is answered in a system dialog",
   "lib/components/runners/RunnerApprovals.svelte": "every grant is answered in a system dialog",
   "lib/components/github/PullRequestDetail.svelte": "a review is confirmed in PromptModal, which is protected",
   "lib/components/TaskAgentPanel.svelte": "Trust checkout… only asks; the answer is given in PromptModal",
