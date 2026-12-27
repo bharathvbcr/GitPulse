@@ -137,7 +137,9 @@
   const ROW_HEIGHT = 20;
 
   // Bounded LRU caches so switching across hundreds of files never exhausts WebView memory.
-  const modelCache = new LruCache<string, RemoteFileDiffModel>(DEFAULT_REMOTE_DIFF_CACHE_LIMIT);
+  // A model stands for one parsed file. Path, counts and even hunks can be the same
+  // after a push, so the entry keeps the file it was built from and is checked against it.
+  const modelCache = new LruCache<string, { file: UnifiedPatchFile; model: RemoteFileDiffModel }>(DEFAULT_REMOTE_DIFF_CACHE_LIMIT);
   const contentCache = new LruCache<string, string[]>(DEFAULT_REMOTE_DIFF_CACHE_LIMIT);
   const blobPreviewCache = new LruCache<string, PullRequestFileContent>(DEFAULT_REMOTE_DIFF_CACHE_LIMIT);
 
@@ -156,7 +158,7 @@
   let contentVersion = $state(0);
   let loadingBlobPath = $state<string | null>(null);
   let blobError = $state<string | null>(null);
-  let unplacedOpen = $state(false);
+  let unplacedOpen = $state(true);
 
   // Incremental range picker state when commits.length >= 2
   let rangeBaseSha = $state("");
@@ -200,10 +202,16 @@
     activeFile ? detectLanguageFromPath(activeFile.path) : "plaintext",
   );
 
-  // Reset per-PR caches when the review scope changes.
+  /** Moves on when the caches start over, so a read still under way is not kept for the wrong commit. */
+  let readEpoch = 0;
+
+  // What was read of a file belongs to one commit: another scope, patch or range starts over.
   $effect(() => {
     void draftScopeKey;
+    void patch;
+    void activeRange;
     untrack(() => {
+      readEpoch += 1;
       modelCache.clear();
       contentCache.clear();
       blobPreviewCache.clear();
@@ -229,13 +237,13 @@
     const remoteLines = contentCache.get(file.path);
     const cacheKey = `${file.path}|${file.sha ?? ""}|${file.hunks.length}|${file.additions}|${file.deletions}|${remoteLines?.length ?? 0}|${aboveKey}|${belowKey}`;
     const cached = modelCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached?.file === file) return cached.model;
     const built = buildRemoteFileDiffModel(file, {
       remoteFileLines: remoteLines,
       expandedAbove,
       expandedBelow,
     });
-    modelCache.set(cacheKey, built);
+    modelCache.set(cacheKey, { file, model: built });
     return built;
   });
 
@@ -270,9 +278,11 @@
     if (!onLoadFileContent || !activeFile || expandingHunkKey === meta.key) return;
     expandingHunkKey = meta.key;
     expandError = null;
+    const epoch = readEpoch;
     try {
       if (!contentCache.has(meta.filePath)) {
         const fetched = await onLoadFileContent(meta.filePath, activeFile.sha);
+        if (epoch !== readEpoch) return;
         if (!fetched) {
           expandError = `Could not load ${meta.filePath} from GitHub for context expansion.`;
           return;
@@ -294,7 +304,7 @@
         expandedBelow = next;
       }
     } catch (error) {
-      expandError = error instanceof Error ? error.message : String(error);
+      if (epoch === readEpoch) expandError = error instanceof Error ? error.message : String(error);
     } finally {
       if (expandingHunkKey === meta.key) expandingHunkKey = null;
     }
@@ -304,8 +314,10 @@
     if (!onLoadFileContent || loadingBlobPath === file.path) return;
     loadingBlobPath = file.path;
     blobError = null;
+    const epoch = readEpoch;
     try {
       const loaded = await onLoadFileContent(file.path, file.sha);
+      if (epoch !== readEpoch) return;
       if (!loaded) {
         blobError = `Could not load blob for ${file.path}.`;
         return;
@@ -316,7 +328,7 @@
       }
       contentVersion += 1;
     } catch (error) {
-      blobError = error instanceof Error ? error.message : String(error);
+      if (epoch === readEpoch) blobError = error instanceof Error ? error.message : String(error);
     } finally {
       if (loadingBlobPath === file.path) loadingBlobPath = null;
     }

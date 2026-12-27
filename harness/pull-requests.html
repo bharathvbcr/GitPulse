@@ -239,6 +239,12 @@
             threadReads[args.number] = (threadReads[args.number] ?? 0) + 1;
             if (args.number >= 11 && args.number !== 13) return { number: args.number, threads: [], total_count: 0, truncated: false, head_oid: "c".repeat(40) };
             return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false, head_oid: threadsHeadOid };
+          case "cmd_github_pr_commits":
+            return { number: args.number, truncated: false, commits: [
+              { sha: "a".repeat(40), short_sha: "aaaaaaa", message_subject: "First step", author_name: "Ada", author_login: "ada", authored_at: "2026-12-13T10:00:00Z", parents: ["0".repeat(40)] },
+            ] };
+          case "cmd_github_pr_compare":
+            return { base_sha: args.base, head_sha: args.head, total_commits: 1, ahead_by: 1, behind_by: 0, truncated: false, files: [fileEntry("src/search.ts", "@@ -0,0 +7 @@\n+in that commit")] };
           case "cmd_github_pr_viewed_files":
             if (viewedOffline) throw new Error("error connecting to api.github.com");
             return { number: args.number, pull_request_id: "PR_1", truncated: false, files: structuredClone(viewedMarks) };
@@ -533,7 +539,7 @@
           // --- a push between two reads ------------------------------------------
           host.pin({ number: 12, listHeadOid: HEAD });
           await until(() => pane(12)?.textContent.includes("by ada"));
-          const files12 = () => pane(12).querySelector('[data-testid="unified-line-comment-btn"]');
+          const files12 = () => pane(12).querySelector('[data-testid="pr-diff-line-comment-btn"]');
           const viewsBefore = views;
           tabs(pane(12))[2].click();
           await until(() => pane(12).textContent.includes("@ ddddddd") && diffReads[12] === 2 && !!files12());
@@ -551,10 +557,38 @@
           check("it opens on the tab it was asked for, under its own title", () =>
             tabs(pane(11))[1].getAttribute("aria-selected") === "true" && pane(11).textContent.includes("PR 11"));
           tabs(pane(11))[2].click();
-          const line = () => pane(11).querySelector('[data-testid="unified-line-comment-btn"]');
+          const line = () => pane(11).querySelector('[data-testid="pr-diff-line-comment-btn"]');
+          await until(() => !!line());
+          // Shift-click and drag both choose a range, in either layout.
+          const lines11 = () => [...pane(11).querySelectorAll('[data-testid="pr-diff-line-comment-btn"]')];
+          const composer11 = () => pane(11).querySelector('[data-testid="pr-diff-comment-composer"]');
+          const selected11 = () => pane(11).querySelectorAll('[data-selected-range="true"]').length;
+          const cancel11 = async () => { button(composer11(), "Cancel").click(); await until(() => !composer11()); };
+          lines11()[0].click(); await until(() => !!composer11());
+          lines11()[1].dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("Shift-click stretches the comment over the lines between", () =>
+            composer11().textContent.includes("src/search.ts:1-2") && selected11() === 2);
+          await cancel11();
+          const drag11 = async (from, to) => {
+            from.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })); await tick();
+            to.dispatchEvent(new PointerEvent("pointerenter")); await tick();
+            window.dispatchEvent(new PointerEvent("pointerup")); await tick(); await wait();
+          };
+          await drag11(lines11()[0], pane(11).querySelectorAll('[data-testid="pr-diff-row"]')[1]);
+          check("dragging from one line to another chooses the same range", () =>
+            composer11()?.textContent.includes("src/search.ts:1-2") && selected11() === 2);
+          await cancel11();
+          pane(11).querySelector('[data-testid="pr-diff-mode-split"]').click();
+          const right11 = () => [...pane(11).querySelectorAll('[data-testid="pr-diff-split-comment-right"]')];
+          await until(() => right11().length === 2);
+          await drag11(right11()[1], right11()[0].parentElement);
+          check("and so does dragging upward in the split layout", () =>
+            composer11()?.textContent.includes("src/search.ts:1-2"));
+          await cancel11();
+          pane(11).querySelector('[data-testid="pr-diff-mode-unified"]').click();
           await until(() => !!line());
           line().click(); await tick();
-          const note = pane(11).querySelector('[data-testid="unified-comment-composer"] textarea');
+          const note = pane(11).querySelector('[data-testid="pr-diff-comment-composer"] textarea');
           note.value = "Half a thought"; note.dispatchEvent(new Event("input", { bubbles: true })); await tick();
           tabs(pane(11))[0].click(); await tick();
           const viewsAtEleven = views;
@@ -568,8 +602,8 @@
           tabs(pane(11))[2].click();
           await until(() => !!line() && !!pane(11).querySelector('[data-testid="pr-earlier-comments"]'));
           check("a note being written stays with the commit it was written on", () =>
-            !pane(11).querySelector('[data-testid="unified-comment-composer"]') &&
-            !pane(11).querySelector('[data-testid="unified-inline-comment"]') &&
+            !pane(11).querySelector('[data-testid="pr-diff-comment-composer"]') &&
+            !pane(11).querySelector('[data-testid="pr-diff-inline-comment"]') &&
             pane(11).querySelector('[data-testid="pr-earlier-comments"]').textContent.includes("1 inline comment was") &&
             pane(11).querySelector('[data-testid="pr-earlier-comments-list"]').textContent.includes("Half a thought"));
           tabs(pane(11))[0].click();
@@ -783,16 +817,18 @@
               return draft.includes("the check CI / build fails on pull request #7") && draft.includes("Step failed: Run tests") &&
                 draft.includes("(at)src/secret.ts") && draft.trimEnd().endsWith("<<<UNTRUSTED_GITHUB_TEXT_END>>>") && sent.length === sentBeforeHandoff;
             });
-            check("review threads are read only when the Files tab is opened", () => !threadReads[7]);
+            check("review threads are read with the conversation that shows them", () => threadReads[7] >= 1);
             [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
-            const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
+            const card = id => open.querySelector(`[data-testid="pr-diff-viewer"] [data-testid="review-thread"][data-thread-id="${id}"]`);
             await until(() => !!card("PRRT_1") && !!card("PRRT_2"));
-            check("a thread sits under its line, and an outdated one is listed above the files", () =>
-              !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
-              open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
+            check("a thread sits under its file, and an outdated one is listed above the files", () =>
+              open.querySelector('[data-testid="pr-diff-file-annotations"]').contains(card("PRRT_1")) &&
+              open.querySelector('[data-testid="pr-diff-unplaced-threads"]').contains(card("PRRT_2")) &&
               card("PRRT_2").textContent.includes("src/search.ts:40"));
-            check("one away from its line shows the code it was written on, and one on its line does not", () =>
-              card("PRRT_2").querySelector("pre").textContent.includes("+const moved = true;") && !card("PRRT_1").querySelector("pre"));
+            check("each names its line and shows the code it was written on", () =>
+              card("PRRT_1").textContent.includes("src/search.ts:2") &&
+              card("PRRT_1").querySelector("pre").textContent.includes("+const b = query();") &&
+              card("PRRT_2").querySelector("pre").textContent.includes("+const moved = true;"));
             const { toastStore } = await import("../src/lib/stores/toastStore");
             const toastsBefore = get(toastStore).length;
             button(card("PRRT_1"), "Send to agent").click();
@@ -840,7 +876,7 @@
               open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
 
             // --- which files were read: kept here offline, on GitHub otherwise ----
-            const viewedBox = () => open.querySelector('[data-testid="unified-file-viewed"]');
+            const viewedBox = () => open.querySelector('[data-testid="pr-diff-active-viewed"]');
             const viewedNotice = () => open.querySelector('[data-testid="pr-viewed-notice"]');
             await until(() => !!viewedNotice());
             check("without GitHub's marks the notice says where marks are kept", () =>
@@ -848,8 +884,9 @@
             const sentBeforeViewed = sent.length;
             viewedBox().click();
             await until(() => viewedBox().checked);
-            check("a file marked viewed offline folds, is counted and sends nothing", () =>
-              open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed && !card("PRRT_1") &&
+            check("a file marked viewed offline is marked in the list, is counted and sends nothing", () =>
+              open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed &&
+              open.querySelector('[data-testid="pr-diff-file-viewed"]').checked &&
               viewedNotice().textContent.includes("only on this computer"));
             viewedOffline = false;
             button(viewedNotice(), "Try again").click();
@@ -862,8 +899,7 @@
               JSON.stringify(sent.at(-1)) === '{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"src/search.ts","viewed":true}');
             viewedBox().click();
             await until(() => sent.length === sentBeforeViewed + 2);
-            check("taking the mark back opens the file and tells GitHub", () =>
-              sent.at(-1).viewed === false && !viewedBox().checked && !!card("PRRT_1"));
+            check("taking the mark back tells GitHub", () => sent.at(-1).viewed === false && !viewedBox().checked);
 
             // --- a row closed while its comment is on the way ---------------------
             const openRow = async () => {
@@ -945,32 +981,32 @@
             });
 
             // --- a diff too large to load whole is read file by file (#9) ---------
-            const fileRow = (root, path) => [...root.querySelectorAll("button[aria-expanded]")].find(node => node.textContent.includes(path));
+            const fileRow = (root, path) => [...root.querySelectorAll('[data-testid="pr-diff-rail-item"] button')].find(node => node.textContent.includes(path));
+            const shows = (root, text) => !!root.querySelector('[data-testid="pr-diff-unified-viewport"]')?.textContent.includes(text);
             const filesTab = root => [...root.querySelectorAll('[role="tab"]')].find(node => node.textContent.trim().startsWith("Files"));
             filesTab(pane(9)).click();
             await until(() => !!pane(9).querySelector('[data-testid="pr-files-listed"]'));
             check("a cut diff lists its files, the ones past the cut included", () =>
-              pane(9).textContent.includes("first file") && pane(9).textContent.includes("second file") && !!fileRow(pane(9), "src/huge.ts"));
-            check("a file GitHub left out offers its diff instead of reading it", () =>
-              fileDiffs.length === 0 && !!button(pane(9), "Load diff"));
+              shows(pane(9), "first file") && !!fileRow(pane(9), "src/second.ts") && !!fileRow(pane(9), "src/huge.ts"));
+            fileRow(pane(9), "src/second.ts").click();
+            await until(() => shows(pane(9), "second file"));
+            check("a file GitHub left out is not read before it is opened", () => fileDiffs.length === 0);
+            fileRow(pane(9), "src/huge.ts").click();
+            await until(() => shows(pane(9), "huge file"));
             fileRow(pane(9), "src/first.ts").click();
-            // A short list starts open, so close the file and open it again.
+            await until(() => shows(pane(9), "first file"));
             fileRow(pane(9), "src/huge.ts").click();
-            await tick();
-            fileRow(pane(9), "src/huge.ts").click();
-            await until(() => pane(9).textContent.includes("huge file"));
+            await until(() => shows(pane(9), "huge file"));
             check("opening a file GitHub left out loads that file once", () => fileDiffs.join() === "src/huge.ts");
-            check("and leaves the other files as the reader had them", () =>
-              fileRow(pane(9), "src/first.ts").getAttribute("aria-expanded") === "false" && pane(9).textContent.includes("second file"));
             check("a loaded file takes review comments on its own lines", () =>
               !!pane(9).querySelector('button[aria-label="Comment on src/huge.ts:7"]'));
             pane(9).querySelector('[data-testid="pr-files-load-more"]').click();
             await until(() => !!button(pane(9), "Try again"));
-            check("a page that fails keeps the files already listed", () => pane(9).textContent.includes("huge file"));
+            check("a page that fails keeps the files already listed", () => shows(pane(9), "huge file"));
             button(pane(9), "Try again").click();
             await until(() => !!fileRow(pane(9), "src/last.ts"));
             check("the next page adds its files, and the last one ends the list", () =>
-              pane(9).textContent.includes("huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
+              shows(pane(9), "huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
             filesTab(pane(10)).click();
             await until(() => !!pane(10).querySelector('[data-testid="pr-files-listed"]'));
             check("a diff GitHub refuses whole is listed the same way", () => pane(10).textContent.includes("first file"));
