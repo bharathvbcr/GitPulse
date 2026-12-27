@@ -486,7 +486,6 @@ impl HookInput {
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
-            codex_apply_patch_target(tool_input),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -506,7 +505,6 @@ impl HookInput {
         ]);
         let command = first_non_empty([
             string_at(tool_input, "command"),
-            string_at(tool_input, "cmd"),
             string_at(tool_args, "CommandLine"),
             string_at(tool_args, "command"),
         ]);
@@ -744,32 +742,6 @@ fn tool_summary(value: &Value) -> String {
         None => name,
     };
     line.chars().take(TOOL_SUMMARY_CHARS).collect()
-}
-
-/// Extracts the first target file path from a Codex `apply_patch` payload
-/// (`*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`).
-fn codex_apply_patch_target(tool_input: Option<&Value>) -> String {
-    let raw = first_non_empty([
-        string_at(tool_input, "input"),
-        string_at(tool_input, "patch"),
-    ]);
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "*** Update File:",
-            "*** Add File:",
-            "*** Delete File:",
-            "*** Move to:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let path = rest.trim();
-                if !path.is_empty() {
-                    return path.to_owned();
-                }
-            }
-        }
-    }
-    String::new()
 }
 
 /// Cursor native payloads name `cursor_version`. Event-name casing is not a
@@ -19446,7 +19418,7 @@ mod unified_guard_parity_tests {
 
         let cwd = tmp.path().to_string_lossy().into_owned();
 
-        // 1. Claude Code recorded PreToolUse payload (unbound, posture=host Demoted).
+        // 1. Claude Code PreToolUse payload (unbound, posture=host Demoted).
         let claude_payload = json!({
             "hook_event_name": "PreToolUse",
             "session_id": "claude-session-1",
@@ -19472,7 +19444,7 @@ mod unified_guard_parity_tests {
             "{claude_rendered}"
         );
 
-        // 2. Mavi Claude recorded PreToolUse payload (chat_thread = true).
+        // 2. Mavi Claude PreToolUse payload (chat_thread = true).
         let mut mavi_claude_input = HookInput::from_value(&claude_payload);
         mavi_claude_input.chat_thread = true;
         let mavi_out = command_gate_call_with(
@@ -19492,7 +19464,7 @@ mod unified_guard_parity_tests {
             "{mavi_rendered}"
         );
 
-        // 3. Cursor recorded preToolUse Shell payload (`cursor_version` present).
+        // 3. Cursor preToolUse Shell payload (`cursor_version` present).
         let cursor_payload = json!({
             "conversation_id": "cursor-conv-1",
             "generation_id": "gen-1",
@@ -19523,14 +19495,14 @@ mod unified_guard_parity_tests {
             "{cursor_rendered}"
         );
 
-        // 4. Codex recorded PreToolUse payload (`exec_command` with `cmd` field)
-        //    AND Mavi Codex approval-gate path (`judge_command_for_approval_with`).
+        // 4. A Codex shell call through the shared hooks file (tool name `Bash`),
+        //    and Mavi's approval gate (`judge_command_for_approval_with`).
         let codex_payload = json!({
             "hook_event_name": "PreToolUse",
             "session_id": "codex-session-1",
             "cwd": cwd,
-            "tool_name": "exec_command",
-            "tool_input": { "cmd": "rm -rf /" }
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf /" }
         });
         let codex_input = HookInput::from_value(&codex_payload);
         assert_eq!(codex_input.command, "rm -rf /");
@@ -19564,7 +19536,7 @@ mod unified_guard_parity_tests {
     }
 
     #[test]
-    fn recorded_vendor_payloads_trigger_pre_edit_collision_warning_for_claude_cursor_and_codex() {
+    fn edit_payloads_of_claude_and_cursor_trigger_the_pre_edit_collision_warning() {
         let holder = CollisionOther {
             worktree: "feat/other-agent".to_string(),
             branch: "feat/other-agent".to_string(),
@@ -19572,7 +19544,7 @@ mod unified_guard_parity_tests {
             agent_kind: "claude".to_string(),
         };
 
-        // 1. Claude Code recorded Edit payload.
+        // 1. Claude Code Edit payload.
         let claude_payload = json!({
             "hook_event_name": "PreToolUse",
             "session_id": "claude-2",
@@ -19602,7 +19574,7 @@ mod unified_guard_parity_tests {
             "{claude_rendered}"
         );
 
-        // 2. Cursor recorded StrReplace payload.
+        // 2. Cursor StrReplace payload.
         let cursor_payload = json!({
             "conversation_id": "cursor-2",
             "generation_id": "gen-2",
@@ -19621,7 +19593,7 @@ mod unified_guard_parity_tests {
             ok: true,
             error: String::new(),
             target: "src/shared.rs".to_string(),
-            others: vec![holder.clone()],
+            others: vec![holder],
             partial: String::new(),
             entity: None,
         });
@@ -19636,34 +19608,5 @@ mod unified_guard_parity_tests {
                 .is_some_and(|m| m.contains("src/shared.rs")),
             "{cursor_rendered}"
         );
-
-        // 3. Codex recorded apply_patch payload.
-        let codex_payload = json!({
-            "hook_event_name": "PreToolUse",
-            "session_id": "codex-2",
-            "cwd": "/repo",
-            "tool_name": "apply_patch",
-            "tool_input": {
-                "input": "*** Begin Patch\n*** Update File: src/shared.rs\n@@\n-old\n+new\n*** End Patch\n"
-            }
-        });
-        let codex_in = HookInput::from_value(&codex_payload);
-        assert_eq!(codex_in.file_path, "src/shared.rs");
-        let codex_out = collision_decision(&CollisionFacts {
-            ok: true,
-            error: String::new(),
-            target: codex_in.file_path.clone(),
-            others: vec![holder],
-            partial: String::new(),
-            entity: None,
-        });
-        let codex_rendered = codex_out
-            .render_for_invocation("collision-guard", &codex_in)
-            .expect("codex collision warning");
-        assert!(
-            codex_rendered.contains("\"permissionDecision\":\"ask\""),
-            "{codex_rendered}"
-        );
-        assert!(codex_rendered.contains("src/shared.rs"), "{codex_rendered}");
     }
 }
