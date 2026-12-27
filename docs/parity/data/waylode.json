@@ -1139,7 +1139,7 @@
     },
     "platform.import": {
       "status": "yes",
-      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex list, and keeps their groups as workspaces. Tower, Fork, Conductor and T3 Code are read only when picked, and have not been tried on real files. MCP definitions can be stored in Waylode's own config, but no agent gets them; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"

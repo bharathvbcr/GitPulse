@@ -10,7 +10,7 @@ use waylode_lib::workspace::importers::{
 };
 
 #[test]
-fn scans_all_seven_new_clients_read_only_with_groups_and_redacted_mcps() {
+fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
     let home = tempfile::tempdir().unwrap();
     let repos = tempfile::tempdir().unwrap();
     let repo_tower = repos.path().join("tower-repo");
@@ -18,15 +18,7 @@ fn scans_all_seven_new_clients_read_only_with_groups_and_redacted_mcps() {
     let repo_smerge = repos.path().join("smerge-repo");
     let repo_cond = repos.path().join("conductor-repo");
     let repo_t3 = repos.path().join("t3-repo");
-    let repo_orca = repos.path().join("orca-repo");
-    for r in [
-        &repo_tower,
-        &repo_fork,
-        &repo_smerge,
-        &repo_cond,
-        &repo_t3,
-        &repo_orca,
-    ] {
+    for r in [&repo_tower, &repo_fork, &repo_smerge, &repo_cond, &repo_t3] {
         std::fs::create_dir_all(r).unwrap();
     }
     let q = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
@@ -113,37 +105,46 @@ fn scans_all_seven_new_clients_read_only_with_groups_and_redacted_mcps() {
     }
     let cond_db_bytes = std::fs::read(&cond_db).unwrap();
 
-    // 6. T3 Code JSON
-    let t3_dir = home.path().join(".t3-code");
+    // 6. T3 Code: the table and names that pingdotgg/t3code creates
+    let t3_dir = home.path().join(".t3/userdata");
     std::fs::create_dir_all(&t3_dir).unwrap();
-    let t3_json = format!(
-        r#"{{
-            "workspaces": [{{ "name": "T3Group", "repositories": [{{ "path": {}, "name": "T3Repo" }}] }}],
-            "mcpServers": {{ "t3-tools": {{ "command": "t3-mcp", "args": ["--stdio"] }} }}
-        }}"#,
-        q(&repo_t3)
-    );
-    std::fs::write(t3_dir.join("config.json"), &t3_json).unwrap();
+    {
+        let conn = Connection::open(t3_dir.join("statev2.sqlite")).unwrap();
+        conn.execute(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('1', 'T3Repo', ?1, NULL), ('2', 'Removed', '/code/removed', '2026-01-01')",
+            [repo_t3.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
 
-    // 7. Orca JSON
-    let orca_dir = home.path().join(".orca");
-    std::fs::create_dir_all(&orca_dir).unwrap();
-    let orca_json = format!(
-        r#"{{
-            "repositories": [{{ "path": {}, "name": "OrcaRepo", "workspace": "Ocean" }}],
-            "mcp_servers": [{{ "name": "orca-srv", "command": "orca-mcp", "args": ["serve"] }}]
-        }}"#,
-        q(&repo_orca)
-    );
-    std::fs::write(orca_dir.join("config.json"), &orca_json).unwrap();
-
-    let preview = preview_workspace_imports_with_roots(
-        Some(home.path()),
-        None,
-        ImportSourceFilter::All,
-        None,
-    )
-    .unwrap();
+    let scan = |filter| {
+        preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap()
+    };
+    let mut preview = scan(ImportSourceFilter::All);
+    // Opening the window scans `All`: these four wait until they are picked.
+    let asked = ["tower", "fork", "conductor", "t3_code"];
+    assert!(!preview
+        .repositories
+        .iter()
+        .any(|r| asked.contains(&r.source.as_str())));
+    assert!(!preview
+        .detected_clients
+        .iter()
+        .any(|c| asked.contains(&c.id.as_str())));
+    assert_eq!(preview.detected_clients.len(), 7);
+    for source in asked {
+        let picked = scan(ImportSourceFilter::parse(Some(source)).unwrap());
+        assert_eq!(picked.detected_clients.len(), 1, "{source}");
+        preview.repositories.extend(picked.repositories);
+        preview.mcp_servers.extend(picked.mcp_servers);
+        preview.warnings.extend(picked.warnings);
+        preview.detected_clients.extend(picked.detected_clients);
+    }
 
     assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
     assert!(preview.repositories.iter().any(|r| r.source == "tower"
@@ -162,14 +163,11 @@ fn scans_all_seven_new_clients_read_only_with_groups_and_redacted_mcps() {
         && r.name == "CondRepo"
         && r.group.as_deref() == Some("Agents")
         && r.exists));
-    assert!(preview.repositories.iter().any(|r| r.source == "t3_code"
-        && r.name == "T3Repo"
-        && r.group.as_deref() == Some("T3Group")
-        && r.exists));
-    assert!(preview.repositories.iter().any(|r| r.source == "orca"
-        && r.name == "OrcaRepo"
-        && r.group.as_deref() == Some("Ocean")
-        && r.exists));
+    assert!(preview
+        .repositories
+        .iter()
+        .any(|r| r.source == "t3_code" && r.name == "T3Repo" && r.exists));
+    assert!(!preview.repositories.iter().any(|r| r.name == "Removed"));
 
     let cond_mcp = preview
         .mcp_servers
@@ -186,7 +184,6 @@ fn scans_all_seven_new_clients_read_only_with_groups_and_redacted_mcps() {
         "redacted args must pass unredacted secret check: {:?}",
         cond_mcp.args
     );
-    assert_eq!(preview.detected_clients.len(), 12);
 
     // Non-destructive proof: external files remained byte-identical
     assert_eq!(std::fs::read_to_string(&tower_file).unwrap(), tower_plist);
@@ -213,34 +210,27 @@ fn degrades_gracefully_on_binary_plist_leveldb_malformed_and_oversized_files() {
     std::fs::create_dir_all(&fork_dir).unwrap();
     std::fs::write(fork_dir.join("repositories.json"), "{ invalid json").unwrap();
 
-    let orca_dir = home.path().join(".orca");
-    std::fs::create_dir_all(&orca_dir).unwrap();
-    let big = vec![b' '; (4 * 1024 * 1024) + 64];
-    std::fs::write(orca_dir.join("config.json"), &big).unwrap();
-
     let cond_dir = home.path().join(".conductor");
     std::fs::create_dir_all(&cond_dir).unwrap();
     std::fs::write(cond_dir.join("conductor.db"), b"not a sqlite file").unwrap();
+    let big = vec![b' '; (4 * 1024 * 1024) + 64];
+    std::fs::write(cond_dir.join("config.json"), &big).unwrap();
 
-    let preview = preview_workspace_imports_with_roots(
-        Some(home.path()),
-        None,
-        ImportSourceFilter::All,
-        None,
-    )
-    .unwrap();
+    let mut warnings = Vec::new();
+    for source in ["all", "tower", "fork", "conductor"] {
+        let filter = ImportSourceFilter::parse(Some(source)).unwrap();
+        let found =
+            preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap();
+        warnings.extend(found.warnings);
+    }
 
-    assert!(preview.warnings.iter().any(|w| w.contains("binary plist")));
-    assert!(preview
-        .warnings
+    assert!(warnings.iter().any(|w| w.contains("binary plist")));
+    assert!(warnings
         .iter()
         .any(|w| w.contains("Could not read GitHub Desktop's repository list")));
-    assert!(preview
-        .warnings
-        .iter()
-        .any(|w| w.contains("Could not parse")));
-    assert!(preview.warnings.iter().any(|w| w.contains("import cap")));
-    assert!(preview.warnings.iter().any(|w| w.contains("SQLite")));
+    assert!(warnings.iter().any(|w| w.contains("Could not parse")));
+    assert!(warnings.iter().any(|w| w.contains("import cap")));
+    assert!(warnings.iter().any(|w| w.contains("SQLite")));
 }
 
 #[test]
@@ -291,7 +281,7 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
                     "--api-key".to_owned(),
                     "sk-proj-secret1234567890abcdefghij".to_owned(),
                 ],
-                source: "t3_code".to_owned(),
+                source: "codex".to_owned(),
                 on_conflict: McpConflictPolicy::Skip,
             },
         ],

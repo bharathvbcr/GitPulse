@@ -30,6 +30,7 @@
     detectMcpConflicts,
     IMPORT_SOURCE_OPTIONS,
     mcpEntryKey,
+    PICKED_SOURCES_NOTE,
     suggestedMcpRename,
     WIZARD_STEPS,
     type McpConflictOverride,
@@ -228,7 +229,7 @@
       <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
         <div class="min-w-0">
           <h2 id="workspace-importer-title" class="text-sm font-semibold text-textPrimary truncate">
-            Import from Cursor / VS Code / GitKraken &amp; 9 more
+            Import from Cursor / VS Code / GitKraken &amp; more
           </h2>
           <p class="text-micro text-textMuted">
             Read-only migration wizard for repositories, workspace groups, and redacted MCP servers
@@ -306,6 +307,7 @@
               <span>Preview</span>
             </button>
           </div>
+          <p class="text-micro text-textMuted" data-testid="import-picked-note">{PICKED_SOURCES_NOTE}</p>
 
           {#if error}
             <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>

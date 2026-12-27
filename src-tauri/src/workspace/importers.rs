@@ -5,8 +5,9 @@
 //! groups, and MCP server entries from VS Code / Cursor (`.code-workspace`
 //! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, GitHub Desktop
 //! (its IndexedDB repository list), Sublime Merge (its session file), Claude
-//! Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), Tower, Fork,
-//! Conductor, T3 Code, and Orca.
+//! Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), T3 Code (its
+//! project table), Tower, Fork, and Conductor. The last four are read only when
+//! the person picks them: see `ImportSourceFilter::only_when_picked`.
 //!
 //! Never mutates any external configuration file. Persisting selected MCP
 //! server definitions writes only to Waylode's own `tools.json`.
@@ -21,6 +22,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Only named columns of a few rows are read, so a database may be larger than a
+/// file that is read whole. T3 Code keeps its threads in the same database.
+const MAX_IMPORT_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_IMPORT_DB_ROWS: usize = 512;
 const MAX_IMPORTED_MCP_SERVERS: usize = 128;
 const MAX_MCP_NAME_BYTES: usize = 128;
 const MAX_MCP_COMMAND_BYTES: usize = 2048;
@@ -89,7 +94,6 @@ pub enum ImportSourceFilter {
     Fork,
     Conductor,
     T3Code,
-    Orca,
 }
 
 impl ImportSourceFilter {
@@ -111,15 +115,23 @@ impl ImportSourceFilter {
             "github_desktop" | "githubdesktop" | "gh-desktop" => Ok(Self::GitHubDesktop),
             "conductor" | "conductor-build" => Ok(Self::Conductor),
             "t3_code" | "t3code" | "t3" => Ok(Self::T3Code),
-            "orca" | "orca-code" => Ok(Self::Orca),
             other => Err(CommandError::plain(format!(
                 "Unsupported workspace import source '{other}'"
             ))),
         }
     }
 
+    /// Sources that `All` leaves out. Opening the import window scans `All`, and
+    /// that must not read more of other apps' files than the person asked for.
+    fn only_when_picked(self) -> bool {
+        matches!(
+            self,
+            Self::Tower | Self::Fork | Self::Conductor | Self::T3Code
+        )
+    }
+
     fn includes(self, target: Self) -> bool {
-        self == Self::All || self == target
+        self == target || (self == Self::All && !target.only_when_picked())
     }
 }
 
@@ -549,6 +561,7 @@ pub fn preview_workspace_imports_with_roots(
     if filter.includes(ImportSourceFilter::Vscode)
         || filter.includes(ImportSourceFilter::CodeWorkspace)
     {
+        acc.looked_for.insert("vscode");
         for user_dir in editor_user_dirs(home, appdata, "Code") {
             scan_editor_storage(&user_dir, "vscode", &mut acc);
         }
@@ -557,6 +570,7 @@ pub fn preview_workspace_imports_with_roots(
     if filter.includes(ImportSourceFilter::Cursor)
         || filter.includes(ImportSourceFilter::CodeWorkspace)
     {
+        acc.looked_for.insert("cursor");
         for user_dir in editor_user_dirs(home, appdata, "Cursor") {
             scan_editor_storage(&user_dir, "cursor", &mut acc);
         }
@@ -567,10 +581,12 @@ pub fn preview_workspace_imports_with_roots(
     }
 
     if filter.includes(ImportSourceFilter::GitKraken) {
+        acc.looked_for.insert("gitkraken");
         scan_gitkraken(home, appdata, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::GitHubDesktop) {
+        acc.looked_for.insert("github_desktop");
         let mut roots = vec![
             home.join("Library/Application Support"),
             home.join(".config"),
@@ -582,6 +598,7 @@ pub fn preview_workspace_imports_with_roots(
     }
 
     if filter.includes(ImportSourceFilter::SublimeMerge) {
+        acc.looked_for.insert("sublime_merge");
         let mut roots = vec![
             home.join("Library/Application Support/Sublime Merge"),
             home.join(".config/sublime-merge"),
@@ -593,6 +610,7 @@ pub fn preview_workspace_imports_with_roots(
     }
 
     if filter.includes(ImportSourceFilter::ClaudeCode) {
+        acc.looked_for.insert("claude_code");
         let claude_json = home.join(".claude.json");
         if claude_json.is_file() {
             scan_claude_json(&claude_json, &mut acc);
@@ -604,6 +622,7 @@ pub fn preview_workspace_imports_with_roots(
     }
 
     if filter.includes(ImportSourceFilter::Codex) {
+        acc.looked_for.insert("codex");
         let codex_toml = home.join(".codex/config.toml");
         if codex_toml.is_file() {
             scan_codex_toml(&codex_toml, &mut acc);
@@ -611,23 +630,23 @@ pub fn preview_workspace_imports_with_roots(
     }
 
     if filter.includes(ImportSourceFilter::Tower) {
+        acc.looked_for.insert("tower");
         scan_tower(home, appdata, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::Fork) {
+        acc.looked_for.insert("fork");
         scan_fork(home, appdata, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::Conductor) {
+        acc.looked_for.insert("conductor");
         scan_conductor(home, appdata, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::T3Code) {
-        scan_t3_code(home, appdata, &mut acc);
-    }
-
-    if filter.includes(ImportSourceFilter::Orca) {
-        scan_orca(home, appdata, &mut acc);
+        acc.looked_for.insert("t3_code");
+        scan_t3_code(home, &mut acc);
     }
 
     Ok(acc.finish())
@@ -645,12 +664,13 @@ const ALL_CLIENT_SPECS: &[(&str, &str)] = &[
     ("github_desktop", "GitHub Desktop"),
     ("conductor", "Conductor"),
     ("t3_code", "T3 Code"),
-    ("orca", "Orca"),
 ];
 
 #[derive(Default)]
 struct Accumulator {
     scanned_sources: BTreeSet<String>,
+    /// Tools this scan looked for. One it did not look for is not "not found".
+    looked_for: BTreeSet<&'static str>,
     detected_sources: BTreeSet<String>,
     source_warnings: BTreeMap<String, usize>,
     /// Rows already listed for one `(source, path)`: one per group.
@@ -815,6 +835,7 @@ impl Accumulator {
                     warnings: warns,
                 }
             })
+            .filter(|client| client.detected || self.looked_for.contains(client.id.as_str()))
             .collect();
 
         WorkspaceImportPreview {
@@ -858,32 +879,30 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn infer_custom_source(path: &Path) -> &'static str {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("tower") {
-        "tower"
-    } else if lower.contains("fork") {
-        "fork"
-    } else if lower.contains("sublime") || lower.contains("smerge") {
-        "sublime_merge"
-    } else if lower.contains("github") {
-        "github_desktop"
-    } else if lower.contains("conductor") {
-        "conductor"
-    } else if lower.contains("t3") {
-        "t3_code"
-    } else if lower.contains("orca") {
-        "orca"
-    } else if lower.contains("cursor") {
-        "cursor"
-    } else if lower.contains("gitkraken") {
-        "gitkraken"
-    } else if lower.contains("codex") {
-        "codex"
-    } else if lower.contains("vscode") || lower.contains("code") {
-        "vscode"
-    } else {
-        "claude_code"
+/// The tool a file the person named belongs to, from its own name and the folder
+/// it is in. Other words in the path say nothing: a checkout can be in a folder
+/// called `fork` or `code`.
+fn infer_custom_source(path: &Path) -> Option<&'static str> {
+    let lower = |part: Option<&std::ffi::OsStr>| {
+        part.and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let name = lower(path.file_name());
+    let parent = path.parent();
+    let folder = lower(parent.and_then(Path::file_name));
+    let above = lower(parent.and_then(Path::parent).and_then(Path::file_name));
+    match (folder.as_str(), name.as_str()) {
+        ("com.fournova.tower3" | "com.fournova.tower2" | "com.fournova.tower", _)
+        | ("tower", "bookmarks.json") => Some("tower"),
+        ("com.danpristupov.fork", _) | ("fork", "repositories.json" | "workspace.json") => {
+            Some("fork")
+        }
+        ("com.conductor.app" | ".conductor", _) | (_, "conductor.db") => Some("conductor"),
+        (_, "statev2.sqlite") => Some("t3_code"),
+        ("userdata", "state.sqlite") if above == ".t3" => Some("t3_code"),
+        _ if path.to_string_lossy().contains("cursor") => Some("cursor"),
+        _ => None,
     }
 }
 
@@ -934,14 +953,14 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         || lower_name.ends_with(".sqlite")
         || lower_name.ends_with(".sqlite3")
     {
-        let source = infer_custom_source(path);
+        let source = infer_custom_source(path).unwrap_or("custom");
         scan_sqlite_client_db(path, source, acc);
     } else if lower_name == "config.toml" {
         scan_codex_toml(path, acc);
     } else if lower_name == ".claude.json" {
         scan_claude_json(path, acc);
     } else if lower_name.ends_with(".json") {
-        let source = infer_custom_source(path);
+        let source = infer_custom_source(path).unwrap_or("claude_code");
         scan_generic_client_json(path, source, acc);
     } else {
         scan_gitkraken_config(path, acc);
@@ -1164,26 +1183,32 @@ fn extract_mcp_servers_map(val: &Value, source: &str, acc: &mut Accumulator) {
         return;
     };
     for (name, spec) in servers {
-        if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let command = spec
-            .get("command")
-            .and_then(Value::as_str)
-            .or_else(|| spec.get("url").and_then(Value::as_str))
-            .unwrap_or_default();
-        let args = spec
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        acc.push_mcp(name, command, args, source);
+        push_mcp_spec(name, spec, source, acc);
     }
+}
+
+fn push_mcp_spec(name: &str, spec: &Value, source: &str, acc: &mut Accumulator) {
+    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+        || spec.get("enabled").and_then(Value::as_bool) == Some(false)
+    {
+        return;
+    }
+    let command = spec
+        .get("command")
+        .and_then(Value::as_str)
+        .or_else(|| spec.get("url").and_then(Value::as_str))
+        .unwrap_or_default();
+    let args = spec
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    acc.push_mcp(name, command, args, source);
 }
 
 fn scan_claude_json(path: &Path, acc: &mut Accumulator) {
@@ -1741,7 +1766,7 @@ fn composite_group_id(file: &Path, group_name: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Client scanners for Tower, Fork, Conductor, T3 Code, Orca, and Sublime Merge
+// Client scanners for Tower, Fork, Conductor, T3 Code, and Sublime Merge
 // project files (all read-only and size-bounded)
 // ---------------------------------------------------------------------------
 
@@ -1866,12 +1891,13 @@ impl PlistValue {
 }
 
 fn decode_xml_entities(input: &str) -> String {
+    // `&amp;` last: `&amp;lt;` is the text `&lt;`.
     input
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 struct XmlPlistParser<'a> {
@@ -2193,62 +2219,18 @@ fn scan_conductor(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
 
 // --- 5. T3 Code ---
 
-fn scan_t3_code(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
-    let mut dirs = app_support_dirs(home, appdata, "t3-code", "t3-code", "t3-code");
-    dirs.push(home.join(".t3"));
-    dirs.push(home.join(".t3-code"));
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        for filename in [
-            "config.json",
-            "workspaces.json",
-            "projects.json",
-            "state.json",
-            "mcp.json",
-        ] {
-            let file = dir.join(filename);
-            if file.is_file() {
-                scan_generic_client_json(&file, "t3_code", acc);
-            }
-        }
-        for db_name in ["state.sqlite", "t3.db", "t3-code.db"] {
-            let db_path = dir.join(db_name);
-            if db_path.is_file() {
-                scan_sqlite_client_db(&db_path, "t3_code", acc);
-            }
-        }
-    }
-}
-
-// --- 6. Orca ---
-
-fn scan_orca(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
-    let mut dirs = app_support_dirs(home, appdata, "Orca", "orca", "Orca");
-    dirs.push(home.join(".orca"));
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        for filename in [
-            "config.json",
-            "workspaces.json",
-            "repositories.json",
-            "settings.json",
-            "mcp.json",
-        ] {
-            let file = dir.join(filename);
-            if file.is_file() {
-                scan_generic_client_json(&file, "orca", acc);
-            }
-        }
-        for db_name in ["orca.db", "state.db", "workspaces.sqlite"] {
-            let db_path = dir.join(db_name);
-            if db_path.is_file() {
-                scan_sqlite_client_db(&db_path, "orca", acc);
-            }
-        }
+/// Reads the projects T3 Code lists: the `projection_projects` table of the
+/// database that `docs/user/updating.md` in pingdotgg/t3code names. Its threads
+/// are in other tables, which are not read. Versions before 0.1.0 used the
+/// second name, and an update leaves that file behind.
+fn scan_t3_code(home: &Path, acc: &mut Accumulator) {
+    let data = home.join(".t3").join("userdata");
+    let database = ["statev2.sqlite", "state.sqlite"]
+        .iter()
+        .map(|name| data.join(name))
+        .find(|path| path.is_file());
+    if let Some(database) = database {
+        scan_sqlite_client_db(&database, "t3_code", acc);
     }
 }
 
@@ -2277,63 +2259,20 @@ fn scan_generic_client_json(path: &Path, source: &str, acc: &mut Accumulator) {
 }
 
 fn extract_mcp_servers_snake_or_array(val: &Value, source: &str, acc: &mut Accumulator) {
-    if let Some(servers) = val.get("mcp_servers") {
-        match servers {
-            Value::Object(map) => {
-                for (name, spec) in map {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
-                        || spec.get("enabled").and_then(Value::as_bool) == Some(false)
-                    {
-                        continue;
-                    }
-                    let command = spec
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .or_else(|| spec.get("url").and_then(Value::as_str))
-                        .unwrap_or_default();
-                    let args = spec
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    acc.push_mcp(name, command, args, source);
-                }
+    match val.get("mcp_servers") {
+        Some(Value::Object(map)) => {
+            for (name, spec) in map {
+                push_mcp_spec(name, spec, source, acc);
             }
-            Value::Array(arr) => {
-                for spec in arr {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
-                        || spec.get("enabled").and_then(Value::as_bool) == Some(false)
-                    {
-                        continue;
-                    }
-                    let Some(name) = spec.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let command = spec
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .or_else(|| spec.get("url").and_then(Value::as_str))
-                        .unwrap_or_default();
-                    let args = spec
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    acc.push_mcp(name, command, args, source);
-                }
-            }
-            _ => {}
         }
+        Some(Value::Array(specs)) => {
+            for spec in specs {
+                if let Some(name) = spec.get("name").and_then(Value::as_str) {
+                    push_mcp_spec(name, spec, source, acc);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2439,16 +2378,29 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
             return;
         }
     };
-    if meta.len() > MAX_IMPORT_FILE_BYTES {
+    if meta.len() > MAX_IMPORT_DB_BYTES {
         acc.push_warning_for(
             source,
             format!(
                 "{} exceeds {} bytes import cap",
                 path.display(),
-                MAX_IMPORT_FILE_BYTES
+                MAX_IMPORT_DB_BYTES
             ),
         );
         return;
+    }
+    // The database is opened as it is on disk, so that nothing is written beside
+    // it. What the app has only put in its write-ahead log is not in that.
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    if std::fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
+        acc.push_warning_for(
+            source,
+            format!(
+                "Recent changes in {} are not included. Quit the app that uses it, then preview again.",
+                path.display()
+            ),
+        );
     }
     let Ok(mut uri) = url::Url::from_file_path(path) else {
         acc.push_warning_for(
@@ -2498,12 +2450,18 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
         let cols = sqlite_table_columns(&conn, table);
         if matches!(
             lower.as_str(),
-            "repositories" | "repos" | "projects" | "workspaces"
+            "repositories" | "repos" | "projects" | "workspaces" | "projection_projects"
         ) {
-            let path_col = ["path", "root_path", "repo_path", "directory"]
-                .iter()
-                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
-                .copied();
+            let path_col = [
+                "path",
+                "root_path",
+                "repo_path",
+                "directory",
+                "workspace_root",
+            ]
+            .iter()
+            .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+            .copied();
             let Some(path_col) = path_col else {
                 continue;
             };
@@ -2516,15 +2474,24 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
                 .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
                 .copied();
 
+            let live = if cols
+                .iter()
+                .any(|col| col.eq_ignore_ascii_case("deleted_at"))
+            {
+                " WHERE \"deleted_at\" IS NULL"
+            } else {
+                ""
+            };
             let query = format!(
-                "SELECT \"{path_col}\", {}, {} FROM \"{}\" LIMIT 512",
+                "SELECT \"{path_col}\", {}, {} FROM \"{}\"{live} LIMIT {}",
                 name_col
                     .map(|c| format!("\"{c}\""))
                     .unwrap_or_else(|| "NULL".to_owned()),
                 group_col
                     .map(|c| format!("\"{c}\""))
                     .unwrap_or_else(|| "NULL".to_owned()),
-                table.replace('"', "\"\"")
+                table.replace('"', "\"\""),
+                MAX_IMPORT_DB_ROWS + 1
             );
             if let Ok(mut stmt) = conn.prepare(&query) {
                 if let Ok(rows) = stmt.query_map([], |row| {
@@ -2534,7 +2501,17 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
                         row.get::<_, Option<String>>(2)?,
                     ))
                 }) {
-                    for row in rows.flatten() {
+                    for (index, row) in rows.flatten().enumerate() {
+                        if index == MAX_IMPORT_DB_ROWS {
+                            acc.push_warning_for(
+                                source,
+                                format!(
+                                    "Only the first {MAX_IMPORT_DB_ROWS} entries of {table} in {} are listed",
+                                    path.display()
+                                ),
+                            );
+                            break;
+                        }
                         if let Some(raw_path) = row.0 {
                             let gid = row.2.as_deref().map(|g| composite_group_id(path, g));
                             acc.push_repo(
@@ -3034,7 +3011,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_all_seven_new_clients_read_only_with_groups_and_mcps() {
+    fn scans_the_added_clients_read_only_with_groups_and_mcps() {
         let home = tempfile::tempdir().unwrap();
         let repos = tempfile::tempdir().unwrap();
         let repo_tower = repos.path().join("tower-repo");
@@ -3042,15 +3019,7 @@ mod tests {
         let repo_smerge = repos.path().join("smerge-repo");
         let repo_cond = repos.path().join("conductor-repo");
         let repo_t3 = repos.path().join("t3-repo");
-        let repo_orca = repos.path().join("orca-repo");
-        for r in [
-            &repo_tower,
-            &repo_fork,
-            &repo_smerge,
-            &repo_cond,
-            &repo_t3,
-            &repo_orca,
-        ] {
+        for r in [&repo_tower, &repo_fork, &repo_smerge, &repo_cond, &repo_t3] {
             std::fs::create_dir_all(r).unwrap();
         }
         let q = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
@@ -3140,38 +3109,52 @@ mod tests {
             .unwrap();
         }
         let cond_db_bytes = std::fs::read(&cond_db).unwrap();
-
-        // 6. T3 Code JSON with repo + mcpServers
-        let t3_dir = home.path().join(".t3-code");
-        std::fs::create_dir_all(&t3_dir).unwrap();
-        let t3_json = format!(
-            r#"{{
-                "workspaces": [{{ "name": "T3Group", "repositories": [{{ "path": {}, "name": "T3Repo" }}] }}],
-                "mcpServers": {{ "t3-tools": {{ "command": "t3-mcp", "args": ["--stdio"] }} }}
-            }}"#,
-            q(&repo_t3)
-        );
-        std::fs::write(t3_dir.join("config.json"), &t3_json).unwrap();
-
-        // 7. Orca JSON with repo + mcp_servers array
-        let orca_dir = home.path().join(".orca");
-        std::fs::create_dir_all(&orca_dir).unwrap();
-        let orca_json = format!(
-            r#"{{
-                "repositories": [{{ "path": {}, "name": "OrcaRepo", "workspace": "Ocean" }}],
-                "mcp_servers": [{{ "name": "orca-srv", "command": "orca-mcp", "args": ["serve"] }}]
-            }}"#,
-            q(&repo_orca)
-        );
-        std::fs::write(orca_dir.join("config.json"), &orca_json).unwrap();
-
-        let preview = preview_workspace_imports_with_roots(
-            Some(home.path()),
-            None,
-            ImportSourceFilter::All,
-            None,
+        std::fs::write(
+            cond_dir.join("mcp.json"),
+            r#"{ "mcp_servers": [{ "name": "cond-listed", "command": "listed-mcp", "args": ["serve"] }] }"#,
         )
         .unwrap();
+
+        // 6. T3 Code: the table and names that pingdotgg/t3code creates
+        let t3_dir = home.path().join(".t3/userdata");
+        std::fs::create_dir_all(&t3_dir).unwrap();
+        {
+            let conn = Connection::open(t3_dir.join("statev2.sqlite")).unwrap();
+            conn.execute(
+                "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL, deleted_at TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects VALUES ('1', 'T3Repo', ?1, NULL), ('2', 'Removed', '/code/removed', '2026-01-01')",
+                [repo_t3.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+
+        let scan = |filter| {
+            preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap()
+        };
+        let mut preview = scan(ImportSourceFilter::All);
+        // Opening the window scans `All`: these four wait until they are picked.
+        let asked = ["tower", "fork", "conductor", "t3_code"];
+        assert!(!preview
+            .repositories
+            .iter()
+            .any(|r| asked.contains(&r.source.as_str())));
+        assert!(!preview
+            .detected_clients
+            .iter()
+            .any(|c| asked.contains(&c.id.as_str())));
+        assert_eq!(preview.detected_clients.len(), 7);
+        for source in asked {
+            let picked = scan(ImportSourceFilter::parse(Some(source)).unwrap());
+            assert_eq!(picked.detected_clients.len(), 1, "{source}");
+            preview.repositories.extend(picked.repositories);
+            preview.mcp_servers.extend(picked.mcp_servers);
+            preview.warnings.extend(picked.warnings);
+            preview.detected_clients.extend(picked.detected_clients);
+        }
 
         assert!(
             preview.warnings.is_empty(),
@@ -3198,14 +3181,11 @@ mod tests {
             && r.name == "CondRepo"
             && r.group.as_deref() == Some("Agents")
             && r.exists));
-        assert!(preview.repositories.iter().any(|r| r.source == "t3_code"
-            && r.name == "T3Repo"
-            && r.group.as_deref() == Some("T3Group")
-            && r.exists));
-        assert!(preview.repositories.iter().any(|r| r.source == "orca"
-            && r.name == "OrcaRepo"
-            && r.group.as_deref() == Some("Ocean")
-            && r.exists));
+        assert!(preview
+            .repositories
+            .iter()
+            .any(|r| r.source == "t3_code" && r.name == "T3Repo" && r.exists));
+        assert!(!preview.repositories.iter().any(|r| r.name == "Removed"));
 
         // Verify MCP discovery and redaction
         let cond_mcp = preview
@@ -3228,14 +3208,9 @@ mod tests {
         assert!(preview
             .mcp_servers
             .iter()
-            .any(|m| m.source == "t3_code" && m.name == "t3-tools"));
-        assert!(preview
-            .mcp_servers
-            .iter()
-            .any(|m| m.source == "orca" && m.name == "orca-srv"));
+            .any(|m| m.source == "conductor" && m.name == "cond-listed"));
 
-        // Verify detected_clients covers all 12 clients
-        assert_eq!(preview.detected_clients.len(), 12);
+        // Every tool with something to read is marked detected
         for id in [
             "tower",
             "fork",
@@ -3243,7 +3218,6 @@ mod tests {
             "github_desktop",
             "conductor",
             "t3_code",
-            "orca",
         ] {
             assert!(
                 preview
@@ -3282,36 +3256,28 @@ mod tests {
         std::fs::create_dir_all(&fork_dir).unwrap();
         std::fs::write(fork_dir.join("repositories.json"), "{ invalid json").unwrap();
 
-        // Oversized (> 4 MiB) Orca config
-        let orca_dir = home.path().join(".orca");
-        std::fs::create_dir_all(&orca_dir).unwrap();
-        let big = vec![b' '; (MAX_IMPORT_FILE_BYTES as usize) + 64];
-        std::fs::write(orca_dir.join("config.json"), &big).unwrap();
-
-        // Malformed Conductor SQLite
+        // Malformed Conductor SQLite, and an oversized config
         let cond_dir = home.path().join(".conductor");
         std::fs::create_dir_all(&cond_dir).unwrap();
         std::fs::write(cond_dir.join("conductor.db"), b"not a sqlite file").unwrap();
+        let big = vec![b' '; (MAX_IMPORT_FILE_BYTES as usize) + 64];
+        std::fs::write(cond_dir.join("config.json"), &big).unwrap();
 
-        let preview = preview_workspace_imports_with_roots(
-            Some(home.path()),
-            None,
-            ImportSourceFilter::All,
-            None,
-        )
-        .unwrap();
+        let mut warnings = Vec::new();
+        for source in ["all", "tower", "fork", "conductor"] {
+            let filter = ImportSourceFilter::parse(Some(source)).unwrap();
+            let found = preview_workspace_imports_with_roots(Some(home.path()), None, filter, None)
+                .unwrap();
+            warnings.extend(found.warnings);
+        }
 
-        assert!(preview.warnings.iter().any(|w| w.contains("binary plist")));
-        assert!(preview
-            .warnings
+        assert!(warnings.iter().any(|w| w.contains("binary plist")));
+        assert!(warnings
             .iter()
             .any(|w| w.contains("Could not read GitHub Desktop's repository list")));
-        assert!(preview
-            .warnings
-            .iter()
-            .any(|w| w.contains("Could not parse")));
-        assert!(preview.warnings.iter().any(|w| w.contains("import cap")));
-        assert!(preview.warnings.iter().any(|w| w.contains("SQLite")));
+        assert!(warnings.iter().any(|w| w.contains("Could not parse")));
+        assert!(warnings.iter().any(|w| w.contains("import cap")));
+        assert!(warnings.iter().any(|w| w.contains("SQLite")));
     }
 
     #[test]
@@ -3378,16 +3344,16 @@ mod tests {
                         "--api-key".to_owned(),
                         "sk-proj-secret1234567890abcdef".to_owned(),
                     ],
-                    source: "t3_code".to_owned(),
+                    source: "codex".to_owned(),
                     on_conflict: McpConflictPolicy::Skip,
                 },
                 // Redacted entry succeeds
                 McpImportItem {
-                    name: "clean-orca".to_owned(),
+                    name: "clean-fork".to_owned(),
                     target_name: None,
-                    command: "orca-mcp".to_owned(),
+                    command: "clean-mcp".to_owned(),
                     args: vec!["--stdio".to_owned()],
-                    source: "orca".to_owned(),
+                    source: "fork".to_owned(),
                     on_conflict: McpConflictPolicy::Skip,
                 },
             ],
@@ -3395,7 +3361,7 @@ mod tests {
 
         assert_eq!(imported.len(), 2, "{imported:?}");
         assert_eq!(imported[0].name, "waylode-codex");
-        assert_eq!(imported[1].name, "clean-orca");
+        assert_eq!(imported[1].name, "clean-fork");
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].name, "waylode");
         assert_eq!(failed.len(), 1);
@@ -3403,5 +3369,109 @@ mod tests {
         assert!(failed[0].error.contains("raw credential"));
         // Original "waylode" entry was NOT overwritten
         assert_eq!(store[0].command, "waylode-mcp");
+    }
+
+    #[test]
+    fn a_database_in_use_says_recent_changes_are_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&data).unwrap();
+        let old = data.join("state.sqlite");
+        let write = |file: &Path, folder: &str| {
+            let conn = Connection::open(file).unwrap();
+            conn.execute(
+                "CREATE TABLE projection_projects (title TEXT, workspace_root TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_projects VALUES ('Project', ?1)",
+                [folder],
+            )
+            .unwrap();
+        };
+        write(&old, "/code/old");
+        let scan = || {
+            preview_workspace_imports_with_roots(
+                Some(home.path()),
+                None,
+                ImportSourceFilter::T3Code,
+                None,
+            )
+            .unwrap()
+        };
+        let found = scan();
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        assert_eq!(found.repositories[0].path, "/code/old");
+
+        let new = data.join("statev2.sqlite");
+        write(&new, "/code/new");
+        std::fs::write(data.join("statev2.sqlite-wal"), b"not empty").unwrap();
+        let found = scan();
+        assert_eq!(found.repositories.len(), 1, "the newer file replaces it");
+        assert_eq!(found.repositories[0].path, "/code/new");
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("Recent changes"));
+        assert_eq!(found.detected_clients[0].warnings, 1);
+    }
+
+    #[test]
+    fn a_database_with_too_many_entries_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("many.sqlite");
+        {
+            let mut conn = Connection::open(&file).unwrap();
+            conn.execute("CREATE TABLE projects (path TEXT)", [])
+                .unwrap();
+            let batch = conn.transaction().unwrap();
+            for index in 0..=MAX_IMPORT_DB_ROWS {
+                batch
+                    .execute(
+                        "INSERT INTO projects VALUES (?1)",
+                        [format!("/code/{index}")],
+                    )
+                    .unwrap();
+            }
+            batch.commit().unwrap();
+        }
+        let found =
+            preview_workspace_imports_with_roots(None, None, ImportSourceFilter::All, Some(&file))
+                .unwrap();
+        assert_eq!(found.repositories.len(), MAX_IMPORT_DB_ROWS);
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("Only the first"));
+    }
+
+    #[test]
+    fn a_named_file_gets_its_source_from_its_own_folder_only() {
+        let source = |path: &str| infer_custom_source(Path::new(path));
+        for unrelated in [
+            "/home/me/Code/x/.mcp.json",
+            "/home/me/fork/x/.mcp.json",
+            "/home/me/fork/.mcp.json",
+            "/home/me/tower/github/mcp.json",
+            "/home/me/userdata/state.sqlite",
+        ] {
+            assert_eq!(source(unrelated), None, "{unrelated}");
+        }
+        assert_eq!(source("/home/me/.cursor/mcp.json"), Some("cursor"));
+        assert_eq!(
+            source("/home/me/.config/Fork/repositories.json"),
+            Some("fork")
+        );
+        assert_eq!(source("/home/me/.conductor/mcp.json"), Some("conductor"));
+        assert_eq!(
+            source("/home/me/.t3/userdata/state.sqlite"),
+            Some("t3_code")
+        );
+        assert_eq!(source("/backup/statev2.sqlite"), Some("t3_code"));
+    }
+
+    #[test]
+    fn an_escaped_entity_in_a_plist_is_decoded_once() {
+        assert_eq!(
+            decode_xml_entities("a &amp;lt; b &lt; c &amp; d"),
+            "a &lt; b < c & d"
+        );
     }
 }

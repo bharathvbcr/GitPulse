@@ -30,8 +30,15 @@ export interface ImportSourceOption {
   label: string;
 }
 
+/**
+ * "All sources" leaves these out, and the host decides that
+ * (`ImportSourceFilter::only_when_picked` in importers.rs).
+ */
+export const PICKED_SOURCES_NOTE =
+  "Tower, Fork, Conductor and T3 Code are read only when you pick them. Their import has not been tried on real files yet.";
+
 export const IMPORT_SOURCE_OPTIONS: readonly ImportSourceOption[] = [
-  { value: "", label: "All sources (12 clients)" },
+  { value: "", label: "All sources (7 tools)" },
   { value: "cursor", label: "Cursor" },
   { value: "vscode", label: "VS Code (.code-workspace)" },
   { value: "gitkraken", label: "GitKraken" },
@@ -43,7 +50,6 @@ export const IMPORT_SOURCE_OPTIONS: readonly ImportSourceOption[] = [
   { value: "github_desktop", label: "GitHub Desktop" },
   { value: "conductor", label: "Conductor" },
   { value: "t3_code", label: "T3 Code" },
-  { value: "orca", label: "Orca" },
 ] as const;
 
 export interface McpConflictOverride {

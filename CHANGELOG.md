@@ -24,6 +24,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Agents that start agents.** Waylode tells you when an agent starts another one,
   by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
   Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Import in four steps.** **Settings → Workspace & MCP Importer** now goes through
+  sources, repositories, MCP servers and a receipt. Tower, Fork, Conductor and T3 Code
+  are new sources; Waylode reads them only when you pick one, and their import has not
+  been tried on real files yet. MCP definitions you select are only stored in
+  `tools.json`: Waylode does not start them or pass them to an agent. Values that look
+  like credentials are masked in the preview and refused when saving.
 - **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
   agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
   2 levels deep, and automatic verification to 3 checks for one card.

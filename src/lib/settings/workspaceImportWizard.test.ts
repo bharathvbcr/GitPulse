@@ -7,6 +7,7 @@ import {
   detectMcpConflicts,
   IMPORT_SOURCE_OPTIONS,
   mcpEntryKey,
+  PICKED_SOURCES_NOTE,
   suggestedMcpRename,
   WIZARD_STEPS,
 } from "./workspaceImportWizard";
@@ -14,7 +15,7 @@ import type { ImportedMcpEntry } from "./platformOps";
 import type { ImportRow } from "./workspaceImportRun";
 
 describe("workspaceImportWizard", () => {
-  it("exposes all four wizard steps and all twelve clients", () => {
+  it("exposes all four wizard steps and all eleven clients", () => {
     expect(WIZARD_STEPS.map((s) => s.step)).toEqual([1, 2, 3, 4]);
     const values = IMPORT_SOURCE_OPTIONS.map((o) => o.value);
     for (const expected of [
@@ -29,17 +30,19 @@ describe("workspaceImportWizard", () => {
       "github_desktop",
       "conductor",
       "t3_code",
-      "orca",
     ]) {
       expect(values).toContain(expected);
     }
+    // Its list has no reader yet, so it is not offered.
+    expect(values).not.toContain("orca");
+    expect(PICKED_SOURCES_NOTE).toContain("only when you pick them");
   });
 
   it("detects existing and in-batch MCP name conflicts and defaults to skip", () => {
     const mcps: ImportedMcpEntry[] = [
       { name: "waylode", command: "waylode-mcp", args: ["--stdio"], source: "cursor", redacted: false },
       { name: "devmap", command: "devmap", args: ["mcp"], source: "claude_code", redacted: false },
-      { name: "devmap", command: "devmap", args: ["mcp"], source: "orca", redacted: true },
+      { name: "devmap", command: "devmap", args: ["mcp"], source: "codex", redacted: true },
     ];
     const selected = new Set(mcps.map(mcpEntryKey));
     const conflicts = detectMcpConflicts(mcps, selected, ["waylode"], {});
