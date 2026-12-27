@@ -29,8 +29,10 @@
     filterDockAgentsByStatus,
     gatePostureBadge,
     groupDockAgentsByRepo,
+    guardCoverageTooltip,
     isDockAgentRunning,
     isolationReducedBadge,
+    providerGuardCoverage,
     sortDockTriageRows,
     type DockAgentFilter,
     type DockAgentRow,
@@ -316,6 +318,21 @@
             {@const gate = gatePostureBadge(row.launcher)}
             {#if gate}
               <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title} data-testid="dock-agent-no-gate">{gate.label}</span>
+            {/if}
+          {/if}
+          {#if providerGuardCoverage(row.launcher)}
+            {@const coverage = providerGuardCoverage(row.launcher)}
+            {#if coverage}
+              {@const fullGuards = coverage.loadAdmission === "active" && coverage.commandGate === "active" && coverage.preEditCollision === "active"}
+              <span
+                class="gp-chip shrink-0"
+                data-tone={fullGuards ? "ok" : "warn"}
+                data-kind="label"
+                title={guardCoverageTooltip(coverage)}
+                data-testid="dock-agent-guard-status"
+              >
+                {fullGuards ? "Guarded" : "Partial guards"}
+              </span>
             {/if}
           {/if}
           {#if isolationReducedBadge(row.isolation)}

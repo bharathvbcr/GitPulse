@@ -133,6 +133,12 @@ pub struct AgentDefaults {
     /// at runtime. Absent means the launcher's `models` entry, unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    /// User-defined command deny rules evaluated by `waylode-hook command-gate`
+    /// and Mavi's approval gate ahead of Manvi's posture/allowlist demotion.
+    /// Each rule blocks matching commands in every posture, even when no task
+    /// scope is bound. Supports exact/prefix commands and `*` wildcards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_deny_rules: Vec<String>,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -182,6 +188,40 @@ impl ModelChoice {
 
 /// The most launchers a model map may name; there are four today.
 const MAX_MODEL_ENTRIES: usize = 16;
+
+/// Bounds on user-defined command deny rules stored in `tools.json`.
+pub const MAX_COMMAND_DENY_RULES: usize = 128;
+pub const MAX_COMMAND_DENY_RULE_LEN: usize = 512;
+
+/// Normalizes and validates user-defined command deny rules: trimmed, non-empty,
+/// free of ASCII control characters, bounded in count and length, and deduplicated
+/// in insertion order.
+pub fn canonical_command_deny_rules(rules: &[String]) -> Result<Vec<String>, String> {
+    if rules.len() > MAX_COMMAND_DENY_RULES {
+        return Err(format!(
+            "Too many command deny rules (at most {MAX_COMMAND_DENY_RULES})"
+        ));
+    }
+    let mut out = Vec::with_capacity(rules.len());
+    for raw in rules {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Command deny rules cannot be empty".into());
+        }
+        if trimmed.len() > MAX_COMMAND_DENY_RULE_LEN {
+            return Err(format!(
+                "Command deny rule exceeds {MAX_COMMAND_DENY_RULE_LEN} bytes"
+            ));
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("Command deny rules cannot contain control characters".into());
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
 
 /// Terminal sessions open at once when nothing is stored.
 pub const DEFAULT_TERMINAL_SESSIONS: u32 = crate::terminal::DEFAULT_PTY_SESSIONS as u32;
@@ -299,6 +339,7 @@ impl AgentDefaults {
         for (launcher, choice) in &self.commit_models {
             crate::workbench::terminal_command::validate_model_choice(launcher, choice)?;
         }
+        canonical_command_deny_rules(&self.command_deny_rules)?;
         Ok(())
     }
 
@@ -393,6 +434,8 @@ pub struct StoredAgentLaunch {
     pub models: std::collections::BTreeMap<String, ModelChoice>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_deny_rules: Vec<String>,
 }
 
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
@@ -472,6 +515,7 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
             allow_agent_shell_reads: field(&fields, "allow_agent_shell_reads"),
             models: lenient_models("models", fields.get("models")),
             commit_models: lenient_models("commit_models", fields.get("commit_models")),
+            command_deny_rules: field(&fields, "command_deny_rules").unwrap_or_default(),
         })
     }
 }
@@ -5552,6 +5596,27 @@ pub fn agent_defaults() -> AgentDefaults {
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
+        command_deny_rules: cfg
+            .agent_launch
+            .command_deny_rules
+            .into_iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_COMMAND_DENY_RULE_LEN
+                    || trimmed.chars().any(|c| c.is_control())
+                {
+                    log::warn!(
+                        target: "tool_config",
+                        "ignoring invalid stored command_deny_rule"
+                    );
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+            .take(MAX_COMMAND_DENY_RULES)
+            .collect(),
         extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
@@ -5638,6 +5703,7 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         Some(sources) => canonical_setting_sources(sources)?,
         None => None,
     };
+    let command_deny_rules = canonical_command_deny_rules(&next.command_deny_rules)?;
     update(|cfg| {
         let preserved_extra = if next.extra.is_empty() {
             std::mem::take(&mut cfg.agent_defaults.extra)
@@ -5656,9 +5722,15 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             allow_agent_shell_reads: next.allow_agent_shell_reads,
             models: replace_models(&cfg.agent_launch.models, next.models),
             commit_models: replace_models(&cfg.agent_launch.commit_models, next.commit_models),
+            command_deny_rules,
         };
         Ok(())
     })
+}
+
+/// Returns the user-configured command deny rules from `tools.json`.
+pub fn command_deny_rules() -> Vec<String> {
+    agent_defaults().command_deny_rules
 }
 
 pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {

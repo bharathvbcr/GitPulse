@@ -115,12 +115,16 @@ pub enum IpcErrorKind {
     /// A worktree was kept because the repository's `pre_remove` hook failed.
     /// The Worktrees panel offers to remove it anyway, which only force does.
     PreRemoveHookFailed,
+    /// An agent launch was refused by the host load governor under memory or
+    /// host pressure (`sysload::REFUSAL_CODE`). The frontend offers Retry and
+    /// a human-only "Admit anyway" backed by the native confirmation dialog.
+    HostPressure,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -138,6 +142,7 @@ impl IpcErrorKind {
         Self::RemoteCancelled,
         Self::NotAGitRepository,
         Self::PreRemoveHookFailed,
+        Self::HostPressure,
     ];
 }
 

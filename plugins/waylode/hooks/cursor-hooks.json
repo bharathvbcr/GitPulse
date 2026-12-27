@@ -11,6 +11,11 @@
         "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|StrReplace)$",
         "command": "waylode-hook collision-guard",
         "timeout": 10
+      },
+      {
+        "matcher": "^(Shell|Bash|Terminal)$",
+        "command": "waylode-hook command-gate",
+        "timeout": 10
       }
     ],
     "postToolUse": [

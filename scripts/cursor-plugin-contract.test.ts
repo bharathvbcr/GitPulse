@@ -127,12 +127,17 @@ describe("Cursor peer-inbox push delivery", () => {
       expect(entries[0].timeout).toBeLessThanOrEqual(5);
     }
     const preTool = file.hooks.preToolUse;
-    expect(preTool).toHaveLength(1);
+    expect(preTool).toHaveLength(2);
     expect(preTool[0].command).toBe("waylode-hook collision-guard");
     expect(typeof preTool[0].matcher).toBe("string");
     expect(preTool[0].matcher).toContain("Write");
     expect(preTool[0].timeout).toBeGreaterThanOrEqual(10);
     expect(preTool[0].timeout).toBeLessThanOrEqual(60);
+    expect(preTool[1].command).toBe("waylode-hook command-gate");
+    expect(typeof preTool[1].matcher).toBe("string");
+    expect(preTool[1].matcher).toContain("Shell");
+    expect(preTool[1].timeout).toBeGreaterThanOrEqual(10);
+    expect(preTool[1].timeout).toBeLessThanOrEqual(60);
   });
 });
 
