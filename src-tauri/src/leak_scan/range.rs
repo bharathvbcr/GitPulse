@@ -124,6 +124,13 @@ pub enum PushRefs<'a> {
     Branch(Option<&'a str>),
     /// One tag, `refs/tags/<name>`.
     Tag(&'a str),
+    /// The notes commit `commit`, for a remote whose own notes ref is at
+    /// `remote_has`. Notes are tracked outside `refs/remotes/`, so the caller
+    /// says what the remote has.
+    Notes {
+        commit: &'a str,
+        remote_has: Option<&'a str>,
+    },
 }
 
 /// What a push would send, by object id: the commits reachable from
@@ -321,6 +328,12 @@ pub fn resolve_push(
             let pattern = format!("refs/tags/{tag}");
             ref_commits(repo, &[&pattern], &mut include, &mut non_commits, &mut tags)?;
         }
+        PushRefs::Notes { commit, .. } => {
+            named_commit(repo, commit, &mut include, &mut non_commits, &mut tags)?;
+            if include.is_empty() {
+                return Err(ScanFailure("git has no such commit of notes".into()));
+            }
+        }
         PushRefs::Branch(Some(branch)) => {
             named_commit(repo, branch, &mut include, &mut non_commits, &mut tags)?;
         }
@@ -400,6 +413,13 @@ pub fn resolve_push(
         {
             exclude.push(oid.to_string());
         }
+    }
+    if let PushRefs::Notes {
+        remote_has: Some(has),
+        ..
+    } = refs
+    {
+        exclude.push(has.to_string());
     }
     Ok(PushRange {
         remote,

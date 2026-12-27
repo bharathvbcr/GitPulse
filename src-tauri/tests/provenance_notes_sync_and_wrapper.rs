@@ -352,6 +352,142 @@ fn notes_rejection_on_remote_does_not_break_normal_branch_push() {
     );
 }
 
+fn verification(verdict: &str, verified_at: i64, details: Option<String>) -> VerificationNote {
+    VerificationNote {
+        verdict: verdict.to_string(),
+        verified_at,
+        checked_by: "ci".to_string(),
+        task_id: None,
+        details,
+        tree_oid: None,
+    }
+}
+
+/// Every version of the notes `remote` holds, history included.
+fn notes_on(remote: &Path) -> String {
+    git(remote, &["log", "-p", "--format=%H", "--glob=refs/notes/*"])
+}
+
+#[test]
+fn a_token_in_a_note_keeps_the_notes_back_and_not_the_branch() {
+    let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let a_path = clone_a.to_str().unwrap();
+    GitWriter::set_repo_config_value(a_path, PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true")
+        .expect("enable provenanceNotesSync");
+    git(
+        &clone_a,
+        &["commit", "-q", "--allow-empty", "-m", "feat: one"],
+    );
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+    let leaky = verification("failed", 10, Some(format!("curl -H {token}")));
+    write_verification_note(a_path, &sha, &leaky).expect("write note");
+
+    let output = GitWriter::push(a_path, Some("origin"), Some("main"), false)
+        .expect("the branch itself is clean");
+    assert!(
+        output.contains("refs/notes/gitpulse/verification was not sent"),
+        "the push must say the notes stayed here"
+    );
+    assert!(!output.contains(&token), "the warning shows the token");
+    assert_eq!(git(&bare, &["rev-parse", "main"]).trim(), sha);
+    assert_eq!(git(&bare, &["for-each-ref", "refs/notes"]), "");
+
+    // With the note corrected, what it said before is not sent either.
+    write_verification_note(a_path, &sha, &verification("failed", 11, None)).expect("correct it");
+    let report = GitWriter::sync_provenance_notes(a_path, None, NotesSyncDirection::Push)
+        .expect("sync push");
+    assert!(report.ok, "{report:?}");
+    let sent = notes_on(&bare);
+    assert!(sent.contains("\"verified_at\":11"), "{sent}");
+    assert!(!sent.contains(&token), "the replaced note was sent");
+    assert_eq!(
+        git(&clone_a, &["for-each-ref", "refs/gitpulse/outgoing-notes"]),
+        "",
+        "nothing is left behind"
+    );
+}
+
+#[test]
+fn a_transcript_path_stays_on_this_computer_and_a_second_sync_sends_nothing() {
+    let (_tmp, bare, clone_a, clone_b) = init_bare_and_two_clones();
+    let (a_path, b_path) = (clone_a.to_str().unwrap(), clone_b.to_str().unwrap());
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    let note = SessionEpisodeNote {
+        session_id: "sess-path".to_string(),
+        actor_kind: "claude".to_string(),
+        transcript_path: Some("/folder/of/someone/s.jsonl".to_string()),
+        created_at: 1_700_000_300,
+        summary: Some("work".to_string()),
+        attribution: Some("recorded".to_string()),
+        window_ms: None,
+    };
+    write_session_note(a_path, &sha, &note).expect("write session note");
+    let sync = |path: &str, direction| {
+        let report = GitWriter::sync_provenance_notes(path, None, direction).expect("sync");
+        assert!(report.ok, "{report:?}");
+        report.refs.iter().any(|outcome| outcome.pushed)
+    };
+    assert!(sync(a_path, NotesSyncDirection::Push));
+    assert!(!notes_on(&bare).contains("someone"), "the path was sent");
+    let tip = git(&bare, &["rev-parse", "refs/notes/gitpulse/sessions"]);
+
+    // The next sync merges the shared copy back in: the path is still known
+    // here, and there is nothing new to send.
+    assert!(!sync(a_path, NotesSyncDirection::Both));
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/notes/gitpulse/sessions"]),
+        tip
+    );
+    assert_eq!(read_session_note(a_path, &sha).unwrap(), Some(note));
+
+    sync(b_path, NotesSyncDirection::Fetch);
+    let theirs = read_session_note(b_path, &sha).unwrap().expect("shared");
+    assert_eq!(theirs.session_id, "sess-path");
+    assert_eq!(theirs.summary.as_deref(), Some("work"));
+    assert_eq!(theirs.transcript_path, None);
+}
+
+#[test]
+fn a_fetch_merges_notes_from_the_repositorys_own_remote_only() {
+    let (tmp, bare, clone_a, clone_b) = init_bare_and_two_clones();
+    let (a_path, b_path) = (clone_a.to_str().unwrap(), clone_b.to_str().unwrap());
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    let fork = tmp.path().join("fork.git");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            bare.to_str().unwrap(),
+            fork.to_str().unwrap(),
+        ],
+    );
+    for clone in [&clone_a, &clone_b] {
+        git(clone, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    }
+    write_verification_note(b_path, &sha, &verification("passed", 10, None)).expect("write note");
+    GitWriter::sync_provenance_notes(b_path, Some("fork"), NotesSyncDirection::Push)
+        .expect("push the note to the fork");
+    assert!(notes_on(&fork).contains("passed"));
+
+    GitWriter::set_repo_config_value(a_path, PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true")
+        .expect("enable provenanceNotesSync");
+    for remote in [None, Some("fork")] {
+        GitWriter::fetch(a_path, remote).expect("fetch");
+        assert_eq!(
+            read_verification_note(a_path, &sha).unwrap(),
+            None,
+            "a fetch of {remote:?} took the fork's word for a pass"
+        );
+    }
+    GitWriter::sync_provenance_notes(b_path, None, NotesSyncDirection::Push)
+        .expect("push the note to origin");
+    GitWriter::fetch(a_path, None).expect("fetch");
+    assert!(read_verification_note(a_path, &sha).unwrap().is_some());
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn cmd_pull_hydrates_waylode_session_trailers_into_session_notes() {

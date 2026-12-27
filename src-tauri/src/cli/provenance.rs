@@ -53,6 +53,14 @@ OPTIONS:
     --json                   Emit machine-readable JSON
     -h, --help               Print this help message
 
+NOTES SYNC:
+    Off unless `--notes-sync true` is set or `sync` is run. When on, each fetch from and
+    each branch push to the repository's own remote (the branch's upstream, else origin)
+    also syncs the notes there. The push is a second `git push`, so a pre-push hook runs
+    again. Notes are scanned for secrets first, and local transcript paths are left out.
+    Fetched notes count like your own: anyone who can push notes to that remote can say
+    that a commit passed.
+
 EXIT STATUS:
     0  the command succeeded (for inspect, the commit may still be unverified: see `verified`)
     1  failure

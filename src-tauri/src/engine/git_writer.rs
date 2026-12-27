@@ -17,7 +17,10 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
-use crate::engine::provenance::{write_session_note, SessionEpisodeNote, PROVENANCE_NOTES_REFS};
+use crate::engine::provenance::{
+    forget_outgoing_notes, outgoing_notes, write_session_note, SessionEpisodeNote,
+    PROVENANCE_NOTES_REFS,
+};
 use crate::engine::remote_error::explain as explain_remote_failure;
 use crate::engine::repo_op::OperationKind;
 use crate::engine::stash::{Made, PushError};
@@ -1571,6 +1574,17 @@ pub struct NotesSyncReport {
 }
 
 impl NotesSyncReport {
+    /// Notes that `notes_ref` was not synced, and why.
+    fn degrade(&mut self, notes_ref: &str, warning: String) {
+        self.ok = false;
+        if let Some(outcome) = self.refs.iter_mut().find(|o| o.notes_ref == notes_ref) {
+            outcome.warning.get_or_insert_with(|| warning.clone());
+        }
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
     /// Formats a concise non-fatal warning summary when degraded, or `None` when clean.
     pub fn warning_summary(&self) -> Option<String> {
         if self.warnings.is_empty() {
@@ -1825,7 +1839,19 @@ fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncRep
         warnings: Vec::new(),
     };
     let fetch_refspec = format!("+refs/notes/gitpulse/*:refs/notes/remotes/{remote}/gitpulse/*");
-    if let Err(err) = git_text_network(repo, &["fetch", "--no-tags", remote, &fetch_refspec]) {
+    // Pruned, so that notes the remote no longer has do not pass for sent. The
+    // refspec limits that to these notes; tags are kept whatever the config says.
+    if let Err(err) = git_text_network(
+        repo,
+        &[
+            "fetch",
+            "--prune",
+            "--no-prune-tags",
+            "--no-tags",
+            remote,
+            &fetch_refspec,
+        ],
+    ) {
         let msg = format!("failed to fetch provenance notes: {}", err.message());
         report.ok = false;
         report.warnings.push(msg.clone());
@@ -1842,10 +1868,7 @@ fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncRep
     }
 
     for notes_ref in PROVENANCE_NOTES_REFS {
-        let short = notes_ref
-            .strip_prefix("refs/notes/gitpulse/")
-            .unwrap_or(notes_ref);
-        let tracking_ref = format!("refs/notes/remotes/{remote}/gitpulse/{short}");
+        let tracking_ref = notes_tracking_ref(remote, notes_ref);
         let Some(remote_oid) = rev_parse_ref(repo, &tracking_ref) else {
             report.refs.push(NotesSyncRefOutcome {
                 notes_ref: notes_ref.to_string(),
@@ -1898,6 +1921,20 @@ fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncRep
     report
 }
 
+/// Where the last fetch from `remote` left its copy of `notes_ref`.
+fn notes_tracking_ref(remote: &str, notes_ref: &str) -> String {
+    let short = notes_ref
+        .strip_prefix("refs/notes/gitpulse/")
+        .unwrap_or(notes_ref);
+    format!("refs/notes/remotes/{remote}/gitpulse/{short}")
+}
+
+/// Sends the notes `remote` does not have, after merging the ones it has.
+///
+/// What is sent is prepared for it ([`outgoing_notes`]), scanned for secrets
+/// like any other push, and pushed by the id that was scanned. A finding keeps
+/// that ref back and leaves the branch push that came before it alone: no
+/// person was shown it, so nothing can let it through here.
 fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncReport {
     // Always fetch and union-merge remote notes before pushing so we never
     // force-push or drop concurrent notes written by teammates or CI.
@@ -1907,10 +1944,36 @@ fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncRepo
     let mut push_refs: Vec<&str> = Vec::new();
     let mut refspecs: Vec<String> = Vec::new();
     for notes_ref in PROVENANCE_NOTES_REFS {
-        if rev_parse_ref(repo, notes_ref).is_some() {
-            push_refs.push(notes_ref);
-            refspecs.push(format!("{notes_ref}:{notes_ref}"));
+        // Without the remote's notes merged in, git would refuse this ref.
+        if report
+            .refs
+            .iter()
+            .any(|outcome| outcome.notes_ref == notes_ref && outcome.warning.is_some())
+        {
+            continue;
         }
+        let remote_has = rev_parse_ref(repo, &notes_tracking_ref(remote, notes_ref));
+        let commit = match outgoing_notes(repo, notes_ref, remote_has.as_deref()) {
+            Ok(Some(commit)) => commit,
+            Ok(None) => continue,
+            Err(err) => {
+                let warning = format!("{notes_ref} was not sent: {}", err.message());
+                report.degrade(notes_ref, warning);
+                continue;
+            }
+        };
+        let refs = PushRefs::Notes {
+            commit: &commit,
+            remote_has: remote_has.as_deref(),
+        };
+        if let Err(err) = guard_pushed_secrets(repo, Some(remote), refs, SecretPolicy::Enforce) {
+            forget_outgoing_notes(repo, notes_ref);
+            let warning = format!("{notes_ref} was not sent: {}", err.message());
+            report.degrade(notes_ref, warning);
+            continue;
+        }
+        push_refs.push(notes_ref);
+        refspecs.push(format!("{commit}:{notes_ref}"));
     }
     if refspecs.is_empty() {
         return report;
@@ -1919,11 +1982,13 @@ fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncRepo
     let mut args: Vec<&str> = Vec::with_capacity(2 + refspecs.len());
     args.push("push");
     args.push(remote);
-    for spec in &refspecs {
-        args.push(spec.as_str());
-    }
+    args.extend(refspecs.iter().map(String::as_str));
 
-    match git_text_network(repo, &args) {
+    let sent = git_text_network(repo, &args);
+    for notes_ref in &push_refs {
+        forget_outgoing_notes(repo, notes_ref);
+    }
+    match sent {
         Ok(_) => {
             for outcome in &mut report.refs {
                 if push_refs.contains(&outcome.notes_ref.as_str()) {
@@ -1932,17 +1997,58 @@ fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncRepo
             }
         }
         Err(err) => {
-            let msg = format!("failed to push provenance notes: {}", err.message());
-            report.ok = false;
-            report.warnings.push(msg.clone());
-            for outcome in &mut report.refs {
-                if push_refs.contains(&outcome.notes_ref.as_str()) && outcome.warning.is_none() {
-                    outcome.warning = Some(msg.clone());
-                }
+            let warning = format!("failed to push provenance notes: {}", err.message());
+            for notes_ref in push_refs {
+                report.degrade(notes_ref, warning.clone());
             }
         }
     }
     report
+}
+
+/// The remote a push that names none goes to, as git resolves it.
+fn default_push_remote(repo: &Path) -> Option<String> {
+    let branch = crate::engine::git_reader::head_branch(repo).ok()??;
+    let full = format!("refs/heads/{branch}");
+    let args = ["for-each-ref", "--format=%(push:remotename)", full.as_str()];
+    let named = git_text(repo, &args).ok()?.trim().to_string();
+    (!named.is_empty()).then_some(named)
+}
+
+/// The notes sync that goes with an app fetch or push, where the repository
+/// opted in. Only with the one remote the repository's notes belong to
+/// ([`resolve_notes_sync_remote`]), and only when the fetch or push itself went
+/// there: notes merged from any other configured remote would count as this
+/// repository's own. `went_to` is `None` for a fetch that named no remote.
+/// Whatever goes wrong is added to `output`; it never fails the caller.
+fn sync_notes_alongside(
+    repo: &Path,
+    went_to: Option<&str>,
+    sync: fn(&Path, &str) -> NotesSyncReport,
+    output: &mut String,
+) {
+    if !provenance_notes_sync_enabled(repo) {
+        return;
+    }
+    let warning = match resolve_notes_sync_remote(repo, None) {
+        Ok(home) if went_to.is_some_and(|remote| remote != home) => {
+            log::debug!(target: "provenance", "notes are synced with '{home}' only");
+            None
+        }
+        Ok(home) => sync(repo, &home).warning_summary(),
+        Err(err) => Some(format!(
+            "waylode: provenance notes sync warning: could not resolve remote: {}",
+            err.message()
+        )),
+    };
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&warning);
+        output.push('\n');
+    }
 }
 
 fn sanitize_trailer_value(raw: &str) -> String {
@@ -4789,23 +4895,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::fetch_argv(remote, options);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         let mut output = git_text_network(&repo, &args).map_err(explain_remote_failure)?;
-        if provenance_notes_sync_enabled(&repo) {
-            let remotes_to_sync: Vec<String> = match remote {
-                Some(r) => vec![r.to_string()],
-                None => list_configured_remotes(&repo),
-            };
-            for r in remotes_to_sync {
-                let report = sync_provenance_notes_fetch_locked(&repo, &r);
-                if let Some(warning) = report.warning_summary() {
-                    log::warn!("{warning}");
-                    if !output.is_empty() && !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    output.push_str(&warning);
-                    output.push('\n');
-                }
-            }
-        }
+        sync_notes_alongside(
+            &repo,
+            remote,
+            sync_provenance_notes_fetch_locked,
+            &mut output,
+        );
         Ok(output)
     }
 
@@ -5770,32 +5865,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut output = git_text_network(&repo, &refs).map_err(explain_remote_failure)?;
-        if provenance_notes_sync_enabled(&repo) {
-            match resolve_notes_sync_remote(&repo, repository) {
-                Ok(remote_name) => {
-                    let report = sync_provenance_notes_push_locked(&repo, &remote_name);
-                    if let Some(warning) = report.warning_summary() {
-                        log::warn!("{warning}");
-                        if !output.is_empty() && !output.ends_with('\n') {
-                            output.push('\n');
-                        }
-                        output.push_str(&warning);
-                        output.push('\n');
-                    }
-                }
-                Err(err) => {
-                    let warning = format!(
-                        "waylode: provenance notes sync warning: could not resolve remote: {}",
-                        err.message()
-                    );
-                    log::warn!("{warning}");
-                    if !output.is_empty() && !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    output.push_str(&warning);
-                    output.push('\n');
-                }
-            }
+        let went_to = repository
+            .map(str::to_string)
+            .or_else(|| default_push_remote(&repo));
+        // A push whose destination is not known sends no notes.
+        if let Some(went_to) = went_to {
+            sync_notes_alongside(
+                &repo,
+                Some(&went_to),
+                sync_provenance_notes_push_locked,
+                &mut output,
+            );
         }
         Ok(output)
     }

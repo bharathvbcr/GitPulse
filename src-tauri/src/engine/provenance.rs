@@ -339,20 +339,23 @@ fn read_note<T: StoredNote>(
 trait StoredNote: DeserializeOwned {
     /// What decides between them, the greater one winning: when it was written,
     /// then whether it is the one to believe at the same moment.
-    fn precedence(&self) -> (i64, bool);
+    fn precedence(&self) -> (i64, u8);
 }
 
 impl StoredNote for VerificationNote {
     /// At the same moment, what is not a full pass wins.
-    fn precedence(&self) -> (i64, bool) {
-        (self.verified_at, !self.passed_in_full())
+    fn precedence(&self) -> (i64, u8) {
+        (self.verified_at, u8::from(!self.passed_in_full()))
     }
 }
 
 impl StoredNote for SessionEpisodeNote {
-    /// At the same moment, a recorded session wins over a claimed one.
-    fn precedence(&self) -> (i64, bool) {
-        (self.created_at, !self.is_trailer_claim())
+    /// At the same moment, a recorded session wins over a claimed one, and then
+    /// the note that still names its transcript over the copy that was shared.
+    fn precedence(&self) -> (i64, u8) {
+        let recorded = u8::from(!self.is_trailer_claim());
+        let located = u8::from(self.transcript_path.is_some());
+        (self.created_at, 2 * recorded + located)
     }
 }
 
@@ -405,6 +408,213 @@ pub(crate) fn decode_session_note(
     bytes: &[u8],
 ) -> Result<Option<SessionEpisodeNote>, CommandError> {
     decode_note(SESSION_NOTES_REF, commit_sha, bytes)
+}
+
+/// Where [`outgoing_notes`] keeps the commit a push is about to send.
+const OUTGOING_NOTES_PREFIX: &str = "refs/gitpulse/outgoing-notes/";
+
+fn outgoing_notes_ref(notes_ref: &str) -> String {
+    let name = notes_ref.rsplit('/').next().unwrap_or(notes_ref);
+    format!("{OUTGOING_NOTES_PREFIX}{name}")
+}
+
+/// `line` without the path of a transcript on this computer, which names the
+/// person's folders and is of no use anywhere else.
+fn without_local_path(line: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(mut note))
+            if note
+                .get("transcript_path")
+                .is_some_and(|path| !path.is_null()) =>
+        {
+            note.insert("transcript_path".into(), serde_json::Value::Null);
+            serde_json::Value::Object(note).to_string()
+        }
+        _ => line.to_string(),
+    }
+}
+
+/// What of one note is shared. A note that several others were merged into
+/// keeps one line for each, sorted and without repeats, as the merge leaves
+/// them, so that a note already shared compares equal.
+fn shareable_note(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let whole = text.trim();
+    let is_json = |text: &str| serde_json::from_str::<serde_json::Value>(text).is_ok();
+    if is_json(whole) {
+        return without_local_path(whole);
+    }
+    let mut lines: Vec<String> = whole
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(without_local_path)
+        .collect();
+    if lines.iter().all(|line| is_json(line)) {
+        lines.sort();
+        lines.dedup();
+    }
+    lines.join("\n")
+}
+
+/// The note blob of every commit noted in the notes commit `tip`.
+fn note_blobs_at(repo: &Path, tip: &str) -> Result<HashMap<String, String>, CommandError> {
+    let listed = crate::engine::git_cli::git_text(repo, &["ls-tree", "-r", tip])?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            // Git spreads many notes over folders: `ab/cdef...` notes `abcdef...`.
+            let commit = path.replace('/', "");
+            let blob = meta.split(' ').nth(2)?;
+            is_object_id(&commit).then(|| (commit, blob.to_string()))
+        })
+        .collect())
+}
+
+/// Which of `shas` are commits this repository has.
+fn known_commits(
+    repo: &Path,
+    shas: &[&String],
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    let request: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
+    let run = crate::engine::git_cli::without_lazy_fetch(|| {
+        git_captured_with_stdin(
+            repo,
+            &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            request.as_bytes(),
+        )
+    })?
+    .require_complete("git cat-file")?;
+    if !run.success {
+        return Err(format!(
+            "git could not look up the noted commits: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit").map(str::to_string))
+        .collect())
+}
+
+/// Prepares what a push of `notes_ref` sends: one commit on top of
+/// `remote_has`, with the notes the remote does not have as they are here, and
+/// `None` when it has them all.
+///
+/// Never the local ref itself. Its history also holds every note that was
+/// replaced since, and its notes can name a transcript on this computer
+/// ([`without_local_path`]). Neither is changed here. A note on a commit this
+/// repository no longer has is not sent.
+///
+/// Call it with the repository lock held, and [`forget_outgoing_notes`] after.
+pub(crate) fn outgoing_notes(
+    repo: &Path,
+    notes_ref: &str,
+    remote_has: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    let Some(tip) = read_exact_ref(repo, notes_ref)? else {
+        return Ok(None);
+    };
+    let ours = note_blobs_at(repo, &tip)?;
+    let theirs = match remote_has {
+        Some(commit) => note_blobs_at(repo, commit)?,
+        None => HashMap::new(),
+    };
+    let mut changed: Vec<&String> = ours
+        .iter()
+        .filter(|(sha, blob)| theirs.get(*sha) != Some(*blob))
+        .map(|(sha, _)| sha)
+        .collect();
+    changed.sort();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let known = known_commits(repo, &changed)?;
+    changed.retain(|sha| known.contains(*sha));
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let wanted: Vec<String> = changed
+        .iter()
+        .flat_map(|sha| [ours.get(*sha), theirs.get(*sha)])
+        .flatten()
+        .cloned()
+        .collect();
+    let blobs = read_note_blobs(repo, &wanted);
+    let shareable = |blob: &String| match blobs.get(blob) {
+        Some(Ok(bytes)) => Ok(shareable_note(bytes)),
+        Some(Err(reason)) => Err(CommandError::from(format!(
+            "a note on {notes_ref} could not be read: {reason}"
+        ))),
+        None => Err(CommandError::from(format!(
+            "a note on {notes_ref} was not read"
+        ))),
+    };
+
+    let outgoing = outgoing_notes_ref(notes_ref);
+    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])
+        .unwrap_or_else(|_| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            format!("Waylode <waylode@local> {now} +0000")
+        });
+    let words = "Notes shared by Waylode\n";
+    let mut stream = format!(
+        "commit {outgoing}\ncommitter {}\ndata {}\n{words}",
+        committer.trim(),
+        words.len()
+    );
+    if let Some(parent) = remote_has {
+        stream.push_str(&format!("from {parent}\n"));
+    }
+    let mut written = 0usize;
+    for sha in changed {
+        let Some(blob) = ours.get(sha) else {
+            continue;
+        };
+        let note = shareable(blob)?;
+        // The remote may hold a note as someone wrote it by hand: only what
+        // would be sent is compared, and what it has is not rewritten.
+        if let Some(blob) = theirs.get(sha) {
+            if shareable(blob)? == note {
+                continue;
+            }
+        }
+        stream.push_str(&format!("N inline {sha}\ndata {}\n{note}\n", note.len()));
+        written += 1;
+    }
+    if written == 0 {
+        return Ok(None);
+    }
+    // `--force`: what an interrupted push left on the ref is replaced.
+    let run = git_captured_with_stdin(
+        repo,
+        &["fast-import", "--quiet", "--force", "--date-format=raw"],
+        stream.as_bytes(),
+    )?
+    .require_complete("git fast-import")?;
+    if !run.success {
+        return Err(format!(
+            "git fast-import of shared notes failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    match read_exact_ref(repo, &outgoing)? {
+        Some(commit) => Ok(Some(commit)),
+        None => Err("git fast-import left no commit of the shared notes".into()),
+    }
+}
+
+/// Lets go of what [`outgoing_notes`] prepared, sent or not.
+pub(crate) fn forget_outgoing_notes(repo: &Path, notes_ref: &str) {
+    let outgoing = outgoing_notes_ref(notes_ref);
+    if let Err(error) = git(repo, &["update-ref", "-d", &outgoing]) {
+        log::debug!(target: "provenance", "{outgoing} was not removed: {error:?}");
+    }
 }
 
 /// What [`read_note_blobs`] expects at each id it is asked for.
