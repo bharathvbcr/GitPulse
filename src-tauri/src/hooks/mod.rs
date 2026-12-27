@@ -2130,14 +2130,20 @@ pub const CHAT_THREAD: &str = "chat-thread";
 /// plugin, whose entry has no argument and does not follow Cursor's setting.
 pub const CURSOR_PLUGIN: &str = "cursor-plugin";
 
+/// Environment variable set to `"1"` by `AgentLaunchGuard` for unattended runs
+/// (Campaigns and Best-of-N lanes) so `collision-guard` turns `"ask"` collision
+/// decisions into fail-closed `"deny"` outcomes regardless of permission mode.
+pub const COLLISION_GUARD_UNATTENDED_ENV: &str = "WAYLODE_COLLISION_GUARD_UNATTENDED";
+
 /// The permission modes, as Claude Code sends them, in which a person approves
 /// steps and so can answer a question. A list of these and not of the others:
 /// a mode this build does not know is taken for one nobody is watching.
 pub(crate) const WATCHED_MODES: [&str; 4] = ["default", "manual", "acceptEdits", "plan"];
 
 /// Turns a collision question into a refusal in a chat thread whose mode lets
-/// the agent act without approval: a question there would wait for nobody, or
-/// under bypass be waived, and the edit would land on another agent's work.
+/// the agent act without approval (or in any unattended run marked via
+/// [`COLLISION_GUARD_UNATTENDED_ENV`]): a question there would wait for nobody,
+/// or under bypass be waived, and the edit would land on another agent's work.
 ///
 /// The refusal joins the enforced half, so [`under_bypass`] does not waive it.
 /// Terminal sessions, where a person sees the prompt, are not changed, and
@@ -2150,9 +2156,13 @@ fn refuse_unwatched(
     let asks = |specific: &HookSpecificOutput| {
         specific.permission_decision == Some(PermissionDecision::Ask)
     };
-    if !input.chat_thread
+    let unattended_env = std::env::var(COLLISION_GUARD_UNATTENDED_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let unwatched_chat =
+        input.chat_thread && !WATCHED_MODES.contains(&input.permission_mode.as_str());
+    if (!unattended_env && !unwatched_chat)
         || enforced.is_some()
-        || WATCHED_MODES.contains(&input.permission_mode.as_str())
         || !waivable.hook_specific_output.as_ref().is_some_and(asks)
     {
         return (waivable, enforced);
@@ -19181,5 +19191,58 @@ mod spend_gate_tests {
         )
         .unwrap();
         assert!(spend_gate(&call(&repo, "busy")).is_silent());
+    }
+}
+
+#[cfg(test)]
+mod unattended_collision_policy_tests {
+    use super::*;
+
+    #[test]
+    fn unattended_env_turns_ask_into_fail_closed_deny_outside_chat_thread() {
+        let serial = crate::test_support::env::env_serial();
+        let input = HookInput {
+            chat_thread: false,
+            permission_mode: "default".to_string(),
+            ..Default::default()
+        };
+        let make_ask = || HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: Some(PermissionDecision::Ask),
+                permission_decision_reason: Some("Another agent owns src/lib.rs".to_string()),
+                additional_context: None,
+            }),
+            system_message: None,
+        };
+
+        // Without the unattended env var, an interactive non-chat-thread hook stays `Ask`.
+        {
+            let _env =
+                crate::test_support::env::bind_env(&serial).remove(COLLISION_GUARD_UNATTENDED_ENV);
+            let (out, enforced) = refuse_unwatched(&input, make_ask(), None);
+            assert!(enforced.is_none());
+            assert_eq!(
+                out.hook_specific_output.unwrap().permission_decision,
+                Some(PermissionDecision::Ask)
+            );
+        }
+
+        // With `WAYLODE_COLLISION_GUARD_UNATTENDED=1`, `Ask` is escalated to fail-closed `Deny`.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(COLLISION_GUARD_UNATTENDED_ENV, "1");
+            let (out, enforced) = refuse_unwatched(&input, make_ask(), None);
+            assert!(enforced.is_none());
+            let specific = out.hook_specific_output.unwrap();
+            assert_eq!(specific.permission_decision, Some(PermissionDecision::Deny));
+            assert!(
+                specific
+                    .permission_decision_reason
+                    .unwrap_or_default()
+                    .contains("Waylode refused this edit"),
+                "expected fail-closed refusal reason"
+            );
+        }
     }
 }

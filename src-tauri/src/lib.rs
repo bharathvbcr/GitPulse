@@ -77,6 +77,7 @@ pub mod ipc_error;
 pub mod isolation;
 pub mod keybindings;
 pub mod lappi;
+pub mod launch_guard;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;

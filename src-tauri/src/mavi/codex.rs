@@ -559,6 +559,133 @@ pub fn translate_codex_notification(
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
 /// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
 pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
+    translate_codex_approval_with_warning(req, None)
+}
+
+/// Active local claim collision detected for a Codex `item/fileChange/requestApproval`
+/// or `applyPatchApproval` request before the write occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexClaimCollision {
+    pub path: String,
+    pub holders: Vec<String>,
+    pub message: String,
+}
+
+/// Extracts file paths from a Codex `item/fileChange/requestApproval` or
+/// `applyPatchApproval` approval request.
+fn extract_approval_file_paths(req: &CodexApprovalRequest) -> Vec<String> {
+    if !matches!(
+        req.method.as_str(),
+        "item/fileChange/requestApproval" | "applyPatchApproval"
+    ) {
+        return Vec::new();
+    }
+    let parsed = serde_json::from_str::<Value>(&req.canonical_bytes).unwrap_or(Value::Null);
+    let mut paths = extract_file_change_paths(&parsed);
+    if let Some(obj) = parsed
+        .get("fileChanges")
+        .or_else(|| parsed.get("changes"))
+        .and_then(Value::as_object)
+    {
+        for key in obj.keys() {
+            if !key.is_empty() && !paths.contains(key) {
+                paths.push(key.clone());
+            }
+        }
+    }
+    if let Some(arr) = parsed.get("fileChanges").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(p) = entry
+                .get("path")
+                .or_else(|| entry.get("file_path"))
+                .or_else(|| entry.get("filePath"))
+                .and_then(Value::as_str)
+            {
+                if !p.is_empty() && !paths.contains(&p.to_string()) {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Checks a Codex file-change approval request against local active claims in
+/// `repo_root` (`file-claims.jsonl` + `lanes/claims.json`) before the edit is
+/// approved.
+pub fn check_codex_file_change_claims(
+    repo_root: &std::path::Path,
+    req: &CodexApprovalRequest,
+    exclude_session_id: Option<&str>,
+) -> Option<CodexClaimCollision> {
+    use crate::insights::claims;
+
+    let candidate_paths = extract_approval_file_paths(req);
+    if candidate_paths.is_empty() {
+        return None;
+    }
+    let now = claims::now_ms();
+    let read = claims::read_unified(repo_root, now).ok()?;
+    if read.untrusted || read.rows.is_empty() {
+        return None;
+    }
+    let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    for raw_path in candidate_paths {
+        let rel = std::path::Path::new(&raw_path)
+            .strip_prefix(&repo_canon)
+            .or_else(|_| std::path::Path::new(&raw_path).strip_prefix(repo_root))
+            .ok()
+            .and_then(|p| p.to_str())
+            .unwrap_or(raw_path.as_str());
+        let wanted = claims::normalize_rel(rel).unwrap_or_else(|_| rel.to_string());
+        let mut holders: Vec<String> = Vec::new();
+        for claim in &read.rows {
+            if claim.path != wanted && claim.path != raw_path {
+                continue;
+            }
+            if let Some(excl) = exclude_session_id {
+                if !excl.is_empty() && claim.session_id.as_deref() == Some(excl) {
+                    continue;
+                }
+            }
+            let same_wt = std::fs::canonicalize(&claim.worktree)
+                .map(|c| c == repo_canon)
+                .unwrap_or_else(|_| std::path::Path::new(&claim.worktree) == repo_root);
+            // Ignore claims held by this same worktree unless another session or run owns them.
+            if same_wt && claim.session_id.is_none() && claim.run_id.is_none() {
+                continue;
+            }
+            let label = claim
+                .run_id
+                .as_ref()
+                .map(|r| format!("run:{r}"))
+                .or_else(|| claim.session_id.as_ref().map(|s| format!("session:{s}")))
+                .unwrap_or_else(|| claim.worktree.clone());
+            if !holders.contains(&label) {
+                holders.push(label);
+            }
+        }
+        if !holders.is_empty() {
+            let message = format!(
+                "Collision guard: '{wanted}' is actively claimed by {} — edit may conflict with another agent.",
+                holders.join(", ")
+            );
+            return Some(CodexClaimCollision {
+                path: wanted,
+                holders,
+                message,
+            });
+        }
+    }
+    None
+}
+
+/// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
+/// wire format, optionally attaching a pre-edit collision warning.
+pub fn translate_codex_approval_with_warning(
+    req: &CodexApprovalRequest,
+    collision_warning: Option<&str>,
+) -> String {
     let tool_name = match req.method.as_str() {
         "item/fileChange/requestApproval" | "applyPatchApproval" => "Edit",
         _ => "Bash",
@@ -585,6 +712,9 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
         .or_else(|| parsed_params.get("fileChanges"))
     {
         input["changes"] = changes.clone();
+    }
+    if let Some(warning) = collision_warning {
+        input["collision_warning"] = Value::String(warning.to_owned());
     }
 
     json!({
@@ -824,6 +954,8 @@ pub(crate) fn spawn_codex_driver(
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
+    collision_policy: crate::launch_guard::CollisionPolicy,
+    repo_root: std::path::PathBuf,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -914,9 +1046,57 @@ pub(crate) fn spawn_codex_driver(
 
             let appr_client = Arc::clone(&client);
             let appr_tx = msg_tx.clone();
+            let appr_repo_root = repo_root.clone();
             let appr_task = tokio::spawn(async move {
                 while let Some(req) = appr_client.next_approval_request().await {
-                    let line = translate_codex_approval(&req);
+                    let collision = if collision_policy
+                        != crate::launch_guard::CollisionPolicy::Disabled
+                    {
+                        check_codex_file_change_claims(&appr_repo_root, &req, None)
+                    } else {
+                        None
+                    };
+                    if let Some(hit) = &collision {
+                        if collision_policy
+                            == crate::launch_guard::CollisionPolicy::UnattendedFailClosed
+                        {
+                            let _ = appr_client
+                                .resolve_approval(
+                                    &req.item_id,
+                                    req.serial,
+                                    ApprovalDecisionKind::Deny,
+                                )
+                                .await;
+                            let notice = super::wire::synthetic(
+                                "mavi_notice",
+                                json!({
+                                    "code": crate::launch_guard::COLLISION_BLOCKED_CODE,
+                                    "text": format!(
+                                        "Waylode denied Codex edit to '{}' (unattended collision guard): {}",
+                                        hit.path, hit.message
+                                    ),
+                                }),
+                            );
+                            if appr_tx.send(super::session::Msg::Line(notice)).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let notice = super::wire::synthetic(
+                            "mavi_notice",
+                            json!({
+                                "code": crate::launch_guard::COLLISION_BLOCKED_CODE,
+                                "text": hit.message,
+                            }),
+                        );
+                        if appr_tx.send(super::session::Msg::Line(notice)).is_err() {
+                            return;
+                        }
+                    }
+                    let line = translate_codex_approval_with_warning(
+                        &req,
+                        collision.as_ref().map(|c| c.message.as_str()),
+                    );
                     if appr_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;
                     }
@@ -1760,5 +1940,79 @@ mod tests {
         assert_eq!(lines("starting up"), ["starting up"]);
         // A request only printed would replace the card of a real one.
         assert!(lines(r#"{"type":"control_request","request_id":"tc-9"}"#).is_empty());
+    }
+
+    #[test]
+    fn check_codex_file_change_claims_detects_other_session_and_ignores_self() {
+        use crate::insights::claims::{self, ClaimSource, FileClaim};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let other_wt = repo.join("wt-other");
+        std::fs::create_dir_all(&other_wt).unwrap();
+
+        let now = claims::now_ms();
+        let claim = FileClaim {
+            source: ClaimSource::Observed,
+            session_id: Some("sess-other".to_string()),
+            run_id: Some("run-other".to_string()),
+            path: "src/lib.rs".to_string(),
+            worktree: other_wt.to_string_lossy().into_owned(),
+            ts_ms: now,
+            cwd: None,
+            claimed_symbols: vec![],
+            file_symbols: std::collections::BTreeMap::new(),
+        };
+        claims::append_claim(
+            &repo,
+            &claim,
+            claims::DEFAULT_CAP,
+            claims::DEFAULT_TTL_MS,
+            now,
+        )
+        .unwrap();
+
+        let canonical_bytes = json!({
+            "changes": [
+                { "path": repo.join("src/lib.rs").to_string_lossy() }
+            ]
+        })
+        .to_string();
+        let approval = CodexApprovalRequest {
+            rpc_id: json!(7),
+            item_id: "fc-1".into(),
+            thread_id: "thr-self".into(),
+            turn_id: "turn-1".into(),
+            method: "item/fileChange/requestApproval".into(),
+            summary: "Edit src/lib.rs".into(),
+            canonical_bytes,
+            input_sha256: "abc123".into(),
+            serial: 1,
+        };
+
+        // Different session sees the collision.
+        let hit = check_codex_file_change_claims(&repo, &approval, Some("sess-self"))
+            .expect("expected active claim collision");
+        assert_eq!(hit.path, "src/lib.rs");
+        assert!(hit.holders.iter().any(|h| h.contains("run-other")));
+        assert!(hit.message.contains("src/lib.rs"));
+
+        // Same session is excluded.
+        assert!(check_codex_file_change_claims(&repo, &approval, Some("sess-other")).is_none());
+
+        // Interactive approval translation attaches `collision_warning` without breaking signal.
+        let line = translate_codex_approval_with_warning(&approval, Some(&hit.message));
+        let prep = wire::prepare(line.clone());
+        assert_eq!(
+            prep.signal,
+            Signal::PermissionRequest {
+                request_id: "fc-1".into()
+            }
+        );
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            parsed["request"]["input"]["collision_warning"].as_str(),
+            Some(hit.message.as_str())
+        );
     }
 }

@@ -1300,6 +1300,10 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    ///
+    /// Requires a [`crate::launch_guard::LaunchPermit`] minted by
+    /// `AgentLaunchGuard` so local Codex launches cannot bypass host-load
+    /// admission, preflight, or collision-guard wiring.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
@@ -1307,6 +1311,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        permit: &crate::launch_guard::LaunchPermit,
         emit: Emit,
         resumed: Option<String>,
         ties: ThreadTies,
@@ -1324,12 +1329,23 @@ impl Session {
             ctrl_tx,
             ties,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(
+            config,
+            model,
+            resumed,
+            permit.collision_policy(),
+            permit.trusted_repo().path().to_path_buf(),
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
     /// `guidance` goes with the first turn.
+    ///
+    /// Requires a [`crate::launch_guard::LaunchPermit`] minted by
+    /// `AgentLaunchGuard`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
@@ -1337,11 +1353,13 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        permit: &crate::launch_guard::LaunchPermit,
         cwd: String,
         guidance: Option<String>,
         emit: Emit,
         ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
+        let _ = permit;
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -7556,6 +7574,17 @@ done
             rpc_timeout: Duration::from_secs(5),
             ..CodexLaunchConfig::default_for_repo(&root)
         };
+        let permit =
+            crate::launch_guard::AgentLaunchGuard::admit(crate::launch_guard::LaunchGuardRequest {
+                repo_root: root.clone(),
+                provider: "codex".into(),
+                site: crate::sysload::Site::AgentSpawn,
+                preflight: None,
+                collision_policy: crate::launch_guard::CollisionPolicy::Interactive,
+                chat_thread: false,
+                hook_override: Some(crate::workbench::claude_hook::HookInjection::NotApplicable),
+            })
+            .unwrap();
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
             "mavi-codex-test".into(),
@@ -7565,6 +7594,7 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            &permit,
             emit,
             None,
             ThreadTies::default(),

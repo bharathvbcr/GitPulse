@@ -5300,12 +5300,16 @@ fn spawn_child_internal(
             crate::repository_trust::TrustedRepoRoot::require(&target_wt_root)
                 .map_err(|e| e.into_message())?
         };
-        let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
-            &launcher,
-            &target_trusted,
-            found_hook.binary(),
-        );
-        crate::workbench::terminal_command::merge_env_overrides(None, collision_env)
+        let permit = crate::launch_guard::AgentLaunchGuard::prepare_with_trusted_repo(
+            target_trusted,
+            launcher.clone(),
+            crate::launch_guard::CollisionPolicy::Interactive,
+            false,
+            Some(found_hook.clone()),
+            None,
+        )
+        .map_err(|e| e.message())?;
+        permit.apply_to_optional_env_map(None)
     } else {
         let mut shell_env = vec![(
             crate::terminal::shell_integration::AGENT_SHELL_ENV.to_owned(),
