@@ -3,6 +3,7 @@
 
 pub mod accessibility;
 pub mod actions;
+pub mod admission;
 pub mod awake;
 pub mod bridge_migration;
 pub mod confirm;
@@ -70,6 +71,8 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    /// What agents started by kickoffs, for the person's limits on it.
+    pub admission: std::sync::Arc<admission::AdmissionController>,
 }
 
 #[derive(Clone, Serialize)]
@@ -837,7 +840,19 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             surface,
             provider.as_deref().unwrap_or("claude"),
             kickoff_mode(mode),
-        );
+        )
+        .and_then(|start| {
+            admission_of(app)
+                .check(
+                    crate::tool_config::agent_starts().start_limits(),
+                    repo,
+                    task_id.as_deref(),
+                    start.caller_depth,
+                    std::time::Instant::now(),
+                )
+                .map_err(|refusal| limited(app, &refusal))
+                .map(|()| start)
+        });
         // `effective_mode` is what tells this answer from an older app's, which
         // takes the check for a message to an unknown peer.
         return Ok(match decided {
@@ -1165,6 +1180,23 @@ pub(crate) struct KickoffStart {
     held: bool,
     /// The new agent may do more than its caller.
     beyond: Option<crate::agent_start::Beyond>,
+    /// How many kickoffs deep the caller is ([`admission`]).
+    caller_depth: u32,
+}
+
+fn admission_of<R: Runtime>(app: &AppHandle<R>) -> std::sync::Arc<admission::AdmissionController> {
+    app.try_state::<DesktopState>()
+        .map(|desktop| desktop.admission.clone())
+        .unwrap_or_default()
+}
+
+/// Tells the person that a limit refused a kickoff, and returns what its agent
+/// is told.
+fn limited<R: Runtime>(app: &AppHandle<R>, refusal: &admission::Refusal) -> String {
+    if let Err(error) = deliver_to_main(app, admission::LIMITED_EVENT, refusal.clone(), false) {
+        log::warn!(target: "desktop", "could not announce a limited agent start: {error}");
+    }
+    refusal.to_string()
 }
 
 fn kickoff_mode(mode: &str) -> Option<&str> {
@@ -1230,6 +1262,7 @@ fn decide_kickoff<R: Runtime>(
     // What a kickoff that names no mode asks for.
     const KICKOFF_DEFAULT: &str = "edit";
     let hold = crate::tool_config::agent_starts().holds_to_caller();
+    let mut caller_depth = 0;
     let caller = if asker.session_id.is_some() || asker.token.is_some() {
         let proven = app
             .try_state::<crate::terminal::TerminalSessions>()
@@ -1243,7 +1276,12 @@ fn decide_kickoff<R: Runtime>(
                 )
             });
         match proven {
-            Ok(caller) => caller,
+            Ok(caller) => {
+                if let Some(id) = asker.session_id {
+                    caller_depth = admission_of(app).depth_of(id);
+                }
+                caller
+            }
             Err(why) if hold => return Err(format!("{}: {why}", agent_start::DENIED)),
             // A tab closed since, or one in another repository, could always
             // start a kickoff; only a held one must show who it is.
@@ -1273,6 +1311,7 @@ fn decide_kickoff<R: Runtime>(
             mode: requested.map(str::to_owned),
             held: false,
             beyond: starts_in.and_then(|mode| agent_start::compare(&caller, provider, mode)),
+            caller_depth,
         });
     }
     let decided = agent_start::resolve(requested, KICKOFF_DEFAULT, provider, &caller, true)?.mode;
@@ -1295,6 +1334,7 @@ fn decide_kickoff<R: Runtime>(
         mode: Some(mode),
         held: true,
         beyond: None,
+        caller_depth,
     })
 }
 
@@ -1310,18 +1350,8 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     task_id: Option<&str>,
     start: &KickoffStart,
 ) -> Result<serde_json::Value, String> {
-    let permission_mode = start.mode.as_deref();
     let mut answer = kickoff_on_surface(
-        app,
-        repo,
-        request_id,
-        mode,
-        provider,
-        branch,
-        prompt,
-        task_id,
-        permission_mode,
-        start.held,
+        app, repo, request_id, mode, provider, branch, prompt, task_id, start,
     )?;
     if let Some(beyond) = &start.beyond {
         announce_beyond_caller(app, beyond);
@@ -1340,9 +1370,21 @@ fn kickoff_on_surface<R: tauri::Runtime>(
     branch: Option<&str>,
     prompt: Option<&str>,
     task_id: Option<&str>,
-    permission_mode: Option<&str>,
-    held: bool,
+    start: &KickoffStart,
 ) -> Result<serde_json::Value, String> {
+    let permission_mode = start.mode.as_deref();
+    let limits = crate::tool_config::agent_starts().start_limits();
+    let admit = || {
+        admission_of(app)
+            .admit(
+                limits,
+                repo,
+                task_id,
+                start.caller_depth,
+                std::time::Instant::now(),
+            )
+            .map_err(|refusal| limited(app, &refusal))
+    };
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
@@ -1357,6 +1399,7 @@ fn kickoff_on_surface<R: tauri::Runtime>(
             // in `runs.prepare_managed`.
             let spend_notice = crate::insights::spend::gate_app_start(repo, "")
                 .map_err(|refusal| refusal.to_string())?;
+            let permit = admit()?;
             let mut payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
@@ -1366,8 +1409,12 @@ fn kickoff_on_surface<R: tauri::Runtime>(
                 "permission_mode": permission_mode,
                 "auto_wake": true,
             });
-            if held {
+            if start.held {
                 payload["hold_mode"] = serde_json::json!(true);
+            }
+            if let Some(permit) = &permit {
+                payload["kickoff_id"] =
+                    serde_json::json!(permit.tab_id(std::time::Instant::now())?);
             }
             let main_was_live = !should_queue_for_main(app);
             let outcome = if main_was_live {
@@ -1392,6 +1439,9 @@ fn kickoff_on_surface<R: tauri::Runtime>(
                 }
                 "queued_for_main_wake"
             };
+            if let Some(permit) = permit {
+                permit.keep();
+            }
             let mut answer = serde_json::json!({
                 "ok": true,
                 "spawn": "terminal",
@@ -1455,6 +1505,7 @@ fn kickoff_on_surface<R: tauri::Runtime>(
                 "repo_path": repo,
                 "worktree": !already_linked_wt,
             });
+            let permit = admit()?;
             let prepared = wb
                 .request_on(
                     crate::harness::HostRoute::tool(crate::harness::McpTool::KickoffAgent, false),
@@ -1507,6 +1558,9 @@ fn kickoff_on_surface<R: tauri::Runtime>(
                 },
             )
             .map_err(|e| format!("could not launch managed kickoff worker: {e}"))?;
+            if let Some(permit) = permit {
+                permit.keep();
+            }
             Ok(serde_json::json!({
                 "ok": true,
                 "spawn": "managed",
@@ -3058,6 +3112,11 @@ mod tests {
                     {
                         told.push(payload);
                     }
+                    hibernate::PendingMainEvent::Emit { event, payload }
+                        if event == admission::LIMITED_EVENT =>
+                    {
+                        told.push(payload);
+                    }
                     _ => {}
                 }
             }
@@ -3088,6 +3147,7 @@ mod tests {
         assert_eq!(kickoffs.len(), 1);
         assert_eq!(kickoffs[0]["permission_mode"], "edit");
         assert!(kickoffs[0].get("hold_mode").is_none(), "{}", kickoffs[0]);
+        assert!(kickoffs[0].get("kickoff_id").is_none(), "{}", kickoffs[0]);
         assert_eq!(told.len(), 1);
         assert_eq!(told[0]["caller_mode"], "inspect");
         assert_eq!(told[0]["mode"], "preapproved");
@@ -3161,6 +3221,61 @@ mod tests {
             .ask(Some("terminal"), "kickoff:inspect", bench.caller())
             .is_err());
         assert!(bench.drained().0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_kickoff_is_refused_by_the_depth_and_the_rate_the_app_counted() {
+        let bench = KickoffBench::new();
+        let limits = |numbers: &str| {
+            bench.set(&format!(
+                r#"{{"version":1,"agent_starts":{{"limits":true,{numbers}}}}}"#
+            ));
+        };
+        let kickoff = |surface: &str| bench.ask(Some(surface), "kickoff:inspect", bench.caller());
+        // Three starts nobody counts.
+        for _ in 0..3 {
+            kickoff("terminal").unwrap();
+        }
+        bench.drained();
+
+        limits(r#""per_minute":2,"depth":1"#);
+        kickoff("terminal").unwrap();
+        let (kickoffs, _) = bench.drained();
+        let id = kickoffs[0]["kickoff_id"].as_str().expect("a kickoff id");
+
+        // The session its tab starts is one deep, so it may start nothing more.
+        let desktop = bench.app.state::<DesktopState>();
+        desktop
+            .admission
+            .claim(id, bench.session, std::time::Instant::now());
+        let checked = bench
+            .ask(None, "kickoff-check:terminal:inspect", bench.caller())
+            .unwrap();
+        assert!(
+            checked["refusal"]
+                .as_str()
+                .is_some_and(|why| why.starts_with("kickoff_depth_exceeded: ")),
+            "{checked}"
+        );
+        for surface in ["terminal", "managed"] {
+            let refused = bench.ask(Some(surface), "kickoff:inspect", bench.caller());
+            // A managed kickoff names its task before it is counted.
+            assert!(refused.is_err(), "{surface}");
+        }
+        let (kickoffs, told) = bench.drained();
+        assert!(kickoffs.is_empty());
+        assert!(
+            told.iter().all(|told| told["setting"] == "depth") && !told.is_empty(),
+            "{told:?}"
+        );
+
+        limits(r#""per_minute":2,"depth":5"#);
+        kickoff("terminal").unwrap();
+        let refused = kickoff("terminal").unwrap_err();
+        assert!(refused.starts_with("kickoff_rate_limited: "), "{refused}");
+        bench.set(r#"{"version":1}"#);
+        kickoff("terminal").expect("the limits are off again");
     }
 
     /// The person's own default may be smaller than what the caller may start:

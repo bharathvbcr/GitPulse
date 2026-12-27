@@ -1954,6 +1954,18 @@ pub struct AgentStartSettings {
     /// Refuse an agent that starts one which may do more than it can.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_to_caller: bool,
+    /// Limit how many agents agents start, and how often a card is verified by
+    /// itself. The numbers below only count while this is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_per_card: Option<u32>,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1963,13 +1975,53 @@ pub struct AgentStartSettings {
     pub raw: Option<serde_json::Value>,
 }
 
+/// How many agents agents may start by a kickoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartLimits {
+    /// In any 60 seconds.
+    pub per_minute: u32,
+    /// For one task, since the app opened.
+    pub per_task: u32,
+    /// How many kickoffs deep an agent may be.
+    pub depth: u32,
+}
+
 impl AgentStartSettings {
+    // Mirrored by `agentStarts` in `externalTools.ts`.
+    const DEFAULT_PER_MINUTE: u32 = 6;
+    const DEFAULT_PER_TASK: u32 = 8;
+    const DEFAULT_DEPTH: u32 = 2;
+    const DEFAULT_CHECKS_PER_CARD: u32 = 3;
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
     pub fn holds_to_caller(&self) -> bool {
         self.unreadable || self.hold_to_caller
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.unreadable || self.limits
+    }
+
+    /// The limits in force on kickoffs; none unless they are on.
+    pub fn start_limits(&self) -> Option<StartLimits> {
+        let limit = |set: Option<u32>, default: u32| set.unwrap_or(default).clamp(1, 100);
+        self.is_limited().then(|| StartLimits {
+            per_minute: limit(self.per_minute, Self::DEFAULT_PER_MINUTE),
+            per_task: limit(self.per_task, Self::DEFAULT_PER_TASK),
+            depth: limit(self.depth, Self::DEFAULT_DEPTH),
+        })
+    }
+
+    /// How many automatic checks one card gets; no limit unless they are on.
+    pub fn check_limit(&self) -> Option<u32> {
+        self.is_limited().then(|| {
+            self.checks_per_card
+                .unwrap_or(Self::DEFAULT_CHECKS_PER_CARD)
+                .clamp(1, 100)
+        })
     }
 
     /// This block with what it amounts to spelled out, so that one key of a
@@ -1980,6 +2032,7 @@ impl AgentStartSettings {
         }
         Self {
             hold_to_caller: true,
+            limits: true,
             ..Self::default()
         }
     }
@@ -7354,6 +7407,24 @@ mod tests {
         ] {
             let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
             assert_eq!(cfg.agent_starts.holds_to_caller(), held, "{field}");
+        }
+        for (block, minute, checks) in [
+            (r#"{"per_minute":1,"checks_per_card":1}"#, None, None),
+            (r#"{"limits":false}"#, None, None),
+            (r#"{"limits":true}"#, Some(6), Some(3)),
+            (
+                r#"{"limits":true,"per_minute":0,"checks_per_card":9999}"#,
+                Some(1),
+                Some(100),
+            ),
+            // A block nobody can read has the limits on, at the usual numbers.
+            (r#"{"limits":true,"per_minute":"ten"}"#, Some(6), Some(3)),
+            (r#"{"limits":"no"}"#, Some(6), Some(3)),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1,"agent_starts":{block}}}"#)).unwrap();
+            let limits = cfg.agent_starts.start_limits();
+            assert_eq!(limits.map(|limits| limits.per_minute), minute, "{block}");
+            assert_eq!(cfg.agent_starts.check_limit(), checks, "{block}");
         }
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("agent_starts").is_none());

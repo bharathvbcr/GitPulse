@@ -39,7 +39,7 @@
     };
   });
 
-  async function choose(change: { hold_to_caller: boolean }) {
+  async function choose(change: { hold_to_caller: boolean } | { limits: boolean }) {
     if (!view) return;
     const base = view.config;
     busy = true;
@@ -64,6 +64,18 @@
   <p class="text-textMuted text-micro leading-snug mt-1">
     Off by default. On, an agent can't start another agent, by kickoff or in a terminal, that may do more than it can. An
     agent Waylode can't identify counts as Ask every time. Off, Waylode only tells you.
+  </p>
+  <SettingToggle
+    label="Limit how many agents agents can start"
+    disabled={busy || !view}
+    checked={starts.limited}
+    onchange={(next) => void choose({ limits: next })}
+  />
+  <p class="text-textMuted text-micro leading-snug mt-1">
+    Off by default. On: at most {starts.numbers.per_minute} a minute, {starts.numbers.per_task} for one task, {starts.numbers.depth}
+    {starts.numbers.depth === 1 ? "level" : "levels"} deep, and {starts.numbers.checks_per_card} automatic
+    {starts.numbers.checks_per_card === 1 ? "check" : "checks"} for one card, counted since Waylode opened. Agents in child
+    terminals have their own limits. Change the numbers in <code>tools.json</code>.
   </p>
   {#if starts.unreadable}
     <p class="text-warn text-micro leading-snug mt-1">

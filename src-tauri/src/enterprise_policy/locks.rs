@@ -253,6 +253,26 @@ pub static LOCKABLE: &[Lockable] = &[
             }
         },
     },
+    Lockable {
+        path: "agent_starts.limits",
+        label: "Limits on how many agents agents can start",
+        validate: is_bool,
+        apply: |cfg, value| {
+            let mut starts = cfg.agent_starts.readable();
+            starts.limits = value.as_bool().unwrap_or(true);
+            cfg.agent_starts = starts;
+        },
+        unchanged: |current, next| {
+            current.agent_starts.is_limited() == next.agent_starts.is_limited()
+        },
+        restore: |next, own, _| {
+            if own.agent_starts.unreadable {
+                next.agent_starts = own.agent_starts.clone();
+            } else {
+                next.agent_starts.limits = own.agent_starts.limits;
+            }
+        },
+    },
     field!(
         "commit_trailers.assisted_by",
         "Assisted-by commit trailers",

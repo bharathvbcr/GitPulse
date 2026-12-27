@@ -96,7 +96,16 @@ export type PostLandRestackMode = "off" | "suggest" | "auto";
 /** `agent_starts` in `tools.json`. */
 export interface AgentStartsBlock {
   hold_to_caller?: boolean;
+  limits?: boolean;
+  per_minute?: number | null;
+  per_task?: number | null;
+  depth?: number | null;
+  checks_per_card?: number | null;
 }
+
+/** The numbers used while `limits` is on and none are set; `AgentStartSettings` has the same. */
+const START_LIMITS = { per_minute: 6, per_task: 8, depth: 2, checks_per_card: 3 } as const;
+type StartLimit = keyof typeof START_LIMITS;
 
 /**
  * What `agent_starts` amounts to, read as the backend reads it
@@ -105,16 +114,39 @@ export interface AgentStartsBlock {
  */
 export function agentStarts(config: ToolConfigView["config"] | undefined): {
   holdToCaller: boolean;
+  limited: boolean;
+  /** The limits in force, or the ones that would be. */
+  numbers: Record<StartLimit, number>;
   unreadable: boolean;
   block: AgentStartsBlock;
 } {
   const raw: unknown = config?.agent_starts;
-  if (raw === undefined || raw === null) return { holdToCaller: false, unreadable: false, block: {} };
-  const hold = typeof raw === "object" && !Array.isArray(raw) ? (raw as AgentStartsBlock).hold_to_caller : null;
-  if (hold !== undefined && typeof hold !== "boolean") {
-    return { holdToCaller: true, unreadable: true, block: { hold_to_caller: true } };
+  if (raw === undefined || raw === null) {
+    return { holdToCaller: false, limited: false, numbers: START_LIMITS, unreadable: false, block: {} };
   }
-  return { holdToCaller: hold === true, unreadable: false, block: raw as AgentStartsBlock };
+  const block = raw as AgentStartsBlock;
+  const flag = (value: unknown) => value === undefined || typeof value === "boolean";
+  const count = (value: unknown) =>
+    value === undefined || value === null || (Number.isInteger(value) && Number(value) >= 0 && Number(value) < 2 ** 32);
+  const names = Object.keys(START_LIMITS) as StartLimit[];
+  const readable =
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    flag(block.hold_to_caller) &&
+    flag(block.limits) &&
+    names.every((name) => count(block[name]));
+  if (!readable) {
+    return {
+      holdToCaller: true,
+      limited: true,
+      numbers: START_LIMITS,
+      unreadable: true,
+      block: { hold_to_caller: true, limits: true },
+    };
+  }
+  const numbers = { ...START_LIMITS } as Record<StartLimit, number>;
+  for (const name of names) numbers[name] = Math.min(100, Math.max(1, block[name] ?? START_LIMITS[name]));
+  return { holdToCaller: block.hold_to_caller === true, limited: block.limits === true, numbers, unreadable: false, block };
 }
 
 export interface ToolConfigView {

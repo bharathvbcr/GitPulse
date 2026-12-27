@@ -226,6 +226,12 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    cannot identify, or whose mode it did not record, counts as `ask`: a session outside Waylode's terminals, a managed
    run, a task attempt, and a child terminal after Waylode restarts. The mode compared is the one the agent was started
    in, not one changed later inside it.
+
+   **Settings → Agents → Limit how many agents agents can start** (`"agent_starts": {"limits": true}`, off by default)
+   refuses a kickoff past 6 a minute (`per_minute`), 8 for one task since Waylode opened (`per_task`) or 2 levels deep
+   (`depth`), with `kickoff_rate_limited`, `kickoff_task_cap_reached` or `kickoff_depth_exceeded`. It also stops
+   Waylode's automatic verification of a card after 3 checks (`checks_per_card`); **Verify** on the card still runs. Each
+   number can be 1 to 100. A kickoff from a managed run or a child terminal counts as the first level.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
    file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of

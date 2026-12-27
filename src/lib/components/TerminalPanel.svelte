@@ -283,6 +283,7 @@
     tabFor,
     paneOnScreen,
     setTabAutoWake,
+    setTabKickoffId,
     setTabPermissionMode,
     setTabPurpose,
     setTabResume,
@@ -3227,6 +3228,7 @@
         claimed.purpose,
         claimed.permissionMode,
       );
+      if (createdId && claimed.kickoffId) tabState = setTabKickoffId(tabState, createdId, claimed.kickoffId);
       if (createdId && claimed.customLauncher) tabState = setTabCustomLauncher(tabState, createdId, claimed.customLauncher);
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -8590,6 +8592,7 @@
               broadcasting={broadcastTargets.includes(tab.id)}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
+              kickoffId={tab.kickoffId}
               customLauncher={tab.customLauncher}
               startDir={tab.startDir}
               active={visible && tab.id === tabState.activeId && mode === "shell"}

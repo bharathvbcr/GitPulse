@@ -549,6 +549,7 @@
     initialPrompt,
     initialAutoWake = false,
     purpose,
+    kickoffId,
     customLauncher,
     startDir,
     taskRunId,
@@ -602,6 +603,8 @@
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
     purpose?: "commit";
+    /** The kickoff an agent asked for this session with; sent with the spawn (`tabs.ts` `kickoffId`). */
+    kickoffId?: string;
     /** The saved launcher this `shell` session runs instead of the login shell (`cmd_terminal_spawn`'s `customLauncherId`). */
     customLauncher?: CustomLauncherRef;
     /** Directory below the checkout to start in; absent starts at its root. */
@@ -2473,6 +2476,7 @@
             prompt: initialPrompt ?? null,
             overrideConflicts: overridePreflightConflicts,
             customLauncherId: customLauncher?.id ?? null,
+            kickoffId: kickoffId ?? null,
             onOutput,
           }));
         },

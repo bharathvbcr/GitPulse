@@ -116,6 +116,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** The permission mode the tab starts in instead of the person's own default for its agent. */
   permissionMode?: PermissionMode;
+  /** The kickoff the session is for, sent back with its spawn. */
+  kickoffId?: string;
   /** The saved launcher a `shell` launch runs instead of the login shell. */
   customLauncher?: CustomLauncherRef;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
@@ -213,7 +215,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; holdMode?: boolean; customLauncher?: CustomLauncherRef },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; holdMode?: boolean; kickoffId?: string; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -267,6 +269,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           // A kickoff's mode decides nothing unless the app decided on it: the
           // tab otherwise starts in the person's own default.
           ...(options?.holdMode && options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options?.kickoffId ? { kickoffId: options.kickoffId } : {}),
           ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
@@ -501,6 +504,8 @@ export interface AgentKickoffRequest {
   permissionMode?: PermissionMode;
   /** Agents are held to their caller, so the tab starts in `permissionMode`. */
   holdMode?: boolean;
+  /** What the app knows this kickoff by while it limits what agents start. */
+  kickoffId?: string;
 }
 
 export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest | null {
@@ -543,15 +548,24 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     ...(worktreePath ? { worktreePath } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(raw.hold_mode === true ? { holdMode: true } : {}),
+    ...(typeof raw.kickoff_id === "string" && raw.kickoff_id ? { kickoffId: raw.kickoff_id } : {}),
   };
 }
 
 export const AGENT_START_BEYOND_EVENT = "agent-start-beyond-caller";
+export const AGENT_START_LIMITED_EVENT = "agent-start-limited";
 
-/** Says when an agent started one that may do more than it can (`agent_start::Beyond`). */
+/**
+ * Says when an agent started one that may do more than it can
+ * (`agent_start::Beyond`), and when a limit refused a start (`admission::Refusal`).
+ */
 export async function installAgentStartNotices(): Promise<UnlistenFn> {
   const { toastStore } = await import("../stores/toastStore");
-  return listen(AGENT_START_BEYOND_EVENT, (event) => {
+  const stopLimited = await listen(AGENT_START_LIMITED_EVENT, (event) => {
+    const reason = (event.payload as { reason?: unknown } | null)?.reason;
+    if (typeof reason === "string" && reason) toastStore.warning(`An agent couldn't start another agent. ${reason}`);
+  });
+  const stopBeyond = await listen(AGENT_START_BEYOND_EVENT, (event) => {
     const start = event.payload as { caller_mode?: unknown; agent?: unknown; mode?: unknown } | null;
     const label = (value: unknown) => {
       const mode = PERMISSION_MODES.find((known) => known === value);
@@ -562,6 +576,10 @@ export async function installAgentStartNotices(): Promise<UnlistenFn> {
     if (!from || !to || !isPromptLauncher(start?.agent)) return;
     toastStore.warning(`An agent in ${from} started ${launcherLabel(start.agent)} in ${to}, which can do more.`);
   });
+  return () => {
+    stopLimited();
+    stopBeyond();
+  };
 }
 
 /** Listens for unattended `waylode_kickoff_agent` (`spawn: "terminal"`) requests. */
@@ -598,6 +616,7 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
             ...(next.branch ? { name: next.branch } : {}),
             ...(next.permissionMode ? { permissionMode: next.permissionMode } : {}),
             ...(next.holdMode ? { holdMode: true } : {}),
+            ...(next.kickoffId ? { kickoffId: next.kickoffId } : {}),
           });
         } catch (cause) {
           toastStore.error(`An agent kickoff session did not open: ${formatError(cause)}`);

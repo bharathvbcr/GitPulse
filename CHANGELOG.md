@@ -24,6 +24,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Agents that start agents.** Waylode tells you when an agent starts another one,
   by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
   Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
+  agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
+  2 levels deep, and automatic verification to 3 checks for one card.
 - **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
   or ask you. Update the plugin from **Connect your agent** after you turn it on.
