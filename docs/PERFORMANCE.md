@@ -3617,7 +3617,8 @@ Benches run [52105169632](https://github.com/bharathvbcr/GitPulse/actions/runs/5
 at `0430734b` was the first scheduled run to reach the comparison with the
 `linux-x86_64` baseline, mostly seeded at `1e09a65e`. It failed on 14 lines.
 
-**Two were delays in the app, and are fixed. Their baselines stay.**
+**Two were delays in the app, and are fixed.** Their baselines are taken again from
+the first run with the fixes.
 
 | row | baseline | run | cause |
 | --- | --- | --- | --- |
@@ -3641,5 +3642,21 @@ push scan reads commit messages too (`8f95df33`).
 - **Lines and bytes:** each fixture message, `change N`, counts as three lines (the
   text, git's own newline and the empty tail) and as its own length in bytes.
 
-`macos-latest` and `dedicated-macos-aarch64` are not changed: neither has run
-since, and their counts are taken from their own runs.
+The same run's `macos-latest` job showed the same causes. Its baseline takes the
+`leak_scan` figures above, `worktree_teardown` 46 to **50** and `waylode_10_branches`
+122 to **126**.
+
+**The process count for 50 and 100 branches varied on macOS** (484, 494 and 492 for 50
+in three runs). The bench gave the branches 2 ms to join one landing batch, and a slow
+host split them. Each extra batch starts more git processes: 23 in a local build on
+Linux. The bench now allows 5 s. That adds no delay, since the batch closes when the
+last branch joins, and in that build it gave the same counts in both runs.
+
+**What a rejected tool call still costs** (local build without LTO, caches warm): about
+190 us. About 140 us is the record of the call: some 80 us masks secrets in the error
+text, twice since `e0fed5eb`, and some 45 us saves it. The remaining 50 us is the call
+itself. The old baseline comes from a commit that masked the text once and kept the
+record in memory.
+
+`dedicated-macos-aarch64` is not changed: it has not run since, and its counts are
+taken from its own runs.
