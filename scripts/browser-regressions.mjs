@@ -69,6 +69,37 @@ export function harnessDeadlineSeconds(harness, env = process.env) {
   return Math.min(590, Math.ceil(base * scale));
 }
 
+/**
+ * Watches the requests a page makes, so one that stops says on which side: a
+ * request the server never answered, or a page that asked for nothing more.
+ * @param {() => string} since seconds since the start, for the last request
+ */
+export function requestLog(since) {
+  let count = 0;
+  let last = "none";
+  /** @type {Map<object, string>} */
+  const open = new Map();
+  let cut = 0;
+  return {
+    /** @param {{ url?: string }} request @param {import("node:events").EventEmitter & { writableFinished?: boolean }} response */
+    seen(request, response) {
+      count++;
+      const url = request.url ?? "unknown";
+      last = `${url} at ${since()}s`;
+      open.set(response, url);
+      response.once("close", () => {
+        open.delete(response);
+        if (!response.writableFinished) cut++;
+      });
+    },
+    summary() {
+      const waiting = [...open.values()];
+      const more = waiting.length > 5 ? ` and ${waiting.length - 5} more` : "";
+      return `${count} HTTP requests; last: ${last}; ${waiting.length ? `not answered: ${waiting.slice(0, 5).join(", ")}${more}` : "all answered"}${cut ? `; ${cut} cut off` : ""}`;
+    },
+  };
+}
+
 /** Rows a complete harness run reports; fewer means it stopped early. */
 export const MIN_VERDICT_ROWS = 24;
 
@@ -494,10 +525,9 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   let browser;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let deadline;
-  let requests = 0;
-  let lastRequest = "none";
   const started = Date.now();
   const since = () => ((Date.now() - started) / 1000).toFixed(1);
+  const requests = requestLog(since);
   /** The page's own account of how far it got (harness/progress.ts), with when. */
   const progress = { first: "", last: "" };
   /** When the server finished starting, for the timing line. */
@@ -509,7 +539,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   const startDeadline = () => {
     clearTimeout(deadline);
     deadline = setTimeout(
-      () => rejectCompleted(new Error(`Browser did not finish within ${seconds} seconds (${requests} HTTP requests; last: ${lastRequest}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`)),
+      () => rejectCompleted(new Error(`Browser did not finish within ${seconds} seconds (${requests.summary()}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`)),
       seconds * 1000,
     );
   };
@@ -517,7 +547,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     rejectCompleted = reject;
     if (engine !== "webview") startDeadline();
     receiver.configureServer = (server) => {
-      server.middlewares.use((request, _response, next) => { requests++; lastRequest = request.url ?? "unknown"; next(); });
+      server.middlewares.use((request, response, next) => { requests.seen(request, response); next(); });
       server.middlewares.use(reportPath.replace("/__gp_result/", "/__gp_progress/"), (request, response) => {
         let body = "";
         request.setEncoding("utf8");
