@@ -48,7 +48,7 @@
 //!   terminal.
 //! - A host that is shutting down stops the sweep without writing.
 
-use super::auto_verify::{Permit, StartedBy, NOT_SENT};
+use super::auto_verify::{Permit, StartedBy, NOT_SENT, OTHER_MODEL};
 use super::intake::{self, HELD_MARKER};
 use super::store_probe::FileId;
 use super::verification_gate::{
@@ -461,8 +461,7 @@ impl Driver {
                 match start(store, backend, card, id, target) {
                     // The answer changed during the sweep, or the worker that
                     // would check cannot take it yet.
-                    Ok(Started::NotSent) => {
-                        let why = backend.permit().waiting().unwrap_or("other_model");
+                    Ok(Started::NotSent(why)) => {
                         self.waiting.insert(id.to_owned(), why);
                     }
                     Ok(Started::Yes) => {
@@ -583,7 +582,7 @@ impl Driver {
 /// What asking for a check came to.
 enum Started {
     Yes,
-    NotSent,
+    NotSent(&'static str),
 }
 
 /// Ask Manvi to verify `target` for card `id`.
@@ -623,7 +622,12 @@ fn start(
     match backend.start(params, StartedBy::Automatic) {
         Ok(_) => Ok(Started::Yes),
         // Nothing was sent, so there is no verdict to store.
-        Err(e) if e.code == NOT_SENT || e.code == "model_pending" => Ok(Started::NotSent),
+        Err(e) if e.code == OTHER_MODEL || e.code == "model_pending" => {
+            Ok(Started::NotSent("other_model"))
+        }
+        Err(e) if e.code == NOT_SENT => Ok(Started::NotSent(
+            backend.permit().waiting().unwrap_or("unreadable"),
+        )),
         Err(e) => Err(format!("the verification could not be started: {}", e.message).into()),
     }
 }

@@ -190,6 +190,28 @@ impl Drop for ReadonlyStoreGuard {
     }
 }
 
+/// What Manvi's choice means for the worker a check goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelChoice {
+    NotLocal,
+    /// `None` is a local choice no worker can be started on.
+    Local(Option<crate::harness::sidecar::ModelSelection>),
+    /// The choice could not be asked for under load.
+    Unknown,
+}
+
+impl ModelChoice {
+    fn of(status: Option<&crate::harness::manvi_use::ManviStatus>) -> Self {
+        match status {
+            None => Self::Unknown,
+            Some(status) if status.state == "ready" && status.mode == "local" => {
+                Self::Local(status.typed.clone())
+            }
+            Some(_) => Self::NotLocal,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     store: Mutex<Option<Store>>,
@@ -1356,7 +1378,60 @@ impl WorkbenchState {
         by: auto_verify::StartedBy,
     ) -> Result<Value, WorkbenchError> {
         auto_verify::check(by)?;
-        self.worker_call_current("work.verify.task", params)
+        let worker = self.verification_worker(self.model_choice())?;
+        self.call_worker(worker, "work.verify.task", params)
+    }
+
+    /// Whether the person's Manvi choice is a local model. A state with a
+    /// test-supplied profile never reads this machine's choice.
+    fn model_choice(&self) -> ModelChoice {
+        if self.0.path.is_some() {
+            return ModelChoice::NotLocal;
+        }
+        ModelChoice::of(crate::harness::manvi_use::read_cached().as_ref())
+    }
+
+    /// The worker a check may be sent to. With a local model chosen that is
+    /// only one started on it: a worker keeps the model it was started with.
+    fn verification_worker(
+        &self,
+        choice: ModelChoice,
+    ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
+        let local =
+            match choice {
+                ModelChoice::NotLocal => return self.current_worker(),
+                ModelChoice::Local(Some(local)) => local,
+                ModelChoice::Local(None) => return Err(WorkbenchError::new(
+                    auto_verify::NOT_SENT,
+                    "Waylode can't start Manvi on the local model you chose, so nothing was sent.",
+                )),
+                ModelChoice::Unknown => {
+                    return Err(WorkbenchError::new(
+                        auto_verify::NOT_SENT,
+                        "Couldn't read which model Manvi uses. Try again.",
+                    ))
+                }
+            };
+        let live = {
+            let guard = crate::supervisor::lock_or_recover(&self.0.worker);
+            guard
+                .as_ref()
+                .map(|(fingerprint, worker)| (fingerprint.clone(), Arc::clone(worker)))
+        };
+        if let Some((fingerprint, worker)) = live {
+            if fingerprint.as_ref() == Some(&local) {
+                return Ok(worker);
+            }
+            // Replacing it would take its runs with it. A worker too busy to
+            // say what it hosts is kept for the same reason.
+            if !worker.hosted_runs().is_some_and(|runs| runs.is_empty()) {
+                return Err(WorkbenchError::new(
+                    auto_verify::OTHER_MODEL,
+                    "Manvi is busy on another model, so nothing was sent. Try again when its runs have ended.",
+                ));
+            }
+        }
+        self.worker(Some(local))
     }
 
     /// Why the card's check is waiting, if it is.
@@ -1394,7 +1469,12 @@ impl WorkbenchState {
         };
         match live {
             Some(worker) => Ok(worker),
-            None => self.worker(None),
+            // Started on the local model when that is the choice, so that the
+            // runs it goes on to host do not keep a check from it.
+            None => match self.model_choice() {
+                ModelChoice::Local(Some(local)) => self.worker(Some(local)),
+                _ => self.worker(None),
+            },
         }
     }
 
@@ -2449,6 +2529,62 @@ done
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn a_local_choice_replaces_a_worker_started_before_it() {
+        use crate::harness::sidecar::ModelSelection;
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkbenchState::bench_for_profile(&dir.path().join("workbench.sqlite"));
+        let claude = ModelSelection::Claude {
+            model: "claude-sonnet-5".into(),
+        };
+        let local = ModelSelection::Local {
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "m".into(),
+        };
+        // No process is started until a call is made.
+        for started in [Some(claude), None] {
+            let before = host.worker(started).unwrap();
+            let used = host
+                .verification_worker(ModelChoice::Local(Some(local.clone())))
+                .unwrap();
+            assert!(!Arc::ptr_eq(&before, &used));
+            assert!(matches!(
+                &*crate::supervisor::lock_or_recover(&host.0.worker),
+                Some((Some(on), _)) if *on == local
+            ));
+        }
+        for choice in [ModelChoice::Local(None), ModelChoice::Unknown] {
+            assert_eq!(
+                host.verification_worker(choice).err().map(|e| e.code),
+                Some(auto_verify::NOT_SENT.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_ready_local_choice_holds_a_check_to_a_local_worker() {
+        use crate::harness::manvi_use::ManviStatus;
+        use crate::harness::sidecar::ModelSelection;
+        let local = ModelSelection::Local {
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "m".into(),
+        };
+        let status = |state: &str, mode: &str, typed: Option<ModelSelection>| ManviStatus {
+            state: state.into(),
+            mode: mode.into(),
+            typed,
+            ..ManviStatus::default()
+        };
+        let of = |status: ManviStatus| ModelChoice::of(Some(&status));
+        assert_eq!(
+            of(status("ready", "local", Some(local.clone()))),
+            ModelChoice::Local(Some(local))
+        );
+        assert_eq!(of(status("ready", "local", None)), ModelChoice::Local(None));
+        assert_eq!(of(status("ready", "cloud", None)), ModelChoice::NotLocal);
+        assert_eq!(ModelChoice::of(None), ModelChoice::Unknown);
     }
 
     #[test]

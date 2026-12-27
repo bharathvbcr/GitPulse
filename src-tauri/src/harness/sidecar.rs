@@ -3279,7 +3279,12 @@ fn call_in_slot(
         // them rather than quietly running on the wrong one; once they have
         // ended, the server is replaced here and the call goes on.
         #[cfg(unix)]
-        if MODEL_BOUND_OPS.contains(&op) {
+        // A check is held to a local choice too: it is not for a server that
+        // still runs another model.
+        if MODEL_BOUND_OPS.contains(&op)
+            || (op == "work.verify.task"
+                && matches!(guard.selection, Some(ModelSelection::Local { .. })))
+        {
             if let Some(why) = sidecar.model_pending() {
                 if sidecar.hosted_job_count()? == 0 {
                     guard.drop_sidecar().notify();

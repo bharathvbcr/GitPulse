@@ -12,6 +12,8 @@ use crate::harness::manvi_use::{self, ManviStatus};
 
 /// The code of a check nothing was sent for.
 pub(crate) const NOT_SENT: &str = "verification_not_sent";
+/// The code of a check held back because the live worker runs another model.
+pub(crate) const OTHER_MODEL: &str = "verification_model_busy";
 /// The code of a person's Verify that has to ask them first.
 pub(crate) const NEEDS_ANSWER: &str = "verification_needs_answer";
 
