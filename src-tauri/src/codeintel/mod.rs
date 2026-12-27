@@ -565,6 +565,73 @@ fn map_format_mismatch(repo: &Path) -> Option<MapFormatMismatch> {
     format_mismatch_of(&db_path, &error)
 }
 
+/// What stands at `repo`'s own map path, asked before a copy of another
+/// checkout's map is put there.
+enum OwnMap {
+    /// Readable, this checkout's, and holding this generation.
+    Indexed(u32),
+    /// Nothing to lose: no file, no generation, an older format, or damage.
+    Replaceable,
+    /// Stays as it is, for this reason.
+    Kept(String),
+}
+
+/// Reads without write access and converts nothing. A map is replaceable only
+/// when that is what was read from it: anything that could not be told keeps it,
+/// and so does a format newer than this build, whatever else is true of it.
+fn classify_own_map(repo: &Path) -> OwnMap {
+    let db_path = map_path(repo);
+    let newer = |found: i32| {
+        OwnMap::Kept(format!(
+            "this worktree's code map was written by a newer DevMap (schema {found}); \
+             update Waylode"
+        ))
+    };
+    let unread = |why: String| {
+        OwnMap::Kept(format!(
+            "this worktree's code map could not be read, so it was left in place: {why}"
+        ))
+    };
+    let damaged = |error: &rusqlite::Error| {
+        Store::sqlite_error_is_corrupt(error)
+            || error.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase)
+    };
+    match std::fs::metadata(&db_path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return unread("it is not a regular file".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return OwnMap::Replaceable,
+        Err(error) => return unread(error.to_string()),
+    }
+    let found = match Store::open_read_only(&db_path) {
+        Ok(store) => match store.latest_generation_id() {
+            Ok(Some(generation)) => match store.validate_repo_root(repo) {
+                Ok(()) => OwnMap::Indexed(generation),
+                Err(error) => OwnMap::Kept(format!(
+                    "this worktree's code map was left in place: {error}"
+                )),
+            },
+            Ok(None) => OwnMap::Replaceable,
+            Err(error) if damaged(&error) => OwnMap::Replaceable,
+            Err(error) => unread(error.to_string()),
+        },
+        Err(error) => match format_mismatch_of(&db_path, &error) {
+            Some(mismatch) if mismatch.is_older() => OwnMap::Replaceable,
+            Some(mismatch) => newer(mismatch.found),
+            None if damaged(&error) => OwnMap::Replaceable,
+            None => unread(error.to_string()),
+        },
+    };
+    // A newer format can open here and still hold no generation this build sees.
+    if matches!(found, OwnMap::Replaceable) {
+        if let Ok(Some(stamped)) = Store::stored_schema_version(&db_path) {
+            if stamped > SUPPORTED_STORE_SCHEMA {
+                return newer(stamped);
+            }
+        }
+    }
+    found
+}
+
 /// Why `repo`'s own map gives no symbol graph, or `None` when it has no map.
 /// For a caller that already found the graph unavailable: a map that is there
 /// and could not be read is not the same as none.

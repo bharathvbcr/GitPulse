@@ -466,20 +466,15 @@ pub fn provision_worktree_devmap(
         )));
     }
 
-    if let Ok(existing_store) = super::open_local_indexed_store(&worktree) {
-        let existing_gen = existing_store
-            .latest_generation_id()
-            .ok()
-            .flatten()
-            .unwrap_or(generation_id);
-        drop(existing_store);
+    // The lane's own map, when it is already there and readable.
+    let already_indexed = |generation: u32| {
         let target_db = devmap_query::paths::store_path(&worktree);
-        return Ok(DevmapWorktreeProvision {
+        DevmapWorktreeProvision {
             seeded: true,
             is_cow: false,
             used_online_backup: false,
             zero_copy_base_ref: false,
-            generation_id: Some(existing_gen),
+            generation_id: Some(generation),
             db_path: Some(target_db.to_string_lossy().into_owned()),
             csr_seeded: Store::csr_sidecar_path(&target_db).is_file(),
             repo_map_seeded: devmap_query::paths::repo_map_path(&worktree).is_file(),
@@ -487,7 +482,14 @@ pub fn provision_worktree_devmap(
             overlay_path: None,
             duration_ms: start.elapsed().as_millis() as u64,
             reason: None,
-        });
+        }
+    };
+    match super::classify_own_map(&worktree) {
+        super::OwnMap::Indexed(generation) => return Ok(already_indexed(generation)),
+        super::OwnMap::Kept(reason) => {
+            return Ok(DevmapWorktreeProvision::skipped(reason, start));
+        }
+        super::OwnMap::Replaceable => {}
     }
 
     let target_state = worktree.join(target_state_name);
@@ -502,6 +504,14 @@ pub fn provision_worktree_devmap(
     let target_db = devmap_query::paths::store_path(&worktree);
     let _writer_lock = Store::lock_writer_at(&target_db, Store::WRITER_LOCK_WAIT)
         .map_err(|e| CommandError::from(format!("failed to lock {}: {e}", target_db.display())))?;
+    // Another writer may have placed or upgraded the map while this one waited.
+    match super::classify_own_map(&worktree) {
+        super::OwnMap::Indexed(generation) => return Ok(already_indexed(generation)),
+        super::OwnMap::Kept(reason) => {
+            return Ok(DevmapWorktreeProvision::skipped(reason, start));
+        }
+        super::OwnMap::Replaceable => {}
+    }
     let tmp_db = target_codeintel.join(format!(
         ".devmap.sqlite.seed.{}.{}",
         std::process::id(),
@@ -3200,6 +3210,191 @@ mod tests {
             "unpinned WAL must be healed via TRUNCATE + clonefile instead of VACUUM INTO: {report:?}"
         );
         drop(writer);
+    }
+
+    /// An anchor with one generation, and a lane holding the map seeded from it.
+    fn anchor_and_seeded_lane() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path();
+        crate::test_support::trust_repo(anchor);
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("lane-keep");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "lane/keep", wt.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt);
+        let report = provision_worktree_devmap(anchor, &wt).expect("provision");
+        assert!(report.seeded, "{report:?}");
+        (anchor_dir, wt_parent, wt)
+    }
+
+    fn alter_store(db: &Path, sql: &str) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    /// The store file and the files SQLite keeps beside it.
+    fn store_files(db: &Path) -> Vec<Option<Vec<u8>>> {
+        ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|suffix| fs::read(format!("{}{suffix}", db.display())).ok())
+            .collect()
+    }
+
+    fn newer_map_reason(schema: i32) -> String {
+        format!(
+            "this worktree's code map was written by a newer DevMap (schema {schema}); \
+             update Waylode"
+        )
+    }
+
+    #[test]
+    fn a_lane_map_in_a_newer_format_is_left_byte_for_byte() {
+        let current = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+        for (sql, schema) in [
+            // No reader floor: only this exact format reads it.
+            (
+                format!(
+                    "DROP TABLE reader_compat; PRAGMA user_version = {};",
+                    current + 1
+                ),
+                current + 1,
+            ),
+            // A reader floor above this build.
+            (
+                format!(
+                    "UPDATE reader_compat SET min_reader_schema = {}; PRAGMA user_version = {};",
+                    current + 1,
+                    current + 2
+                ),
+                current + 2,
+            ),
+        ] {
+            let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+            let db = devmap_query::paths::store_path(&wt);
+            alter_store(&db, &sql);
+            let before = store_files(&db);
+
+            let report = provision_worktree_devmap(anchor_dir.path(), &wt).expect("provision");
+
+            assert!(!report.seeded, "{report:?}");
+            assert_eq!(report.reason, Some(newer_map_reason(schema)), "{sql}");
+            assert!(store_files(&db) == before, "the store changed: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_newer_lane_map_this_build_can_open_but_sees_empty_is_left() {
+        let schema = crate::codeintel::SUPPORTED_STORE_SCHEMA + 1;
+        let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+        let db = devmap_query::paths::store_path(&wt);
+        alter_store(
+            &db,
+            &format!("DELETE FROM generations; PRAGMA user_version = {schema};"),
+        );
+        let before = fs::read(&db).unwrap();
+
+        let report = provision_worktree_devmap(anchor_dir.path(), &wt).expect("provision");
+
+        assert!(!report.seeded, "{report:?}");
+        assert_eq!(report.reason, Some(newer_map_reason(schema)));
+        assert!(fs::read(&db).unwrap() == before, "the store changed");
+    }
+
+    #[test]
+    fn a_lane_map_with_nothing_to_lose_is_replaced() {
+        let older = crate::codeintel::SUPPORTED_STORE_SCHEMA - 1;
+        type Spoil = Box<dyn Fn(&Path)>;
+        let cases: [(&str, Spoil); 5] = [
+            (
+                "missing",
+                Box::new(|db: &Path| fs::remove_file(db).unwrap()),
+            ),
+            (
+                "no generation",
+                Box::new(|db: &Path| alter_store(db, "DELETE FROM generations;")),
+            ),
+            (
+                "zero length",
+                Box::new(|db: &Path| fs::write(db, b"").unwrap()),
+            ),
+            (
+                "older format",
+                Box::new(move |db: &Path| {
+                    alter_store(db, &format!("PRAGMA user_version = {older};"));
+                }),
+            ),
+            (
+                "not a database",
+                Box::new(|db: &Path| fs::write(db, [b'x'; 8192]).unwrap()),
+            ),
+        ];
+        for (case, spoil) in cases {
+            let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+            let db = devmap_query::paths::store_path(&wt);
+            spoil(&db);
+
+            let report = provision_worktree_devmap(anchor_dir.path(), &wt).expect(case);
+
+            assert!(report.seeded, "{case}: {report:?}");
+            assert_eq!(report.generation_id, Some(1), "{case}");
+            assert_eq!(
+                Store::open_read_only(&db)
+                    .expect(case)
+                    .latest_generation_id()
+                    .expect(case),
+                Some(1),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lane_map_bound_to_a_checkout_that_is_there_is_left() {
+        let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+        let db = devmap_query::paths::store_path(&wt);
+        let owner = crate::engine::process::canonicalize_plain(anchor_dir.path()).unwrap();
+        alter_store(
+            &db,
+            &format!(
+                "UPDATE pending_state SET repo_root = '{}' WHERE singleton = 1;",
+                owner.display()
+            ),
+        );
+        let before = fs::read(&db).unwrap();
+
+        let report = provision_worktree_devmap(anchor_dir.path(), &wt).expect("provision");
+
+        assert!(!report.seeded, "{report:?}");
+        assert!(fs::read(&db).unwrap() == before, "the store changed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_map_that_may_not_be_read_is_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+        let db = devmap_query::paths::store_path(&wt);
+        let before = fs::read(&db).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::File::open(&db).is_err(),
+            "file permissions do not bind this user, so the case was not set up"
+        );
+
+        let report = provision_worktree_devmap(anchor_dir.path(), &wt);
+
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+        let report = report.expect("provision");
+        assert!(!report.seeded, "{report:?}");
+        assert!(
+            report.reason.as_deref().is_some_and(|reason| reason
+                .starts_with("this worktree's code map could not be read, so it was left")),
+            "{report:?}"
+        );
+        assert!(fs::read(&db).unwrap() == before, "the store changed");
     }
 
     #[test]

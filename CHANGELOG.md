@@ -520,6 +520,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A worktree's code map written by a newer DevMap is left as it is.** Seeding a
+  worktree replaced any map this version could not open, including an intact one
+  from a newer DevMap. Only a map that is missing, holds no index, is in an older
+  format or is damaged is replaced now; otherwise the seeding is skipped and says
+  why.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
