@@ -314,7 +314,7 @@ function windowsInstall(path) {
   function Set-Access { icacls @args | Out-Null; if ($LASTEXITCODE) { throw "icacls failed: $args" } }
   foreach ($dir in ${literal(parent)}, ${literal(folder)}) {
     New-Item -ItemType Directory -Force $dir | Out-Null
-    if ((Get-Item -Force $dir).LinkType) { throw "$dir is a link" }
+    if ((Get-Item -Force $dir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw "$dir is a link" }
     Set-Access $dir /setowner '*S-1-5-32-544'
     Set-Access $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
   }
