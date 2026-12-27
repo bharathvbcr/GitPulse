@@ -385,6 +385,38 @@ function lockHasPackage(lockText: string, lockPath: string, name: string): boole
   return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
 }
 
+/**
+ * RUSTSEC-2026-0724 is a real flaw that is accepted, not a notice, so the
+ * exception must not outlive its reasons quietly. It was accepted for the two
+ * plugins that need zbus 5, and until a date by which someone looks again.
+ */
+describe("the accepted zbus 5 flaw (RUSTSEC-2026-0724)", () => {
+  const REVISIT_BY = "2027-03-27";
+  /** The whole of the review date counts, in UTC. */
+  const insideReview = (now: Date) => now.toISOString().slice(0, 10) <= REVISIT_BY;
+
+  it("covers only the two Tauri plugins it was accepted for", () => {
+    const zbus5 = lockedVersions(LOCK, "zbus").filter((v) => v.startsWith("5."));
+    expect(zbus5, "one zbus 5 in src-tauri/Cargo.lock; if it is gone, remove the exception").toHaveLength(1);
+    const dependents = LOCK.split("[[package]]\n")
+      .filter((block) => /^ "zbus(?: 5\.[^"]*)?",$/m.test(block))
+      .map((block) => /^name = "([^"]+)"/m.exec(block)?.[1]);
+    expect(dependents.sort(), "another crate that needs zbus 5 needs its own decision").toEqual([
+      "tauri-plugin-opener",
+      "tauri-plugin-single-instance",
+    ]);
+  });
+
+  it("is inside its review date", () => {
+    expect(insideReview(new Date("2027-03-27T23:59:59.999Z"))).toBe(true);
+    expect(insideReview(new Date("2027-03-28T00:00:00.000Z"))).toBe(false);
+    expect(
+      insideReview(new Date()),
+      `the review date ${REVISIT_BY} has passed: remove the exception if both plugins accept zbus 6.9, or decide again and move the date (docs/SECURITY.md, section 3)`,
+    ).toBe(true);
+  });
+});
+
 describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
   const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
   const configs = repoFiles("*osv-scanner.toml");
@@ -456,37 +488,5 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
       const pkg = IGNORED_ADVISORY_PACKAGE[id];
       expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
     }
-  });
-});
-
-/**
- * RUSTSEC-2026-0724 is a real flaw that is accepted, not a notice, so the
- * exception must not outlive its reasons quietly. It was accepted for the two
- * plugins that need zbus 5, and until a date by which someone looks again.
- */
-describe("the accepted zbus 5 flaw (RUSTSEC-2026-0724)", () => {
-  const REVISIT_BY = "2027-03-27";
-  /** The whole of the review date counts, in UTC. */
-  const insideReview = (now: Date) => now.toISOString().slice(0, 10) <= REVISIT_BY;
-
-  it("covers only the two Tauri plugins it was accepted for", () => {
-    const zbus5 = lockedVersions(LOCK, "zbus").filter((v) => v.startsWith("5."));
-    expect(zbus5, "one zbus 5 in src-tauri/Cargo.lock; if it is gone, remove the exception").toHaveLength(1);
-    const dependents = LOCK.split("[[package]]\n")
-      .filter((block) => /^ "zbus(?: 5\.[^"]*)?",$/m.test(block))
-      .map((block) => /^name = "([^"]+)"/m.exec(block)?.[1]);
-    expect(dependents.sort(), "another crate that needs zbus 5 needs its own decision").toEqual([
-      "tauri-plugin-opener",
-      "tauri-plugin-single-instance",
-    ]);
-  });
-
-  it("is inside its review date", () => {
-    expect(insideReview(new Date("2027-03-27T23:59:59.999Z"))).toBe(true);
-    expect(insideReview(new Date("2027-03-28T00:00:00.000Z"))).toBe(false);
-    expect(
-      insideReview(new Date()),
-      `the review date ${REVISIT_BY} has passed: remove the exception if both plugins accept zbus 6.9, or decide again and move the date (docs/SECURITY.md, section 3)`,
-    ).toBe(true);
   });
 });
