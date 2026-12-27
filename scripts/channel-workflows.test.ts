@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { releaseArtifactNames } from "./check-release-assets.mjs";
 import { ACTIONS, ALLOWED_RELEASE_REPOS, RELEASE_REPO } from "./publish-channel-manifests.mjs";
-import { checkoutsPersistingCredentials, unpinnedActions, workflowsMissingPermissions } from "./check-workflows.mjs";
+import { checkoutsPersistingCredentials, parseWorkflowYaml, unpinnedActions, workflowsMissingPermissions } from "./check-workflows.mjs";
 
 /**
  * The shape of the update-channel pipeline: who may read the signing key, who
@@ -21,7 +22,9 @@ const manifests = read("channel-manifests.yml");
 const nightly = read("nightly.yml");
 /** The YAML without comment lines, so a comment that names a forbidden thing is not mistaken for using it. */
 const code = (yaml: string) => yaml.replace(/^\s*#.*$/gm, "");
-const all = readdirSync(dir).filter((name) => name.endsWith(".yml"));
+/** GitHub runs a workflow under either extension. */
+const isWorkflow = (name: string) => /\.ya?ml$/.test(name);
+const all = readdirSync(dir).filter(isWorkflow);
 
 /** The text of one top-level job. */
 function job(yaml: string, id: string): string {
@@ -33,28 +36,54 @@ function job(yaml: string, id: string): string {
 }
 
 /**
- * The only places that may name the updater key: one step of one job in each of
- * two workflows, and in that step only these exact lines. `sign` signs the
- * update payloads and their metadata; `sign-manifests` signs the release's
- * updater manifest (docs/RELEASE_SIGNING.md).
+ * The secrets sign-installers.yml reads. Its two callers pass exactly these, by
+ * name: GitHub hands a called workflow an environment secret no other way.
  */
-const KEY_ENV = [
-  "TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
-  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}",
+const PASSED = [
+  "APPLE_CERTIFICATE",
+  "APPLE_CERTIFICATE_PASSWORD",
+  "APPLE_SIGNING_IDENTITY",
+  "APPLE_INSTALLER_IDENTITY",
+  "APPLE_INSTALLER_CERTIFICATE",
+  "APPLE_INSTALLER_CERTIFICATE_PASSWORD",
+  "APPLE_API_KEY",
+  "APPLE_API_KEY_ID",
+  "APPLE_API_ISSUER",
+  "APPLE_ID",
+  "APPLE_PASSWORD",
+  "APPLE_TEAM_ID",
+  "WINDOWS_SIGNING_CERT_BASE64",
+  "WINDOWS_SIGNING_CERT_PASSWORD",
+  "GPG_PRIVATE_KEY",
+  "GPG_PASSPHRASE",
+  "TAURI_SIGNING_PRIVATE_KEY",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
 ];
-const KEY_JOBS = [
-  { file: "sign-installers.yml", job: "sign", step: "Sign The Updater Payloads", other: [] as string[] },
-  {
-    file: "release.yml",
-    job: "sign-manifests",
-    step: "Build And Sign Updater Manifest",
-    // The step refuses to run without a key; it prints the name, never the value.
-    other: [
-      'if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then',
-      'echo "::error::TAURI_SIGNING_PRIVATE_KEY is missing in environment release-signing."',
-    ],
-  },
-];
+const CALL_BLOCK = `    secrets:\n${PASSED.map((name) => `      ${name}: \${{ secrets.${name} }}\n`).join("")}`;
+const DECLARED_BLOCK = `    secrets:\n${PASSED.map((name) => `      ${name}:\n        required: true\n`).join("")}`;
+
+/**
+ * `files` without the three blocks that may hand secrets on: each caller's in its
+ * `sign` job, and the callee's declaration. A block that differs at all, stands
+ * elsewhere or has a line more stays in, and is then a problem like any other.
+ */
+function withoutAllowedPassing(files: Readonly<Record<string, string>>): Record<string, string> {
+  const out = { ...files };
+  const drop = (text: string, before: string, block: string) => {
+    const at = text.indexOf(before + block);
+    if (at < 0) return text;
+    const rest = text.slice(at + before.length + block.length).replace(/^\s*#.*\n/gm, "");
+    return /^ {0,4}\S/.test(rest) ? text.slice(0, at + before.length) + text.slice(at + before.length + block.length) : text;
+  };
+  for (const file of ["release.yml", "nightly.yml"]) {
+    if (!out[file]?.includes("\n  sign:\n")) continue;
+    const sign = job(out[file], "sign");
+    out[file] = out[file].replace(sign, () => drop(sign, "", CALL_BLOCK));
+  }
+  const callee = out["sign-installers.yml"];
+  if (callee) out["sign-installers.yml"] = drop(callee, "  workflow_call:\n", DECLARED_BLOCK);
+  return out;
+}
 
 /** The only jobs that may pass secrets on, and the only workflow that may be given any. */
 const SECRET_CALLERS = [
@@ -101,6 +130,30 @@ function passedSecretProblems(files: Readonly<Record<string, string>>): string[]
 }
 
 /**
+ * The only places that may name the updater key: one step of one job in each of
+ * two workflows, and in that step only these exact lines. `sign` signs the
+ * update payloads and their metadata; `sign-manifests` signs the release's
+ * updater manifest (docs/RELEASE_SIGNING.md).
+ */
+const KEY_ENV = [
+  "TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}",
+];
+const KEY_JOBS = [
+  { file: "sign-installers.yml", job: "sign", step: "Sign The Updater Payloads", other: [] as string[] },
+  {
+    file: "release.yml",
+    job: "sign-manifests",
+    step: "Build And Sign Updater Manifest",
+    // The step refuses to run without a key; it prints the name, never the value.
+    other: [
+      'if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then',
+      'echo "::error::TAURI_SIGNING_PRIVATE_KEY is missing in environment release-signing."',
+    ],
+  },
+];
+
+/**
  * Every way `files` (path to YAML) lets the updater key out of KEY_JOBS. It
  * reads lines, not YAML, and allows only what it recognises: a mention in any
  * other shape or place is a problem.
@@ -109,7 +162,7 @@ function signingKeyProblems(files: Readonly<Record<string, string>>): string[] {
   const problems: string[] = [];
   const seen = new Map<string, string[]>();
   const jobLines = new Map<string, string[]>();
-  for (const [file, yaml] of Object.entries(files)) {
+  for (const [file, yaml] of Object.entries(withoutAllowedPassing(files))) {
     let inJobs = false;
     let jobId = "";
     let inSteps = false;
@@ -132,15 +185,7 @@ function signingKeyProblems(files: Readonly<Record<string, string>>): string[] {
       }
       if (jobId) jobLines.set(`${file}#${jobId}`, [...(jobLines.get(`${file}#${jobId}`) ?? []), line]);
       const where = `${file} ${jobId || "(outside jobs)"} / ${step || "(outside steps)"}: ${line.trim()}`;
-      const inCaller = !inSteps && SECRET_CALLERS.some((c) => c.file === file && c.job === jobId);
-      const inDeclaration = !inJobs && file === SECRET_CALLEE;
-      const passes = (inCaller || inDeclaration) && line === "    secrets:";
-      if (/^\s*["']?secrets["']?\s*:/.test(line) && !passes) problems.push(`secrets passed between workflows: ${where}`);
-      if (/toJSON\(\s*secrets|\bsecrets\s*\[/i.test(line)) problems.push(`secrets read without naming one: ${where}`);
       if (!/TAURI_SIGNING/i.test(line)) continue;
-      // The two names on their way to the signing workflow; passedSecretProblems holds the blocks to the exact names.
-      if (inCaller && KEY_ENV.some((entry) => line === `      ${entry}`)) continue;
-      if (inDeclaration && /^ {6}TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?:$/.test(line)) continue;
       const allowed = KEY_JOBS.find((k) => k.file === file && k.job === jobId && k.step === step);
       if (!allowed || ![...KEY_ENV, ...allowed.other].includes(line.trim())) problems.push(`key named elsewhere: ${where}`);
       else seen.set(`${file}#${jobId}`, [...(seen.get(`${file}#${jobId}`) ?? []), line.trim()]);
@@ -164,12 +209,213 @@ function signingKeyProblems(files: Readonly<Record<string, string>>): string[] {
   return problems;
 }
 
+/**
+ * Every job that has an environment, and the secrets it reads: exactly these.
+ * A new name, or a new job with an environment, is added here or refused.
+ */
+const ENVIRONMENT_JOBS: Readonly<Record<string, readonly string[]>> = {
+  "sign-installers.yml#sign-macos": PASSED.filter((name) => name.startsWith("APPLE_")),
+  "sign-installers.yml#sign-windows": PASSED.filter((name) => name.startsWith("WINDOWS_")),
+  "sign-installers.yml#sign": PASSED.filter((name) => /^(GPG|TAURI)_/.test(name)),
+  "release.yml#sign-manifests": PASSED.filter((name) => /^(GPG|TAURI)_/.test(name)),
+};
+
+type Yaml = ReturnType<typeof parseWorkflowYaml>;
+
+const field = (node: Yaml | undefined, key: string) => (node instanceof Map ? node.get(key) : undefined);
+const value = (node: Yaml | undefined) => (node && !(node instanceof Map) && !Array.isArray(node) && node.kind === "scalar" ? node.value : undefined);
+
+/** The `${{ }}` expressions in a value, or the whole of an `if:` written without them. Null when one never closes. */
+function expressions(text: string, condition: boolean): string[] | null {
+  if (condition && !text.includes("${{")) return [text];
+  const found: string[] = [];
+  for (let at = text.indexOf("${{"); at >= 0; at = text.indexOf("${{", at + 3)) {
+    let end = at + 3;
+    let quoted = false;
+    while (end < text.length && (quoted || !text.startsWith("}}", end))) {
+      if (text[end] === "'") quoted = !quoted;
+      end += 1;
+    }
+    if (end >= text.length) return null;
+    found.push(text.slice(at + 3, end));
+  }
+  return found;
+}
+
+/**
+ * The secrets an expression names, upper-cased because GitHub ignores their
+ * case, and whether it takes the `secrets` object any other way (`secrets.*`,
+ * `secrets[...]`, `toJSON(secrets)`, `join(secrets...)`).
+ */
+function secretsIn(expression: string): { names: string[]; whole: boolean } {
+  const bare = expression.replace(/'(?:[^']|'')*'/g, "''");
+  const names: string[] = [];
+  let whole = false;
+  for (const use of bare.matchAll(/(?<![\w.-])secrets(?![\w-])/gi)) {
+    const name = /^\s*\.\s*([A-Za-z_]\w*)/.exec(bare.slice(use.index + use[0].length))?.[1];
+    if (name) names.push(name.toUpperCase());
+    else whole = true;
+  }
+  return { names, whole };
+}
+
+/** Whether a `secrets:` key is one of the three that may hand secrets on, holding exactly what it may. */
+function allowedPassing(file: string, path: readonly string[], node: Yaml, root: Yaml): boolean {
+  if (!(node instanceof Map) || [...node.keys()].sort().join() !== [...PASSED].sort().join()) return false;
+  if (file === "sign-installers.yml" && path.join(".") === "on.workflow_call") {
+    return PASSED.every((name) => {
+      const declared = node.get(name);
+      return declared instanceof Map && declared.size === 1 && value(declared.get("required")) === "true";
+    });
+  }
+  return (
+    (file === "release.yml" || file === "nightly.yml") &&
+    path.join(".") === "jobs.sign" &&
+    value(field(field(field(root, "jobs"), "sign"), "uses")) === "./.github/workflows/sign-installers.yml" &&
+    PASSED.every((name) => value(node.get(name)) === `\${{ secrets.${name} }}`)
+  );
+}
+
+/**
+ * Every way `files` lets a secret reach something that is not listed for it,
+ * judged on the parsed YAML. What the parser cannot read (anchors, aliases,
+ * tags, `?` keys, mappings in braces) is a problem, not a pass.
+ */
+function secretProblems(files: Readonly<Record<string, string>>): string[] {
+  const problems: string[] = [];
+  const read = new Map<string, Set<string>>();
+  for (const [file, yaml] of Object.entries(files)) {
+    let root: Yaml;
+    try {
+      root = parseWorkflowYaml(yaml);
+    } catch (error) {
+      problems.push(`cannot be judged: ${file}: ${(error as Error).message}`);
+      continue;
+    }
+    const walk = (node: Yaml, path: string[]) => {
+      const job = path[0] === "jobs" && path.length > 1 ? path[1] : "(outside jobs)";
+      if (node instanceof Map) {
+        for (const [key, child] of node) {
+          if (key.includes("\\")) problems.push(`cannot be judged: ${file} ${job}: an escape in the key ${key}`);
+          if (key.toLowerCase() !== "secrets") walk(child, [...path, key]);
+          else if (!allowedPassing(file, path, child, root)) {
+            problems.push(`secrets passed between workflows: ${file} ${job}`);
+            walk(child, [...path, key]);
+          }
+        }
+        return;
+      }
+      if (Array.isArray(node)) {
+        node.forEach((child, index) => walk(child, [...path, String(index)]));
+        return;
+      }
+      const text = node.kind === "scalar" ? node.value : node.text;
+      if (node.kind === "flow") {
+        const outside = text.replace(/\$\{\{.*?\}\}/g, "");
+        if (outside !== "{}" && /[{\\]/.test(outside)) {
+          problems.push(`secrets passed between workflows: ${file} ${job}, or may be: braces or escapes this test cannot judge`);
+        }
+      } else if ((!node.quoted && /^\?(\s|$)/.test(text)) || (node.quoted && text.includes("\\U"))) {
+        problems.push(`cannot be judged: ${file} ${job}: ${text.slice(0, 40)}`);
+      }
+      const found = expressions(text, path.at(-1) === "if");
+      if (!found) {
+        problems.push(`cannot be judged: ${file} ${job}: an expression never closes`);
+        return;
+      }
+      for (const { names, whole } of found.map(secretsIn)) {
+        if (whole) problems.push(`secrets read without naming one: ${file} ${job}`);
+        if ((whole || names.length > 0) && path.includes("outputs")) problems.push(`a secret put in an output: ${file}`);
+        for (const name of names) {
+          const key = `${file}#${job}`;
+          read.set(key, (read.get(key) ?? new Set()).add(name));
+          if (PASSED.includes(name) && !ENVIRONMENT_JOBS[key]?.includes(name)) {
+            problems.push(`${name} read outside the jobs listed for it: ${file} ${job}`);
+          }
+        }
+      }
+    };
+    walk(root, []);
+    const jobs = field(root, "jobs");
+    for (const [id, block] of jobs instanceof Map ? jobs : []) {
+      const key = `${file}#${id}`;
+      const environment = field(block, "environment");
+      if (environment !== undefined && !ENVIRONMENT_JOBS[key]) problems.push(`${file} ${id} has an environment and is not on the list`);
+      if (ENVIRONMENT_JOBS[key] && value(environment) !== "release-signing") problems.push(`${file} ${id} is outside the release-signing environment`);
+    }
+  }
+  for (const [key, listed] of Object.entries(ENVIRONMENT_JOBS)) {
+    const names = read.get(key) ?? new Set<string>();
+    const extra = [...names].filter((name) => !listed.includes(name));
+    const missing = listed.filter((name) => !names.has(name));
+    if (extra.length > 0) problems.push(`${key} reads names not on its list: ${extra.join(", ")}`);
+    if (missing.length > 0) problems.push(`${key} does not read: ${missing.join(", ")}`);
+  }
+  return problems;
+}
+
+/** Every way nightly.yml could sign from a ref other than main. */
+function nightlyRefProblems(yaml: string): string[] {
+  const problems: string[] = [];
+  const jobs = field(parseWorkflowYaml(yaml), "jobs");
+  if (!(jobs instanceof Map)) return ["no jobs"];
+  const condition = "${{ github.ref == 'refs/heads/main' }}";
+  for (const [id, block] of jobs) {
+    const signs = value(field(block, "uses")) === "./.github/workflows/sign-installers.yml" || field(block, "environment") !== undefined;
+    if (signs && value(field(block, "if")) !== condition) problems.push(`${id} can sign without being on main`);
+  }
+  if (!jobs.has("sign")) problems.push("no sign job");
+  const plan = jobs.get("plan");
+  const steps = field(plan, "steps");
+  const first = Array.isArray(steps) ? steps[0] : undefined;
+  if (value(field(first, "name")) !== "Refuse Every Ref But main") problems.push("plan does not refuse another ref first");
+  if (value(field(field(first, "env"), "REF"))?.trim() !== "${{ github.ref }}") problems.push("the refusal does not read github.ref");
+  for (const key of ["if", "continue-on-error", "shell"]) {
+    if (field(first, key) !== undefined) problems.push(`the refusal has ${key}`);
+  }
+  if (field(plan, "continue-on-error") !== undefined) problems.push("plan has continue-on-error");
+  return problems;
+}
+
+/** The script of the refusal step, as written. */
+function refusalScript(): string {
+  const steps = field(field(field(parseWorkflowYaml(nightly), "jobs"), "plan"), "steps");
+  return value(field(Array.isArray(steps) ? steps[0] : undefined, "run")) ?? "";
+}
+
+/** The platform signing secrets, by the one job of sign-installers.yml that may read them. */
+const PLATFORM_JOBS = [
+  { prefix: "APPLE_", job: "sign-macos" },
+  { prefix: "WINDOWS_SIGNING_", job: "sign-windows" },
+];
+
+/** Every way `files` lets an Apple or Windows signing secret out of its job. */
+function platformSecretProblems(files: Readonly<Record<string, string>>): string[] {
+  const problems: string[] = [];
+  const stripped = withoutAllowedPassing(files);
+  for (const { prefix, job: id } of PLATFORM_JOBS) {
+    const own = code(job(stripped["sign-installers.yml"], id));
+    for (const [file, yaml] of Object.entries(stripped)) {
+      const elsewhere = file === "sign-installers.yml" ? code(yaml).replace(own, "") : code(yaml);
+      if (elsewhere.includes(prefix)) problems.push(`${prefix} secrets named outside ${id}: ${file}`);
+    }
+    const read = [...own.matchAll(new RegExp(`\\bsecrets\\.(${prefix}\\w+)`, "g"))].map((found) => found[1]);
+    const wanted = PASSED.filter((name) => name.startsWith(prefix));
+    if ([...read].sort().join() !== [...wanted].sort().join()) problems.push(`${id} does not read each ${prefix} secret once`);
+    if (!own.includes("\n    environment: release-signing\n")) problems.push(`${id} is outside the release-signing environment`);
+  }
+  return problems;
+}
+
 /** Every workflow and composite action of this repository, by path under .github. */
 function githubYaml(): Record<string, string> {
   const actions = new URL("../.github/actions/", import.meta.url);
   return Object.fromEntries([
     ...all.map((name) => [name, read(name)]),
-    ...readdirSync(actions).map((name) => [`actions/${name}`, readFileSync(new URL(`${name}/action.yml`, actions), "utf8")]),
+    ...readdirSync(actions).map((name) => {
+      const manifest = ["action.yml", "action.yaml"].map((file) => new URL(`${name}/${file}`, actions)).find((url) => existsSync(url));
+      return [`actions/${name}`, manifest ? readFileSync(manifest, "utf8") : ""];
+    }),
   ]);
 }
 
@@ -177,6 +423,7 @@ describe("the signing key", () => {
   it("is read by exactly two jobs, both read-only in the release-signing environment, and by one step of each", () => {
     expect(all.length).toBeGreaterThan(10);
     expect(signingKeyProblems(githubYaml())).toEqual([]);
+    expect(secretProblems(githubYaml())).toEqual([]);
   });
 
   // A mutated copy per leak. Each must be refused for the reason it names.
@@ -202,17 +449,25 @@ describe("the signing key", () => {
       [`${id}: permissions are write-all`, jobOf(file, id, (j) => j.replace("    permissions:\n      contents: read\n", "    permissions: write-all\n")), /permissions are not exactly/],
       [`${id}: permissions are left to the workflow`, jobOf(file, id, (j) => j.replace("    permissions:\n      contents: read\n", "")), /permissions are not exactly/],
     ]),
-    ["a caller inherits every secret", jobOf("release.yml", "sign", (j) => j.replace("    secrets:\n", "    secrets: inherit\n")), /secrets passed between workflows: release\.yml sign/],
-    ["a caller passes secrets to another workflow", jobOf("release.yml", "release", (j) => j.replace("    with:\n", () => "    secrets:\n      key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n    with:\n")), /secrets passed between workflows: release\.yml release/],
-    ["a caller passes the key under another name", jobOf("nightly.yml", "sign", (j) => j.replace("    secrets:\n", () => "    secrets:\n      key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n")), /key named elsewhere: nightly\.yml sign/],
-    ["another called workflow declares a secret", (f) => ({ ...f, "build-installers.yml": f["build-installers.yml"].replace("  workflow_call:\n", "  workflow_call:\n    secrets:\n      key:\n        required: true\n") }), /secrets passed between workflows: build-installers\.yml \(outside jobs\)/],
-    ["every secret is dumped", jobOf("release.yml", "publish", (j) => j.replace("    steps:\n", "    env:\n      ALL: ${{ toJSON(secrets) }}\n    steps:\n")), /secrets read without naming one/],
+    ["a caller inherits every secret", jobOf("release.yml", "release", (j) => j.replace("    with:\n", "    secrets: inherit\n    with:\n")), /secrets passed between workflows: release\.yml release/],
+    ["a caller passes the key by name", jobOf("nightly.yml", "build", (j) => j.replace("    with:\n", "    secrets:\n      key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n    with:\n")), /secrets passed between workflows: nightly\.yml build/],
+    ["the called workflow declares a secret", (f) => ({ ...f, "build-installers.yml": f["build-installers.yml"].replace("  workflow_call:\n", "  workflow_call:\n    secrets:\n      key:\n        required: true\n") }), /secrets passed between workflows: build-installers\.yml \(outside jobs\)/],
+    ["a caller turns the list into inherit", jobOf("release.yml", "sign", (j) => j.replace(CALL_BLOCK, "    secrets: inherit\n")), /secrets passed between workflows: release\.yml sign/],
+    ["a caller passes another name too", jobOf("nightly.yml", "sign", (j) => j.replace(CALL_BLOCK, () => `${CALL_BLOCK}      OTHER: \${{ secrets.OTHER }}\n`)), /secrets passed between workflows: nightly\.yml sign/],
+    ["a caller passes a name under another", jobOf("release.yml", "sign", (j) => j.replace("secrets.GPG_PASSPHRASE }}", "secrets.GITHUB_TOKEN }}")), /secrets passed between workflows: release\.yml sign/],
+    ["a caller passes a plain value", jobOf("release.yml", "sign", (j) => j.replace("${{ secrets.APPLE_ID }}", "someone@example.com")), /secrets passed between workflows: release\.yml sign/],
+    ["another job passes the same list", jobOf("release.yml", "publish", (j) => j.replace("    steps:\n", () => `${CALL_BLOCK}    steps:\n`)), /secrets passed between workflows: release\.yml publish/],
+    ["the called workflow declares one more", (f) => ({ ...f, "sign-installers.yml": f["sign-installers.yml"].replace(DECLARED_BLOCK, () => `${DECLARED_BLOCK}      OTHER:\n        required: false\n`) }), /secrets passed between workflows: sign-installers\.yml/],
+    ["the called workflow returns one", (f) => ({ ...f, "sign-installers.yml": f["sign-installers.yml"].replace("${{ jobs.sign-windows.outputs.windows_authenticode }}", "${{ secrets.GPG_PASSPHRASE }}") }), /a secret put in an output: sign-installers\.yml/],
+    ["a job on one line inherits", (f) => ({ ...f, "extra.yaml": "on: push\njobs:\n  x: { uses: ./.github/workflows/sign-installers.yml, secrets: inherit }\n" }), /secrets passed between workflows: extra\.yaml/],
+    ["a job on one line, the key first", (f) => ({ ...f, "extra.yml": "on: push\njobs:\n  x: {secrets: inherit, uses: ./.github/workflows/sign-installers.yml}\n" }), /secrets passed between workflows: extra\.yml/],
+    ["every secret is dumped", jobOf("release.yml", "publish", (j) => j.replace("    steps:\n", "    steps:\n      - name: x\n        env:\n          ALL: ${{ toJSON(secrets) }}\n")), /secrets read without naming one/],
   ];
   it.each(mutations)("refuses a copy where %s", (_name, mutate, reason) => {
     const files = githubYaml();
     const mutated = mutate(files);
     expect(Object.keys(mutated).some((name) => mutated[name] !== files[name]), "the mutation changed nothing").toBe(true);
-    expect(signingKeyProblems(mutated).join("\n")).toMatch(reason);
+    expect([...signingKeyProblems(mutated), ...secretProblems(mutated)].join("\n")).toMatch(reason);
   });
 
   it("is passed to the signing workflow by name, with every other secret it reads and no more", () => {
@@ -238,16 +493,90 @@ describe("the signing key", () => {
     expect(passedSecretProblems(mutated).join("\n")).toMatch(reason);
   });
 
-  it("reaches no other called workflow, and its callers hold no write token and name the tag", () => {
+  it("is read from either extension", () => {
+    expect(["a.yml", "a.yaml", "a.md", "a.yml.bak"].filter(isWorkflow)).toEqual(["a.yml", "a.yaml"]);
+  });
+
+  const withStep = (file: string, id: string, line: string) =>
+    jobOf(file, id, (j) => j.replace("    steps:\n", () => `    steps:\n      - name: x\n        env:\n          X: ${line}\n`));
+  const extra = (body: string) => (files: Record<string, string>) => ({ ...files, "extra.yml": `on: push\njobs:\n  x:\n${body}` });
+  const step = (expression: string) => extra(`    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n        env:\n          X: ${expression}\n`);
+  const refusals: [string, (files: Record<string, string>) => Record<string, string>, RegExp][] = [
+    ...["APPLE_ID", "WINDOWS_SIGNING_CERT_PASSWORD", "GPG_PASSPHRASE", "TAURI_SIGNING_PRIVATE_KEY"].flatMap((name): typeof refusals => [
+      [`${name} is read by another job`, withStep("release.yml", "publish", `\${{ secrets.${name} }}`), new RegExp(`${name} read outside the jobs listed for it: release\\.yml publish`)],
+      [`${name} is read in lower case`, step(`\${{ secrets.${name.toLowerCase()} }}`), new RegExp(`${name} read outside the jobs listed for it: extra\\.yml x`)],
+      [`${name} is read as SECRETS in mixed case`, step(`\${{ Secrets.${name[0]}${name.slice(1).toLowerCase()} }}`), new RegExp(`${name} read outside`)],
+    ]),
+    ["every value is taken with a star", step("${{ join(secrets.*, ',') }}"), /secrets read without naming one/],
+    ["the object is joined", step("${{ join(secrets) }}"), /secrets read without naming one/],
+    ["the object is formatted", step("${{ format('{0}', secrets) }}"), /secrets read without naming one/],
+    ["the object is indexed", step("${{ secrets [matrix.name] }}"), /secrets read without naming one/],
+    ["a condition takes the object without braces", extra("    if: contains(toJSON(secrets), 'x')\n    runs-on: ubuntu-latest\n"), /secrets read without naming one/],
+    ["a string holding braces hides the object", step("${{ format('}}', toJSON(secrets)) }}"), /secrets read without naming one/],
+    ["a name is split over two lines of a quoted value", step('"${{ sec\\\n            rets.GPG_PASSPHRASE }}"'), /GPG_PASSPHRASE read outside the jobs listed for it: extra\.yml x/],
+    ["an expression never closes", step("${{ secrets.X"), /cannot be judged/],
+    ["the key is escaped", extra('    uses: ./.github/workflows/sign-installers.yml\n    "s\\x65crets": inherit\n'), /secrets passed between workflows: extra\.yml x/],
+    ["the key is escaped a way the parser does not decode", extra('    uses: ./.github/workflows/sign-installers.yml\n    "s\\U00000065crets": inherit\n'), /an escape in the key/],
+    ["the key is quoted and in capitals", extra("    uses: ./.github/workflows/sign-installers.yml\n    'Secrets': inherit\n"), /secrets passed between workflows: extra\.yml x/],
+    ["the key has an anchor", extra("    uses: ./.github/workflows/sign-installers.yml\n    &a secrets: inherit\n"), /cannot be judged: extra\.yml/],
+    ["the key has a tag", extra("    uses: ./.github/workflows/sign-installers.yml\n    !!str secrets: inherit\n"), /cannot be judged: extra\.yml/],
+    ["the key follows a question mark", extra("    uses: ./.github/workflows/sign-installers.yml\n    ? secrets\n    : inherit\n"), /cannot be judged: extra\.yml/],
+    ["the question mark comes first", extra("    ? secrets\n    : inherit\n"), /cannot be judged: extra\.yml/],
+    ["the value is an alias", extra("    uses: ./.github/workflows/sign-installers.yml\n    secrets: *all\n"), /cannot be judged: extra\.yml/],
+    ["a listed job reads a new name", jobOf("sign-installers.yml", "sign", (j) => j.replace("secrets.GPG_PASSPHRASE }}", "secrets.GPG_PASSPHRASE }}${{ secrets.NEW_ONE }}")), /sign-installers\.yml#sign reads names not on its list: NEW_ONE/],
+    ["a listed job stops reading one", jobOf("sign-installers.yml", "sign-windows", (j) => j.replaceAll("secrets.WINDOWS_SIGNING_CERT_PASSWORD", "env.P")), /sign-windows does not read: WINDOWS_SIGNING_CERT_PASSWORD/],
+    ["a declared secret changes whether it is required", (f) => ({ ...f, "sign-installers.yml": f["sign-installers.yml"].replace("      GPG_PASSPHRASE:\n        required: true\n", "      GPG_PASSPHRASE:\n        required: false\n") }), /secrets passed between workflows: sign-installers\.yml/],
+    ["the list is passed to another workflow", jobOf("release.yml", "sign", (j) => j.replace("./.github/workflows/sign-installers.yml", "./.github/workflows/build-installers.yml")), /secrets passed between workflows: release\.yml sign/],
+    ["a value hides an escape the parser does not decode", step('"${{ \\U00000073ecrets.X }}"'), /cannot be judged: extra\.yml x/],
+    ["a new job has an environment", extra("    environment: release-signing\n    runs-on: ubuntu-latest\n"), /extra\.yml x has an environment and is not on the list/],
+    ["a listed job loses its environment", jobOf("sign-installers.yml", "sign-macos", (j) => j.replace("    environment: release-signing\n", "")), /sign-macos is outside the release-signing environment/],
+  ];
+  it.each(refusals)("refuses a copy where %s", (_name, mutate, reason) => {
+    const files = githubYaml();
+    const mutated = mutate(files);
+    expect(Object.keys(mutated).some((name) => mutated[name] !== files[name]), "the mutation changed nothing").toBe(true);
+    expect(secretProblems(mutated).join("\n")).toMatch(reason);
+  });
+
+  it("keeps the Apple and Windows secrets to their own signing jobs", () => {
+    expect(platformSecretProblems(githubYaml())).toEqual([]);
+  });
+
+  const move = (file: string, edit: (text: string) => string) => {
+    const files = githubYaml();
+    const changed = edit(files[file]);
+    expect(changed, "the mutation changed nothing").not.toBe(files[file]);
+    return platformSecretProblems({ ...files, [file]: changed }).join("\n");
+  };
+  it("refuses a copy that lets one of them out", () => {
+    const apple = "        env:\n          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}\n";
+    const windows = "        env:\n          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}\n";
+    expect(move("release.yml", (y) => y.replace("      - name: Setup Bun\n", () => `      - name: Setup Bun\n${apple}`))).toContain("APPLE_ secrets named outside sign-macos: release.yml");
+    expect(move("nightly.yml", (y) => `${y}\n  extra:\n    steps:\n      - name: x\n${windows}`)).toContain("WINDOWS_SIGNING_ secrets named outside sign-windows: nightly.yml");
+    expect(move("sign-installers.yml", (y) => `${y}\n  extra:\n    steps:\n      - name: x\n${apple}`)).toContain("APPLE_ secrets named outside sign-macos: sign-installers.yml");
+    expect(move("sign-installers.yml", (y) => y.replace("    environment: release-signing\n", ""))).toContain("sign-macos is outside the release-signing environment");
+  });
+
+  // The parsed reader keeps a set of names, so it cannot count. This one can.
+  it("refuses a second read of the same platform secret in its own job", () => {
+    const again = "      - name: x\n        env:\n          P: ${{ secrets.APPLE_PASSWORD }}\n";
+    expect(move("sign-installers.yml", (y) => y.replace("      - name: Download Built macOS Installers\n", () => `${again}      - name: Download Built macOS Installers\n`))).toContain("sign-macos does not read each APPLE_ secret once");
+  });
+
+  it("is passed by both callers of the signing workflow, by the names it reads and no others", () => {
     for (const name of ["build-installers.yml", "channel-manifests.yml"]) {
       expect(code(read(name)), name).not.toMatch(/^\s*secrets:/m);
     }
     for (const caller of [release, nightly]) {
       const mention = job(caller, "sign");
+      expect(mention).toContain(CALL_BLOCK);
       expect(mention).toContain("uses: ./.github/workflows/sign-installers.yml");
       expect(mention).toContain("contents: read");
       expect(mention).toMatch(/tag: \$\{\{ [^}]*(tag|ref_name)[^}]* \}\}/);
     }
+    expect(sign).toContain(`  workflow_call:\n${DECLARED_BLOCK}`);
+    const readThere = new Set([...code(sign).matchAll(/\bsecrets\.(\w+)/g)].map((found) => found[1]));
+    expect([...readThere].sort()).toEqual([...PASSED].sort());
   });
 
   it("reaches the CLI through the environment, in a read-only job that installs no dependency script", () => {
@@ -272,14 +601,13 @@ describe("the signing key", () => {
       ["sign-installers.yml", sign, "sign"],
       ["release.yml", release, "sign-manifests"],
     ] as const;
-    // The jobs that pass the key on by name are held to exact lines above.
-    const passing = Object.fromEntries(SECRET_CALLERS.map(({ file, job: id }) => [file, code(job(read(file), id))]));
-    const withoutPassing = (name: string, text: string) => text.replace(passing[name] ?? "\0", () => "");
+    const files = withoutAllowedPassing(githubYaml());
     for (const name of all) {
-      if (!keyJobs.some(([file]) => file === name)) expect(withoutPassing(name, code(read(name))), name).not.toMatch(/GPG_PRIVATE_KEY|GPG_PASSPHRASE/);
+      if (!keyJobs.some(([file]) => file === name)) expect(code(files[name]), name).not.toMatch(/GPG_PRIVATE_KEY|GPG_PASSPHRASE/);
     }
-    for (const [name, yaml, id] of keyJobs) {
-      const text = withoutPassing(name, code(yaml));
+    for (const [name, , id] of keyJobs) {
+      const yaml = files[name];
+      const text = code(yaml);
       expect(text.replace(code(job(yaml, id)), ""), `${name} outside its ${id} job`).not.toMatch(/secrets\.GPG_/);
       expect([...text.matchAll(/secrets\.GPG_\w+/g)].map((m) => m[0]).sort(), name).toEqual(["secrets.GPG_PASSPHRASE", "secrets.GPG_PRIVATE_KEY"]);
     }
@@ -490,6 +818,47 @@ describe("nightly.yml", () => {
     expect(cleanup).toContain('node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"');
     expect(cleanup).not.toMatch(/prune|--keep|git push|TAURI/);
     expect(cleanup).toContain("persist-credentials: false");
+  });
+
+  it("can sign only on main: plan refuses every other ref first, and sign has its own condition", () => {
+    expect(nightlyRefProblems(nightly)).toEqual([]);
+  });
+
+  const condition = "    if: ${{ github.ref == 'refs/heads/main' }}\n";
+  const refusal = () => nightly.slice(nightly.indexOf("      - name: Refuse Every Ref But main\n"), nightly.indexOf("      # Always the default branch"));
+  it.each<[string, (yaml: string) => string]>([
+    ["sign has no condition", (y) => y.replace(condition, "")],
+    ["sign accepts tags", (y) => y.replace(condition, "    if: ${{ startsWith(github.ref, 'refs/') }}\n")],
+    ["sign runs whatever failed", (y) => y.replace(condition, "    if: ${{ always() || github.ref == 'refs/heads/main' }}\n")],
+    ["a second job signs without it", (y) => `${y}\n  again:\n    needs: [plan]\n    uses: ./.github/workflows/sign-installers.yml\n`],
+    ["the refusal is gone", (y) => y.replace(refusal(), "")],
+    ["the refusal comes after the checkout", (y) => y.replace(refusal(), "").replace("      - name: Setup Node.js\n", () => `${refusal()}      - name: Setup Node.js\n`)],
+    ["the refusal may fail and go on", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        continue-on-error: true\n")],
+    ["the refusal is conditional", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        if: github.event_name == 'schedule'\n")],
+    ["the refusal picks its own shell", (y) => y.replace("      - name: Refuse Every Ref But main\n", "      - name: Refuse Every Ref But main\n        shell: bash {0} || true\n")],
+    ["plan may fail and go on", (y) => y.replace("    name: Plan\n", "    name: Plan\n    continue-on-error: true\n")],
+    ["the sign job goes by another name", (y) => y.replace("\n  sign:\n", "\n  signing:\n")],
+    ["the refusal reads something else", (y) => y.replace("REF: ${{ github.ref }}", "REF: refs/heads/main")],
+  ])("refuses a copy where %s", (_name, mutate) => {
+    const changed = mutate(nightly);
+    expect(changed, "the mutation changed nothing").not.toBe(nightly);
+    expect(nightlyRefProblems(changed)).not.toEqual([]);
+  });
+
+  // Git Bash is not promised on Windows.
+  it.skipIf(process.platform === "win32").each([
+    ["refs/heads/main", 0],
+    ["refs/tags/v0.2.0-beta.2", 1],
+    ["refs/tags/main", 1],
+    ["refs/heads/main-2", 1],
+    ["refs/heads/feature", 1],
+    ["", 1],
+  ] as const)("the refusal step, run on %j, exits %i and says why", (ref, status) => {
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", refusalScript()], {
+      encoding: "utf8", timeout: 30_000, env: { ...process.env, REF: ref },
+    });
+    expect(result.status, result.stderr).toBe(status);
+    if (status !== 0) expect(result.stdout).toContain("::error::");
   });
 
   it("runs only in the owner's repository, never a fork", () => {

@@ -1491,3 +1491,18 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(contract.ok).toBe(true);
   });
 });
+
+describe("parseWorkflowYaml and a quoted value broken over lines", () => {
+  const value = (yaml: string) => ((parseWorkflowYaml(yaml) as Map<string, unknown>).get("a") as { value: string }).value;
+
+  it("joins at a backslash with nothing between, as YAML does", () => {
+    expect(value('a: "sec\\\n  rets.X"\n')).toBe("secrets.X");
+    expect(value('a: "one\\\\\\\n  two"\n')).toBe("one\\two");
+  });
+
+  it("joins with one space otherwise", () => {
+    expect(value('a: "sec\n  rets"\n')).toBe("sec rets");
+    expect(value('a: "end\\\\\n  next"\n')).toBe("end\\ next");
+    expect(value("a: 'sec\\\n  rets'\n")).toBe("sec\\ rets");
+  });
+});

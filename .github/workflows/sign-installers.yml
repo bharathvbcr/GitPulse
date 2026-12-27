@@ -11,24 +11,23 @@
 # Both, and the OS signing jobs here, read their keys ONLY as
 # secrets of the `release-signing` ENVIRONMENT, never as repository secrets:
 # any workflow on any branch can read a repository secret, but a job in an
-# environment runs only where the environment's deployment rules allow (main
-# and the v* / nightly-* refs, set by the owner in repository settings; a
-# workflow cannot set that). GitHub gives a called workflow an environment's
-# secret only when its caller passes that name; otherwise it is empty, with no
-# error. So each caller passes the names below, one by one and never with
-# `secrets: inherit`, which would hand over every repository secret as well. The
-# value still comes from the environment, in the job that declares it. See
-# docs/RELEASE_CHANNELS.md for the owner's checklist. The token is read-only: the
-# build matrix has no secret in reach and the publish jobs have a write token
-# but no key, so no one job can both sign and rewrite a release. The key reaches
-# the CLI through the environment only. Losing the updater key strands every
-# installed app, since each trusts only the public key in its own config.
+# environment runs only where the environment's deployment rules allow (only v*
+# tags, set by the owner in repository settings; a workflow cannot set that).
+# nightly.yml cannot sign until the owner decides otherwise: it only runs on
+# main, and the environment admits only v* tags. main is never added as a
+# routine step. GitHub hands an environment secret to a called workflow only
+# when the caller passes it, so release.yml's and nightly.yml's `sign` jobs
+# pass each name read here, one by one and never `inherit`; see
+# docs/RELEASE_CHANNELS.md for the owner's checklist. The token is read-only:
+# the build matrix has no secret in reach and the publish jobs have a write
+# token but no key, so no one job can both sign and rewrite a release. The key
+# reaches the CLI through the environment only. Losing the updater key strands
+# every installed app, since each trusts only the public key in its own
+# config.
 name: Sign Installers
 
 on:
   workflow_call:
-    # `required` means that the caller has to pass the name; GitHub does not check
-    # that it has a value. The steps below refuse a missing or partial set.
     secrets:
       APPLE_CERTIFICATE:
         required: true

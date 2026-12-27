@@ -132,9 +132,13 @@ this payload.
 ### Owner's checklist (repository settings; a workflow cannot do these)
 
 1. **Create the environment** `release-signing` (Settings, Environments) and set
-   Deployment branches and tags to selected patterns: `main`, `v*`, `labs-*`, `nightly-*`.
-   A run from any other ref is refused before the job starts, so a workflow edited
-   on a feature branch cannot read the key.
+   Deployment branches and tags to selected patterns with one entry, the tag
+   pattern `v*`. That is how it is set. A run from any other ref is refused before
+   the job starts, so a workflow edited on a branch cannot read the keys. It also
+   means **nightlies cannot sign**: they only run on `main`, and the environment
+   admits only `v*` tags. That stays so until the owner decides otherwise. Never
+   add `main` as a routine step: it would open the keys to every workflow that runs
+   on `main`.
 2. **Add both secrets to that environment**: `TAURI_SIGNING_PRIVATE_KEY` (the key's
    content, not a path) and, if the key is encrypted,
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
@@ -276,8 +280,9 @@ gh workflow run nightly.yml                 # as the schedule would: only if mai
 gh workflow run nightly.yml -f force=true   # even though main has not moved since the last nightly
 ```
 
-`nightly.yml` always builds the default branch, whatever ref it is dispatched
-from. It never commits to `main`: the version bump exists only in a detached
+`nightly.yml` runs only on `main`: dispatched from any other ref (`--ref` with a
+branch or a tag) it fails at its first step, and its `sign` job carries the same
+condition. It never commits to `main`: the version bump exists only in a detached
 commit that the tag `nightly-YYYYMMDD` points at. To see exactly what it will do
 without running it:
 
