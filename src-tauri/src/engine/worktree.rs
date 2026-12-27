@@ -21994,6 +21994,8 @@ some-future-field whatever
         )
         .unwrap();
         crate::test_support::stamp_current_resolver_epoch(&conn);
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,

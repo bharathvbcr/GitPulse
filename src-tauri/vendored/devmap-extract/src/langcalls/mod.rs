@@ -16,7 +16,7 @@
 //! in this workspace. The dispatcher below is the only shared surface.
 
 use crate::model::{ExtractedCall, ExtractedReference};
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 pub(crate) mod csharp;
 pub(crate) mod dart;

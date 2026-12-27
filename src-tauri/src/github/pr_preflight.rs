@@ -1123,6 +1123,8 @@ mod tests {
             )
             .unwrap();
         }
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)

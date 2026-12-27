@@ -13,15 +13,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use devmap_extract::model::{EdgeKind, ExtractedSymbol, Extraction, LineIndex, SymbolKind};
+use devmap_extract::model::{EdgeKind, LineIndex, ParseOutcome, Span, SymbolKind};
 use devmap_store::GenerationEdges;
 use serde::{Deserialize, Serialize};
 
 use crate::ask::personalized_pagerank;
 use crate::cancel::Cancel;
 use crate::engine::{
-    budget_take, is_test_path, skeleton_symbol, skeleton_symbol_tokens, skeleton_walk_incomplete,
-    MAX_TOKEN_BUDGET,
+    budget_take, declarations_incomplete, is_test_path, skeleton_symbol, skeleton_symbol_tokens,
+    SkeletonSource, MAX_TOKEN_BUDGET,
 };
 use crate::model::{
     IndexState, RecoveryAction, ResolutionAvailability, SkeletonSymbol, SourceFreshness,
@@ -150,9 +150,45 @@ fn under_focus(file_path: &str, focus: &[String]) -> bool {
     })
 }
 
+/// The part of a stored extraction the map is built from.
+///
+/// Every indexed file is read to rank the repository, and a whole `Extraction`
+/// is mostly references, calls, literals and clone blocks: decoding those held
+/// 1 GiB here to answer with a few dozen rows.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoMapFile {
+    pub file_path: String,
+    pub parse_outcome: ParseOutcome,
+    pub symbols: Vec<RepoMapDeclaration>,
+    /// Counted, not read.
+    #[serde(default)]
+    decl_gaps: Vec<serde::de::IgnoredAny>,
+}
+
+/// One declaration of a [`RepoMapFile`]: what a skeleton row is made from.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoMapDeclaration {
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub span: Span,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+impl RepoMapDeclaration {
+    fn source(&self) -> SkeletonSource<'_> {
+        SkeletonSource {
+            qualified_name: &self.qualified_name,
+            kind: self.kind,
+            span: &self.span,
+            signature: self.signature.as_deref(),
+        }
+    }
+}
+
 struct Candidate<'a> {
     file_path: &'a str,
-    symbol: &'a ExtractedSymbol,
+    symbol: &'a RepoMapDeclaration,
 }
 
 /// Build the ranked, budgeted [`RepoMapReport`].
@@ -161,7 +197,7 @@ struct Candidate<'a> {
 /// [`crate::scope::SymbolScope::resolve`]); `language_scope` likewise.
 #[allow(clippy::too_many_arguments)]
 pub fn build_repo_map(
-    extractions: &[Extraction],
+    files: &[RepoMapFile],
     edges: Option<&GenerationEdges>,
     source_root: Option<&str>,
     query: &RepoMapQuery,
@@ -180,19 +216,19 @@ pub fn build_repo_map(
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
     let mut incomplete: BTreeMap<&str, String> = BTreeMap::new();
     let mut files_considered = 0usize;
-    for (idx, extraction) in extractions.iter().enumerate() {
+    for (idx, file) in files.iter().enumerate() {
         cancel.check_every(idx)?;
-        if !query.include_tests && is_test_path(&extraction.file_path) {
+        if !query.include_tests && is_test_path(&file.file_path) {
             continue;
         }
-        if language_scope.is_some_and(|scope| !scope.contains(&extraction.file_path)) {
+        if language_scope.is_some_and(|scope| !scope.contains(&file.file_path)) {
             continue;
         }
         files_considered += 1;
-        if let Some(reason) = skeleton_walk_incomplete(extraction) {
-            incomplete.insert(extraction.file_path.as_str(), reason);
+        if let Some(reason) = declarations_incomplete(&file.parse_outcome, file.decl_gaps.len()) {
+            incomplete.insert(file.file_path.as_str(), reason);
         }
-        for symbol in &extraction.symbols {
+        for symbol in &file.symbols {
             if matches!(
                 symbol.kind,
                 SymbolKind::File
@@ -203,7 +239,7 @@ pub fn build_repo_map(
                 continue;
             }
             candidates.push(Candidate {
-                file_path: &extraction.file_path,
+                file_path: &file.file_path,
                 symbol,
             });
         }
@@ -322,7 +358,7 @@ pub fn build_repo_map(
         let cand = &candidates[idx];
         skeleton_symbol_tokens(&skeleton_symbol(
             cand.file_path,
-            cand.symbol,
+            cand.symbol.source(),
             secret(cand.file_path),
             None,
         ))
@@ -345,7 +381,7 @@ pub fn build_repo_map(
         items.push(RepoMapSymbol {
             symbol: skeleton_symbol(
                 cand.file_path,
-                cand.symbol,
+                cand.symbol.source(),
                 secret(cand.file_path),
                 line_index.as_ref(),
             ),
@@ -358,7 +394,7 @@ pub fn build_repo_map(
 mod tests {
     use super::*;
     use crate::scope::SymbolScope;
-    use devmap_extract::model::{ParseOutcome, Span};
+    use devmap_extract::model::{ExtractedSymbol, Extraction};
     use devmap_store::StoredEdge;
     use std::sync::Arc;
 
@@ -461,6 +497,16 @@ mod tests {
         (exts, edges)
     }
 
+    /// Through JSON, as the store hands them over.
+    fn stored(exts: &[Extraction]) -> Vec<RepoMapFile> {
+        exts.iter()
+            .map(|ext| {
+                let json = serde_json::to_string(ext).expect("serialize extraction");
+                serde_json::from_str(&json).expect("deserialize repo-map file")
+            })
+            .collect()
+    }
+
     fn run(
         exts: &[Extraction],
         edges: Option<&GenerationEdges>,
@@ -469,7 +515,7 @@ mod tests {
         scope: Option<&ResolvedScope>,
     ) -> RepoMapReport {
         build_repo_map(
-            exts,
+            &stored(exts),
             edges,
             None,
             query,
@@ -705,7 +751,7 @@ mod tests {
     fn a_non_finite_confidence_is_refused_and_unbuilt_is_explicit() {
         let (exts, _) = hub_corpus();
         let err = build_repo_map(
-            &exts,
+            &stored(&exts),
             None,
             None,
             &RepoMapQuery {

@@ -1919,6 +1919,12 @@ pub fn extract_wiring_annotations(path: &str, source: &str) -> Vec<WiringAnnotat
     // candidate. These carry the resolved `module:attr` target.
     annotations.extend(config_entry_point_symbols(path, source));
 
+    // Package-scoped file-router roots declared by framework manifests and
+    // config files (Expo Router, Next.js, SvelteKit, Nuxt). Resolved by
+    // nearest-manifest directory scoping in `devmap-analyze::unwired`.
+    annotations
+        .extend(crate::framework_registry::extract_framework_route_annotations(path, source));
+
     // A file the toolchain compiles as a root: nothing in the source imports
     // it, nothing should, and its `mod` declarations run outward from it.
     //
@@ -2270,6 +2276,11 @@ pub fn dynamic_reference_forms(path: &str, source: &str) -> Vec<String> {
                 .is_some_and(|name| name == "package.json")
         {
             specs.extend(package_json_script_specs(path, source));
+        }
+        // Static local config-plugin / module paths in framework configs
+        // (`app.config.*`, `app.json`, `nuxt.config.*`).
+        for plugin_spec in crate::framework_registry::extract_framework_plugin_specs(path, source) {
+            specs.extend(specs_for(path, &plugin_spec));
         }
     }
     let mut forms: Vec<String> = specs.iter().flat_map(|spec| module_forms(spec)).collect();

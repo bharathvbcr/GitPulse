@@ -550,6 +550,118 @@ impl Resolver {
             .then_some((prefix, method))
     }
 
+    /// The one in-repo extension method `method` an array receiver can mean:
+    /// `commands.argumentsForHelp()` with `commands: [Command.Type]`, or
+    /// `[Help.self].getHelpNames()`.
+    ///
+    /// An array has no declaration in the tree, so only an extension of `Array`,
+    /// of a protocol `Array` conforms to, or of the written array type can hold
+    /// the method. A name the standard library also gives arrays, and a name two
+    /// such extensions declare, bind nothing: which one runs is overload
+    /// resolution.
+    pub(super) fn swift_array_extension_method(
+        &self,
+        file: &str,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        method: &str,
+    ) -> Option<(String, String)> {
+        const ARRAY_AND_ITS_PROTOCOLS: [&str; 7] = [
+            "Array",
+            "BidirectionalCollection",
+            "Collection",
+            "MutableCollection",
+            "RandomAccessCollection",
+            "RangeReplaceableCollection",
+            "Sequence",
+        ];
+        let array = match binding {
+            Some(local) if local.name == receiver => local.declared_type.as_deref()?,
+            _ => receiver,
+        };
+        // `[a: b]` is a dictionary, and `[a][0]` an element.
+        let inner = array.strip_prefix('[')?.strip_suffix(']')?;
+        if inner.contains([':', '[', ']']) || Self::swift_stdlib_array_method(method) {
+            return None;
+        }
+        let mut found: BTreeSet<&(String, String)> = BTreeSet::new();
+        for owner in ARRAY_AND_ITS_PROTOCOLS.into_iter().chain([array]) {
+            let key = (LangFamily::Swift, owner.to_string(), method.to_string());
+            found.extend(
+                self.type_methods
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|hit| {
+                        self.candidate_is_visible_from(LangFamily::Swift, file, &hit.0, &hit.1)
+                    }),
+            );
+        }
+        let mut found = found.into_iter();
+        let only = found.next()?;
+        found.next().is_none().then(|| only.clone())
+    }
+
+    /// The methods the standard library gives every array.
+    fn swift_stdlib_array_method(method: &str) -> bool {
+        matches!(
+            method,
+            "allSatisfy"
+                | "append"
+                | "compactMap"
+                | "contains"
+                | "count"
+                | "difference"
+                | "distance"
+                | "drop"
+                | "dropFirst"
+                | "dropLast"
+                | "elementsEqual"
+                | "enumerated"
+                | "filter"
+                | "first"
+                | "firstIndex"
+                | "flatMap"
+                | "forEach"
+                | "formIndex"
+                | "index"
+                | "indices"
+                | "insert"
+                | "joined"
+                | "last"
+                | "lastIndex"
+                | "lexicographicallyPrecedes"
+                | "makeIterator"
+                | "map"
+                | "max"
+                | "min"
+                | "move"
+                | "partition"
+                | "popLast"
+                | "prefix"
+                | "randomElement"
+                | "reduce"
+                | "remove"
+                | "removeAll"
+                | "removeFirst"
+                | "removeLast"
+                | "removeSubrange"
+                | "replaceSubrange"
+                | "reserveCapacity"
+                | "reverse"
+                | "reversed"
+                | "shuffle"
+                | "shuffled"
+                | "sort"
+                | "sorted"
+                | "split"
+                | "starts"
+                | "suffix"
+                | "swapAt"
+                | "trimmingPrefix"
+        )
+    }
+
     pub(super) fn swift_chained_receiver(
         &self,
         file: &str,
@@ -999,7 +1111,12 @@ impl Resolver {
                 .iter()
                 .filter(|hit| self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type))
                 .collect();
-            if visible.is_empty() {
+            let first_file = &visible.first()?.0;
+            if visible.iter().all(|(path, _)| path == first_file)
+                && self.rust_refuses_a_namesakes_member(
+                    ext, scope, receiver, binding, class_type, first_file, site_pos,
+                )
+            {
                 return None;
             }
             if let Some(first) = visible
@@ -1220,6 +1337,53 @@ impl Resolver {
                 .external_imports
                 .get(&ext.file_path)
                 .is_some_and(|imports| imports.contains_key(class_type))
+    }
+
+    /// Whether the type of `receiver` may have come from a path rather than from
+    /// the bare name `class_type`: the binding or constructor spells one
+    /// (`beta::Engine::new()`), the value is another module's (`beta::make()`),
+    /// or the file writes `beta::Engine` somewhere. Such a receiver need not be
+    /// the `Engine` of the caller's crate.
+    pub(super) fn rust_receiver_type_may_be_foreign(
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+    ) -> bool {
+        let leaves_the_crate = |shape: &str| {
+            shape.contains("::")
+                && !["crate::", "self::", "super::"]
+                    .iter()
+                    .any(|root| shape.starts_with(root))
+        };
+        let scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
+        leaves_the_crate(receiver)
+            || binding
+                .and_then(|b| b.initializer.as_deref())
+                .is_some_and(leaves_the_crate)
+            || Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)
+                .is_some_and(|path| path.contains("::"))
+            || Self::rust_file_qualifies_type(ext, class_type)
+    }
+
+    /// Whether `ext` spells a type `type_name` by path anywhere.
+    fn rust_file_qualifies_type(ext: &Extraction, type_name: &str) -> bool {
+        let written: BTreeSet<(usize, usize)> = ext
+            .references
+            .iter()
+            .filter(|written| written.kind == ReferenceKind::Type && written.name == type_name)
+            .map(|written| (written.span.start_byte, written.span.end_byte))
+            .collect();
+        if written.is_empty() {
+            return false;
+        }
+        let starts: BTreeSet<usize> = written.iter().map(|&(start, _)| start).collect();
+        ext.references.iter().any(|qualifier| {
+            qualifier.kind == ReferenceKind::TypeQualifier
+                && (written.contains(&(qualifier.span.start_byte, qualifier.span.end_byte))
+                    || starts.contains(&(qualifier.span.end_byte + 2)))
+        })
     }
 
     /// Extract the written Rust type path (bare like `Client` or qualified like

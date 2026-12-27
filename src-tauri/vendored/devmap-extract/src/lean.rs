@@ -447,6 +447,8 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                             callee_name: bare_str,
                                             receiver_expr,
                                             receiver_chain: None,
+                                            receiver_kind: None,
+                                            receiver_dom_type: None,
                                             span: Span {
                                                 start_byte: tt.start,
                                                 end_byte: tt.end,
@@ -503,6 +505,8 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                     callee_name: callee_bare,
                                     receiver_expr,
                                     receiver_chain: None,
+                                    receiver_kind: None,
+                                    receiver_dom_type: None,
                                     span: Span {
                                         start_byte: bt.start,
                                         end_byte: bt.end,

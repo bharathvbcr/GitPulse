@@ -1258,7 +1258,78 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// tuple fields) into `FieldType` references, `RUST_ELEMENT_SLOT`, `TypeQualifier`,
 /// `RUST_HELD_BY`, and `RUST_UPGRADE_SLOT`. A v145 Rust payload omits tuple-struct
 /// positional field types, leaving `self.0.method()` and `x.0.method()` unresolved.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "146";
+/// v147 adds AST-derived `ExtractedCall::receiver_kind` (`StringLiteral`,
+/// `RegexLiteral`, `ArrayLiteral`, `PropertyPath`, `CallResult`) and lightweight
+/// DOM type provenance (`ExtractedCall::receiver_dom_type`, `LocalBinding::dom_type`)
+/// for JS, TS, TSX, Svelte, and HTML so the resolver can distinguish pure
+/// host-global property paths from call results, classify regex/array literals,
+/// and resolve DOM-typed local bindings and property chains without matching by
+/// `callee_name` alone. A v146 payload omits those optional fields.
+/// v148 (recovered-ports line; main stamped the same number on a different
+/// payload, see 152 below) visits Rust `union_item` nodes, so a `union` emits a
+/// `Struct` symbol and its `Field` symbols have a parent that exists. A v147
+/// Rust payload holds the fields alone.
+/// v149 classifies destructuring targets and loop targets that name an existing
+/// variable as writes and Rust `&mut` borrows as read-writes, and emits the
+/// targets that had no reference: `({ a } = obj)`, `for (x of xs)`,
+/// `for i = range xs`. A v148 payload records the first group as reads and lacks
+/// the second.
+/// v150 and v152 recorded inline suppression directives, which were withdrawn
+/// before release: an older reader could not decode them.
+/// v151 leaves a C# local declared with two types in sibling blocks without a
+/// declared type, and withholds or redacts `HttpClientCallSite::url` as
+/// literals already are. An earlier payload types the second block's uses by the
+/// first declaration, and may hold a credential written in a request URL.
+///
+/// 148 (main line): a Swift type written inside `[..]`, a tuple or a function
+/// type no longer types its parameter (`cs: [Command.Type]` was a `Command`, `m: [String: T]` a
+/// `String`), an array of an unnamed element is recorded as `[_]`, and a Python
+/// `self.field: T` files the field's written type as a receiver slot. Expo Router,
+/// Next.js, SvelteKit and Nuxt manifests and configs also emit their route roots
+/// (`ConfigEntryPoint` with a `framework-route-root:` target) and local config
+/// plugins (`DynamicImport`); a v147 payload has neither, so route files stay
+/// listed as unwired.
+///
+/// 153 is both lines together, under a number neither stamped: main's 148 above
+/// and the recovered-ports line's changes (union items, access modes of
+/// destructuring and loop targets, the C# two-type local withdrawal and withheld
+/// HTTP client URLs). A payload stamped 148 by either line lacks the other's
+/// changes, one stamped 149 to 151 lacks main's 148, and one stamped 150 to 152
+/// may hold a directive this reader does not know, so none may be reused.
+///
+/// 149 (main line) extracts Rust macro field reads, `struct_pattern` field references,
+/// implicit format-string identifier captures, `#[repr(C)]`/`#[serde(...)]`
+/// field markers (`RUST_REPR_C_FIELD`, `RUST_SERDE_FIELD`), `#[cfg(test)] mod`
+/// raw-import annotations, `#[cfg_attr(not(test), allow/expect(dead_code))]`
+/// test-scope tagging, `let Some/Ok(x) = ... else` local bindings, and C
+/// `preproc_def` macro-body calls / bare identifier call arguments. A v148
+/// payload omits those references, markers, and bindings.
+///
+/// 154 is 153 and main's 149 together. The recovered-ports line had stamped 149
+/// to 153 before main stamped 149, so no payload under those numbers says which
+/// of the two it holds, and none may be reused.
+///
+/// 155 withholds more string values from the text it keeps, and a TypeScript
+/// string literal return type keeps its quotes. A v154 payload has neither.
+///
+/// 156 withholds by one list that names every text of an extraction, reads past
+/// comments, and leaves texts that a second pass does not change. A v155
+/// payload was written before any of that.
+///
+/// 157 withholds more in secret files, among it what a route or a client call
+/// names, and lists a link to such a file as not read. States before it were
+/// built under 156 as well, so no payload under that number says which it holds.
+///
+/// 158 keeps the Constructor references of C# and PHP in the stored payload. An
+/// earlier payload cannot say whether a call is `new T()` or `T()`.
+///
+/// 159 is v158 together with a change made beside it: it records which `macro_rules!` definitions and invocations cannot declare a
+/// name (`RustMacroFacts::inert`, `RustMacroCall::plain_arguments`), what a Rust
+/// container field, parameter or local holds, and the element type of a JS/TS
+/// collection field read through a typed name; and `*` under a Python file's
+/// `{file}::__all__` when the list is not only the literals written in it. An
+/// earlier payload has none of them.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "159";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -815,13 +815,16 @@ fn check_default_layer_direction(
 }
 
 /// Extract deterministic, filtered, high-confidence cross-subsystem edges from
-/// a slice of resolved edges.
-fn collect_cross_subsystem_edges(
-    edges: &[ResolvedEdge],
+/// an iterator of [`devmap_resolve::interned::EdgeRef`] values.
+fn collect_cross_subsystem_edges_iter<'a, I>(
+    edges: I,
     config: Option<&BoundaryConfig>,
     min_confidence: f32,
     context: &ArchContext,
-) -> (BTreeSet<String>, Vec<(EdgeKind, SubsystemEdge)>) {
+) -> (BTreeSet<String>, Vec<(EdgeKind, SubsystemEdge)>)
+where
+    I: IntoIterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+{
     let floor_millis = confidence_millis(min_confidence);
     let normalized_roots = context.normalized_package_roots();
     let mut subsystems_seen: BTreeSet<String> = BTreeSet::new();
@@ -835,8 +838,8 @@ fn collect_cross_subsystem_edges(
         if conf_millis < floor_millis {
             continue;
         }
-        let source_file = edge.source_file.as_str();
-        let target_file = edge.target_file.as_str();
+        let source_file = edge.source_file;
+        let target_file = edge.target_file;
 
         // Exclude test files and module barrel files. For synthetic Go
         // `package:*` targets, check the owning package directory for test paths.
@@ -867,8 +870,8 @@ fn collect_cross_subsystem_edges(
             target_subsystem: target_sub,
             source_file: source_file.to_string(),
             target_file: target_file.to_string(),
-            source_symbol: edge.source_symbol.clone(),
-            target_symbol: edge.target_symbol.clone(),
+            source_symbol: edge.source_symbol.to_string(),
+            target_symbol: edge.target_symbol.to_string(),
             edge_kind: edge_kind_label(edge.edge_kind).to_string(),
             confidence_millis: conf_millis,
         };
@@ -880,6 +883,22 @@ fn collect_cross_subsystem_edges(
         .map(|(edge, kind)| (kind, edge))
         .collect();
     (subsystems_seen, result)
+}
+
+fn collect_cross_subsystem_edges(
+    edges: &[ResolvedEdge],
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    context: &ArchContext,
+) -> (BTreeSet<String>, Vec<(EdgeKind, SubsystemEdge)>) {
+    collect_cross_subsystem_edges_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+        config,
+        min_confidence,
+        context,
+    )
 }
 
 /// Run subsystem cycle detection and optional boundary rule evaluation with
@@ -915,8 +934,46 @@ pub fn analyze_architecture_with_context(
     item_cap: usize,
     context: &ArchContext,
 ) -> ArchAnalysis {
+    analyze_architecture_with_context_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+        config,
+        min_confidence,
+        item_cap,
+        context,
+    )
+}
+
+/// [`ResolutionView`]-generic variant of [`analyze_architecture_with_context`].
+pub fn analyze_architecture_with_context_view<R: devmap_resolve::interned::ResolutionView>(
+    resolution: &R,
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    item_cap: usize,
+    context: &ArchContext,
+) -> ArchAnalysis {
+    analyze_architecture_with_context_iter(
+        resolution.edges_iter(),
+        config,
+        min_confidence,
+        item_cap,
+        context,
+    )
+}
+
+fn analyze_architecture_with_context_iter<'a, I>(
+    edges: I,
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    item_cap: usize,
+    context: &ArchContext,
+) -> ArchAnalysis
+where
+    I: IntoIterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+{
     let (subsystems_seen, cross_edges) =
-        collect_cross_subsystem_edges(edges, config, min_confidence, context);
+        collect_cross_subsystem_edges_iter(edges, config, min_confidence, context);
 
     let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
     let mut names: Vec<&str> = Vec::new();

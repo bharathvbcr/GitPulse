@@ -8,7 +8,9 @@
 //! damaged file aside and building again was tried and parked: see
 //! `docs/devmap/design/auto-quarantine-parked.md`.
 
+use super::generation::FtsProbeTier;
 use super::{FtsDamage, Store};
+use rusqlite::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -263,7 +265,137 @@ struct StoredWatermarkRow {
     watermark_token: i64,
 }
 
+/// What a writing handle knows about the full-text index.
+///
+/// A write appends to the index without reading what it already holds, so it
+/// may stamp the result verified only if the index was verified before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FtsVouch {
+    /// Not looked at yet: the first write checks it.
+    Unasked,
+    /// Whole at `generation`, as long as `PRAGMA data_version` still reads
+    /// `data_version`: a change there is another connection's commit.
+    Whole { generation: u32, data_version: i64 },
+    /// Not known to be whole. A reader's own deep check decides.
+    Unknown,
+}
+
 impl Store {
+    fn set_fts_vouch(&self, vouch: FtsVouch) {
+        *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner()) = vouch;
+    }
+
+    fn fts_vouch(&self) -> FtsVouch {
+        *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn holds_fts_vouch(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+        let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(self.fts_vouch()
+            == FtsVouch::Whole {
+                generation,
+                data_version,
+            })
+    }
+
+    /// Whether the index a write is about to add to is known to be whole.
+    ///
+    /// The handle's own knowledge, else the stamp on disk, else, once per
+    /// handle, the deep check itself. After that a commit by another
+    /// connection leaves it unknown rather than paying for the check on every
+    /// drain of a long-lived writer.
+    pub(super) fn fts_whole_before_write(&self, conn: &rusqlite::Connection) -> Result<bool> {
+        if self.db_path.is_none() {
+            return Ok(false);
+        }
+        let Some(generation) = Self::latest_generation_id_locked(conn)? else {
+            let empty: bool = conn.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM file_payloads)",
+                [],
+                |row| row.get(0),
+            )?;
+            return Ok(empty);
+        };
+        if self.holds_fts_vouch(conn, generation)?
+            || Self::fts_watermark_matches(conn, self.db_path.as_deref(), generation, true)?
+        {
+            return Ok(true);
+        }
+        if self.fts_vouch() != FtsVouch::Unasked {
+            return Ok(false);
+        }
+        let snapshot = conn.unchecked_transaction()?;
+        let symbols = self.generation_counts_locked(&snapshot, generation)?.0;
+        let (damage, whole) = self.fts_health_locked(
+            &snapshot,
+            generation,
+            symbols,
+            FtsProbeTier::Deep {
+                whole: true,
+                bypass_watermark: false,
+            },
+        )?;
+        Ok(damage.is_none() && whole)
+    }
+
+    /// Stamp the index verified at `generation`, and remember that it is.
+    pub(super) fn vouch_for_fts(&self, conn: &rusqlite::Connection, generation: u32) -> Result<()> {
+        Self::record_fts_watermark(conn, self.db_path.as_deref(), generation, true)?;
+        let data_version = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        self.set_fts_vouch(FtsVouch::Whole {
+            generation,
+            data_version,
+        });
+        Ok(())
+    }
+
+    /// Check the index a migration left, and stamp it if it is whole. Nothing
+    /// else would until the next build, and every read before then would repeat
+    /// the check.
+    pub(super) fn vouch_for_a_migrated_index(&self) -> Result<()> {
+        if self.full_text_damage.is_some() {
+            return Ok(());
+        }
+        let conn = super::lock_conn(&self.conn)?;
+        let Some(generation) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(());
+        };
+        if !self.fts_whole_before_write(&conn)? {
+            self.withhold_fts_vouch();
+            return Ok(());
+        }
+        // A stamp also tells readers that no one has touched the store since
+        // its analysis summary was written. This one cannot know that.
+        conn.execute(
+            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+            [generation],
+        )?;
+        self.vouch_for_fts(&conn, generation)
+    }
+
+    /// Record that a write went into an index nothing vouches for.
+    pub(super) fn withhold_fts_vouch(&self) {
+        self.set_fts_vouch(FtsVouch::Unknown);
+    }
+
+    /// Move the stamp a save made past what this handle wrote after it (prunes,
+    /// the vacuum, the build's own history row). The stamp names the file's size
+    /// and time, so without this every reader and the next build would read the
+    /// whole index again.
+    ///
+    /// Call under the writer lock, after the last write. Does nothing unless
+    /// this handle knows the latest generation's index is whole and no other
+    /// connection has committed since.
+    pub fn renew_fts_watermark(&self) -> Result<()> {
+        let conn = super::lock_conn(&self.conn)?;
+        if let Some(latest) = Self::latest_generation_id_locked(&conn)? {
+            if self.holds_fts_vouch(&conn, latest)? {
+                self.vouch_for_fts(&conn, latest)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Number of deep [`Self::check_full_text_index_integrity`] scans executed
     /// on this handle (incremented whenever the FTS5 watermark is absent or
     /// invalidated).
@@ -486,8 +618,9 @@ impl Store {
                     0,
                     0,
                 )?;
-                let busy: i64 =
-                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                // No wait: a reader holds the WAL for as long as it reads, and
+                // that case is handled below.
+                let (busy, _, _) = Self::truncate_wal(conn, std::time::Duration::ZERO)?;
                 if busy != 0 {
                     checkpoint_busy = true;
                     break;
@@ -579,6 +712,19 @@ impl Store {
         }
         Ok(false)
     }
+    /// SQLite's targeted check of one table: its b-tree, cells and overflow.
+    fn table_damage(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Option<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA integrity_check(\"{table}\")"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let message: String = row.get(0)?;
+            if !message.eq_ignore_ascii_case("ok") {
+                return Ok(Some(format!("`{table}` failed integrity check: {message}")));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `error`, or anything it wraps, is SQLite's `SQLITE_CORRUPT`.
     ///
     /// By error *code*, never by message: `fts_failure` and `refusal` re-wrap
@@ -749,18 +895,7 @@ impl Store {
             if present.is_none() {
                 continue;
             }
-            let check = (|| -> rusqlite::Result<Option<String>> {
-                let mut stmt = conn.prepare(&format!("PRAGMA integrity_check(\"{table}\")"))?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let message: String = row.get(0)?;
-                    if !message.eq_ignore_ascii_case("ok") {
-                        return Ok(Some(format!("`{table}` failed integrity check: {message}")));
-                    }
-                }
-                Ok(None)
-            })();
-            match check {
+            match Self::table_damage(conn, table) {
                 Ok(Some(detail)) => return Ok(Some(detail)),
                 Ok(None) => {}
                 Err(error) if is_corrupt(&error) => {

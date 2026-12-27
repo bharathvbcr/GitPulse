@@ -491,6 +491,10 @@ fn preflight_report_surfaces_collision_radar_and_devmap_blast_and_degrades_grace
         )
         .unwrap();
     }
+    conn.execute_batch(include_str!(
+        "../../../src-tauri/tests/fixtures/devmap_edge_rows.sql"
+    ))
+    .unwrap();
     conn.execute(
         "INSERT INTO edge_rows
            (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)
@@ -885,6 +889,10 @@ fn single_checkout_peer_ref_scan_detects_semantic_conflict_and_changes_nothing()
         )
         .unwrap();
     }
+    conn.execute_batch(include_str!(
+        "../../../src-tauri/tests/fixtures/devmap_edge_rows.sql"
+    ))
+    .unwrap();
     conn.execute(
         "INSERT INTO edge_rows
            (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)

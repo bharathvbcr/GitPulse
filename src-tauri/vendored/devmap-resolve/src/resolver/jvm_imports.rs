@@ -181,7 +181,19 @@ impl Resolver {
                         }
                     }
                     Some(statement) => Some(statement),
-                    None => None,
+                    // A secret file keeps the statement only up to its first
+                    // comment. The extractor's own fields still say the rest.
+                    None => {
+                        let specifier = import.module_specifier.as_str();
+                        let said = match import.imported_names.as_slice() {
+                            [star] if star == "*" => format!("import static {specifier}"),
+                            [member] => format!("import static {specifier}.{member}"),
+                            _ => String::new(),
+                        };
+                        let parsed = parse_jvm_import(&said);
+                        imports.unreadable_static |= parsed.is_none();
+                        parsed
+                    }
                 }
             } else if !java && (raw.contains("static") || raw.contains('`')) {
                 parse_jvm_import(raw)

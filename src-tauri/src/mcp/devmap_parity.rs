@@ -1009,6 +1009,8 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
             .expect("open fixture db");
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -1366,6 +1368,8 @@ mod tests {
             )
             .expect("insert chain fts row");
             if k > 0 {
+                conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+                    .unwrap();
                 conn.execute(
                     "INSERT INTO edge_rows
                        (edge_id, source_file_id, target_file_id,

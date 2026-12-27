@@ -159,6 +159,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **The DevMap store moves one way to schema 48.** Waylode now reads and expects
+  the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
+  reader floor stays 30, so an earlier Waylode still reads the new index, but an
+  earlier `devmap` refuses to write it: update a separately installed `devmap`
+  with the app. Manvi moves to the version that expects the same DevMap.
 - The runners panel says that its AWS option needs a separate `gitpulse-cloud`
   helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a

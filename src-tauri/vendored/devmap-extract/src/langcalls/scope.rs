@@ -29,7 +29,7 @@
 //! `tests/declarations.rs`, which read the emitter's own output rather than
 //! restating the rule.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
 use crate::treesitter::{get_node_text, is_callee_identity};

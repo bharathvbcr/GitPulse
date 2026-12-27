@@ -21,8 +21,26 @@ use crate::blob::BlobReader;
 use crate::budget::Budget;
 use crate::history::{commit_window_with_program, HistoryRefusal};
 use crate::join::{attribute, Attribution};
-use crate::rank::{rank, RankInputs, TouchedSymbol};
+use crate::rank::{rank, rank_fused, BlameRecencyInput, RankInputs, TouchedSymbol};
 use crate::{CodeGraph, SuspectReport, Unavailable, WalkCompleteness, WalkReasonCollector};
+
+/// Environment variable gating experimental multi-target ambiguity union and
+/// graph-plus-blame rank fusion in `devmap suspects`.
+pub const EXP_SUSPECTS_FUSION_ENV: &str = "DEVMAP_EXP_SUSPECTS_FUSION";
+
+/// Maximum targets unioned when `SymptomAmbiguous` is relaxed under
+/// `DEVMAP_EXP_SUSPECTS_FUSION=1`.
+pub const EXP_MAX_AMBIGUOUS_TARGETS: usize = 32;
+
+/// Static cones at or below this symbol count trigger symptom-file blame
+/// recency fusion under `DEVMAP_EXP_SUSPECTS_FUSION=1`.
+pub const EXP_SMALL_CONE_THRESHOLD: usize = 8;
+
+/// Returns whether `DEVMAP_EXP_SUSPECTS_FUSION=1` is enabled in the process
+/// environment.
+pub fn exp_suspects_fusion_enabled() -> bool {
+    std::env::var(EXP_SUSPECTS_FUSION_ENV).is_ok_and(|value| value == "1")
+}
 
 /// How deep the dependency walk goes by default.
 ///
@@ -117,6 +135,32 @@ pub fn suspects_bounded<G: CodeGraph>(
     depth: u32,
     budget: &Budget,
 ) -> SuspectReport {
+    suspects_bounded_with_fusion(
+        program,
+        repo,
+        graph,
+        symptom,
+        since,
+        until,
+        depth,
+        budget,
+        exp_suspects_fusion_enabled(),
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn suspects_bounded_with_fusion<G: CodeGraph>(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    graph: &G,
+    symptom: &str,
+    since: &str,
+    until: &str,
+    depth: u32,
+    budget: &Budget,
+    exp_fusion: bool,
+) -> SuspectReport {
     // One config listing per repository for the whole analysis, not one per read.
     let _config = dc_proc::config_scope();
     let mut unavailable: Vec<Unavailable> = Vec::new();
@@ -133,21 +177,27 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if targets.len() > 1 {
+    let was_ambiguous = targets.len() > 1;
+    if was_ambiguous {
         let total = targets.len();
         let candidates: Vec<String> = targets
-            .into_iter()
+            .iter()
             .take(crate::MAX_LISTED_ALTERNATIVES)
+            .cloned()
             .collect();
         let omitted = total.saturating_sub(candidates.len());
-        return SuspectReport::refused(
-            symptom.to_string(),
-            vec![Unavailable::SymptomAmbiguous {
-                symptom: symptom.to_string(),
-                candidates,
-                omitted,
-            }],
-        );
+        let caveat = Unavailable::SymptomAmbiguous {
+            symptom: symptom.to_string(),
+            candidates,
+            omitted,
+        };
+        if !exp_fusion {
+            return SuspectReport::refused(symptom.to_string(), vec![caveat]);
+        }
+        // Under DEVMAP_EXP_SUSPECTS_FUSION=1, record the ambiguity caveat and
+        // union bounded multi-target cones instead of aborting with zero suspects.
+        unavailable.push(caveat);
+        targets.truncate(EXP_MAX_AMBIGUOUS_TARGETS);
     }
 
     // 2. What does it depend on? Cones from several targets are unioned by
@@ -225,10 +275,17 @@ pub fn suspects_bounded<G: CodeGraph>(
     // cone symbol keeps a trimmed answer made of the most likely causes, which
     // is the same rule `affected_tests` applies to a budget-trimmed test list.
     let files = cone_files_nearest_first(&cone);
+    let symptom_files: BTreeSet<&str> = cone
+        .values()
+        .filter(|(_, distance)| *distance == 0)
+        .map(|(file, _)| file.as_str())
+        .collect();
 
     let mut blamed_symbols = 0usize;
     // commit -> (author, time, touched symbols)
     let mut per_commit: BTreeMap<String, (String, i64, Vec<TouchedSymbol>)> = BTreeMap::new();
+    // commit -> (author, max_author_time, total_lines) across distance-0 symptom files
+    let mut symptom_blame: BTreeMap<String, (String, i64, u32)> = BTreeMap::new();
 
     // One reader for every file, and `until` resolved to a commit id once: each
     // blame below would otherwise resolve the same revision again.
@@ -308,6 +365,24 @@ pub fn suspects_bounded<G: CodeGraph>(
         // assume.
         file_blame.basis = resolved.identity.clone();
 
+        if exp_fusion && symptom_files.contains(*file) {
+            for line in &file_blame.lines {
+                if line.uncommitted || !in_window.contains(line.commit.as_str()) {
+                    continue;
+                }
+                symptom_blame
+                    .entry(line.commit.clone())
+                    .and_modify(|(author, author_time, lines)| {
+                        if line.author_time > *author_time {
+                            *author_time = line.author_time;
+                            *author = line.author.clone();
+                        }
+                        *lines = lines.saturating_add(1);
+                    })
+                    .or_insert_with(|| (line.author.clone(), line.author_time, 1));
+            }
+        }
+
         match attribute(&wanted, &spans_basis, &file_blame, &resolved.content) {
             Attribution::BasisMismatch {
                 path,
@@ -354,17 +429,31 @@ pub fn suspects_bounded<G: CodeGraph>(
         });
     }
 
-    let ranked = rank(
-        per_commit
+    let graph_inputs: Vec<RankInputs> = per_commit
+        .into_iter()
+        .map(|(commit, (author, author_time, touched))| RankInputs {
+            commit,
+            author,
+            author_time,
+            touched,
+        })
+        .collect();
+    let ranked = if exp_fusion
+        && (cone_size <= EXP_SMALL_CONE_THRESHOLD || graph_inputs.is_empty() || was_ambiguous)
+    {
+        let blame_inputs: Vec<BlameRecencyInput> = symptom_blame
             .into_iter()
-            .map(|(commit, (author, author_time, touched))| RankInputs {
+            .map(|(commit, (author, author_time, lines))| BlameRecencyInput {
                 commit,
                 author,
                 author_time,
-                touched,
+                lines,
             })
-            .collect(),
-    );
+            .collect();
+        rank_fused(graph_inputs, blame_inputs)
+    } else {
+        rank(graph_inputs)
+    };
 
     SuspectReport::new(
         symptom.to_string(),
@@ -451,5 +540,313 @@ mod tests {
             kept.contains(&"zzz.rs"),
             "and it survives a cap that drops {MAX_BLAMED_FILES} distant ones"
         );
+    }
+
+    struct MockGraph {
+        targets: Vec<String>,
+        cones: BTreeMap<String, Vec<crate::ConeEntry>>,
+        symbols: BTreeMap<String, (Vec<crate::GraphSymbol>, crate::BlobIdentity)>,
+    }
+
+    impl crate::CodeGraph for MockGraph {
+        fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
+            self.targets.clone()
+        }
+
+        fn cone(
+            &self,
+            symbol: &str,
+            _max_depth: u32,
+        ) -> (Vec<crate::ConeEntry>, crate::WalkCompleteness) {
+            (
+                self.cones.get(symbol).cloned().unwrap_or_default(),
+                crate::WalkCompleteness::Complete,
+            )
+        }
+
+        fn symbols_in(&self, file_path: &str) -> (Vec<crate::GraphSymbol>, crate::BlobIdentity) {
+            self.symbols
+                .get(file_path)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), crate::BlobIdentity::Unknown))
+        }
+
+        fn body_changed(&self, _symbol: &str, _commit: &str) -> Option<bool> {
+            Some(true)
+        }
+
+        fn impacted(
+            &self,
+            _seeds: &[String],
+            _depth: u32,
+        ) -> (Vec<crate::ConeEntry>, crate::WalkCompleteness) {
+            (Vec::new(), crate::WalkCompleteness::Complete)
+        }
+
+        fn affected_tests(
+            &self,
+            _seeds: &[String],
+            _depth: u32,
+        ) -> (Vec<crate::AffectedTestFile>, crate::WalkCompleteness) {
+            (Vec::new(), crate::WalkCompleteness::Complete)
+        }
+    }
+
+    struct TempRepoDir(std::path::PathBuf);
+    impl TempRepoDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "dc-regress-exp-test-{}-{label}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp repo dir");
+            Self(path)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempRepoDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_temp_git_repo(
+        label: &str,
+        files: &[(&str, &str)],
+        second_commit_files: &[(&str, &str)],
+    ) -> (TempRepoDir, String, String, BTreeMap<String, String>) {
+        let dir = TempRepoDir::new(label);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Ada")
+                .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+                .env("GIT_COMMITTER_NAME", "Ada")
+                .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+                .env("GIT_AUTHOR_DATE", "1700000100 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000100 +0000")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        for (path, content) in files {
+            let full = dir.path().join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, content).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        for (path, content) in second_commit_files {
+            let full = dir.path().join(path);
+            std::fs::write(&full, content).unwrap();
+        }
+        git(&["add", "."]);
+        let out = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "culprit"])
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "Bob")
+            .env("GIT_AUTHOR_EMAIL", "bob@example.com")
+            .env("GIT_COMMITTER_NAME", "Bob")
+            .env("GIT_COMMITTER_EMAIL", "bob@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000200 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000200 +0000")
+            .output()
+            .expect("git commit");
+        assert!(out.status.success());
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let mut blobs = BTreeMap::new();
+        for (path, _) in files {
+            let oid = git(&["rev-parse", &format!("HEAD:{path}")]);
+            blobs.insert((*path).to_string(), oid);
+        }
+        (dir, base_sha, head_sha, blobs)
+    }
+
+    #[test]
+    fn ambiguous_symptom_refuses_by_default_and_unions_under_exp_fusion() {
+        let content_a = "fn foo() {\n    let x = 1;\n}\n";
+        let content_b_v1 = "fn foo() {\n    let y = 1;\n}\n";
+        let content_b_v2 = "fn foo() {\n    let y = 2;\n}\n";
+        let (dir, base_sha, head_sha, blobs) = init_temp_git_repo(
+            "ambig",
+            &[("a.rs", content_a), ("b.rs", content_b_v1)],
+            &[("b.rs", content_b_v2)],
+        );
+
+        let mut cones = BTreeMap::new();
+        cones.insert(
+            "a.rs::foo".to_string(),
+            vec![crate::ConeEntry {
+                qualified_name: "a.rs::foo".to_string(),
+                file_path: "a.rs".to_string(),
+                distance: 0,
+                confidence: 1.0,
+            }],
+        );
+        cones.insert(
+            "b.rs::foo".to_string(),
+            vec![crate::ConeEntry {
+                qualified_name: "b.rs::foo".to_string(),
+                file_path: "b.rs".to_string(),
+                distance: 0,
+                confidence: 1.0,
+            }],
+        );
+        let mut symbols = BTreeMap::new();
+        symbols.insert(
+            "a.rs".to_string(),
+            (
+                vec![crate::GraphSymbol {
+                    qualified_name: "a.rs::foo".to_string(),
+                    file_path: "a.rs".to_string(),
+                    span_start: 0,
+                    span_end: content_a.len(),
+                    body_exact: None,
+                }],
+                crate::BlobIdentity::Blob(blobs["a.rs"].clone()),
+            ),
+        );
+        symbols.insert(
+            "b.rs".to_string(),
+            (
+                vec![crate::GraphSymbol {
+                    qualified_name: "b.rs::foo".to_string(),
+                    file_path: "b.rs".to_string(),
+                    span_start: 0,
+                    span_end: content_b_v2.len(),
+                    body_exact: None,
+                }],
+                crate::BlobIdentity::Blob(blobs["b.rs"].clone()),
+            ),
+        );
+        let graph = MockGraph {
+            targets: vec!["a.rs::foo".to_string(), "b.rs::foo".to_string()],
+            cones,
+            symbols,
+        };
+
+        // Default mode: hard refusal with zero candidates.
+        let default_report = super::suspects_bounded_with_fusion(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "foo",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+            false,
+        );
+        assert!(default_report.suspects.is_empty());
+        assert!(default_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
+
+        // Experimental fusion mode: preserves ambiguity caveat AND unions cones to find culprit.
+        let exp_report = super::suspects_bounded_with_fusion(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "foo",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+            true,
+        );
+        assert!(!exp_report.complete);
+        assert!(exp_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
+        assert_eq!(exp_report.suspects.len(), 1);
+        assert_eq!(exp_report.suspects[0].commit, head_sha);
+    }
+
+    #[test]
+    fn empty_cone_fuses_symptom_file_blame_recency_only_when_exp_fusion_enabled() {
+        let v1 = "const MAGIC: i32 = 1;\nfn sym() {\n    let ok = true;\n}\n";
+        let v2 = "const MAGIC: i32 = 2;\nfn sym() {\n    let ok = true;\n}\n";
+        let (dir, base_sha, head_sha, blobs) =
+            init_temp_git_repo("empty", &[("m.rs", v1)], &[("m.rs", v2)]);
+
+        let sym_start = v2.find("fn sym").unwrap();
+        let mut cones = BTreeMap::new();
+        cones.insert(
+            "m.rs::sym".to_string(),
+            vec![crate::ConeEntry {
+                qualified_name: "m.rs::sym".to_string(),
+                file_path: "m.rs".to_string(),
+                distance: 0,
+                confidence: 1.0,
+            }],
+        );
+        let mut symbols = BTreeMap::new();
+        symbols.insert(
+            "m.rs".to_string(),
+            (
+                vec![crate::GraphSymbol {
+                    qualified_name: "m.rs::sym".to_string(),
+                    file_path: "m.rs".to_string(),
+                    span_start: sym_start,
+                    span_end: v2.len(),
+                    body_exact: None,
+                }],
+                crate::BlobIdentity::Blob(blobs["m.rs"].clone()),
+            ),
+        );
+        let graph = MockGraph {
+            targets: vec!["m.rs::sym".to_string()],
+            cones,
+            symbols,
+        };
+
+        // Default mode: commit only touched MAGIC outside sym(), so zero suspects.
+        let default_report = super::suspects_bounded_with_fusion(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "m.rs::sym",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+            false,
+        );
+        assert!(default_report.suspects.is_empty());
+
+        // Experimental fusion mode: fuses symptom-file blame recency to surface head_sha.
+        let exp_report = super::suspects_bounded_with_fusion(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "m.rs::sym",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+            true,
+        );
+        assert_eq!(exp_report.suspects.len(), 1);
+        assert_eq!(exp_report.suspects[0].commit, head_sha);
     }
 }

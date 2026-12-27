@@ -3,22 +3,26 @@ use super::{
     Store, UnsupportedSchema, REQUIRED_SCHEMA,
 };
 use crate::schema::{
-    declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
-    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES, FTS_INTEGRITY_WATERMARK_TABLE,
-    GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
-    MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17,
-    MIGRATION_V17_TO_V18_BACKFILL_EDGES, MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED,
-    MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
-    MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
-    MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
-    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
-    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    declared_index_names, declared_index_statements, without_indexes_on_views, BUILD_HISTORY_TABLE,
+    COVERAGE_GAPS_TABLE, CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES,
+    FTS_INTEGRITY_WATERMARK_TABLE, FULL_TEXT_COMPACTION_TABLE, GENERATION_ANALYSIS_META_TABLE,
+    MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15,
+    MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
+    MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED, MIGRATION_V17_TO_V18_RENAME_EDGES,
+    MIGRATION_V17_TO_V18_RENAME_UNRESOLVED, MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20,
+    MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22, MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26,
+    MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28, MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30,
+    MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32, MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34,
+    MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36, MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38,
+    MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40, MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41, MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43,
+    MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45, MIGRATION_V4_TO_V5,
+    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
+    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
+    SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
+    V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
+    V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -156,6 +160,20 @@ impl Store {
         Ok(Some(floor as i32))
     }
 
+    /// Run a rung that indexes the row tables.
+    ///
+    /// A store stamped below v47 may already carry its views (every rung is
+    /// re-entrant), and `CREATE INDEX IF NOT EXISTS` on a view is an error, not
+    /// a no-op. Those indexes exist on the tables behind the views, or
+    /// [`Self::heal_declared_indexes`] puts them there.
+    fn index_row_tables(conn: &Connection, batch: &str) -> Result<()> {
+        if Self::relation_is_table(conn, "ledger_rows")? {
+            conn.execute_batch(&without_indexes_on_views(batch))
+        } else {
+            conn.execute_batch(batch)
+        }
+    }
+
     /// The v28 rung: move nodes, literals, full-text rows, file membership and
     /// digests onto payloads and validity ranges ([`MIGRATION_V27_TO_V28`]).
     ///
@@ -288,7 +306,7 @@ impl Store {
                  or without entry wiring; the store has been left unmigrated"
             )));
         }
-        Self::release_free_pages(conn)
+        Ok(())
     }
 
     /// The v30 rung: record the active corpus-policy rule-set stamp on each
@@ -303,7 +321,7 @@ impl Store {
     /// The v31 rung: add the live-source index and the partial
     /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
     fn migrate_to_v31(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V30_TO_V31)
+        Self::index_row_tables(conn, MIGRATION_V30_TO_V31)
     }
 
     /// The v32 rung: create `ask_fts` and backfill pre-tokenized symbol names,
@@ -413,7 +431,7 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        Self::index_row_tables(conn, MIGRATION_V32_TO_V33)?;
         Ok(())
     }
 
@@ -575,6 +593,120 @@ impl Store {
         Ok(())
     }
 
+    /// The v47 rung: move the row tables' text into dictionaries
+    /// ([`V47_LEDGER_TABLES`]).
+    ///
+    /// Guarded on the shape, like the v22 and v28 rungs: a relation that is
+    /// already a view has been moved. Rows are counted before and after and a
+    /// difference refuses the migration, whose one transaction then leaves the
+    /// v45 store whole.
+    fn migrate_to_v47(conn: &Connection) -> Result<()> {
+        let refuse_lost_rows = |moved: &[(&str, &str)]| -> Result<()> {
+            for (old, new) in moved {
+                let (before, after): (i64, i64) = conn.query_row(
+                    &format!("SELECT (SELECT COUNT(*) FROM {old}), (SELECT COUNT(*) FROM {new})"),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if before != after {
+                    return Err(refusal(format!(
+                        "moving `{old}` to schema 47 changed its row count: {before} before, \
+                         {after} after; the store has been left unmigrated"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        conn.execute_batch(V47_SYMBOL_TEXTS)?;
+        if Self::relation_is_table(conn, "unresolved_rows")? {
+            conn.execute_batch(V47_LEDGER_TABLES)?;
+            super::interned::backfill_ledger(conn)?;
+            refuse_lost_rows(&[
+                ("unresolved_rows", "ledger_rows"),
+                ("unresolved_texts", "ledger_texts"),
+            ])?;
+            conn.execute_batch(V47_LEDGER_SWAP)?;
+            conn.execute_batch(V47_LEDGER_INDEXES)?;
+        }
+        if Self::relation_is_table(conn, "payload_literals")? {
+            conn.execute_batch(V47_PAYLOAD_TABLES)?;
+            conn.execute_batch(V47_PAYLOAD_BACKFILL)?;
+            refuse_lost_rows(&[
+                ("payload_literals", "literal_rows"),
+                ("payload_clone_blocks", "clone_block_rows"),
+            ])?;
+            conn.execute_batch(V47_PAYLOAD_SWAP)?;
+            conn.execute_batch(V47_LITERAL_INDEXES)?;
+        }
+        if Self::relation_is_table(conn, "edge_rows")? {
+            conn.execute_batch(V47_EDGE_TABLES)?;
+            conn.execute_batch(V47_EDGE_BACKFILL)?;
+            refuse_lost_rows(&[("edge_rows", "edge_facts")])?;
+            conn.execute_batch(V47_EDGE_SWAP)?;
+        }
+        // Every pair it held is in `delta_file_state.deps_blob` too.
+        conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
+        conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)
+    }
+
+    /// The v48 rung: attribution buckets, dead lists and the superseded
+    /// analysis documents' copies of them, each held once ([`V48_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v47 rung: the
+    /// dead rows and the buckets of every generation, by generation.
+    fn migrate_to_v48(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V48_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_dead_symbols")? {
+            return Ok(());
+        }
+        let dead_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_dead_symbols
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = dead_rows()?;
+        conn.execute_batch(V48_DEAD_BACKFILL)?;
+        conn.execute_batch(V48_DEAD_SWAP)?;
+        let after = dead_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_dead_symbols` to schema 48 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        crate::attribution_chunks::convert_bucket_rows(conn)?;
+        let newest: i64 =
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM generations", [], |row| {
+                row.get(0)
+            })?;
+        Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// Take the dead-symbol list out of the analysis document of every
+    /// generation before `newest`.
+    ///
+    /// The list is 8.0 of the document's 8.5 MB on this repository, and
+    /// `dead_reports` holds it too. Only the newest generation's document is
+    /// ever read as a whole summary (`Store::latest_analysis`, in this binary
+    /// and in every binary back to the reader floor), so that one keeps it. The
+    /// field goes rather than becoming `[]`: a summary without it does not
+    /// parse, where an empty list would read as a generation with no dead code.
+    pub(super) fn drop_dead_lists_before(conn: &Connection, newest: i64) -> Result<()> {
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_remove(analysis_json, '$.dead_symbols')
+              WHERE id < ?1
+                AND CASE WHEN json_valid(analysis_json)
+                         THEN json_type(analysis_json, '$.dead_symbols') IS NOT NULL
+                         ELSE 0 END",
+            params![newest],
+        )?;
+        Ok(())
+    }
+
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
     /// time so migration and `repair_fts` keep memory bounded.
     ///
@@ -589,9 +721,7 @@ impl Store {
     /// unconditionally so body tokens from credential files are never read from
     /// disk or stored in `ask_body_fts`.
     pub(super) fn backfill_ask_body_fts(conn: &Connection) -> Result<()> {
-        use crate::ask_fts::{
-            extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_BODY_TOKENS,
-        };
+        use crate::ask_fts::extract_symbol_body_tokens;
 
         conn.execute("DELETE FROM ask_body_fts", [])?;
 
@@ -723,11 +853,7 @@ impl Store {
                             combined.push_str(val);
                         }
                     }
-                    if combined.is_empty() {
-                        String::new()
-                    } else {
-                        tokenize_for_fts(&combined, Some(MAX_ASK_FTS_BODY_TOKENS))
-                    }
+                    extract_symbol_body_tokens(&combined, 0, combined.len())
                 } else {
                     String::new()
                 };
@@ -857,6 +983,7 @@ impl Store {
         if !conn.is_readonly(rusqlite::MAIN_DB)? {
             conn.execute_batch(FTS_INTEGRITY_WATERMARK_TABLE)?;
             conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+            conn.execute_batch(FULL_TEXT_COMPACTION_TABLE)?;
             conn.execute_batch(DELTA_REUSE_TABLES)?;
         }
         Ok(())
@@ -926,12 +1053,13 @@ impl Store {
         Ok(())
     }
 
-    /// Hand every free page back to the filesystem, stepping the pragma to
-    /// exhaustion (it frees one page per row stepped, and `execute_batch`
+    /// Hand up to `pages` free pages back to the filesystem, or every one for 0,
+    /// stepping the pragma to exhaustion (it frees one page per row stepped, and `execute_batch`
     /// steps once). A store whose `auto_vacuum` is not incremental has nothing
     /// to hand back and the pragma is a no-op.
-    fn release_free_pages(conn: &Connection) -> Result<()> {
-        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+    fn release_free_pages(conn: &Connection, pages: i64) -> Result<()> {
+        // A pragma's argument cannot be bound.
+        let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
         let mut rows = stmt.query([])?;
         while rows.next()?.is_some() {}
         Ok(())
@@ -1168,6 +1296,10 @@ impl Store {
         if !path.is_file() {
             return Ok(None);
         }
+        Self::peek_a_still_file(path, || Self::peek_schema_version(path)).map(Some)
+    }
+
+    fn peek_schema_version(path: &Path) -> Result<i32> {
         let conn = Self::open_owner_peek(path)?;
         // The same wait every other connection gets. A store locked for a
         // moment — a vacuum, a competing opener — must make `status` and
@@ -1185,7 +1317,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        Ok(Some(version))
+        Ok(version)
     }
 
     /// Whether the migration chain has a path from `version` to
@@ -1199,33 +1331,130 @@ impl Store {
     /// the predicate is stated once and consulted from both places.
     ///
     /// 0 is a store with no schema yet; 1 and 2 are the Python engine's
-    /// databases, which this kernel never wrote and cannot read.
+    /// databases, which this kernel never wrote and cannot read. The numbers in
+    /// [`SKIPPED_SCHEMA_VERSIONS`] have no rung.
     pub fn schema_is_migratable(version: i32) -> bool {
-        version == 0 || (3..=CURRENT_SCHEMA_VERSION).contains(&version)
+        version == 0
+            || ((3..=CURRENT_SCHEMA_VERSION).contains(&version)
+                && !SKIPPED_SCHEMA_VERSIONS.contains(&version))
     }
 
     pub(super) fn migrate(conn: &mut Connection, store: &str) -> Result<()> {
-        // Hold one SQLite writer transaction from the version read through
-        // validation. Per-rung transactions let a slow opener stamp an older
-        // version over a peer's completed upgrade. Failure rolls back the whole
-        // migration; no reader can observe a partially upgraded schema.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store, false)?;
-        tx.commit()
+        Self::migrate_in_one_transaction(conn, store, false)
     }
 
     pub(super) fn migrate_tolerating_full_text_damage(
         conn: &mut Connection,
         store: &str,
     ) -> Result<Option<String>> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store, true)?;
-        tx.commit()?;
+        Self::migrate_in_one_transaction(conn, store, true)?;
         // Probe `nodes_fts` after committing the migration transaction: when
         // `nodes_fts_config` is damaged, instantiating the FTS5 virtual table
         // inside an open write transaction causes SQLite's `COMMIT` itself to
         // fail with `SQLITE_CORRUPT` even though no pages were dirtied.
         Ok(Self::validate_schema_naming_index_damage(conn)?.map(|damage| damage.to_string()))
+    }
+
+    /// Hold one SQLite writer transaction from the version read through
+    /// validation. Per-rung transactions let a slow opener stamp an older
+    /// version over a peer's completed upgrade. Failure rolls back the whole
+    /// migration; no reader can observe a partially upgraded schema.
+    fn migrate_in_one_transaction(
+        conn: &mut Connection,
+        store: &str,
+        tolerate_full_text_damage: bool,
+    ) -> Result<()> {
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let upgrades = version != 0 && version != CURRENT_SCHEMA_VERSION;
+        let migrated = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::migrate_locked(&tx, store, tolerate_full_text_damage)?;
+            tx.commit()
+        })();
+        if !upgrades {
+            return migrated;
+        }
+        if let Err(error) = migrated {
+            // SQLite keeps what a rolled-back transaction wrote to the log
+            // until somebody empties it, and the disk may be full because of
+            // it. A reader in the way is not worth hiding the failure for.
+            let _ = Self::truncate_wal(conn, std::time::Duration::ZERO);
+            return Err(error);
+        }
+        // The upgrade is done. What this leaves, the next builds reclaim.
+        if let Err(error) = Self::reclaim_after_an_upgrade(conn) {
+            eprintln!("devmap-store: {store} was upgraded, but not made smaller yet: {error}");
+        }
+        Ok(())
+    }
+
+    /// Refuse a store at `version` that the disk has no room to upgrade. Asked
+    /// before the connection is configured: a change of journal mode is a write.
+    pub(super) fn refuse_an_upgrade_without_room(
+        conn: &Connection,
+        store: &str,
+        version: i32,
+    ) -> Result<()> {
+        if version == 0 || version == CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        let Some(dir) = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent())
+        else {
+            return Ok(());
+        };
+        let size: i64 = conn.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get(0),
+        )?;
+        let need = crate::disk_space::upgrade_needs(size.unsigned_abs());
+        let mut free = crate::disk_space::free_bytes(dir);
+        if free.is_some_and(|free| free < need) {
+            // What a killed upgrade left in the log counts as used until it is
+            // emptied. A reader in the way leaves the answer as it was.
+            let _ = Self::truncate_wal(conn, std::time::Duration::ZERO);
+            free = crate::disk_space::free_bytes(dir);
+        }
+        match free {
+            Some(free) if free < need => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                super::NoRoomForUpgrade::new(store, version, need, free),
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                eprintln!(
+                    "devmap-store: could not tell how much space is free for upgrading {store}; \
+                     going on, and a failure would leave the store as it was"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Hand back the pages the old tables held, a bounded step at a time.
+    ///
+    /// Inside the upgrade's transaction every moved page went to the log beside
+    /// what the upgrade had written, at the moment the disk was fullest. Each
+    /// step here is its own transaction, and the log is emptied before the next.
+    fn reclaim_after_an_upgrade(conn: &Connection) -> Result<()> {
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let step = Self::incremental_vacuum_max_pages(page_size);
+        let mut left = i64::MAX;
+        loop {
+            let (busy, ..) = Self::truncate_wal(conn, Self::CHECKPOINT_BUSY_TIMEOUT)?;
+            let free: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+            // Only an INCREMENTAL store can hand pages back this way, with a
+            // reader on the log each step would only make it longer, and a step
+            // that freed nothing would be repeated for ever.
+            if busy != 0 || auto_vacuum != 2 || free == 0 || free >= left {
+                return Ok(());
+            }
+            left = free;
+            Self::release_free_pages(conn, free.min(step))?;
+        }
     }
 
     fn migrate_locked(
@@ -1300,12 +1529,15 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
-            // That rung drops the six flat tables the batches above just made
+            Self::migrate_to_v47(tx)?;
+            Self::migrate_to_v48(tx)?;
+            // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
             // reclaiming" to `vacuum_if_needed`. Nothing is referenced by
             // them, so give the pages back before the file is first used.
-            Self::release_free_pages(tx)?;
+            Self::release_free_pages(tx, 0)?;
+            Self::stamp_new(tx)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
             Self::heal_additive_metadata_tables(tx)?;
@@ -1571,7 +1803,7 @@ impl Store {
             }
             // Unconditional, and idempotent by `IF NOT EXISTS`: the v18 shape
             // must exist at the end of this rung however the store arrived.
-            tx.execute_batch(VALIDITY_RANGE_TABLES)?;
+            Self::index_row_tables(tx, VALIDITY_RANGE_TABLES)?;
             if carry_edges {
                 tx.execute_batch(MIGRATION_V17_TO_V18_BACKFILL_EDGES)?;
             }
@@ -1684,7 +1916,7 @@ impl Store {
         if version == 23 {
             // `CREATE INDEX IF NOT EXISTS`, so a racing opener that already
             // built it makes this a no-op rather than a failure.
-            conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            Self::index_row_tables(conn, MIGRATION_V23_TO_V24)?;
             conn.execute("PRAGMA user_version = 24", [])?;
             version = 24;
         }
@@ -1804,6 +2036,17 @@ impl Store {
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
         }
+        // No rung makes or leaves a 46: see `SKIPPED_SCHEMA_VERSIONS`.
+        if version == 45 {
+            Self::migrate_to_v47(conn)?;
+            conn.execute("PRAGMA user_version = 47", [])?;
+            version = 47;
+        }
+        if version == 47 {
+            Self::migrate_to_v48(conn)?;
+            conn.execute("PRAGMA user_version = 48", [])?;
+            version = 48;
+        }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
         }
@@ -1834,24 +2077,62 @@ fn collapse_whitespace(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The views a fresh store defines, `(name, sql)`, built once by running the
-/// schema's own batches in a throwaway in-memory database.
+/// The views a fresh store defines, `(name, sql)`, as SQLite stores their text.
+///
+/// Every open compares the store's views to these, so this runs once in every
+/// process that opens one. Only the statements that define a view are run, in
+/// an empty in-memory database: SQLite does not resolve the tables a view names
+/// until it is read, and running the whole schema to get the same few rows was
+/// nine tenths of an open. `declared_views_are_the_ones_a_whole_schema_defines`
+/// compares the two.
 fn declared_views() -> &'static [(String, String)] {
     static VIEWS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     VIEWS.get_or_init(|| {
-        let conn = Connection::open_in_memory().expect("an in-memory database opens");
-        for batch in crate::schema::FRESH_SCHEMA_BATCHES {
-            conn.execute_batch(batch)
-                .expect("the schema's own batches run on an empty database");
-        }
-        let mut stmt = conn
-            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
-            .expect("sqlite_schema is readable");
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("sqlite_schema is readable")
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("sqlite_schema rows decode");
-        rows
+        views_defined_by(
+            crate::schema::FRESH_SCHEMA_BATCHES
+                .iter()
+                .flat_map(|batch| view_statements(batch)),
+        )
     })
+}
+
+/// The `CREATE VIEW` and `DROP VIEW` statements of a schema batch, in order. No
+/// view in the schema holds a `;` or an unbalanced quote in its text; the test
+/// that compares the result to the whole schema's would say so.
+fn view_statements(batch: &str) -> impl Iterator<Item = &str> {
+    batch
+        .match_indices("CREATE VIEW ")
+        .chain(batch.match_indices("DROP VIEW "))
+        .map(|(at, _)| at)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|at| batch[at..].find(';').map(|end| &batch[at..=at + end]))
+}
+
+/// Run `batches` in a throwaway in-memory database and list the views it holds.
+fn views_defined_by<'a>(batches: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let conn = Connection::open_in_memory().expect("an in-memory database opens");
+    for batch in batches {
+        conn.execute_batch(batch)
+            .expect("the schema's own batches run on an empty database");
+    }
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
+        .expect("sqlite_schema is readable");
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("sqlite_schema is readable")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("sqlite_schema rows decode");
+    rows
+}
+
+#[cfg(test)]
+mod declared_view_tests {
+    #[test]
+    fn declared_views_are_the_ones_a_whole_schema_defines() {
+        let whole = super::views_defined_by(crate::schema::FRESH_SCHEMA_BATCHES.iter().copied());
+        assert!(!whole.is_empty(), "the schema defines views");
+        assert_eq!(super::declared_views(), whole);
+    }
 }

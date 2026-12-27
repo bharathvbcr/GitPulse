@@ -341,6 +341,10 @@ fn seed_monorepo_with_devmap_and_csr(anchor: &Path) {
     }
 
     // Outbound edge: `packages/app/main.rs::run_app` -> `packages/shared/lib.rs::shared_helper`
+    conn.execute_batch(include_str!(
+        "../../../src-tauri/tests/fixtures/devmap_edge_rows.sql"
+    ))
+    .unwrap();
     conn.execute(
         "INSERT INTO edge_rows
            (edge_id, source_file_id, target_file_id,
