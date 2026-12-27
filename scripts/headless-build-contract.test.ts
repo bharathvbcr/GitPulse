@@ -283,3 +283,63 @@ describe("crates/waylode-worktree builds without the desktop stack", () => {
     expect(desktop.filter((name) => locked.has(name))).toEqual([]);
   });
 });
+
+describe("the musl check covers what the release builds", () => {
+  const workflow = (name: string) => readFileSync(path.join(REPO_ROOT, ".github", "workflows", name), "utf8");
+  const jobText = (yaml: string, id: string) => new RegExp(`\\n {2}${id}:\\n[\\s\\S]*?(?=\\n {2}[\\w-]+:\\n|$)`).exec(yaml)?.[0] ?? "";
+  const cargoArgs = (job: string, subcommand: string) =>
+    new RegExp(`\\bcargo ${subcommand} (.*)`).exec(job.replace(/\\\n\s*/g, ""))?.[1]?.trim().split(/\s+/) ?? [];
+  const toolchain = (job: string) => /^\s+toolchain: '([^']+)'$/m.exec(job)?.[1];
+  const release = jobText(workflow("release.yml"), "headless-cli");
+  const check = jobText(workflow("ci.yml"), "headless-musl");
+  const target = "x86_64-unknown-linux-musl";
+
+  /** What the check does differently from the release build, if anything. */
+  function differences(ciJob: string): string[] {
+    // The check is the release build in the dev profile.
+    const wanted = cargoArgs(release, "build")
+      .filter((arg) => arg !== "--release")
+      .map((arg) => (arg === '"$TARGET"' ? target : arg));
+    const problems: string[] = [];
+    if (cargoArgs(ciJob, "build").join(" ") !== wanted.join(" ")) problems.push("cargo arguments");
+    if (toolchain(ciJob) !== toolchain(release)) problems.push("toolchain");
+    const compiler = "CC_x86_64_unknown_linux_musl";
+    if (!release.includes(`${compiler}=musl-gcc`) || !ciJob.includes(`${compiler}: musl-gcc`)) problems.push(compiler);
+    // musl-gcc as the linker gives programs that crash or load a musl of the host
+    // (rust-lang/rust#95926): both builds use rustc's own.
+    if (/_MUSL_LINKER\b/.test(release + ciJob)) problems.push("a musl linker override");
+    if (!ciJob.includes("apt-get install -y musl-tools")) problems.push("musl-tools");
+    return problems;
+  }
+
+  it("builds, and so links, the same target, features and programs", () => {
+    expect(release).toContain(target);
+    expect(cargoArgs(release, "build")).toContain("--no-default-features");
+    expect(differences(check)).toEqual([]);
+  });
+
+  it("refuses musl-gcc as the linker", () => {
+    expect(differences(`${check}\n          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc`)).toContain("a musl linker override");
+  });
+
+  it("refuses a check that drifted from the release build", () => {
+    for (const [from, to] of [
+      [" --bin waylode-rustc", ""],
+      [" --no-default-features", ""],
+      ["cargo build", "cargo check"],
+      [target, "x86_64-unknown-linux-gnu"],
+    ]) {
+      const drifted = check.replaceAll(from, to);
+      expect(drifted, from).not.toBe(check);
+      expect(differences(drifted).length, from).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("the headless build check", () => {
+  it("runs on every system the release builds these programs for", () => {
+    const ci = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    const condition = /- name: Headless Build Check\n\s+if: (.*)\n\s+run: bun run check:headless\n/.exec(ci)?.[1];
+    expect(condition).toBe("${{ !cancelled() }}");
+  });
+});

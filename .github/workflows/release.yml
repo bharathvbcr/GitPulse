@@ -337,9 +337,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         shell: bash
         env:
+          CARGO_BUILD_JOBS: "1"
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
@@ -463,7 +472,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 300
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -495,6 +504,11 @@ jobs:
           toolchain: '1.100.0'
           targets: ${{ matrix.target }}
 
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Headless CLI Binaries
         shell: bash
         env:
@@ -504,16 +518,16 @@ jobs:
           set -euo pipefail
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           elif [[ "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
             --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
@@ -531,13 +545,15 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
           if [[ "$ARCHIVE" == "zip" ]]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
           else
             chmod +x "${STAGE_DIR}"/*
             COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           fi
+          ls -lh "${OUT_DIR}/${ASSET}"
           echo "Staged headless CLI archive: ${ASSET}"
 
       - name: Upload Headless CLI Archive Artifact
@@ -548,11 +564,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
   # Unified headless CLI + sidecar suite archives (`waylode-suite-<version>-<target>.{tar.gz,zip}`).
   # Compiles Waylode with `--no-default-features` (zero GTK/WebKit2GTK on Linux),
   # plus all DevCouncil and Manvi binaries, into one portable offline archive per platform.
-  # Platform caveat: on Windows, `manvi.exe` builds with `CGO_ENABLED=0` (no Gusset
-  # `O_NOFOLLOW` engine because `gusset` is Unix-only).
   headless-suite:
     name: Headless Suite (${{ matrix.target }})
     needs: [preflight]
@@ -593,7 +613,7 @@ jobs:
             goarch: arm64
             archive_ext: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -670,6 +690,33 @@ jobs:
           go-version-file: _suite_deps/Manvi/manvi/go.mod
           cache: false
 
+      # The Go programs first: they take minutes and the Rust builds below take
+      # hours, so a companion that cannot build stops the job here. They build
+      # with CGO_ENABLED=0, without the Gusset engine. For manvi that leaves out
+      # only its `gusset-check`; its policy decisions do not use the engine.
+      # DevCouncil builds like this on Linux and macOS only from a pin whose
+      # gusset files are tagged `unix && cgo`.
+      - name: Build Go Programs
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+          fi
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Waylode Headless Binaries
         shell: bash
         env:
@@ -686,8 +733,6 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -700,33 +745,22 @@ jobs:
             -p dc-grep --bin dcgrep \
             -p dc-redact-cli --bin dcredact \
             -p dc-compat --bin dc-compat
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
 
       - name: Build Manvi Binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
             export CC="musl-gcc"
           fi
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          # Note: on Windows, gusset (O_NOFOLLOW) is Unix-only so manvi.exe builds with CGO_ENABLED=0.
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
-          if [ "$GOOS" = "linux" ]; then
-            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
-          fi
           cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
 
       - name: Stage Unified Headless Suite Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           GOOS: ${{ matrix.goos }}
@@ -767,6 +801,7 @@ jobs:
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done
 
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
           ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
@@ -783,6 +818,12 @@ jobs:
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
           retention-days: 7
+
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
 
   publish:
     name: Publish Draft Installers

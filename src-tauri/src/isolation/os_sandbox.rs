@@ -1909,7 +1909,7 @@ mod linux_slirp4netns {
                     rt.rt_dst.sa_family = libc::AF_INET as libc::sa_family_t;
                     rt.rt_genmask.sa_family = libc::AF_INET as libc::sa_family_t;
                     rt.rt_flags = libc::RTF_UP as libc::c_ushort;
-                    let _ = libc::ioctl(ctl, libc::SIOCDELRT, &rt);
+                    let _ = libc::ioctl(ctl, libc::SIOCDELRT as libc::Ioctl, &rt);
                     libc::close(ctl);
                 }
 

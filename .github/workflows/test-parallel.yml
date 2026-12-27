@@ -182,9 +182,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite
