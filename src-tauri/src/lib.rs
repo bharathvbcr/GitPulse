@@ -1579,6 +1579,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::importers::cmd_workspace_import_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

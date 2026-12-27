@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Read-only, non-destructive importers for migrating repositories, workspace
-//! groups, and MCP server entries from VS Code / Cursor (`.code-workspace`
-//! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, Claude Code
-//! (`~/.claude.json`), and Codex (`~/.codex/config.toml`).
+//! groups, and MCP server entries from VS Code, Cursor, GitKraken, Claude Code,
+//! Codex, Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code, and
+//! Orca.
 //!
-//! Never mutates any external configuration file.
+//! Never mutates any external configuration file. Persisting selected MCP
+//! server definitions writes only to Waylode's own `tools.json`.
 
 use crate::ipc_error::{CommandError, IpcError};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,25 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_IMPORTED_MCP_SERVERS: usize = 128;
+const MAX_MCP_NAME_BYTES: usize = 128;
+const MAX_MCP_COMMAND_BYTES: usize = 2048;
+const MAX_MCP_ARGS: usize = 64;
+const MAX_MCP_ARG_BYTES: usize = 2048;
+
+/// Top-level key under Waylode's `tools.json` (`ToolConfig::unknown`) storing
+/// user-approved MCP server definitions imported via the migration wizard.
+pub const IMPORTED_MCP_SERVERS_KEY: &str = "imported_mcp_servers";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedClientSummary {
+    pub id: String,
+    pub label: String,
+    pub detected: bool,
+    pub repositories: usize,
+    pub mcp_servers: usize,
+    pub warnings: usize,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceImportPreview {
@@ -23,6 +44,10 @@ pub struct WorkspaceImportPreview {
     pub repositories: Vec<ImportedRepoEntry>,
     pub mcp_servers: Vec<ImportedMcpEntry>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub detected_clients: Vec<DetectedClientSummary>,
+    #[serde(default)]
+    pub existing_mcp_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +56,7 @@ pub struct ImportedRepoEntry {
     pub name: String,
     pub source: String,
     pub group: Option<String>,
-    /// The file that defines the group. Two files can use one name.
+    /// The file (or file#group) that defines the group. Two files can use one name.
     pub group_id: Option<String>,
     pub exists: bool,
 }
@@ -42,6 +67,8 @@ pub struct ImportedMcpEntry {
     pub command: String,
     pub args: Vec<String>,
     pub source: String,
+    #[serde(default)]
+    pub redacted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +80,13 @@ pub enum ImportSourceFilter {
     ClaudeCode,
     Codex,
     CodeWorkspace,
+    Tower,
+    Fork,
+    SublimeMerge,
+    GitHubDesktop,
+    Conductor,
+    T3Code,
+    Orca,
 }
 
 impl ImportSourceFilter {
@@ -68,6 +102,13 @@ impl ImportSourceFilter {
             "claude" | "claude_code" | "claudecode" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
             "code_workspace" | "workspace" => Ok(Self::CodeWorkspace),
+            "tower" | "git-tower" | "fournova" => Ok(Self::Tower),
+            "fork" | "git-fork" => Ok(Self::Fork),
+            "sublime_merge" | "sublimemerge" | "smerge" => Ok(Self::SublimeMerge),
+            "github_desktop" | "githubdesktop" | "gh-desktop" => Ok(Self::GitHubDesktop),
+            "conductor" | "conductor-build" => Ok(Self::Conductor),
+            "t3_code" | "t3code" | "t3" => Ok(Self::T3Code),
+            "orca" | "orca-code" => Ok(Self::Orca),
             other => Err(CommandError::plain(format!(
                 "Unsupported workspace import source '{other}'"
             ))),
@@ -77,6 +118,92 @@ impl ImportSourceFilter {
     fn includes(self, target: Self) -> bool {
         self == Self::All || self == target
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConflictPolicy {
+    #[default]
+    Skip,
+    Rename,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchRepoImportItem {
+    pub path: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportItem {
+    pub name: String,
+    #[serde(default)]
+    pub target_name: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub source: String,
+    #[serde(default)]
+    pub on_conflict: McpConflictPolicy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportApplyRequest {
+    #[serde(default)]
+    pub repositories: Vec<BatchRepoImportItem>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpImportItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMcpServerEntry {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatedRepoImport {
+    pub path: String,
+    pub name: String,
+    pub group: Option<String>,
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedRepoImport {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedMcpImport {
+    pub name: String,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedMcpImport {
+    pub name: String,
+    pub source: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportApplyReceipt {
+    pub validated_repositories: Vec<ValidatedRepoImport>,
+    pub missing_repositories: Vec<SkippedRepoImport>,
+    pub imported_mcp_servers: Vec<SavedMcpServerEntry>,
+    pub skipped_mcp_servers: Vec<SkippedMcpImport>,
+    pub failed_mcp_servers: Vec<FailedMcpImport>,
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
@@ -94,6 +221,288 @@ pub async fn cmd_workspace_import_preview(
     .map_err(|e| IpcError::from(format!("workspace import preview task failed: {e}")))?
 }
 
+/// Validates a batch of selected repositories and persists user-approved,
+/// redacted MCP server definitions into Waylode's own `tools.json`.
+///
+/// Never modifies any external client file and never executes imported MCP commands.
+#[cfg_attr(feature = "gui", tauri::command(async))]
+pub async fn cmd_workspace_import_apply(
+    request: WorkspaceImportApplyRequest,
+) -> Result<WorkspaceImportApplyReceipt, IpcError> {
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply"), move || {
+            apply_workspace_import(request)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("workspace import apply task failed: {e}")))?
+}
+
+/// Returns true if `value` contains an unredacted credential according to
+/// `dc-redact` and Waylode's contextual secret redactor.
+pub fn contains_unredacted_secret(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    crate::ledger::redact::full_text(value) != value || dc_redact::contains_secret(value)
+}
+
+/// Reads previously imported MCP server definitions from Waylode's `tools.json`.
+pub fn saved_mcp_servers() -> Vec<SavedMcpServerEntry> {
+    let cfg = crate::tool_config::load_or_default();
+    saved_mcp_servers_from_config(&cfg)
+}
+
+fn saved_mcp_servers_from_config(cfg: &crate::tool_config::ToolConfig) -> Vec<SavedMcpServerEntry> {
+    let Some(raw) = cfg.unknown.get(IMPORTED_MCP_SERVERS_KEY) else {
+        return Vec::new();
+    };
+    serde_json::from_value::<Vec<SavedMcpServerEntry>>(raw.clone()).unwrap_or_default()
+}
+
+/// Validates selected repositories and persists selected MCP servers into
+/// Waylode's own `tools.json`.
+pub fn apply_workspace_import(
+    request: WorkspaceImportApplyRequest,
+) -> Result<WorkspaceImportApplyReceipt, CommandError> {
+    let (validated_repositories, missing_repositories) =
+        validate_batch_repositories(&request.repositories);
+    let mut receipt = WorkspaceImportApplyReceipt {
+        validated_repositories,
+        missing_repositories,
+        ..Default::default()
+    };
+    if request.mcp_servers.is_empty() {
+        return Ok(receipt);
+    }
+    let mcp_outcome = crate::tool_config::update(|cfg| {
+        let mut existing = saved_mcp_servers_from_config(cfg);
+        let outcome = apply_mcp_imports_in_memory(&mut existing, &request.mcp_servers);
+        if !outcome.0.is_empty() {
+            let val = serde_json::to_value(&existing)
+                .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
+            cfg.unknown.insert(IMPORTED_MCP_SERVERS_KEY.to_owned(), val);
+        }
+        Ok(outcome)
+    })
+    .map_err(CommandError::plain)?;
+    receipt.imported_mcp_servers = mcp_outcome.0;
+    receipt.skipped_mcp_servers = mcp_outcome.1;
+    receipt.failed_mcp_servers = mcp_outcome.2;
+    Ok(receipt)
+}
+
+fn validate_batch_repositories(
+    items: &[BatchRepoImportItem],
+) -> (Vec<ValidatedRepoImport>, Vec<SkippedRepoImport>) {
+    let mut valid = Vec::new();
+    let mut missing = Vec::new();
+    let mut seen_missing = BTreeSet::new();
+    let mut seen_valid = BTreeSet::new();
+    for item in items {
+        let trimmed = item.path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_dir() {
+            if seen_missing.insert(trimmed.to_owned()) {
+                missing.push(SkippedRepoImport {
+                    path: trimmed.to_owned(),
+                    reason: "Folder does not exist on disk.".to_owned(),
+                });
+            }
+            continue;
+        }
+        let key = (
+            trimmed.to_owned(),
+            item.group_id.clone().unwrap_or_default(),
+        );
+        if !seen_valid.insert(key) {
+            continue;
+        }
+        let derived_name = item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| trimmed.to_owned());
+        valid.push(ValidatedRepoImport {
+            path: trimmed.to_owned(),
+            name: derived_name,
+            group: item
+                .group
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_owned),
+            group_id: item
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_owned),
+        });
+    }
+    (valid, missing)
+}
+
+fn validate_mcp_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP server name cannot be empty.".to_owned());
+    }
+    if trimmed.len() > MAX_MCP_NAME_BYTES {
+        return Err(format!(
+            "MCP server name exceeds {MAX_MCP_NAME_BYTES} bytes."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("MCP server name cannot contain control characters.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn apply_mcp_imports_in_memory(
+    existing: &mut Vec<SavedMcpServerEntry>,
+    items: &[McpImportItem],
+) -> (
+    Vec<SavedMcpServerEntry>,
+    Vec<SkippedMcpImport>,
+    Vec<FailedMcpImport>,
+) {
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    let mut taken: BTreeSet<String> = existing
+        .iter()
+        .map(|entry| entry.name.trim().to_ascii_lowercase())
+        .collect();
+
+    for item in items {
+        let source = item.source.trim().to_owned();
+        let base_name = match validate_mcp_name(&item.name) {
+            Ok(name) => name,
+            Err(err) => {
+                failed.push(FailedMcpImport {
+                    name: item.name.clone(),
+                    source,
+                    error: err,
+                });
+                continue;
+            }
+        };
+        let command = item.command.trim();
+        if command.is_empty()
+            || command.len() > MAX_MCP_COMMAND_BYTES
+            || command.chars().any(|c| c.is_control())
+        {
+            failed.push(FailedMcpImport {
+                name: base_name,
+                source,
+                error: "MCP server command is empty, too long, or contains control characters."
+                    .to_owned(),
+            });
+            continue;
+        }
+        if item.args.len() > MAX_MCP_ARGS
+            || item
+                .args
+                .iter()
+                .any(|a| a.len() > MAX_MCP_ARG_BYTES || a.chars().any(|c| c.is_control()))
+        {
+            failed.push(FailedMcpImport {
+                name: base_name,
+                source,
+                error: "MCP server arguments exceed limits or contain control characters."
+                    .to_owned(),
+            });
+            continue;
+        }
+        // Requirement 4: refuse to import unreviewed raw credential strings.
+        if contains_unredacted_secret(command)
+            || item.args.iter().any(|arg| contains_unredacted_secret(arg))
+        {
+            failed.push(FailedMcpImport {
+                name: base_name,
+                source,
+                error: "Refused to import unreviewed raw credential string; redact credentials before importing."
+                    .to_owned(),
+            });
+            continue;
+        }
+
+        let desired_name = if let Some(ref target) = item.target_name {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                base_name.clone()
+            } else {
+                match validate_mcp_name(trimmed) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        failed.push(FailedMcpImport {
+                            name: base_name,
+                            source,
+                            error: err,
+                        });
+                        continue;
+                    }
+                }
+            }
+        } else {
+            base_name.clone()
+        };
+
+        let key = desired_name.to_ascii_lowercase();
+        if taken.contains(&key) {
+            match item.on_conflict {
+                McpConflictPolicy::Skip => {
+                    skipped.push(SkippedMcpImport {
+                        name: desired_name,
+                        source,
+                        reason: "An MCP server with this name already exists in Waylode."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                McpConflictPolicy::Rename => {
+                    failed.push(FailedMcpImport {
+                        name: desired_name.clone(),
+                        source,
+                        error: format!(
+                            "Renamed target '{desired_name}' also conflicts with an existing MCP server."
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if existing.len() >= MAX_IMPORTED_MCP_SERVERS {
+            failed.push(FailedMcpImport {
+                name: desired_name,
+                source,
+                error: format!("Maximum of {MAX_IMPORTED_MCP_SERVERS} saved MCP servers reached."),
+            });
+            continue;
+        }
+
+        let saved = SavedMcpServerEntry {
+            name: desired_name,
+            command: command.to_owned(),
+            args: item.args.clone(),
+            source,
+        };
+        taken.insert(key);
+        existing.push(saved.clone());
+        imported.push(saved);
+    }
+
+    (imported, skipped, failed)
+}
+
 /// Scans configured external workspace/MCP files read-only and returns a
 /// previewable list of repositories, workspace groups, and MCP servers.
 pub fn preview_workspace_imports(
@@ -105,12 +514,14 @@ pub fn preview_workspace_imports(
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-    preview_workspace_imports_with_roots(
+    let mut preview = preview_workspace_imports_with_roots(
         home.as_deref(),
         appdata.as_deref(),
         filter,
         custom_path.map(Path::new),
-    )
+    )?;
+    preview.existing_mcp_names = saved_mcp_servers().into_iter().map(|s| s.name).collect();
+    Ok(preview)
 }
 
 pub fn preview_workspace_imports_with_roots(
@@ -174,12 +585,57 @@ pub fn preview_workspace_imports_with_roots(
         }
     }
 
+    if filter.includes(ImportSourceFilter::Tower) {
+        scan_tower(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::Fork) {
+        scan_fork(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::SublimeMerge) {
+        scan_sublime_merge(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::GitHubDesktop) {
+        scan_github_desktop(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::Conductor) {
+        scan_conductor(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::T3Code) {
+        scan_t3_code(home, appdata, &mut acc);
+    }
+
+    if filter.includes(ImportSourceFilter::Orca) {
+        scan_orca(home, appdata, &mut acc);
+    }
+
     Ok(acc.finish())
 }
+
+const ALL_CLIENT_SPECS: &[(&str, &str)] = &[
+    ("vscode", "VS Code"),
+    ("cursor", "Cursor"),
+    ("gitkraken", "GitKraken"),
+    ("claude_code", "Claude Code"),
+    ("codex", "Codex"),
+    ("tower", "Tower"),
+    ("fork", "Fork"),
+    ("sublime_merge", "Sublime Merge"),
+    ("github_desktop", "GitHub Desktop"),
+    ("conductor", "Conductor"),
+    ("t3_code", "T3 Code"),
+    ("orca", "Orca"),
+];
 
 #[derive(Default)]
 struct Accumulator {
     scanned_sources: BTreeSet<String>,
+    detected_sources: BTreeSet<String>,
+    source_warnings: BTreeMap<String, usize>,
     /// Rows already listed for one `(source, path)`: one per group.
     seen_repos: BTreeMap<(String, String), Vec<usize>>,
     repositories: Vec<ImportedRepoEntry>,
@@ -191,6 +647,15 @@ struct Accumulator {
 impl Accumulator {
     fn record_source(&mut self, path: &Path) {
         self.scanned_sources.insert(path.display().to_string());
+    }
+
+    fn record_detected(&mut self, source: &str) {
+        self.detected_sources.insert(source.to_owned());
+    }
+
+    fn push_warning_for(&mut self, source: &str, msg: String) {
+        *self.source_warnings.entry(source.to_owned()).or_insert(0) += 1;
+        self.warnings.push(msg);
     }
 
     fn push_repo(
@@ -217,6 +682,7 @@ impl Accumulator {
         if path_str.trim().is_empty() {
             return;
         }
+        self.record_detected(source);
         let (group, group_id) = group
             .map(|(name, file)| (name.trim(), file))
             .filter(|(name, _)| !name.is_empty())
@@ -263,14 +729,23 @@ impl Accumulator {
 
     fn push_mcp(&mut self, name: &str, command: &str, args: Vec<String>, source: &str) {
         let name = name.trim();
-        let command = crate::ledger::redact::full_text(command.trim());
+        let raw_command = command.trim();
+        let command = crate::ledger::redact::full_text(raw_command);
         if name.is_empty() || command.is_empty() {
             return;
         }
+        let mut redacted = command != raw_command;
         let clean_args: Vec<String> = args
             .into_iter()
-            .map(|a| crate::ledger::redact::full_text(&a))
+            .map(|a| {
+                let cleaned = crate::ledger::redact::full_text(&a);
+                if cleaned != a {
+                    redacted = true;
+                }
+                cleaned
+            })
             .collect();
+        self.record_detected(source);
         if !self
             .seen_mcps
             .insert((source.to_owned(), name.to_owned(), command.clone()))
@@ -282,6 +757,7 @@ impl Accumulator {
             command,
             args: clean_args,
             source: source.to_owned(),
+            redacted,
         });
     }
 
@@ -296,16 +772,51 @@ impl Accumulator {
         });
         let mut mcp_servers = self.mcp_servers;
         mcp_servers.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+
+        let mut repo_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &repositories {
+            *repo_counts.entry(r.source.as_str()).or_insert(0) += 1;
+        }
+        let mut mcp_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for m in &mcp_servers {
+            *mcp_counts.entry(m.source.as_str()).or_insert(0) += 1;
+        }
+        let detected_clients = ALL_CLIENT_SPECS
+            .iter()
+            .map(|(id, label)| {
+                let repos = repo_counts.get(id).copied().unwrap_or(0);
+                let mcps = mcp_counts.get(id).copied().unwrap_or(0);
+                let warns = self.source_warnings.get(*id).copied().unwrap_or(0);
+                let detected =
+                    self.detected_sources.contains(*id) || repos > 0 || mcps > 0 || warns > 0;
+                DetectedClientSummary {
+                    id: (*id).to_owned(),
+                    label: (*label).to_owned(),
+                    detected,
+                    repositories: repos,
+                    mcp_servers: mcps,
+                    warnings: warns,
+                }
+            })
+            .collect();
+
         WorkspaceImportPreview {
             scanned_sources: self.scanned_sources.into_iter().collect(),
             repositories,
             mcp_servers,
             warnings: self.warnings,
+            detected_clients,
+            existing_mcp_names: Vec::new(),
         }
     }
 }
 
 fn read_bounded(path: &Path) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path)?;
+    String::from_utf8(bytes).map_err(|e| format!("read {}: invalid UTF-8: {e}", path.display()))
+}
+
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if let Ok(meta) = file.metadata() {
         if meta.len() > MAX_IMPORT_FILE_BYTES {
@@ -316,18 +827,47 @@ fn read_bounded(path: &Path) -> Result<String, String> {
             ));
         }
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_IMPORT_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if text.len() as u64 > MAX_IMPORT_FILE_BYTES {
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
         return Err(format!(
             "{} exceeds {} bytes import cap",
             path.display(),
             MAX_IMPORT_FILE_BYTES
         ));
     }
-    Ok(text)
+    Ok(bytes)
+}
+
+fn infer_custom_source(path: &Path) -> &'static str {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("tower") {
+        "tower"
+    } else if lower.contains("fork") {
+        "fork"
+    } else if lower.contains("sublime") || lower.contains("smerge") {
+        "sublime_merge"
+    } else if lower.contains("github") {
+        "github_desktop"
+    } else if lower.contains("conductor") {
+        "conductor"
+    } else if lower.contains("t3") {
+        "t3_code"
+    } else if lower.contains("orca") {
+        "orca"
+    } else if lower.contains("cursor") {
+        "cursor"
+    } else if lower.contains("gitkraken") {
+        "gitkraken"
+    } else if lower.contains("codex") {
+        "codex"
+    } else if lower.contains("vscode") || lower.contains("code") {
+        "vscode"
+    } else {
+        "claude_code"
+    }
 }
 
 fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
@@ -361,20 +901,29 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if name.ends_with(".code-workspace") {
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.ends_with(".code-workspace") {
         scan_code_workspace_file(path, "code_workspace", acc);
-    } else if name == "config.toml" {
+    } else if lower_name.ends_with(".plist") || lower_name.ends_with(".xml") {
+        scan_tower_plist_file(path, acc);
+    } else if lower_name.ends_with(".sublime_session")
+        || lower_name.ends_with(".sublime-project")
+        || lower_name.ends_with(".sublime-workspace")
+    {
+        scan_sublime_merge_file(path, acc);
+    } else if lower_name.ends_with(".db")
+        || lower_name.ends_with(".sqlite")
+        || lower_name.ends_with(".sqlite3")
+    {
+        let source = infer_custom_source(path);
+        scan_sqlite_client_db(path, source, acc);
+    } else if lower_name == "config.toml" {
         scan_codex_toml(path, acc);
-    } else if name == ".claude.json" {
+    } else if lower_name == ".claude.json" {
         scan_claude_json(path, acc);
-    } else if name.ends_with(".json") {
-        // Could be mcp.json, storage.json, or GitKraken config.
-        let source = if path.to_string_lossy().contains("cursor") {
-            "cursor"
-        } else {
-            "claude_code"
-        };
-        scan_mcp_json_file(path, source, acc);
+    } else if lower_name.ends_with(".json") {
+        let source = infer_custom_source(path);
+        scan_generic_client_json(path, source, acc);
     } else {
         scan_gitkraken_config(path, acc);
     }
@@ -805,15 +1354,25 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
                 return None;
             }
             let command = spec.command.or(spec.url)?;
+            let clean_cmd = crate::ledger::redact::full_text(&command);
+            let mut redacted = clean_cmd != command;
+            let args: Vec<String> = spec
+                .args
+                .into_iter()
+                .map(|a| {
+                    let clean = crate::ledger::redact::full_text(&a);
+                    if clean != a {
+                        redacted = true;
+                    }
+                    clean
+                })
+                .collect();
             Some(ImportedMcpEntry {
                 name,
-                command: crate::ledger::redact::full_text(&command),
-                args: spec
-                    .args
-                    .into_iter()
-                    .map(|a| crate::ledger::redact::full_text(&a))
-                    .collect(),
+                command: clean_cmd,
+                args,
                 source: "codex".to_owned(),
+                redacted,
             })
         })
         .collect();
@@ -1023,6 +1582,972 @@ fn clean_lexical_join(base: &Path, rel: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn composite_group_id(file: &Path, group_name: &str) -> PathBuf {
+    PathBuf::from(format!("{}#{}", file.display(), group_name.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// 7 new client scanners: Tower, Fork, Sublime Merge, GitHub Desktop,
+// Conductor, T3 Code, Orca (all read-only, 4 MiB size-bounded, zero new crates)
+// ---------------------------------------------------------------------------
+
+fn app_support_dirs(
+    home: &Path,
+    appdata: Option<&Path>,
+    mac_dir: &str,
+    linux_dir: &str,
+    win_dir: &str,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(home.join("Library/Application Support").join(mac_dir));
+    dirs.push(home.join(".config").join(linux_dir));
+    if let Some(ad) = appdata {
+        dirs.push(ad.join(win_dir));
+    }
+    dirs
+}
+
+// --- 1. Tower ---
+
+fn scan_tower(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    let mut candidates = vec![
+        home.join("Library/Application Support/com.fournova.Tower3/bookmarks-v2.plist"),
+        home.join("Library/Application Support/com.fournova.Tower3/bookmarks.plist"),
+        home.join("Library/Application Support/com.fournova.Tower3/bookmarks.json"),
+        home.join("Library/Application Support/com.fournova.Tower2/bookmarks.plist"),
+        home.join("Library/Application Support/com.fournova.Tower/bookmarks.plist"),
+    ];
+    if let Some(ad) = appdata {
+        candidates.push(ad.join("fournova/Tower/bookmarks.json"));
+        candidates.push(ad.join("fournova/Tower/bookmarks.xml"));
+        candidates.push(ad.join("fournova/Tower/bookmarks-v2.plist"));
+    }
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "json" {
+            scan_generic_client_json(&path, "tower", acc);
+        } else {
+            scan_tower_plist_file(&path, acc);
+        }
+    }
+}
+
+fn scan_tower_plist_file(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    acc.record_detected("tower");
+    let bytes = match read_bounded_bytes(path) {
+        Ok(b) => b,
+        Err(e) => {
+            acc.push_warning_for("tower", e);
+            return;
+        }
+    };
+    if bytes.starts_with(b"bplist") {
+        acc.push_warning_for(
+            "tower",
+            format!(
+                "Tower bookmarks at {} use binary plist format; convert to XML with `plutil -convert xml1` or supply a JSON export via custom path",
+                path.display()
+            ),
+        );
+        return;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.push_warning_for(
+                "tower",
+                format!("Could not read Tower bookmarks {}: {e}", path.display()),
+            );
+            return;
+        }
+    };
+    match parse_xml_plist_root(&text) {
+        Ok(root) => extract_tower_plist_node(&root, path, None, acc),
+        Err(err) => acc.push_warning_for(
+            "tower",
+            format!("Could not parse Tower bookmarks {}: {err}", path.display()),
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PlistValue {
+    Dict(Vec<(String, PlistValue)>),
+    Array(Vec<PlistValue>),
+    String(String),
+    Integer(i64),
+    Bool(bool),
+    Other,
+}
+
+impl PlistValue {
+    fn dict_get(&self, key: &str) -> Option<&PlistValue> {
+        let PlistValue::Dict(entries) = self else {
+            return None;
+        };
+        entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            PlistValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[PlistValue]> {
+        match self {
+            PlistValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+struct XmlPlistParser<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> XmlPlistParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws_and_prolog(&mut self) {
+        loop {
+            while self.pos < self.src.len() && self.src.as_bytes()[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            let rest = &self.src[self.pos..];
+            if rest.starts_with("<?") {
+                if let Some(end) = rest.find("?>") {
+                    self.pos += end + 2;
+                    continue;
+                }
+            } else if rest.starts_with("<!--") {
+                if let Some(end) = rest.find("-->") {
+                    self.pos += end + 3;
+                    continue;
+                }
+            } else if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
+                if let Some(end) = rest.find('>') {
+                    self.pos += end + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn next_tag(&mut self) -> Result<(String, bool, bool), String> {
+        self.skip_ws_and_prolog();
+        let rest = &self.src[self.pos..];
+        if !rest.starts_with('<') {
+            return Err("expected XML tag".to_owned());
+        }
+        let close_idx = rest
+            .find('>')
+            .ok_or_else(|| "unterminated XML tag".to_owned())?;
+        let raw_inner = rest[1..close_idx].trim();
+        self.pos += close_idx + 1;
+        let is_closing = raw_inner.starts_with('/');
+        let is_self_closing = raw_inner.ends_with('/');
+        let trimmed = raw_inner
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .trim();
+        let tag_name = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        Ok((tag_name, is_closing, is_self_closing))
+    }
+
+    fn read_text_until_close(&mut self, tag: &str) -> Result<String, String> {
+        let end_marker = format!("</{tag}>");
+        let rest = &self.src[self.pos..];
+        let idx = rest
+            .find(&end_marker)
+            .ok_or_else(|| format!("missing closing </{tag}> tag"))?;
+        let text = decode_xml_entities(&rest[..idx]);
+        self.pos += idx + end_marker.len();
+        Ok(text)
+    }
+
+    fn parse_value(&mut self) -> Result<PlistValue, String> {
+        if self.depth > 64 {
+            return Err("XML plist nesting limit exceeded".to_owned());
+        }
+        let (tag, is_closing, is_self_closing) = self.next_tag()?;
+        if is_closing {
+            return Err(format!("unexpected closing tag </{tag}>"));
+        }
+        self.depth += 1;
+        let result = match tag.as_str() {
+            "dict" => {
+                if is_self_closing {
+                    Ok(PlistValue::Dict(Vec::new()))
+                } else {
+                    let mut entries = Vec::new();
+                    loop {
+                        self.skip_ws_and_prolog();
+                        if self.src[self.pos..].starts_with("</dict>") {
+                            self.pos += "</dict>".len();
+                            break;
+                        }
+                        let (ktag, kclose, kself) = self.next_tag()?;
+                        if kclose && ktag == "dict" {
+                            break;
+                        }
+                        if ktag != "key" || kclose {
+                            return Err(format!("expected <key> inside <dict>, found <{ktag}>"));
+                        }
+                        let key = if kself {
+                            String::new()
+                        } else {
+                            self.read_text_until_close("key")?
+                        };
+                        let val = self.parse_value()?;
+                        entries.push((key, val));
+                    }
+                    Ok(PlistValue::Dict(entries))
+                }
+            }
+            "array" => {
+                if is_self_closing {
+                    Ok(PlistValue::Array(Vec::new()))
+                } else {
+                    let mut items = Vec::new();
+                    loop {
+                        self.skip_ws_and_prolog();
+                        if self.src[self.pos..].starts_with("</array>") {
+                            self.pos += "</array>".len();
+                            break;
+                        }
+                        if self.pos >= self.src.len() {
+                            return Err("unterminated <array>".to_owned());
+                        }
+                        items.push(self.parse_value()?);
+                    }
+                    Ok(PlistValue::Array(items))
+                }
+            }
+            "string" => {
+                if is_self_closing {
+                    Ok(PlistValue::String(String::new()))
+                } else {
+                    Ok(PlistValue::String(self.read_text_until_close("string")?))
+                }
+            }
+            "integer" => {
+                if is_self_closing {
+                    Ok(PlistValue::Integer(0))
+                } else {
+                    let raw = self.read_text_until_close("integer")?;
+                    Ok(PlistValue::Integer(raw.trim().parse::<i64>().unwrap_or(0)))
+                }
+            }
+            "true" => Ok(PlistValue::Bool(true)),
+            "false" => Ok(PlistValue::Bool(false)),
+            other => {
+                if !is_self_closing {
+                    let _ = self.read_text_until_close(other)?;
+                }
+                Ok(PlistValue::Other)
+            }
+        };
+        self.depth -= 1;
+        result
+    }
+}
+
+fn parse_xml_plist_root(text: &str) -> Result<PlistValue, String> {
+    let mut parser = XmlPlistParser::new(text);
+    let (tag, is_closing, is_self_closing) = parser.next_tag()?;
+    if tag != "plist" || is_closing {
+        return Err("missing root <plist> element".to_owned());
+    }
+    if is_self_closing {
+        return Ok(PlistValue::Dict(Vec::new()));
+    }
+    parser.parse_value()
+}
+
+fn extract_tower_plist_node(
+    node: &PlistValue,
+    file: &Path,
+    current_group: Option<&str>,
+    acc: &mut Accumulator,
+) {
+    match node {
+        PlistValue::Array(items) => {
+            for item in items {
+                extract_tower_plist_node(item, file, current_group, acc);
+            }
+        }
+        PlistValue::Dict(_) => {
+            let name = node
+                .dict_get("name")
+                .or_else(|| node.dict_get("title"))
+                .and_then(PlistValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_path = node
+                .dict_get("fileURL")
+                .or_else(|| node.dict_get("fileUrl"))
+                .or_else(|| node.dict_get("path"))
+                .or_else(|| node.dict_get("repositoryPath"))
+                .and_then(PlistValue::as_str);
+
+            if let Some(raw) = raw_path {
+                let group_id = current_group.map(|g| composite_group_id(file, g));
+                let group = current_group
+                    .zip(group_id.as_deref())
+                    .map(|(g, gid)| (g, gid));
+                acc.push_repo(raw, name, "tower", group);
+            }
+
+            if let Some(children) = node
+                .dict_get("children")
+                .or_else(|| node.dict_get("bookmarks"))
+                .and_then(PlistValue::as_array)
+            {
+                let next_group = if raw_path.is_none() {
+                    name.or(current_group)
+                } else {
+                    current_group
+                };
+                for child in children {
+                    extract_tower_plist_node(child, file, next_group, acc);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// --- 2. Fork ---
+
+fn scan_fork(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    for dir in app_support_dirs(home, appdata, "com.DanPristupov.Fork", "Fork", "Fork") {
+        for filename in ["repositories.json", "workspace.json"] {
+            let file = dir.join(filename);
+            if file.is_file() {
+                scan_generic_client_json(&file, "fork", acc);
+            }
+        }
+    }
+}
+
+// --- 3. Sublime Merge ---
+
+fn scan_sublime_merge(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    for dir in app_support_dirs(
+        home,
+        appdata,
+        "Sublime Merge",
+        "sublime-merge",
+        "Sublime Merge",
+    ) {
+        let session = dir.join("Local/Session.sublime_session");
+        if session.is_file() {
+            scan_sublime_merge_file(&session, acc);
+        }
+    }
+}
+
+fn scan_sublime_merge_file(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    acc.record_detected("sublime_merge");
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.push_warning_for("sublime_merge", e);
+            return;
+        }
+    };
+    let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(v) => v,
+        Err(e) => {
+            acc.push_warning_for(
+                "sublime_merge",
+                format!("Could not parse {}: {e}", path.display()),
+            );
+            return;
+        }
+    };
+    let base_dir = path.parent();
+    if let Some(recent) = val.get("recent").and_then(Value::as_array) {
+        for item in recent {
+            if let Some(p) = item.as_str() {
+                acc.push_repo(p, None, "sublime_merge", None);
+            }
+        }
+    }
+    if let Some(windows) = val.get("windows").and_then(Value::as_array) {
+        for (idx, win) in windows.iter().enumerate() {
+            let win_group = win
+                .get("workspace_name")
+                .or_else(|| win.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let group_id = win_group.as_deref().map(|g| {
+                if idx == 0 {
+                    composite_group_id(path, g)
+                } else {
+                    composite_group_id(path, &format!("{g}#{idx}"))
+                }
+            });
+            let group = win_group.as_deref().zip(group_id.as_deref());
+            if let Some(tabs) = win.get("tabs").and_then(Value::as_array) {
+                for tab in tabs {
+                    let raw = tab
+                        .get("path")
+                        .or_else(|| tab.get("repository"))
+                        .and_then(Value::as_str);
+                    if let Some(raw) = raw {
+                        acc.push_repo(
+                            raw,
+                            tab.get("name").and_then(Value::as_str),
+                            "sublime_merge",
+                            group,
+                        );
+                    }
+                }
+            }
+            if let Some(repos) = win.get("repositories").and_then(Value::as_array) {
+                for repo in repos {
+                    if let Some(p) = repo.as_str() {
+                        acc.push_repo(p, None, "sublime_merge", group);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(folders) = val.get("folders").and_then(Value::as_array) {
+        let project_group = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty());
+        let group_id = project_group.map(|g| composite_group_id(path, g));
+        let group = project_group.zip(group_id.as_deref());
+        for folder in folders {
+            if let Some(raw) = folder.get("path").and_then(Value::as_str) {
+                if let Some(resolved) = normalize_repo_path(raw, base_dir) {
+                    acc.push_resolved_repo(
+                        &resolved,
+                        folder.get("name").and_then(Value::as_str),
+                        "sublime_merge",
+                        group,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// --- 4. GitHub Desktop ---
+
+fn scan_github_desktop(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    for dir in app_support_dirs(
+        home,
+        appdata,
+        "GitHub Desktop",
+        "GitHub Desktop",
+        "GitHub Desktop",
+    ) {
+        let mut found_json = false;
+        for filename in ["repositories.json", "github-desktop.json", "export.json"] {
+            let file = dir.join(filename);
+            if file.is_file() {
+                found_json = true;
+                scan_generic_client_json(&file, "github_desktop", acc);
+            }
+        }
+        let leveldb_dir = dir.join("IndexedDB/file__0.indexeddb.leveldb");
+        if leveldb_dir.is_dir() && !found_json {
+            acc.record_source(&leveldb_dir);
+            acc.record_detected("github_desktop");
+            acc.push_warning_for(
+                "github_desktop",
+                format!(
+                    "GitHub Desktop stores repositories in binary LevelDB at {}; export your repository list to JSON and select it via custom path",
+                    leveldb_dir.display()
+                ),
+            );
+        }
+    }
+}
+
+// --- 5. Conductor ---
+
+fn scan_conductor(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    let mut dirs = app_support_dirs(home, appdata, "com.conductor.app", "conductor", "Conductor");
+    dirs.push(home.join(".conductor"));
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for filename in [
+            "config.json",
+            "workspaces.json",
+            "repos.json",
+            "repositories.json",
+            "mcp.json",
+        ] {
+            let file = dir.join(filename);
+            if file.is_file() {
+                scan_generic_client_json(&file, "conductor", acc);
+            }
+        }
+        for db_name in ["conductor.db", "state.db", "workspace.sqlite"] {
+            let db_path = dir.join(db_name);
+            if db_path.is_file() {
+                scan_sqlite_client_db(&db_path, "conductor", acc);
+            }
+        }
+    }
+}
+
+// --- 6. T3 Code ---
+
+fn scan_t3_code(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    let mut dirs = app_support_dirs(home, appdata, "t3-code", "t3-code", "t3-code");
+    dirs.push(home.join(".t3"));
+    dirs.push(home.join(".t3-code"));
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for filename in [
+            "config.json",
+            "workspaces.json",
+            "projects.json",
+            "state.json",
+            "mcp.json",
+        ] {
+            let file = dir.join(filename);
+            if file.is_file() {
+                scan_generic_client_json(&file, "t3_code", acc);
+            }
+        }
+        for db_name in ["state.sqlite", "t3.db", "t3-code.db"] {
+            let db_path = dir.join(db_name);
+            if db_path.is_file() {
+                scan_sqlite_client_db(&db_path, "t3_code", acc);
+            }
+        }
+    }
+}
+
+// --- 7. Orca ---
+
+fn scan_orca(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    let mut dirs = app_support_dirs(home, appdata, "Orca", "orca", "Orca");
+    dirs.push(home.join(".orca"));
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for filename in [
+            "config.json",
+            "workspaces.json",
+            "repositories.json",
+            "settings.json",
+            "mcp.json",
+        ] {
+            let file = dir.join(filename);
+            if file.is_file() {
+                scan_generic_client_json(&file, "orca", acc);
+            }
+        }
+        for db_name in ["orca.db", "state.db", "workspaces.sqlite"] {
+            let db_path = dir.join(db_name);
+            if db_path.is_file() {
+                scan_sqlite_client_db(&db_path, "orca", acc);
+            }
+        }
+    }
+}
+
+// --- Shared generic JSON & read-only immutable SQLite scanners ---
+
+fn scan_generic_client_json(path: &Path, source: &str, acc: &mut Accumulator) {
+    acc.record_source(path);
+    acc.record_detected(source);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.push_warning_for(source, e);
+            return;
+        }
+    };
+    let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(v) => v,
+        Err(e) => {
+            acc.push_warning_for(source, format!("Could not parse {}: {e}", path.display()));
+            return;
+        }
+    };
+    extract_mcp_servers_map(&val, source, acc);
+    extract_mcp_servers_snake_or_array(&val, source, acc);
+    extract_generic_repo_tree(&val, path, source, None, acc, 0);
+}
+
+fn extract_mcp_servers_snake_or_array(val: &Value, source: &str, acc: &mut Accumulator) {
+    if let Some(servers) = val.get("mcp_servers") {
+        match servers {
+            Value::Object(map) => {
+                for (name, spec) in map {
+                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+                        || spec.get("enabled").and_then(Value::as_bool) == Some(false)
+                    {
+                        continue;
+                    }
+                    let command = spec
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .or_else(|| spec.get("url").and_then(Value::as_str))
+                        .unwrap_or_default();
+                    let args = spec
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    acc.push_mcp(name, command, args, source);
+                }
+            }
+            Value::Array(arr) => {
+                for spec in arr {
+                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+                        || spec.get("enabled").and_then(Value::as_bool) == Some(false)
+                    {
+                        continue;
+                    }
+                    let Some(name) = spec.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let command = spec
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .or_else(|| spec.get("url").and_then(Value::as_str))
+                        .unwrap_or_default();
+                    let args = spec
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    acc.push_mcp(name, command, args, source);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_generic_repo_tree(
+    val: &Value,
+    file: &Path,
+    source: &str,
+    current_group: Option<&str>,
+    acc: &mut Accumulator,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            let gid = current_group.map(|g| composite_group_id(file, g));
+            acc.push_repo(s, None, source, current_group.zip(gid.as_deref()));
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_generic_repo_tree(item, file, source, current_group, acc, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let item_name = map
+                .get("name")
+                .or_else(|| map.get("alias"))
+                .or_else(|| map.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_group = map
+                .get("group")
+                .or_else(|| map.get("workspace"))
+                .or_else(|| map.get("workspaceName"))
+                .or_else(|| map.get("folderName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_path = map
+                .get("path")
+                .or_else(|| map.get("repoPath"))
+                .or_else(|| map.get("rootPath"))
+                .or_else(|| map.get("root_path"))
+                .or_else(|| map.get("directory"))
+                .or_else(|| map.get("fileURL"))
+                .and_then(Value::as_str);
+
+            if let Some(raw) = raw_path {
+                let effective_group = explicit_group.or(current_group);
+                let gid = effective_group.map(|g| composite_group_id(file, g));
+                acc.push_repo(raw, item_name, source, effective_group.zip(gid.as_deref()));
+            }
+
+            let child_group = if raw_path.is_none() {
+                explicit_group.or(item_name).or(current_group)
+            } else {
+                explicit_group.or(current_group)
+            };
+
+            for key in [
+                "repositories",
+                "gitHubRepositories",
+                "repos",
+                "projects",
+                "workspaces",
+                "groups",
+                "folders",
+                "bookmarks",
+                "children",
+                "recentRepos",
+            ] {
+                if let Some(child) = map.get(key) {
+                    if let Value::Object(proj_map) = child {
+                        for (k, v) in proj_map {
+                            if k.starts_with('/') || k.contains(":\\") || k.starts_with("file://") {
+                                let gid = child_group.map(|g| composite_group_id(file, g));
+                                acc.push_repo(k, None, source, child_group.zip(gid.as_deref()));
+                                extract_mcp_servers_map(v, source, acc);
+                                extract_mcp_servers_snake_or_array(v, source, acc);
+                            } else {
+                                extract_generic_repo_tree(v, file, source, Some(k), acc, depth + 1);
+                            }
+                        }
+                    } else {
+                        extract_generic_repo_tree(child, file, source, child_group, acc, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
+    acc.record_source(path);
+    acc.record_detected(source);
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            acc.push_warning_for(source, format!("open {}: {e}", path.display()));
+            return;
+        }
+    };
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        acc.push_warning_for(
+            source,
+            format!(
+                "{} exceeds {} bytes import cap",
+                path.display(),
+                MAX_IMPORT_FILE_BYTES
+            ),
+        );
+        return;
+    }
+    let Ok(mut uri) = url::Url::from_file_path(path) else {
+        acc.push_warning_for(
+            source,
+            format!(
+                "Could not construct read-only SQLite URI for {}",
+                path.display()
+            ),
+        );
+        return;
+    };
+    uri.set_query(Some("immutable=1"));
+    let conn = match Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            acc.push_warning_for(
+                source,
+                format!("Could not open SQLite store {}: {e}", path.display()),
+            );
+            return;
+        }
+    };
+
+    let tables: Vec<String> = match conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.push_warning_for(
+                source,
+                format!("Could not inspect SQLite schema {}: {e}", path.display()),
+            );
+            return;
+        }
+    };
+
+    for table in &tables {
+        let lower = table.to_ascii_lowercase();
+        let cols = sqlite_table_columns(&conn, table);
+        if matches!(
+            lower.as_str(),
+            "repositories" | "repos" | "projects" | "workspaces"
+        ) {
+            let path_col = ["path", "root_path", "repo_path", "directory"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let Some(path_col) = path_col else {
+                continue;
+            };
+            let name_col = ["name", "title", "alias"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let group_col = ["group_name", "workspace_name", "group", "workspace"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+
+            let query = format!(
+                "SELECT \"{path_col}\", {}, {} FROM \"{}\" LIMIT 512",
+                name_col
+                    .map(|c| format!("\"{c}\""))
+                    .unwrap_or_else(|| "NULL".to_owned()),
+                group_col
+                    .map(|c| format!("\"{c}\""))
+                    .unwrap_or_else(|| "NULL".to_owned()),
+                table.replace('"', "\"\"")
+            );
+            if let Ok(mut stmt) = conn.prepare(&query) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if let Some(raw_path) = row.0 {
+                            let gid = row.2.as_deref().map(|g| composite_group_id(path, g));
+                            acc.push_repo(
+                                &raw_path,
+                                row.1.as_deref(),
+                                source,
+                                row.2.as_deref().zip(gid.as_deref()),
+                            );
+                        }
+                    }
+                }
+            }
+        } else if matches!(lower.as_str(), "mcp_servers" | "mcpservers") {
+            let name_col = ["name", "id"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let cmd_col = ["command", "url"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let (Some(name_col), Some(cmd_col)) = (name_col, cmd_col) else {
+                continue;
+            };
+            let args_col = ["args", "arguments"]
+                .iter()
+                .find(|c| cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let query = format!(
+                "SELECT \"{name_col}\", \"{cmd_col}\", {} FROM \"{}\" LIMIT 128",
+                args_col
+                    .map(|c| format!("\"{c}\""))
+                    .unwrap_or_else(|| "NULL".to_owned()),
+                table.replace('"', "\"\"")
+            );
+            if let Ok(mut stmt) = conn.prepare(&query) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if let (Some(name), Some(cmd)) = (row.0, row.1) {
+                            let args = row
+                                .2
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                                .unwrap_or_default();
+                            acc.push_mcp(&name, &cmd, args, source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sqlite_table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let escaped = table.replace('"', "\"\"");
+    let query = format!("PRAGMA table_info(\"{escaped}\")");
+    conn.prepare(&query)
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1292,5 +2817,388 @@ mod tests {
         assert_eq!(preview.repositories[0].group.as_deref(), Some("custom"));
 
         assert!(ImportSourceFilter::parse(Some("unknown_ide")).is_err());
+    }
+
+    #[test]
+    fn scans_all_seven_new_clients_read_only_with_groups_and_mcps() {
+        let home = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let repo_tower = repos.path().join("tower-repo");
+        let repo_fork = repos.path().join("fork-repo");
+        let repo_smerge = repos.path().join("smerge-repo");
+        let repo_ghd = repos.path().join("ghd-repo");
+        let repo_cond = repos.path().join("conductor-repo");
+        let repo_t3 = repos.path().join("t3-repo");
+        let repo_orca = repos.path().join("orca-repo");
+        for r in [
+            &repo_tower,
+            &repo_fork,
+            &repo_smerge,
+            &repo_ghd,
+            &repo_cond,
+            &repo_t3,
+            &repo_orca,
+        ] {
+            std::fs::create_dir_all(r).unwrap();
+        }
+        let q = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+
+        // 1. Tower XML plist with nested folder group
+        let tower_dir = home
+            .path()
+            .join("Library/Application Support/com.fournova.Tower3");
+        std::fs::create_dir_all(&tower_dir).unwrap();
+        let tower_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>children</key>
+  <array>
+    <dict>
+      <key>name</key>
+      <string>Platform</string>
+      <key>children</key>
+      <array>
+        <dict>
+          <key>name</key>
+          <string>TowerApp</string>
+          <key>fileURL</key>
+          <string>{}</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>"#,
+            url::Url::from_file_path(&repo_tower).unwrap().as_str()
+        );
+        let tower_file = tower_dir.join("bookmarks-v2.plist");
+        std::fs::write(&tower_file, &tower_plist).unwrap();
+
+        // 2. Fork repositories.json with group
+        let fork_dir = home
+            .path()
+            .join("Library/Application Support/com.DanPristupov.Fork");
+        std::fs::create_dir_all(&fork_dir).unwrap();
+        let fork_json = format!(
+            r#"{{ "repositories": [{{ "name": "Mobile", "children": [{{ "name": "ForkApp", "path": {} }}] }}] }}"#,
+            q(&repo_fork)
+        );
+        let fork_file = fork_dir.join("repositories.json");
+        std::fs::write(&fork_file, &fork_json).unwrap();
+
+        // 3. Sublime Merge Session.sublime_session
+        let smerge_dir = home.path().join(".config/sublime-merge/Local");
+        std::fs::create_dir_all(&smerge_dir).unwrap();
+        let smerge_json = format!(
+            r#"{{ "recent": [{}], "windows": [{{ "name": "Core", "tabs": [{{ "path": {} }}] }}] }}"#,
+            q(&repo_smerge),
+            q(&repo_smerge)
+        );
+        std::fs::write(smerge_dir.join("Session.sublime_session"), &smerge_json).unwrap();
+
+        // 4. GitHub Desktop JSON export
+        let ghd_dir = home.path().join(".config/GitHub Desktop");
+        std::fs::create_dir_all(&ghd_dir).unwrap();
+        let ghd_json = format!(
+            r#"{{ "gitHubRepositories": [{{ "alias": "DesktopApp", "path": {}, "group": "OSS" }}] }}"#,
+            q(&repo_ghd)
+        );
+        std::fs::write(ghd_dir.join("repositories.json"), &ghd_json).unwrap();
+
+        // 5. Conductor SQLite DB + mcp.json (with secret to verify redaction)
+        let cond_dir = home.path().join(".conductor");
+        std::fs::create_dir_all(&cond_dir).unwrap();
+        let cond_db = cond_dir.join("conductor.db");
+        {
+            let conn = Connection::open(&cond_db).unwrap();
+            conn.execute(
+                "CREATE TABLE repositories (path TEXT, name TEXT, workspace_name TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repositories VALUES (?1, 'CondRepo', 'Agents')",
+                [repo_cond.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE mcp_servers (name TEXT, command TEXT, args TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mcp_servers VALUES ('cond-mcp', 'conductor-mcp', '[\"--token\", \"sk-proj-abcdefghijklmnopqrstuvwxyz123456\"]')",
+                [],
+            )
+            .unwrap();
+        }
+        let cond_db_bytes = std::fs::read(&cond_db).unwrap();
+
+        // 6. T3 Code JSON with repo + mcpServers
+        let t3_dir = home.path().join(".t3-code");
+        std::fs::create_dir_all(&t3_dir).unwrap();
+        let t3_json = format!(
+            r#"{{
+                "workspaces": [{{ "name": "T3Group", "repositories": [{{ "path": {}, "name": "T3Repo" }}] }}],
+                "mcpServers": {{ "t3-tools": {{ "command": "t3-mcp", "args": ["--stdio"] }} }}
+            }}"#,
+            q(&repo_t3)
+        );
+        std::fs::write(t3_dir.join("config.json"), &t3_json).unwrap();
+
+        // 7. Orca JSON with repo + mcp_servers array
+        let orca_dir = home.path().join(".orca");
+        std::fs::create_dir_all(&orca_dir).unwrap();
+        let orca_json = format!(
+            r#"{{
+                "repositories": [{{ "path": {}, "name": "OrcaRepo", "workspace": "Ocean" }}],
+                "mcp_servers": [{{ "name": "orca-srv", "command": "orca-mcp", "args": ["serve"] }}]
+            }}"#,
+            q(&repo_orca)
+        );
+        std::fs::write(orca_dir.join("config.json"), &orca_json).unwrap();
+
+        let preview = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::All,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            preview.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            preview.warnings
+        );
+        assert!(preview.repositories.iter().any(|r| r.source == "tower"
+            && r.name == "TowerApp"
+            && r.group.as_deref() == Some("Platform")
+            && r.exists));
+        assert!(preview.repositories.iter().any(|r| r.source == "fork"
+            && r.name == "ForkApp"
+            && r.group.as_deref() == Some("Mobile")
+            && r.exists));
+        assert!(preview
+            .repositories
+            .iter()
+            .any(|r| r.source == "sublime_merge"
+                && r.group.as_deref() == Some("Core")
+                && r.exists));
+        assert!(preview
+            .repositories
+            .iter()
+            .any(|r| r.source == "github_desktop"
+                && r.name == "DesktopApp"
+                && r.group.as_deref() == Some("OSS")
+                && r.exists));
+        assert!(preview.repositories.iter().any(|r| r.source == "conductor"
+            && r.name == "CondRepo"
+            && r.group.as_deref() == Some("Agents")
+            && r.exists));
+        assert!(preview.repositories.iter().any(|r| r.source == "t3_code"
+            && r.name == "T3Repo"
+            && r.group.as_deref() == Some("T3Group")
+            && r.exists));
+        assert!(preview.repositories.iter().any(|r| r.source == "orca"
+            && r.name == "OrcaRepo"
+            && r.group.as_deref() == Some("Ocean")
+            && r.exists));
+
+        // Verify MCP discovery and redaction
+        let cond_mcp = preview
+            .mcp_servers
+            .iter()
+            .find(|m| m.source == "conductor" && m.name == "cond-mcp")
+            .expect("conductor mcp");
+        assert!(
+            cond_mcp.redacted,
+            "secret token in args must be flagged as redacted"
+        );
+        assert!(
+            !cond_mcp
+                .args
+                .iter()
+                .any(|a| a.contains("abcdefghijklmnopqrstuvwxyz123456")),
+            "raw secret must be redacted: {:?}",
+            cond_mcp.args
+        );
+        assert!(preview
+            .mcp_servers
+            .iter()
+            .any(|m| m.source == "t3_code" && m.name == "t3-tools"));
+        assert!(preview
+            .mcp_servers
+            .iter()
+            .any(|m| m.source == "orca" && m.name == "orca-srv"));
+
+        // Verify detected_clients covers all 12 clients
+        assert_eq!(preview.detected_clients.len(), 12);
+        for id in [
+            "tower",
+            "fork",
+            "sublime_merge",
+            "github_desktop",
+            "conductor",
+            "t3_code",
+            "orca",
+        ] {
+            assert!(
+                preview
+                    .detected_clients
+                    .iter()
+                    .any(|c| c.id == id && c.detected),
+                "expected client {id} to be marked detected"
+            );
+        }
+
+        // Non-destructive proof: external files & SQLite DB remained byte-identical
+        assert_eq!(std::fs::read_to_string(&tower_file).unwrap(), tower_plist);
+        assert_eq!(std::fs::read_to_string(&fork_file).unwrap(), fork_json);
+        assert_eq!(std::fs::read(&cond_db).unwrap(), cond_db_bytes);
+    }
+
+    #[test]
+    fn binary_plist_leveldb_malformed_and_oversized_files_degrade_with_warnings() {
+        let home = tempfile::tempdir().unwrap();
+
+        // Tower binary plist
+        let tower_dir = home
+            .path()
+            .join("Library/Application Support/com.fournova.Tower3");
+        std::fs::create_dir_all(&tower_dir).unwrap();
+        std::fs::write(tower_dir.join("bookmarks-v2.plist"), b"bplist00\x01\x02").unwrap();
+
+        // GitHub Desktop binary LevelDB without JSON export
+        let ghd_ldb = home
+            .path()
+            .join(".config/GitHub Desktop/IndexedDB/file__0.indexeddb.leveldb");
+        std::fs::create_dir_all(&ghd_ldb).unwrap();
+
+        // Malformed Fork JSON
+        let fork_dir = home.path().join(".config/Fork");
+        std::fs::create_dir_all(&fork_dir).unwrap();
+        std::fs::write(fork_dir.join("repositories.json"), "{ invalid json").unwrap();
+
+        // Oversized (> 4 MiB) Orca config
+        let orca_dir = home.path().join(".orca");
+        std::fs::create_dir_all(&orca_dir).unwrap();
+        let big = vec![b' '; (MAX_IMPORT_FILE_BYTES as usize) + 64];
+        std::fs::write(orca_dir.join("config.json"), &big).unwrap();
+
+        // Malformed Conductor SQLite
+        let cond_dir = home.path().join(".conductor");
+        std::fs::create_dir_all(&cond_dir).unwrap();
+        std::fs::write(cond_dir.join("conductor.db"), b"not a sqlite file").unwrap();
+
+        let preview = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::All,
+            None,
+        )
+        .unwrap();
+
+        assert!(preview.warnings.iter().any(|w| w.contains("binary plist")));
+        assert!(preview.warnings.iter().any(|w| w.contains("LevelDB")));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("Could not parse")));
+        assert!(preview.warnings.iter().any(|w| w.contains("import cap")));
+        assert!(preview.warnings.iter().any(|w| w.contains("SQLite")));
+    }
+
+    #[test]
+    fn apply_batch_repos_and_mcp_conflicts_and_secret_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_repo = dir.path().join("real-repo");
+        std::fs::create_dir_all(&existing_repo).unwrap();
+        let missing_repo = dir.path().join("missing-repo");
+
+        let (valid, missing) = validate_batch_repositories(&[
+            BatchRepoImportItem {
+                path: existing_repo.to_string_lossy().into_owned(),
+                name: Some("Real".to_owned()),
+                group: Some("Core".to_owned()),
+                group_id: Some("/w/core".to_owned()),
+            },
+            BatchRepoImportItem {
+                path: missing_repo.to_string_lossy().into_owned(),
+                name: Some("Gone".to_owned()),
+                group: None,
+                group_id: None,
+            },
+        ]);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].name, "Real");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].path, missing_repo.to_string_lossy());
+
+        // Seed existing MCP server "waylode"
+        let mut store = vec![SavedMcpServerEntry {
+            name: "waylode".to_owned(),
+            command: "waylode-mcp".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            source: "cursor".to_owned(),
+        }];
+
+        let (imported, skipped, failed) = apply_mcp_imports_in_memory(
+            &mut store,
+            &[
+                // Duplicate defaults to Skip (never overwrites)
+                McpImportItem {
+                    name: "waylode".to_owned(),
+                    target_name: None,
+                    command: "other-cmd".to_owned(),
+                    args: vec![],
+                    source: "codex".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                },
+                // Duplicate explicitly renamed succeeds
+                McpImportItem {
+                    name: "waylode".to_owned(),
+                    target_name: Some("waylode-codex".to_owned()),
+                    command: "waylode-mcp".to_owned(),
+                    args: vec!["--read-only".to_owned()],
+                    source: "codex".to_owned(),
+                    on_conflict: McpConflictPolicy::Rename,
+                },
+                // Unreviewed raw credential string MUST be refused
+                McpImportItem {
+                    name: "leaky".to_owned(),
+                    target_name: None,
+                    command: "node".to_owned(),
+                    args: vec![
+                        "--api-key".to_owned(),
+                        "sk-proj-secret1234567890abcdef".to_owned(),
+                    ],
+                    source: "t3_code".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                },
+                // Redacted entry succeeds
+                McpImportItem {
+                    name: "clean-orca".to_owned(),
+                    target_name: None,
+                    command: "orca-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    source: "orca".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                },
+            ],
+        );
+
+        assert_eq!(imported.len(), 2, "{imported:?}");
+        assert_eq!(imported[0].name, "waylode-codex");
+        assert_eq!(imported[1].name, "clean-orca");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "waylode");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].name, "leaky");
+        assert!(failed[0].error.contains("raw credential"));
+        // Original "waylode" entry was NOT overwritten
+        assert_eq!(store[0].command, "waylode-mcp");
     }
 }
