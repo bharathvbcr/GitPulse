@@ -17,7 +17,9 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `waylode_worktree_create` | write | Create an isolated lane worktree with optional CoW caches, zero-copy DevMap base pointer, and sparse cones |
+| `waylode_launch_preflight` | read | Evaluate fail-closed launch preflight (dirty checkouts, active claims, symbol/blast-radius hazards) without mutating Git |
+| `waylode_plan_wave_batch` | read | Compute deterministic conflict-free wave batches for up to 20 candidate tasks using file/symbol overlap and DevMap 1-hop CSR hazards |
+| `waylode_worktree_create` | write | Create an isolated lane worktree with fail-closed launch preflight, optional CoW caches, zero-copy DevMap base pointer, and sparse cones |
 | `waylode_worktree_switch` | write | Switch a clean worktree to another branch safely |
 | `waylode_worktree_isolate` | write | Move dirty edits out of a shared/main checkout into a new dedicated worktree |
 | `waylode_worktree_overlay_sync` | write | Compile/sync a zero-copy lane's DevMap delta overlay against its working tree |
@@ -35,7 +37,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 ## 1. Create, isolate, and switch worktrees
 
 - **New lane (`waylode_worktree_create`):**
-  - Pass `repo_path`, `branch`, and optional `base_ref`, `layout` (`"nested"` under `.gitpulse/worktrees/<slug>` or `"sibling"` beside the repo — both are supported by `waylode_terminal_spawn` `cwd`), `share_cache: true` (CoW `target/`, `node_modules/`, `.venv`), `zero_copy: true` (lightweight `<512 B` DevMap base pointer + Blake3/CAS delta overlay), and `sparse_paths` (DevMap-guided `--cone` checkout).
+  - Pass `repo_path`, `branch`, and `candidate_files` (or `sparse_paths`, plus optional `candidate_symbols` / `task_id`) so fail-closed `LaunchCoordinator` preflight can verify no active claim or dirty-checkout conflict exists before Git state changes (if an override is explicitly required, pass `force: true` and `override_reason` to record an audit entry). Also accepts optional `base_ref`, `layout` (`"nested"` under `.gitpulse/worktrees/<slug>` or `"sibling"` beside the repo — both are supported by `waylode_terminal_spawn` `cwd`), `share_cache: true` (CoW `target/`, `node_modules/`, `.venv`), `zero_copy: true` (lightweight `<512 B` DevMap base pointer + Blake3/CAS delta overlay), and `sparse_paths` (DevMap-guided `--cone` checkout).
   - After creating a lane, declare its file/symbol footprint with `waylode_worktree_claim` (see `waylode:collisions`).
   - On git 2.48+ creating a worktree sets `extensions.relativeWorktrees` on the repository. It stays after the worktree is removed, and git older than 2.48 then refuses to open the repository; tell the user if they rely on an older git there.
 - **Isolate dirty edits (`waylode_worktree_isolate`):**

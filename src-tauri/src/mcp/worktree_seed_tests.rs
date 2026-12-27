@@ -159,6 +159,7 @@ fn create_and_switch_seed_the_store_and_start_the_worktrees_own_build() {
         &json!({
             "repo_path": repo.to_str().unwrap(),
             "branch": "feat/seeded-create",
+            "candidate_files": ["src/lib.rs"],
             "share_cache": false,
         }),
     )
@@ -178,6 +179,7 @@ fn create_and_switch_seed_the_store_and_start_the_worktrees_own_build() {
         &json!({
             "repo_path": repo.to_str().unwrap(),
             "branch": "feat/seeded-switch",
+            "candidate_files": ["src/lib.rs"],
             "create_if_missing": true,
         }),
     )
