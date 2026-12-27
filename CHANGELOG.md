@@ -335,7 +335,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Waylode asks before it checks finished tasks with Claude.** If you never chose a
   model for Manvi, a finished task now waits in Review until you answer. **Settings →
   Agents → Verify finished tasks automatically** turns the checks on or off. If you
-  chose a model, nothing changes. While they are off, waves merge nothing.
+  chose a model, nothing changes. While they are off, a wave does not start.
 - **The Manvi system steward asks before it uses Claude.** A Claude account or key on
   this machine used to be enough for it to send memory, processor and disk figures to
   Claude while the machine was under load. Now it sends nothing until you press

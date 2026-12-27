@@ -13,6 +13,7 @@ import { getCollisionRisk, getLaunchPreflight, planWaveBatch } from "../insights
 import type { CollisionRisk } from "../insights/types";
 import { invoke } from "../ipc/invoke";
 import { checkTasksReadiness } from "./readiness";
+import { autoVerifyStatus } from "./autoVerify";
 import { kindLabel, type RepoOperation } from "../repos/operation";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -357,8 +358,28 @@ function end(stop: () => Promise<void>): Promise<void> {
   return alone("A wave is running or starting here, so nothing was stopped. Look at it again.", stop);
 }
 
+export const WAVE_CHECKS_OFF = "Automatic verification is off, so a wave could not merge anything. Turn it on in Settings → Agents → Verify finished tasks automatically.";
+
+/** A wave whose checks could not be sent is not started: it would launch its agents and then hold every result. */
+export class WaveChecksRefused extends Error {
+  constructor(readonly state: "off" | "ask" | "unreadable", message: string) {
+    super(message);
+    this.name = "WaveChecksRefused";
+  }
+}
+
+/** A read deferred under load is not a refusal: each check is decided again when it is sent. */
+async function requireChecks(): Promise<void> {
+  const { state } = await autoVerifyStatus();
+  if (state === "send" || state === "busy") return;
+  if (state === "off") throw new WaveChecksRefused(state, WAVE_CHECKS_OFF);
+  if (state === "ask") throw new WaveChecksRefused(state, "Checking finished tasks needs your answer first, so no agent was started.");
+  throw new WaveChecksRefused("unreadable", "Couldn't read which model Manvi uses, so no agent was started. Try again.");
+}
+
 export function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }): Promise<WaveRunner> {
   return begin(async () => {
+    await requireChecks();
     const found = await findActiveWave(taskApi);
     if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
     if (found.unreadable.length > 0) throw new Error("A wave left running on the board can't be read. Stop it before starting another.");
@@ -440,6 +461,7 @@ const seenAt = (members: readonly LeftoverMember[]) => JSON.stringify(members.ma
 /** Carries on with the wave the person was shown, at the commits they were shown, because they said so. */
 export function resumeLeftover(shown: LeftoverWave): Promise<WaveRunner> {
   return begin(async () => {
+    await requireChecks();
     const { record } = await stillLeft(shown);
     const members = await describeMembers(record);
     if ([...shown.members, ...members].some((member) => !member.read)) throw new Error("Not every branch of the wave could be read, so nothing was resumed. Look at it again, then resume or stop it.");

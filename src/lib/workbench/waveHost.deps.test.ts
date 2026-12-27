@@ -55,6 +55,8 @@ vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
 vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister, endWave: mocks.endWave, clearUnreadable: mocks.clearUnreadable, encodeWave: (record: unknown) => JSON.stringify(record) }));
 vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave, stoppedWave: (record: object) => ({ ...record, state: "cancelled" }) }));
+// Automatic checks are allowed here; `waveChecks.test.ts` covers when they are not.
+vi.mock("./autoVerify", () => ({ autoVerifyStatus: async () => ({ answer: true, state: "send", ask: false }) }));
 vi.mock("./attemptWorktree", () => ({
   mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
   mergeVerifiedAttemptBatch: mocks.mergeVerifiedAttemptBatch,
