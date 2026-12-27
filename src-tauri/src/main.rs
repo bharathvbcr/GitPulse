@@ -16,7 +16,7 @@ SUBCOMMANDS:\n\
     status [--repo <path>] [--json]   Show Waylode, sandbox, harness, and repo status\n\
     doctor [--fix] [--json]           Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
     open <path>                       Open a repository in the desktop app\n\
-    policy status|check <file>        Show or validate the organization policy\n\
+    policy <status|check|install|console>  Show, validate, install or write the organization policy\n\
     worktree <args...>                Delegate to the waylode-worktree engine\n\
     workspace <pack|unpack|export|import|rebind>  Pack/unpack or export/import/rebind offline workspaces\n\
 \n\
