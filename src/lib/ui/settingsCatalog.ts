@@ -91,7 +91,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "agent-defaults",
     section: "agents",
     label: "Agent launch defaults",
-    keywords: "agent default permission mode terminal launch claude codex grok antigravity skip permissions bypass sandbox plan ask accept edits preapproved auto review dangerously authority yolo",
+    keywords: "agent default permission mode terminal launch claude codex grok antigravity skip permissions bypass sandbox plan ask accept edits preapproved auto review dangerously authority yolo command deny rules block refuse forbid",
   },
   {
     id: "turn-checkpoints",

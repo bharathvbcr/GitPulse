@@ -21,6 +21,9 @@ import {
   requiresAcknowledgement,
   canonicalSettingSources,
   canonicalCommandDenyRules,
+  commandDenyRuleProblem,
+  MAX_COMMAND_DENY_RULE_LEN,
+  MAX_COMMAND_DENY_RULES,
   modelChoiceOf,
   withCommandDenyRules,
   withModelChoice,
@@ -321,5 +324,23 @@ describe("command_deny_rules", () => {
       command_deny_rules: [" rm -rf / ", "rm -rf /", 42, "ok\0bad"],
     });
     expect(sanitized.command_deny_rules).toEqual(["rm -rf /"]);
+  });
+
+  it("keeps the host's limits", () => {
+    const rust = readFileSync(new URL("../../../src-tauri/src/tool_config.rs", import.meta.url), "utf8");
+    expect(rust).toContain(`pub const MAX_COMMAND_DENY_RULES: usize = ${MAX_COMMAND_DENY_RULES};`);
+    expect(rust).toContain(`pub const MAX_COMMAND_DENY_RULE_LEN: usize = ${MAX_COMMAND_DENY_RULE_LEN};`);
+  });
+
+  it("says why a rule cannot be added instead of dropping it", () => {
+    expect(commandDenyRuleProblem(" git push --force ", ["rm -rf *"])).toBeNull();
+    expect(commandDenyRuleProblem("  ", [])).toContain("Type a command");
+    expect(commandDenyRuleProblem("rm -rf * ", ["rm -rf *"])).toContain("already");
+    expect(commandDenyRuleProblem("a\tb", [])).toContain("control characters");
+    expect(commandDenyRuleProblem("x".repeat(MAX_COMMAND_DENY_RULE_LEN), [])).toBeNull();
+    // The host counts bytes, not characters.
+    expect(commandDenyRuleProblem("\u00e9".repeat(MAX_COMMAND_DENY_RULE_LEN / 2 + 1), [])).toContain("bytes");
+    const full = Array.from({ length: MAX_COMMAND_DENY_RULES }, (_, i) => `rule ${i}`);
+    expect(commandDenyRuleProblem("one more", full)).toContain(`${MAX_COMMAND_DENY_RULES}`);
   });
 });

@@ -35,6 +35,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
   or ask you. Update the plugin from **Connect your agent** after you turn it on.
   The same page now lists which agents have the command check, as their files say.
+- **Block commands of your own choosing.** **Settings → Agents → Command deny rules**,
+  empty at first, holds commands Waylode refuses wherever its command check runs, in
+  every permission mode. A rule matches a command's text, so it helps against mistakes
+  and is not a security boundary. If the rules cannot be read, Waylode says so.
+- **A Mavi thread refused under memory pressure can be tried again.** The refusal now
+  offers **Try again** and **Admit anyway**, which asks you in a system dialog.
+- **File overlaps on agent tabs.** Antigravity, Gemini CLI and OpenCode tabs, whose
+  agents have no check before an edit, show when another agent holds the same files.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.

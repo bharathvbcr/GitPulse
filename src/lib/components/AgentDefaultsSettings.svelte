@@ -25,6 +25,7 @@
   import {
     BYPASS_MODE,
     PERMISSION_LABELS,
+    commandDenyRuleProblem,
     isPermissionMode,
     withCommandDenyRules,
     type PermissionMode,
@@ -93,9 +94,13 @@
   const denyRules = $derived(view.defaults.command_deny_rules ?? []);
 
   async function addDenyRule() {
-    const trimmed = newDenyRule.trim();
-    if (!trimmed) return;
-    const next = [...denyRules, trimmed];
+    if (busy) return;
+    const problem = commandDenyRuleProblem(newDenyRule, denyRules);
+    if (problem) {
+      error = problem;
+      return;
+    }
+    const next = [...denyRules, newDenyRule.trim()];
     busy = true;
     error = "";
     try {
@@ -184,9 +189,10 @@
   <div class="mt-4" data-testid="command-deny-rules">
     <h4 class="gp-label mb-1">Command deny rules</h4>
     <p class="text-textMuted text-micro leading-snug mb-2">
-      Commands matching these rules are blocked across Claude Code, Mavi Claude, Cursor, and Codex
-      in every mode, even when no task scope is bound. Supports exact prefixes or <code>*</code>
-      wildcards.
+      Waylode refuses an agent's shell command that matches one of these, in every permission mode, wherever its
+      command check runs: Claude Code with Waylode's plugin, Mavi threads, Codex once you trust the plugin's hooks, and
+      Cursor once <strong>Check Cursor's shell commands</strong> is on. A rule matches the start of a command's text,
+      word by word; <code>*</code> stands for anything. This helps against mistakes and is not a security boundary.
     </p>
     <div class="flex items-center gap-1.5 mb-2">
       <input
@@ -194,6 +200,7 @@
         class="gp-field text-meta flex-1 min-w-0 font-mono"
         data-size="sm"
         data-testid="command-deny-rule-input"
+        aria-label="Command to block"
         placeholder="e.g. rm -rf * or git push --force"
         disabled={busy}
         bind:value={newDenyRule}
@@ -235,7 +242,7 @@
       </ul>
     {:else}
       <p class="text-textMuted text-micro" data-testid="command-deny-rule-empty">
-        No custom command deny rules configured.
+        No deny rules.
       </p>
     {/if}
   </div>

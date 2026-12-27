@@ -202,7 +202,8 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import { planCommandInsert, type AgentOscStatus } from "../terminal/commandBlocks";
-  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge, tabOverlapWarningBadge } from "../terminal/dockAgents";
+  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
+  import { tabOverlapWarningBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import { subscribeCollisionRisk } from "../insights/collisionEvents";
