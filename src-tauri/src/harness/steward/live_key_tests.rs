@@ -20,6 +20,7 @@
 //! fixture repository's trust grant included, stays hermetic.
 
 use super::*;
+use crate::harness::sidecar::ModelSelection;
 use crate::harness::sidecar::{bind_test_binary, test_serial};
 use crate::test_support::env::{bind_env, env_serial, hermetic};
 use crate::workbench::WorkbenchState;

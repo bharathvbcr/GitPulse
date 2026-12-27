@@ -63,7 +63,6 @@ use crate::ai::ManviError;
 use crate::engine::agent_bus::{self, MessageOrigin};
 use crate::engine::git_cli::{find_git_root, resolve_git_common_dir};
 use crate::harness::manvi_use::{self, ManviStatus};
-use crate::harness::sidecar::ModelSelection;
 use crate::ipc_error::IpcErrorKind;
 use crate::sysload::procscan::AgentThrottleCandidate;
 use crate::sysload::{Binding, HostLoadPulse, HostLoadStatus, PressureInput, SensorState, Tier};
@@ -4889,6 +4888,7 @@ mod live_key_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::sidecar::ModelSelection;
     use crate::sysload::{
         derive_profile, AgentKind, Clock, GovernorReport, GovernorVerdict, HostSample, Level,
         Platform, ProfileChoice, Reading, Reason, Role, SensorReport, Shed, Snapshot, TickStats,
