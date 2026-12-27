@@ -881,6 +881,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
+  root certificates, and the error shown when none could be used, held the key's bytes.
+  They now name the kind of problem only.
 - **Landing a branch scans it for credentials.** The land queue and lane merges
   that Waylode builds without a checkout run no commit hook, and nothing scanned
   what they added. A branch whose commits hold a credential is now refused, with
