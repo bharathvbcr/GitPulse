@@ -3448,6 +3448,22 @@ const FIRST_PROMPT_WAIT: Duration = Duration::from_secs(5);
 /// come, so there is no sending again, and start-up files that load version
 /// managers take seconds.
 const NEW_SHELL_WAIT: Duration = Duration::from_secs(15);
+/// The most an `exec` that starts its own shell takes, from the start of that
+/// shell to its answer. An MCP call is answered with a time-out after 60 s
+/// ([`crate::mcp::DEFAULT_CALL_BUDGET_MS`]), and that answer names no child: the
+/// caller could neither wait for the command nor close its shell.
+const NEW_SHELL_EXEC_LIMIT: Duration = Duration::from_secs(55);
+
+/// The `timeout_ms` left for the command of an `exec` whose own shell was
+/// started `since` ago, so that the answer keeps to [`NEW_SHELL_EXEC_LIMIT`].
+fn new_shell_timeout_ms(timeout_ms: Option<u64>, since: Duration) -> u64 {
+    let left = NEW_SHELL_EXEC_LIMIT.saturating_sub(since).as_millis();
+    timeout_ms
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+        .min(u64::try_from(left).unwrap_or(u64::MAX))
+        .max(1)
+}
+
 /// How long after its start a shell counts as just started.
 const JUST_STARTED: Duration = Duration::from_secs(30);
 
@@ -6543,6 +6559,7 @@ pub(crate) fn execute_with_shell_reads(
             }
             refuse_definition(&command)?;
             let keep = keep_open.unwrap_or(true);
+            let began = Instant::now();
 
             let mut looks_first = false;
             let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
@@ -6696,6 +6713,11 @@ pub(crate) fn execute_with_shell_reads(
                 ));
             }
 
+            let timeout_ms = if spawned_new {
+                Some(new_shell_timeout_ms(timeout_ms, began.elapsed()))
+            } else {
+                timeout_ms
+            };
             let waited = wait_child_internal(
                 state,
                 caller.parent_key(),
@@ -8674,6 +8696,25 @@ pub(crate) mod tests {
             );
             let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
+    }
+
+    /// A slow shell and a long `timeout_ms` together would outlast the MCP
+    /// call, whose own time-out answer does not name the child.
+    #[test]
+    fn an_exec_that_starts_its_shell_answers_within_the_mcp_call() {
+        let budget = Duration::from_millis(crate::mcp::DEFAULT_CALL_BUDGET_MS);
+        for spent in [Duration::ZERO, NEW_SHELL_WAIT, NEW_SHELL_WAIT * 2] {
+            let left = new_shell_timeout_ms(Some(MAX_WAIT_TIMEOUT_MS), spent);
+            let total = spent + Duration::from_millis(left);
+            assert!(total + Duration::from_secs(5) <= budget, "{total:?}");
+        }
+        // What was asked for is kept where it fits.
+        assert_eq!(new_shell_timeout_ms(Some(25_000), NEW_SHELL_WAIT), 25_000);
+        assert_eq!(
+            new_shell_timeout_ms(None, NEW_SHELL_WAIT),
+            DEFAULT_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(new_shell_timeout_ms(Some(5), Duration::MAX), 1);
     }
 
     #[cfg(unix)]
