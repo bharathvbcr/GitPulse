@@ -583,15 +583,23 @@ function cloneDefaultKeys(preset: KeymapPresetId = "default"): UserKeysConfig {
   return cloneKeysConfig(DEFAULT_KEYS);
 }
 
-/** Merge newly-introduced catalog defaults into a persisted keymap without overwriting user customizations or unbinds. */
+/**
+ * Merge newly-introduced catalog defaults into a persisted keymap without overwriting user customizations or unbinds.
+ *
+ * The keymap is saved as a whole table, so a file from a build that did not know
+ * an action has no row for it. Without this that action reads as unbound. A chord
+ * the user already spends is left alone, however it is spelled.
+ */
 function mergeMissingDefaults(keys: UserKeysConfig, preset: KeymapPresetId): UserKeysConfig {
   const defaults = cloneDefaultKeys(preset);
   const next = cloneKeysConfig(keys);
   for (const scope of ["global", "diff"] as const) {
     const bucket = next[scope];
     const existingActions = new Set(Object.values(bucket).map((act) => canonicalAction(act)));
+    const mac = isMacOS();
+    const spent = new Set(Object.keys(bucket).map((chord) => normalizeChord(chord, mac)));
     for (const [chord, action] of Object.entries(defaults[scope])) {
-      if (chord in bucket || existingActions.has(canonicalAction(action))) continue;
+      if (chord in bucket || spent.has(normalizeChord(chord, mac)) || existingActions.has(canonicalAction(action))) continue;
       bucket[chord] = action;
     }
   }
@@ -1316,7 +1324,7 @@ function createKeymapStore() {
         {
           ...state,
           preset: snapPreset,
-          keys: snap.keys ? retireMovedDefaults(snap.keys) : cloneDefaultKeys(snapPreset),
+          keys: snap.keys ? mergeMissingDefaults(retireMovedDefaults(snap.keys), snapPreset) : cloneDefaultKeys(snapPreset),
           leaderKey: leaderRaw.trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,
