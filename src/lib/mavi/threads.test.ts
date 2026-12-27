@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import { MAX_THREAD_RECORDS, readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -123,6 +123,22 @@ describe("thread records in storage", () => {
     expect(loaded).toHaveLength(75);
     expect(loaded[0]!.key).toBe("t-74");
     expect(loaded[74]!.key).toBe("t-0");
+  });
+
+  it("stays far below what a page may store at its bound, by keeping only the newest work summaries", () => {
+    const storage = new MemoryStorage();
+    const workSummary = { text: "x".repeat(8000), model: "m", engine: "claude", createdAt: 1 } as const;
+    writeThreadRecords(
+      storage,
+      Array.from({ length: MAX_THREAD_RECORDS }, (_, i) =>
+        record(`t-${i}`, { lastActivityAt: i + 1, title: "t".repeat(200), workSummary }),
+      ),
+    );
+    expect(storage.getItem(THREADS_STORAGE_KEY)!.length).toBeLessThan(1_000_000);
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(MAX_THREAD_RECORDS);
+    expect(loaded[0]!.workSummary?.text).toHaveLength(8000);
+    expect(loaded.at(-1)!.workSummary).toBeUndefined();
   });
 
   it("preserves non-UUID external session ids for Codex and Manvi (ACP) threads", () => {
