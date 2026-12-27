@@ -452,3 +452,31 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     }
   });
 });
+
+/**
+ * RUSTSEC-2026-0724 is a real flaw that is accepted, not a notice, so the
+ * exception must not outlive its reasons quietly. It was accepted for the two
+ * plugins that need zbus 5, and until a date by which someone looks again.
+ */
+describe("the accepted zbus 5 flaw (RUSTSEC-2026-0724)", () => {
+  const REVISIT_BY = "2027-03-27";
+
+  it("covers only the two Tauri plugins it was accepted for", () => {
+    const zbus5 = lockedVersions(LOCK, "zbus").filter((v) => v.startsWith("5."));
+    expect(zbus5, "one zbus 5 in src-tauri/Cargo.lock; if it is gone, remove the exception").toHaveLength(1);
+    const dependents = LOCK.split("[[package]]\n")
+      .filter((block) => /^ "zbus(?: 5\.[^"]*)?",$/m.test(block))
+      .map((block) => /^name = "([^"]+)"/m.exec(block)?.[1]);
+    expect(dependents.sort(), "another crate that needs zbus 5 needs its own decision").toEqual([
+      "tauri-plugin-opener",
+      "tauri-plugin-single-instance",
+    ]);
+  });
+
+  it("is inside its review date", () => {
+    expect(
+      new Date() <= new Date(`${REVISIT_BY}T23:59:59Z`),
+      `the review date ${REVISIT_BY} has passed: remove the exception if both plugins accept zbus 6.9, or decide again and move the date (docs/SECURITY.md, section 3)`,
+    ).toBe(true);
+  });
+});
