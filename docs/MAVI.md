@@ -520,12 +520,22 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   reports counts too. An SSH thread is held only to the per-session cap, by that
   cost, and says that the daily cap isn't checked. A Codex or ACP agent may report
   no cost.
-- **Answers are the host's.** The page sends a request id and allow or deny.
-  The host echoes back the input the agent proposed, from the request it
-  received, so what was shown is what runs. There is no "allow for the session":
-  the rule Claude Code suggests with a request can raise the whole session's mode
-  (an Edit suggests `acceptEdits`), and that choice belongs to the thread's
-  mode.
+- **Answers are the host's.** The page sends a request id and an answer: allow,
+  allow matching requests in this session, or deny. The host echoes back the
+  input the agent proposed, from the request it received, so what was shown is
+  what runs. The rule Claude Code suggests with a request is never used: it can
+  be wider than the call or raise the whole session's mode (an Edit suggests
+  `acceptEdits`), and that choice belongs to the thread's mode.
+- **Session rules.** **Allow matching in session** on a request saves the rule
+  shown there (`mavi/allowlist.rs`): a build, test or read-only Git command, or a
+  script the project names, with ordinary options; or one editing tool in one
+  folder. There are none until you choose one, they are kept in memory, and they
+  end with the thread. **Rules** in the thread's header lists and revokes them. A
+  request a rule matches still goes through Waylode's own checks, for every
+  agent, and the rule answers only what they pass; otherwise you are asked, as you
+  are when Claude Code asks because of a rule, a hook or a safety check. Rules
+  leave out compound commands, other folders, links and dot files, and do not
+  apply in **Plan only** or over SSH.
 - **Files other agents hold.** A local Claude thread runs the same collision
   guard as an agent terminal before each file edit. When another worktree holds
   the file, **Plan only**, **Ask first** and **Edit files** ask you in the thread.
