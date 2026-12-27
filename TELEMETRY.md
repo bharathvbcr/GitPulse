@@ -11,7 +11,9 @@ This notice explains both what Waylode **never transmits** off your machine and 
 - **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
 - **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
 - **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
-- **On by default, and not telemetry:** four things can use the network without being asked. None of them sends anything to Waylode, and each can be turned off. What each sends is in [PRIVACY.md](PRIVACY.md).
+- **On by default, and not telemetry:** six things can use the network without being asked. None of them sends anything to Waylode. The first has no setting that turns it off; the others can be turned off where shown. What each sends is in [PRIVACY.md](PRIVACY.md).
+  - When a repository opens on the Work view, Waylode asks GitHub for its pull requests, issues, workflow runs and releases, through your own `gh`.
+  - When Health is open, the audit tools on your machine (such as `npm audit`) check the project's dependencies with their registries and vulnerability databases (Settings → Features → Insights → Health turns off all of Health).
   - When a repository opens, Waylode asks GitHub for its security alerts (Settings → Analysis → Check GitHub alerts on launch).
   - The commit graph loads authors' profile pictures from GitHub (Settings → Commit graph → GitHub profile pictures).
   - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
