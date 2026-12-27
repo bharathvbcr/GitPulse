@@ -582,6 +582,85 @@ fn a_folder_that_takes_anothers_place_is_known_by_its_number() {
     }
 }
 
+/// A folder made where a root in no repository was is that root from the next question on,
+/// not only when what was read about the old one has aged.
+#[test]
+fn a_root_that_is_made_again_is_inside_at_once() {
+    let disk = Disk::new();
+    let (inside, outside) = (disk.at("project/bin"), disk.at("usr/bin"));
+    tool_in(&inside);
+    tool_in(&outside);
+    let dirs = [inside.clone(), outside.clone()];
+    let ask = || find(&disk.at("project"), &dirs);
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+    // Moved and not deleted, so that the new folder cannot get the old one's number.
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    tool_in(&inside);
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
+/// And the one that was moved away stays inside, wherever it is put on `PATH`: taking in
+/// the new folder does not forget the old one. That holds until all is read again, at most
+/// `BOUNDARY_AGE` later, which knows only what is at the root then.
+#[test]
+fn a_root_that_was_moved_away_stays_inside() {
+    let disk = Disk::new();
+    let (moved, outside) = (disk.at("old/bin"), disk.at("usr/bin"));
+    tool_in(&disk.at("project/bin"));
+    tool_in(&outside);
+    let ask = |dirs: &[PathBuf]| find(&disk.at("project"), dirs);
+    assert_found(
+        &ask(std::slice::from_ref(&outside)),
+        &outside,
+        std::slice::from_ref(&outside),
+    );
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    std::fs::create_dir(disk.at("project")).unwrap();
+    for _ in 0..2 {
+        let dirs = [moved.clone(), outside.clone()];
+        assert_found(&ask(&dirs), &outside, std::slice::from_ref(&outside));
+    }
+}
+
+/// A folder judged outside and then made the root is judged anew when it has left again.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_the_root_is_judged_anew() {
+    let disk = Disk::new();
+    let (spare, outside) = (disk.at("spare/bin"), disk.at("usr/bin"));
+    tool_in(&spare);
+    tool_in(&outside);
+    std::fs::create_dir(disk.at("project")).unwrap();
+    let dirs = [spare.clone(), outside.clone()];
+    let ask = || find(&disk.at("project"), &dirs);
+    assert_found(&ask(), &spare, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    std::fs::rename(disk.at("spare"), disk.at("project")).unwrap();
+    // Nothing is at `spare` now, so it stays on the `PATH` as a folder that is not there.
+    assert_found(&ask(), &outside, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("spare")).unwrap();
+    std::fs::create_dir(disk.at("project")).unwrap();
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
+/// Looking whether a root in no repository was replaced costs one access.
+#[cfg(unix)]
+#[test]
+fn a_second_question_looks_once_at_a_root_in_no_repository() {
+    let disk = Disk::new();
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    std::fs::create_dir(disk.at("project")).unwrap();
+    let ask = || find(&disk.at("project"), std::slice::from_ref(&outside));
+    ask();
+    let (second, found) = disk::counted(ask);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+    // The root's name, its missing `.git`, the root itself, one for each part of the
+    // folder's path, and two for the program in it.
+    let parts = outside.components().count();
+    assert_eq!(second, 3 + parts + 2);
+}
+
 /// A checkout added after the first question counts at once, and so does a `.git` that
 /// is there only since then.
 #[test]

@@ -402,6 +402,11 @@ pub(super) struct Boundary {
     /// share most of their way; it is forgotten with each question.
     walked: HashSet<PathBuf>,
     watched: Vec<Watched>,
+    /// The roots' folders that are in no repository, each as it was found there last.
+    /// Nothing in such a folder says what it is, so another one made in its place is
+    /// noticed by its number alone. On Windows its name says it.
+    #[cfg(unix)]
+    alone: Vec<(PathBuf, FileId)>,
 }
 
 impl Boundary {
@@ -453,7 +458,10 @@ impl Boundary {
             self.watch(start.join(".git"), false);
             let top = devcouncil.unwrap_or(start);
             if in_a_repository || !holds_the_home_folder(&top, home) {
-                self.tops.push(file_id(&top)?);
+                let id = file_id(&top)?;
+                #[cfg(unix)]
+                self.alone.push((top, id.clone()));
+                self.tops.push(id);
             }
         }
         Ok(())
@@ -513,6 +521,37 @@ impl Boundary {
         self.watched
             .iter()
             .all(|watched| seen(&watched.path, watched.timed) == watched.seen)
+    }
+
+    /// Takes in a folder made where a root in no repository was. The one that was there
+    /// stays inside as long as this reading is used: moved, it can still be put on `PATH`.
+    /// `false` when what is there cannot be told, so that everything is read again.
+    #[cfg(unix)]
+    fn follow(&mut self) -> bool {
+        for (path, last) in &mut self.alone {
+            let now = match disk::symlink_metadata(path) {
+                // A link put there leads to another name, which is asked about anew.
+                Ok(meta) if meta.is_dir() => id_of(&meta),
+                Ok(_) => continue,
+                Err(error) if missing(&error) => continue,
+                Err(_) => return false,
+            };
+            if now == *last {
+                continue;
+            }
+            *last = now.clone();
+            if !self.tops.contains(&now) {
+                self.tops.push(now);
+                // What was judged outside can be this very folder, under another name.
+                self.judged.clear();
+            }
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    fn follow(&mut self) -> bool {
+        true
     }
 
     /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
@@ -772,8 +811,10 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
     // must not hold up the others.
     if let Some(known) = known {
         let fresh = {
-            let known = lock(&known);
-            known.at.elapsed() < BOUNDARY_AGE && known.boundary.unchanged()
+            let mut known = lock(&known);
+            known.at.elapsed() < BOUNDARY_AGE
+                && known.boundary.unchanged()
+                && known.boundary.follow()
         };
         if fresh {
             return Ok(known);
