@@ -786,10 +786,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What is known about the repositories `roots` are in, read again when it is old or a
 /// repository has changed.
 ///
+/// Whether Windows reads `path` differently in the plain spelling than behind `\\?\`: a
+/// name that ends in a dot or a space loses it there, and a device's name is the device,
+/// with whatever extension. Saying so too often only remembers a root under its own name.
+pub(super) fn only_verbatim(path: &str) -> bool {
+    path.split('\\').skip(3).any(|name| {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let stem = stem.to_ascii_uppercase();
+        let numbered = ["COM", "LPT"].iter().any(|port| {
+            let number = stem.strip_prefix(port).and_then(|rest| {
+                let mut digits = rest.chars();
+                digits.next().filter(|_| digits.next().is_none())
+            });
+            number.is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c))
+        });
+        name.ends_with(['.', ' '])
+            || numbered
+            || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+    })
+}
+
 /// Remembered by where the system finds the roots now, not by how they are written: a link
 /// on the way, or a `..` behind one, can lead elsewhere the next time. One that is gone is
-/// remembered as it is written, so both are put in the plain spelling; what is opened is
-/// not, because Windows reads some names differently in that one.
+/// remembered as it is written, so both are put in the plain spelling, unless that one
+/// would name something else; what is opened is left as it is.
 fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Remembered>>> {
     let found: Vec<PathBuf> = roots
         .iter()
@@ -797,8 +821,10 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
         .collect();
     let roots = &found[..];
     let plain = |root: &PathBuf| match root.to_str() {
-        Some(text) => PathBuf::from(super::plain_path_text(text)),
-        None => root.clone(),
+        Some(text) if !(cfg!(windows) && only_verbatim(text)) => {
+            PathBuf::from(super::plain_path_text(text))
+        }
+        _ => root.clone(),
     };
     let asked = (
         roots.iter().map(plain).collect(),

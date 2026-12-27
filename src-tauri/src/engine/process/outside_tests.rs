@@ -12,7 +12,7 @@ use super::env::{
     program_to_start, refused_program_message, PathSource,
 };
 use super::outside::{
-    is_outside, known_repositories, note_repository, on_new_repository, search,
+    is_outside, known_repositories, note_repository, on_new_repository, only_verbatim, search,
     with_working_folder, NotFound, Searched,
 };
 #[cfg(unix)]
@@ -832,6 +832,28 @@ fn a_repository_that_becomes_known_is_told_of_once() {
         note_repository(&disk.at(name));
     }
     assert_eq!(TOLD.take(), [true, true]);
+}
+
+/// A root keeps its `\\?\` where Windows would read another name without it.
+#[test]
+fn a_name_that_needs_its_prefix_is_told() {
+    for name in [
+        "a.", "a ", "a. ", "NUL", "nul.txt", "Con", "aux .log", "COM1", "lpt9.a", "COM¹", "CONOUT$",
+    ] {
+        for path in [
+            format!(r"\\?\C:\work\{name}"),
+            format!(r"\\?\C:\work\{name}\repo"),
+            format!(r"\\?\UNC\server\share\{name}"),
+        ] {
+            assert!(only_verbatim(&path), "{path:?}");
+        }
+    }
+    for name in [
+        "a", ".git", "a.b", "nullable", "console", "COM", "COM10", "lpt", "con-fig", "my nul",
+    ] {
+        let path = format!(r"\\?\C:\work\{name}\repo");
+        assert!(!only_verbatim(&path), "{path:?}");
+    }
 }
 
 /// What a question costs, in file accesses. The first about a repository reads it; the
