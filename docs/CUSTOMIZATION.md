@@ -59,6 +59,7 @@ In **Settings → Profiles & Sync**, export or import:
 - **When something is wrong:** a file that is damaged, from a newer version, or in a folder that is not there is left alone, and the card says why. If the file has gone from the folder, Waylode asks before it writes it again.
 - **Stop syncing** leaves the file in the folder and your settings as they are.
 - **Shortcuts always ask.** A shortcut can approve what an agent asks for, or push, so a change to shortcuts from the folder is shown in full and used only when you say so. They count as one setting.
+- **Features turned back on ask too.** A change from the folder that turns on a feature you turned off here is shown first. One that only turns features off is used.
 - **If this computer loses its preferences,** for example because the app's storage was cleared, the defaults it starts with are shown beside the folder's values and are not sent to the other computers. Settings that cannot be saved here are not sent either.
 - **Features your organization turned off** are not written to the file, and a file cannot turn them on.
 

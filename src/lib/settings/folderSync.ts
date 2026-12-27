@@ -64,17 +64,22 @@ const UNORDERED = new Set(["disabledFeatures", "hiddenViews", "hiddenSections", 
 const IN_OWN_FILE = new Set(["disabledFeatures", "keybindings"]);
 
 /**
- * Settings that are never taken from the file without asking. A shortcut can
- * approve what an agent asks for, or push: whoever can write to the folder must
- * not be able to put one of those under a key without the person seeing it.
+ * What is never taken from the file without asking, because others may be able
+ * to write to the folder. A shortcut can approve what an agent asks for, or
+ * push. A feature that was turned off here may use the network or run on its
+ * own, so turning it back on is the person's to say; turning more off is not.
  */
-const ASKS_FIRST = new Set(["keybindings"]);
+function asksFirst(key: string, local: unknown, file: unknown): boolean {
+  if (key === "keybindings") return true;
+  if (key !== "disabledFeatures" || !Array.isArray(local) || !Array.isArray(file)) return false;
+  return local.some((id) => !file.includes(id));
+}
 
 export interface SettingConflict {
   key: string;
   local: unknown;
   file: unknown;
-  /** Not changed here: it is only that this setting is never taken unasked. */
+  /** Not changed here: it is only that this change is never taken unasked. */
   onlyFile?: true;
 }
 
@@ -132,7 +137,7 @@ export function planMerge(
     const partial = before !== null && before.file !== before.local;
     if ((changedHere && (changedThere || partial)) || (changedThere && lostWrite) || (changedHere && lost && !IN_OWN_FILE.has(key))) {
       plan.conflicts.push({ key, local: local[key], file: file[key] });
-    } else if (changedThere && ASKS_FIRST.has(key)) {
+    } else if (changedThere && asksFirst(key, local[key], file[key])) {
       plan.conflicts.push({ key, local: local[key], file: file[key], onlyFile: true });
     } else if (changedThere) plan.incoming[key] = file[key];
     else if (changedHere) plan.outgoing[key] = local[key];

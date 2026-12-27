@@ -63,7 +63,8 @@
       <div class="rounded-lg border border-warn bg-warn/10 p-2.5 flex flex-col gap-2.5">
         <p role="alert" class="text-xs text-textPrimary">
           {conflicts.length === 1 ? "One setting differs" : `${conflicts.length} settings differ`} between this computer
-          and the folder. Neither was changed. Choose which to keep. Shortcuts are never taken from the folder without asking.
+          and the folder. Neither was changed. Choose which to keep. Shortcuts, and
+          features the folder would turn back on, are never taken without asking.
         </p>
         <ul class="flex flex-col gap-2.5">
           {#each conflicts as conflict (conflict.key)}

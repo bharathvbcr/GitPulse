@@ -266,6 +266,27 @@ describe("settings through a folder", () => {
     expect(b.state().conflicts).toEqual([]);
   });
 
+  it("asks before a feature that is off here is turned back on, and takes one that is turned off", async () => {
+    const drive: Drive = { text: null };
+    const [a, b] = [computer(drive, { disabledFeatures: ["bg:ci-watch"] }), computer(drive, { disabledFeatures: ["bg:ci-watch"] })];
+    await a.sync.sync();
+    await b.sync.sync();
+    // One on and another off in the same change is still a change that turns one on.
+    for (const theirs of [[], ["view:health"]]) {
+      a.settings.disabledFeatures = theirs;
+      await a.sync.sync();
+      await b.sync.sync();
+      expect(b.settings.disabledFeatures).toEqual(["bg:ci-watch"]);
+      expect(b.state().conflicts).toEqual([{ key: "disabledFeatures", local: ["bg:ci-watch"], file: theirs, onlyFile: true }]);
+    }
+    await b.sync.resolve(b.state().conflicts, "file");
+    expect(b.settings.disabledFeatures).toEqual(["view:health"]);
+    a.settings.disabledFeatures = ["view:health", "bg:ci-watch"];
+    await a.sync.sync();
+    await b.sync.sync();
+    expect([b.settings.disabledFeatures, b.state().conflicts]).toEqual([["view:health", "bg:ci-watch"], []]);
+  });
+
   describe("after this computer lost its preferences", () => {
     /** A has settings of its own agreed with B, and then its storage is cleared. */
     async function lost() {
@@ -327,10 +348,10 @@ describe("settings through a folder", () => {
     await a.sync.sync();
     await b.sync.sync();
     expect(b.state().conflicts.map(({ key }) => key)).toEqual(["viewOrder"]);
-    b.settings.disabledFeatures = ["y"];
+    b.settings.disabledFeatures = ["z", "y", "x"];
     await b.sync.sync();
     await a.sync.sync();
-    expect(a.settings.disabledFeatures).toEqual(["y"]);
+    expect(a.settings.disabledFeatures).toEqual(["z", "y", "x"]);
   });
 
   it("sends out a change made here while the file's was being applied", async () => {
