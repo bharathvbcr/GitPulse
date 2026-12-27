@@ -135,7 +135,7 @@ pub struct SessionRulePreview {
 
 impl SessionRulePreview {
     pub(crate) fn bash_prefix(prefix: String) -> Self {
-        let label = format!("Allow Bash commands starting with `{prefix}`");
+        let label = format!("Allow `{prefix}` with ordinary options in this workspace");
         Self {
             tool: "Bash".to_owned(),
             kind: SessionRuleKind::BashPrefix,
@@ -613,6 +613,10 @@ mod tests {
         let target = local_target();
         let mut list = SessionAllowlist::default();
         let r1 = list.add(SessionRulePreview::bash_prefix("cargo test".into()));
+        assert_eq!(
+            r1.label,
+            "Allow `cargo test` with ordinary options in this workspace"
+        );
         let r1_dup = list.add(SessionRulePreview::bash_prefix("cargo test".into()));
         assert_eq!(r1.id, r1_dup.id);
         assert_eq!(list.rules().len(), 1);

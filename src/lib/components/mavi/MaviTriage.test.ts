@@ -330,7 +330,7 @@ describe("MaviApproval session rule preview and MaviSessionRulesPopover", () => 
         tool: "Bash",
         kind: "bash_prefix",
         pattern: "cargo test",
-        label: "Allow Bash commands starting with `cargo test`",
+        label: "Allow `cargo test` with ordinary options in this workspace",
       },
     },
     background: false,
@@ -342,7 +342,7 @@ describe("MaviApproval session rule preview and MaviSessionRulesPopover", () => 
       props: { tool: previewTool, root: "/repo", onAnswer: async () => {} },
     });
     expect(body).toContain("data-rule-preview");
-    expect(body).toContain("Allow Bash commands starting with `cargo test`");
+    expect(body).toContain("Allow `cargo test` with ordinary options in this workspace");
     expect(body).toContain("Bash: cargo test");
     expect(body).toContain("data-allow-session");
     expect(body).toContain("Allow matching in session");
@@ -373,7 +373,7 @@ describe("MaviApproval session rule preview and MaviSessionRulesPopover", () => 
         tool: "Bash",
         kind: "bash_prefix",
         pattern: "cargo test",
-        label: "Allow Bash commands starting with `cargo test`",
+        label: "Allow `cargo test` with ordinary options in this workspace",
       },
       {
         id: "rule-2",

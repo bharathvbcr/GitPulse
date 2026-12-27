@@ -753,7 +753,7 @@ describe("session allowlist rules and previews", () => {
         tool: "Bash",
         kind: "bash_prefix",
         pattern: "cargo test",
-        label: "Allow Bash commands starting with `cargo test`",
+        label: "Allow `cargo test` with ordinary options in this workspace",
       },
       request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "cargo test" } },
     });
@@ -761,7 +761,7 @@ describe("session allowlist rules and previews", () => {
       tool: "Bash",
       kind: "bash_prefix",
       pattern: "cargo test",
-      label: "Allow Bash commands starting with `cargo test`",
+      label: "Allow `cargo test` with ordinary options in this workspace",
     });
 
     apply(state, {
@@ -772,7 +772,7 @@ describe("session allowlist rules and previews", () => {
         tool: "Bash",
         kind: "bash_prefix",
         pattern: "cargo test",
-        label: "Allow Bash commands starting with `cargo test`",
+        label: "Allow `cargo test` with ordinary options in this workspace",
       },
       request: {
         subtype: "can_use_tool",

@@ -533,7 +533,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   end with the thread. **Rules** in the thread's header lists and revokes them. A
   request a rule matches still goes through Waylode's own checks, for every
   agent, and the rule answers only what they pass; otherwise you are asked, as you
-  are when Claude Code asks because of a rule, a hook or a safety check. Rules
+  are when Claude Code asks because of a rule, a hook or a safety check, or when
+  Codex gives a reason with a command. Rules
   leave out compound commands, other folders, links and dot files, and do not
   apply in **Plan only** or over SSH.
 - **Files other agents hold.** A local Claude thread runs the same collision
