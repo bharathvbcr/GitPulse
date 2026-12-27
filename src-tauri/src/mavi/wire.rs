@@ -1070,13 +1070,15 @@ pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
     .to_string()
 }
 
-/// How the person answered a permission request.
+/// The answer an agent is sent to one permission request.
 ///
-/// There is no "allow for the rest of the session": the rules Claude Code
-/// suggests with a request can be a `setMode` (for an Edit, `acceptEdits`),
-/// which would raise the session's permission mode behind the mode chip and
-/// around the policy table (`apply_permission_mode`). A wider mode is chosen
-/// when the thread starts, where the person can see it.
+/// It never says "for the rest of the session": the rules Claude Code suggests
+/// with a request can be a `setMode` (for an Edit, `acceptEdits`), which would
+/// raise the session's permission mode behind the mode chip and around the
+/// policy table (`apply_permission_mode`). A wider mode is chosen when the
+/// thread starts, where the person can see it. The person's own answer is
+/// [`super::session::AnswerDecision`]; its `allow_session` saves a rule on the
+/// host ([`super::allowlist`]) and still sends the agent one [`Decision::Allow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     Allow,
@@ -1097,6 +1099,10 @@ impl Decision {
 /// answer names the number, so it applies to that request and no other.
 pub(crate) const ASK_FIELD: &str = "mavi_ask";
 
+/// The host-derived session rule preview attached to the page's copy of a
+/// permission request. Any agent-supplied copy of this field is stripped.
+pub(crate) const RULE_PREVIEW_FIELD: &str = "mavi_rule_preview";
+
 /// The number a Codex or ACP client gave the request it holds, carried to the
 /// answer so that the client resolves that one.
 pub(crate) const SERIAL_FIELD: &str = "mavi_serial";
@@ -1104,15 +1110,26 @@ pub(crate) const SERIAL_FIELD: &str = "mavi_serial";
 const NOT_WAITING: &str = "That request is no longer waiting for an answer.";
 const ASKED_AGAIN: &str = "The agent has since asked something else under this request, so nothing was answered. Read the card again, then answer.";
 
-/// The page's copy of a permission request, numbered `ask` if the host holds it.
-/// A number the agent printed itself is not kept.
-pub(crate) fn numbered(text: String, ask: Option<u64>) -> String {
+/// The page's copy of a permission request, numbered `ask` if the host holds it
+/// and optionally carrying the host-derived `rule_preview`. Any host-reserved
+/// fields printed by the agent itself are stripped.
+pub(crate) fn annotate_request(
+    text: String,
+    ask: Option<u64>,
+    rule_preview: Option<&super::allowlist::SessionRulePreview>,
+) -> String {
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(mut line)) => {
             line.remove(SERIAL_FIELD);
             line.remove(ASK_FIELD);
+            line.remove(RULE_PREVIEW_FIELD);
             if let Some(ask) = ask {
                 line.insert(ASK_FIELD.to_owned(), ask.into());
+            }
+            if let Some(preview) = rule_preview {
+                if let Ok(value) = serde_json::to_value(preview) {
+                    line.insert(RULE_PREVIEW_FIELD.to_owned(), value);
+                }
             }
             Value::Object(line).to_string()
         }
@@ -1129,6 +1146,10 @@ pub(crate) struct Open {
     pub ask: u64,
     /// [`SERIAL_FIELD`], for a Codex or ACP agent.
     pub serial: Option<u64>,
+    /// True when the host withheld the request's input from the page.
+    pub input_hidden: bool,
+    /// Host-derived candidate session rule for this request, if eligible.
+    pub candidate_rule: Option<super::allowlist::SessionRulePreview>,
 }
 
 /// The permission requests a session has open, keyed by request id. The id is
@@ -1144,7 +1165,19 @@ impl Pending {
     /// Records a `can_use_tool` request. A session past [`MAX_PENDING`] open
     /// requests refuses new ones. The agent then waits, and the page still
     /// shows the request with no way to answer it, which is honest.
+    #[cfg(test)]
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
+        self.record_with_meta(request_id, line, false, None)
+    }
+
+    /// Records a `can_use_tool` request along with host-computed metadata.
+    pub(crate) fn record_with_meta(
+        &mut self,
+        request_id: &str,
+        line: &Value,
+        input_hidden: bool,
+        candidate_rule: Option<super::allowlist::SessionRulePreview>,
+    ) -> bool {
         if self.open.len() >= MAX_PENDING && !self.open.contains_key(request_id) {
             return false;
         }
@@ -1163,6 +1196,8 @@ impl Pending {
             input,
             ask: self.asks,
             serial: line.get(SERIAL_FIELD).and_then(Value::as_u64),
+            input_hidden,
+            candidate_rule,
         };
         self.open.insert(request_id.to_owned(), open);
         true

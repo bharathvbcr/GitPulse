@@ -556,6 +556,25 @@ pub fn translate_codex_notification(
     out
 }
 
+/// The fields of a Codex approval that the page's copy carries, and those that
+/// name the request or only offer other answers to it.
+const READ_APPROVAL_FIELDS: [&str; 14] = [
+    "command",
+    "cwd",
+    "reason",
+    "changes",
+    "fileChanges",
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "commandActions",
+    "parsedCmd",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+];
+
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
 /// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
 pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
@@ -723,6 +742,18 @@ pub fn translate_codex_approval_with_warning(
     if let Some(warning) = collision_warning {
         input["collision_warning"] = Value::String(warning.to_owned());
     }
+    // Codex can ask for more than the fields above say (another folder to write
+    // to, the network). A session rule covers no request with any of that.
+    let unread: Vec<&String> = parsed_params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| !value.is_null() && !READ_APPROVAL_FIELDS.contains(&key.as_str()))
+        .map(|(key, _)| key)
+        .collect();
+    if !unread.is_empty() {
+        input["unread"] = json!(unread);
+    }
 
     json!({
         "type": "control_request",
@@ -852,6 +883,10 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
                 "raw_input": req.params.tool_call.raw_input,
                 "options": req.params.options,
             });
+            // An edit, a deletion and a move all reach the page as `Edit`.
+            if let Some(kind) = &req.params.tool_call.kind {
+                input["kind"] = json!(kind);
+            }
             if !req.params.tool_call.locations.is_empty() {
                 input["locations"] = json!(req.params.tool_call.locations);
             }
@@ -1875,6 +1910,20 @@ mod tests {
         assert_eq!(tool, "Bash");
         assert_eq!(input["command"], "cargo test");
         assert_eq!(input["cwd"], "/w/sub");
+        assert!(input.get("unread").is_none());
+
+        // What the card has no field for is named, so no session rule covers it.
+        let more = CodexApprovalRequest {
+            canonical_bytes:
+                r#"{"command":"cargo test","additionalPermissions":{"network":true},"reason":null}"#
+                    .into(),
+            ..req
+        };
+        let line: Value = serde_json::from_str(&translate_codex_approval(&more)).unwrap();
+        assert_eq!(
+            line["request"]["input"]["unread"],
+            json!(["additionalPermissions"])
+        );
     }
 
     #[test]
@@ -1926,6 +1975,14 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+        // A deletion reaches the page as `Edit` too; its kind tells them apart.
+        let input = prep
+            .raw
+            .as_ref()
+            .unwrap()
+            .pointer("/request/input")
+            .unwrap();
+        assert_eq!(input["kind"], "execute");
     }
 
     /// The third way in: an ACP agent's stray output.

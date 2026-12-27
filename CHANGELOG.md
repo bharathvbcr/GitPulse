@@ -19,6 +19,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   command field that a screen reader can review and edit. Staging, committing and
   saving a conflict resolution are announced. See
   [Terminal](docs/TERMINAL.md#screen-reader-support).
+- **Allow matching requests in a Mavi thread.** A permission request can offer
+  **Allow matching in session**, with the rule it would save: one build, test or
+  read-only Git command, or one editing tool in one folder. No rule exists until you
+  choose it. Waylode still checks each matching request, asks you when a check has
+  anything to say, and drops the rules when the thread ends. **Rules** in the
+  thread's header lists and revokes them. Not over SSH.
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,

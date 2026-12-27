@@ -198,6 +198,23 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
+export type MaviApprovalDecision = "allow" | "allow_session" | "deny";
+
+export type SessionRuleKind = "bash_prefix" | "path_prefix";
+
+/** Host-derived candidate session rule preview attached to an open permission request. */
+export interface SessionRulePreview {
+  readonly tool: string;
+  readonly kind: SessionRuleKind;
+  readonly pattern: string;
+  readonly label: string;
+}
+
+/** One active session-scoped allowlist rule on the host (`SessionRule` in allowlist.rs). */
+export interface SessionRule extends SessionRulePreview {
+  readonly id: string;
+}
+
 export type MaviAttachmentKind = "image" | "file" | "directory";
 
 export interface MaviAttachmentInput {
@@ -297,6 +314,14 @@ export interface ToolItem {
     hiddenBytes?: number;
     /** What Waylode's own checks said (Codex and ACP threads); absent until they answer. */
     policy?: { outcome: "passed" | "noted" | "refused"; text: string };
+    /** Host-derived candidate rule preview when eligible for session allowlisting. */
+    rulePreview?: SessionRulePreview;
+    /** How this approval was resolved when annotated by the host. */
+    source?: "manual" | "allow_session" | "session_rule";
+    /** Matched or recorded session rule id, if any. */
+    ruleId?: string;
+    /** Human-readable label of the matched or recorded session rule. */
+    ruleLabel?: string;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -423,6 +448,8 @@ export interface ThreadState {
   backgroundTasks: BackgroundTask[];
   /** The agent's plan, in its order; replaced whole. Empty when it keeps none. */
   plan: PlanStep[];
+  /** Active host-side session allowlist rules for this live thread. */
+  sessionRules: SessionRule[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

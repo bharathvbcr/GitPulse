@@ -29,6 +29,7 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+pub(crate) mod allowlist;
 mod approval_gate;
 // Fake agents are shell scripts, so unix only.
 #[cfg(all(test, unix))]
@@ -1760,7 +1761,7 @@ pub async fn cmd_mavi_inspect_attachments(
     off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
 }
 
-/// Answers one permission request with `allow` or `deny`.
+/// Answers one permission request with `allow`, `allow_session`, or `deny`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_answer(
     state: tauri::State<'_, MaviState>,
@@ -1772,8 +1773,8 @@ pub async fn cmd_mavi_answer(
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let decision = wire::Decision::parse(&decision)
-            .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
+        let decision = session::AnswerDecision::parse(&decision)
+            .ok_or_else(|| CommandError::plain("Answer allow, allow_session, or deny."))?;
         if message
             .as_ref()
             .is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES)
@@ -1790,6 +1791,27 @@ pub async fn cmd_mavi_answer(
             .answer_asked(&request_id, ask, decision, message.as_deref())?)
     })
     .await
+}
+
+/// Revokes one active session allowlist rule on a live Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_revoke_rule(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    rule_id: String,
+) -> Result<Vec<allowlist::SessionRule>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.revoke_rule(&rule_id))).await
+}
+
+/// Clears all active session allowlist rules on a live Mavi thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_clear_rules(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<Vec<allowlist::SessionRule>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.clear_rules())).await
 }
 
 /// Interrupts the running turn.

@@ -535,7 +535,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
     // commits, one commit range, and a file's text for context lines).
     // 638 with cmd_settings_folder_* (settings kept in step through a folder).
-    expect(found.size).toBe(638);
+    // 640 with cmd_mavi_revoke_rule and cmd_mavi_clear_rules (a thread's session rules).
+    expect(found.size).toBe(640);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
