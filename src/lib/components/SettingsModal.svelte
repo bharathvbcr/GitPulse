@@ -183,6 +183,7 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
   import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
@@ -817,6 +818,8 @@
   let ptydPreservationNote = $derived(
     updaterReadiness?.ptyd_note || "waylode-ptyd preserves terminal sessions across restart.",
   );
+  /** Counted up when the Cursor command check is saved, so the connect panel reads its plan again. */
+  let cursorGateSaves = $state(0);
   let mcpInfo = $state<McpInfo | null>(null);
   let mcpError = $state<string | null>(null);
   let mcpCopied = $state("");
@@ -2308,7 +2311,7 @@
                     <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
@@ -2455,8 +2458,14 @@
                       </div>
                     {/if}
                     <div class="pt-3">
-                      <AgentConnectPanel active={isOpen && activeSection === "agents"} />
+                      <AgentConnectPanel active={isOpen && activeSection === "agents"} revision={cursorGateSaves} />
                     </div>
+                  </div>
+                  <div data-setting="cursor-command-gate" hidden={!shown("cursor-command-gate")}>
+                    <CursorCommandGateSetting
+                      active={isOpen && activeSection === "agents"}
+                      onsaved={() => (cursorGateSaves += 1)}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>

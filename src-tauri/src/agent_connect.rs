@@ -33,6 +33,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod host_guards;
+
+pub use host_guards::{HostGuard, HostGuardInputs, HostGuardState};
+
 /// The name the server is registered under, matching what updated setups use.
 pub const SERVER_NAME: &str = "waylode";
 /// Legacy server name from earlier GitPulse installs, detected and cleaned on connect.
@@ -166,6 +170,9 @@ pub struct ConnectPlan {
     /// Canonical OS-aware setup prompt computed by Rust for pasting into an
     /// external coding agent.
     pub setup_prompt: String,
+    /// Which agents have Waylode's command check, as found on disk. Empty on
+    /// an uninstall plan and when no home directory was found.
+    pub host_guards: Vec<HostGuard>,
 }
 
 impl ConnectPlan {
@@ -275,6 +282,8 @@ pub struct ConnectEnv<'a> {
     pub include_plugins: bool,
     /// Operation passed to [`crate::plugin_bundle`] when `include_plugins` is true.
     pub plugin_operation: Option<crate::plugin_bundle::PluginOperation>,
+    /// What [`host_guards`] and the Cursor plugin writer need besides `home`.
+    pub guards: HostGuardInputs,
 }
 
 type Agent = IntegrationHost;
@@ -2294,6 +2303,7 @@ fn build_plugin_env_and_options<'a>(
         hook_bin: env.hook.clone(),
         find_tool: env.find_tool,
         runner: env.runner,
+        cursor_command_gate: env.guards.cursor_command_gate == Some(true),
     };
     let plugin_opts = crate::plugin_bundle::PluginOptions {
         operation: env
@@ -2336,6 +2346,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         command_mode: env.command_mode,
         path_probe: None,
         setup_prompt: String::new(),
+        host_guards: Vec::new(),
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.
@@ -2345,6 +2356,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             .into();
         return finalize_plan(plan);
     }
+    plan.host_guards = host_guards::found(env);
     // A quarantined macOS app (App Translocation) or Linux AppImage FUSE mount
     // (`/tmp/.mount_*`) disappears after quit; links and registrations pointing
     // there would break on the next launch.
@@ -3898,6 +3910,7 @@ pub fn plan_uninstall(env: &ConnectEnv) -> ConnectPlan {
         command_mode: env.command_mode,
         path_probe: None,
         setup_prompt: String::new(),
+        host_guards: Vec::new(),
     };
     if !env.home.is_absolute() {
         plan.reason = "Waylode could not find your home directory (HOME is unset or not an \
@@ -4443,6 +4456,7 @@ fn with_real_env_with_options<T>(options: &ConnectOptions, f: impl FnOnce(&Conne
         claude_profiles,
         include_plugins: options.include_plugins,
         plugin_operation: options.plugin_operation,
+        guards: HostGuardInputs::from_this_machine(),
     };
     f(&env)
 }
@@ -4483,6 +4497,7 @@ mod cursor_antigravity_tests {
             claude_profiles: Vec::new(),
             include_plugins: false,
             plugin_operation: None,
+            guards: Default::default(),
         }
     }
 
@@ -4700,6 +4715,7 @@ mod unified_plugin_and_prompt_tests {
             command_mode: CommandMode::Portable,
             path_probe: None,
             setup_prompt: String::new(),
+            host_guards: Vec::new(),
         }
     }
 
@@ -4833,6 +4849,7 @@ mod unified_plugin_and_prompt_tests {
             claude_profiles: Vec::new(),
             include_plugins: false,
             plugin_operation: None,
+            guards: Default::default(),
         };
 
         // Without include_plugins, no Plugin actions are emitted.
@@ -4916,6 +4933,7 @@ mod unified_plugin_and_prompt_tests {
             claude_profiles: Vec::new(),
             include_plugins: true,
             plugin_operation: None,
+            guards: Default::default(),
         };
         let blocked_plan = build_plan(&missing_path_env);
         let path_step = blocked_plan

@@ -241,6 +241,7 @@ pub fn read_for(
     if subcommand != "notify" {
         let mut input = read_input(reader)?;
         input.chat_thread = argument == Some(CHAT_THREAD);
+        input.cursor_plugin = subcommand == "command-gate" && argument == Some(CURSOR_PLUGIN);
         return Ok(input);
     }
     if !notify_wants_input(argument) {
@@ -382,6 +383,10 @@ pub struct HookInput {
     /// Whether this call comes from a chat thread. Set from the hook's own
     /// argument ([`CHAT_THREAD`]), never from the payload.
     pub chat_thread: bool,
+    /// Whether this is the command check Waylode writes into its Cursor
+    /// plugin. Set from the hook's own argument ([`CURSOR_PLUGIN`]), never
+    /// from the payload.
+    pub cursor_plugin: bool,
     /// `Stop`'s `stop_hook_active`: Claude is already continuing because of a
     /// stop hook (<https://code.claude.com/docs/en/hooks.md>). It is parsed so
     /// the payload is read faithfully, but no hook acts on it: [`deliver`]
@@ -532,6 +537,7 @@ impl HookInput {
             error_details: string_at(Some(value), "error_details"),
             tool_use_id,
             chat_thread: false,
+            cursor_plugin: false,
             // Claude spells it `permission_mode`; Grok, whose `--permission-mode`
             // takes the same values, writes camelCase payload fields.
             permission_mode: Some(string_at(Some(value), "permission_mode"))
@@ -2111,6 +2117,11 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
 /// The argument Waylode gives `collision-guard` on a chat thread it starts.
 pub const CHAT_THREAD: &str = "chat-thread";
 
+/// The argument on the `command-gate` entry Waylode writes into its Cursor
+/// plugin ([`crate::plugin_bundle`]). Cursor can also load the Claude Code
+/// plugin, whose entry has no argument and does not follow Cursor's setting.
+pub const CURSOR_PLUGIN: &str = "cursor-plugin";
+
 /// The permission modes, as Claude Code sends them, in which a person approves
 /// steps and so can answer a question. A list of these and not of the others:
 /// a mode this build does not know is taken for one nobody is watching.
@@ -3395,7 +3406,14 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]). A reached spend cap ([`spend_gate`]) refuses first, and
 /// bypass mode does not waive that.
+///
+/// The Cursor plugin's own entry says nothing while its setting is off
+/// ([`CURSOR_PLUGIN`]), so turning it off counts at once, before the plugin is
+/// updated.
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
+    if input.cursor_plugin && !crate::tool_config::cursor_command_gate() {
+        return HookOutput::silent();
+    }
     let spend = spend_gate(input);
     if signal_guard::refuses(&spend) {
         return spend;
@@ -18963,6 +18981,84 @@ mod report_guard_tests {
         ] {
             assert!(!reports_by_hand(command), "{command:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_command_gate_tests {
+    use super::*;
+
+    /// The gate's answer to `command` as Cursor's plugin entry (`marked`) or
+    /// an entry of another plugin would get it. The command is one the gate refuses by itself
+    /// ([`report_guard`]), with no harness installed.
+    fn answer(cwd: &str, marked: bool) -> Option<Value> {
+        let payload = json!({
+            "conversation_id": "cursor-gate",
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "workspace_roots": [cwd],
+            "cwd": cwd,
+            "tool_name": "Shell",
+            "tool_use_id": "call-1",
+            "tool_input": { "command": "waylode-hook notify turn_finished" },
+        });
+        let input = read_for(
+            "command-gate",
+            marked.then_some(CURSOR_PLUGIN),
+            std::io::Cursor::new(payload.to_string().into_bytes()),
+        )
+        .unwrap();
+        assert_eq!(input.cursor_plugin, marked);
+        dispatch("command-gate", marked.then_some(CURSOR_PLUGIN), &input)
+            .unwrap()
+            .render_for_invocation("command-gate", &input)
+            .map(|out| serde_json::from_str(&out).unwrap())
+    }
+
+    #[test]
+    fn cursors_own_entry_answers_only_once_turned_on_and_another_plugins_always() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        for (stored, on) in [
+            (None, false),
+            (Some(r#"{"version":1}"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":false}"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":true"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":true}"#), true),
+        ] {
+            if let Some(text) = stored {
+                std::fs::write(&config, text).unwrap();
+            }
+            crate::tool_config::invalidate_cache();
+            match answer(&cwd, true) {
+                Some(out) => {
+                    assert!(on, "{stored:?}: {out}");
+                    assert_eq!(out["permission"], "deny", "{out}");
+                }
+                None => assert!(!on, "{stored:?}"),
+            }
+            let other = answer(&cwd, false).expect("an unmarked entry is judged");
+            assert_eq!(other["permission"], "deny", "{stored:?}: {other}");
+        }
+    }
+
+    #[test]
+    fn only_the_command_gates_own_argument_marks_cursors_entry() {
+        let read = |subcommand, argument| {
+            let payload = r#"{"tool_name":"Shell","cursor_plugin":true,"cursorPlugin":true}"#;
+            read_for(subcommand, argument, payload.as_bytes())
+                .unwrap()
+                .cursor_plugin
+        };
+        assert!(read("command-gate", Some(CURSOR_PLUGIN)));
+        assert!(!read("command-gate", None));
+        assert!(!read("command-gate", Some(CHAT_THREAD)));
+        assert!(!read("collision-guard", Some(CURSOR_PLUGIN)));
     }
 }
 

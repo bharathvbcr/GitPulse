@@ -108,6 +108,8 @@ export interface ToolConfigView {
     turn_checkpoints?: { enabled: boolean };
     /** What the CI watch follows beyond tasks' branches; absent is off. */
     ci_watch?: { mavi_branches?: boolean };
+    /** Whether Waylode's Cursor plugin judges shell commands; absent is off. */
+    cursor_command_gate?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

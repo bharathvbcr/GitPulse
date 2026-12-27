@@ -218,6 +218,7 @@ fn env<'a>(
         claude_profiles: Vec::new(),
         include_plugins: false,
         plugin_operation: None,
+        guards: Default::default(),
     }
 }
 

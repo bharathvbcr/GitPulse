@@ -2662,6 +2662,14 @@ pub struct ToolConfig {
         skip_serializing_if = "CiWatchSettings::is_default"
     )]
     pub ci_watch: CiWatchSettings,
+    /// Whether Waylode's Cursor plugin judges each shell command. Off by
+    /// default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub cursor_command_gate: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2954,6 +2962,7 @@ impl Default for ToolConfig {
             lappi: LappiSettings::default(),
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
+            cursor_command_gate: false,
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -4528,6 +4537,7 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         review_gate: own.review_gate,
         features: own.features,
         turn_checkpoints: own.turn_checkpoints,
+        cursor_command_gate: own.cursor_command_gate,
         ..ToolConfig::default()
     };
     cfg.mcp.devmap &= own.mcp.devmap;
@@ -5729,6 +5739,22 @@ pub fn commit_trailer_settings() -> CommitTrailerSettings {
 /// error: an unreadable file must not start asking GitHub.
 pub fn ci_watch_mavi_branches() -> bool {
     load_or_default().ci_watch.mavi_branches
+}
+
+/// Whether Waylode's Cursor plugin judges shell commands. Off on any read
+/// error, as an unreadable file must not start refusing anything; a value the
+/// organization policy locks holds either way.
+pub fn cursor_command_gate() -> bool {
+    load_or_default().cursor_command_gate
+}
+
+/// [`cursor_command_gate`] to be shown: `None` when it is off only because
+/// `tools.json` cannot be read.
+pub fn cursor_command_gate_shown() -> Option<bool> {
+    match load() {
+        Ok(cfg) => Some(cfg.cursor_command_gate),
+        Err(_) => cursor_command_gate().then_some(true),
+    }
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7205,6 +7231,22 @@ mod tests {
         // Off is not written, so nobody's file grows a block they never set.
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("ci_watch").is_none());
+    }
+
+    #[test]
+    fn the_cursor_command_gate_is_on_only_for_a_real_true() {
+        for (field, on) in [
+            ("", false),
+            (r#","cursor_command_gate":true"#, true),
+            (r#","cursor_command_gate":false"#, false),
+            (r#","cursor_command_gate":"yes""#, false),
+            (r#","cursor_command_gate":1"#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.cursor_command_gate, on, "{field}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("cursor_command_gate").is_none());
     }
 
     #[test]

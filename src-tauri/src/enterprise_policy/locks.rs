@@ -228,6 +228,12 @@ pub static LOCKABLE: &[Lockable] = &[
         cross_worktree_claim_guard
     ),
     field!(
+        "cursor_command_gate",
+        "Command check in Cursor",
+        is_bool,
+        cursor_command_gate
+    ),
+    field!(
         "commit_trailers.assisted_by",
         "Assisted-by commit trailers",
         is_bool,

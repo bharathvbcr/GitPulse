@@ -137,7 +137,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
+  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin", "cursor-command-gate"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
   { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },

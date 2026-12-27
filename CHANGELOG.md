@@ -20,6 +20,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   thread takes no further turn then, and says why. Costs are estimates from the
   usage read so far. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
+- **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
+  off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
+  or ask you. Update the plugin from **Connect your agent** after you turn it on.
+  The same page now lists which agents have the command check, as their files say.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
