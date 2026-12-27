@@ -81,7 +81,7 @@ webkit2gtk-sys and libappindicator ports retire; thirteen until 2026-10-08, when
 javascriptcore-rs 2.0.0 let its two ports retire), with
 upstream revisions/archive checksums, changed-file provenance, licenses and
 full file hashes in `PATCHES.json`. `changes.patch` presents the reviewable port
-after Tauri's workspace inheritance is resolved: **643 lines added / 128
+after Tauri's workspace inheritance is resolved: **930 lines added / 218
 removed** across the port, within **449** retained framework files. The five
 registry archives (wry, tao, muda, libappindicator-sys, notify) were verified
 against their crates.io checksums and copied source; the three Tauri snapshots

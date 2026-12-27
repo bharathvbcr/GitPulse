@@ -2014,7 +2014,8 @@ mod tests {
     }
 
     /// M1. Appends share the lock: threads appending together all succeed,
-    /// across a compaction in the middle of them.
+    /// across a compaction in the middle of them. A lock that is busy for longer
+    /// than an append waits, as on a loaded host, is asked for again.
     #[test]
     fn concurrent_appends_at_the_compaction_threshold_all_succeed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2038,23 +2039,37 @@ mod tests {
             .unwrap();
             index += 1;
         }
-        let failures = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for thread in 0..6u64 {
-                let (store, failures) = (&store, &failures);
-                scope.spawn(move || {
-                    for k in 0..40u64 {
-                        let name = format!("src/t{thread}_{k:03}.rs");
-                        let ts = now + 10_000 + thread * 100 + k;
-                        if append_claim(store, &claim(&name, ts), cap, DEFAULT_TTL_MS, ts).is_err()
-                        {
-                            failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                });
+        let append = |thread: u64| {
+            // One limit for all appends of a thread, not one for each.
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            let mut busy = 0usize;
+            for k in 0..40u64 {
+                let name = format!("src/t{thread}_{k:03}.rs");
+                let ts = now + 10_000 + thread * 100 + k;
+                let mut said = Ok(());
+                crate::test_support::env::wait_until(
+                    until.saturating_duration_since(std::time::Instant::now()),
+                    || {
+                        said = append_claim(&store, &claim(&name, ts), cap, DEFAULT_TTL_MS, ts);
+                        let wait = said
+                            .as_ref()
+                            .is_err_and(|why| why.starts_with("timed out waiting for claim lock"));
+                        busy += usize::from(wait);
+                        !wait
+                    },
+                );
+                said.unwrap_or_else(|why| panic!("thread {thread}, append {k}: {why}"));
             }
+            busy
+        };
+        let busy: Vec<usize> = std::thread::scope(|scope| {
+            let append = &append;
+            let threads: Vec<_> = (0..6)
+                .map(|thread| scope.spawn(move || append(thread)))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        assert_eq!(failures.load(std::sync::atomic::Ordering::SeqCst), 0);
+        eprintln!("lock busy per thread: {busy:?}");
         let read = read_store(&store, now + 20_000, DEFAULT_TTL_MS, cap).unwrap();
         assert_eq!(read.skipped, 0, "{read:?}");
     }

@@ -277,6 +277,38 @@ mod event_delivery {
         }
     }
 
+    /// An emit that has taken over many actions makes other threads wait for its end, and
+    /// here its end waits for one of them.
+    #[test]
+    fn a_listener_can_wait_for_a_thread_that_sends_many_events() {
+        // Twice as many as `TAKEN_OVER` in the framework's `listener.rs`.
+        const MANY: usize = 128;
+        let app = mock_app();
+        let heard: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let seen = heard.clone();
+        app.listen("number", move |event| {
+            let number = event.payload().parse().unwrap();
+            seen.lock().unwrap().push(number);
+        });
+        let handle = app.handle().clone();
+        app.listen("start", move |_| {
+            let handle = handle.clone();
+            let sender = std::thread::spawn(move || {
+                for number in 0..MANY {
+                    handle.emit("number", number).unwrap();
+                }
+            });
+            sender.join().unwrap();
+        });
+        // On a thread of its own, so that an emit that never ends fails the test.
+        let handle = app.handle().clone();
+        let start = std::thread::spawn(move || handle.emit("start", ()).unwrap());
+        arrives("the end of the emit", || start.is_finished());
+        start.join().unwrap();
+        let heard = heard.lock().unwrap();
+        assert!(heard.iter().copied().eq(0..MANY), "{heard:?}");
+    }
+
     /// Sends an event when it is dropped, as a listener that owns something can.
     struct SendsOnDrop(tauri::AppHandle<tauri::test::MockRuntime>);
     impl Drop for SendsOnDrop {

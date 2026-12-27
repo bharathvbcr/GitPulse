@@ -256,14 +256,14 @@
         if (host.listFails) throw new Error("The host did not answer.");
         return scenario === "restarted" ? { ...delegations, delegations: [] } : { ...delegations, delegations: scenario === "delegations" ? delegations.delegations : [] };
       case "cmd_mavi_delegate_options":
+        // As the host answers (`options` in src-tauri/src/mavi/delegate.rs): a
+        // review only reads, and a custom agent cannot be held to that.
         return delegations.agents.map((a) => {
-          if (args.review) {
-            return a.backend === "acp"
-              ? { backend: a.backend, launcher_id: a.launcher_id, modes: [], inherited: null, reason: "A custom ACP agent cannot review: Waylode cannot keep it from changing files. Choose Claude Code or Codex." }
-              : { backend: a.backend, launcher_id: a.launcher_id, modes: ["inspect"], inherited: "inspect", reason: null };
-          }
-          const modes = a.backend === "acp" ? ["edit"] : ["inspect", "ask", "edit"];
-          return { backend: a.backend, launcher_id: a.launcher_id, modes, inherited: "edit", reason: null };
+          const custom = a.backend === "acp";
+          const modes = args.review ? (custom ? [] : ["inspect"]) : custom ? ["edit"] : ["inspect", "ask", "edit"];
+          const inherited = args.review ? (modes[0] ?? null) : "edit";
+          const reason = args.review && custom ? "A custom ACP agent cannot review: Waylode cannot keep it from changing files. Choose Claude Code or Codex." : null;
+          return { backend: a.backend, launcher_id: a.launcher_id, modes, inherited, reason };
         });
       case "cmd_mavi_delegate": {
         const request = args.request;
