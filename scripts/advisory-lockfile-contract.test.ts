@@ -300,7 +300,6 @@ const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
   "RUSTSEC-2026-0370": "zvariant",
   "RUSTSEC-2026-0371": "zbus_names",
   "RUSTSEC-2026-0372": "zvariant_derive",
-  "RUSTSEC-2026-0724": "zbus",
   "RUSTSEC-2025-0141": "bincode",
   "RUSTSEC-2026-0543": "chrono",
 };

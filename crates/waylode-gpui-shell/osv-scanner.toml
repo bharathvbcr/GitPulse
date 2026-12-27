@@ -21,7 +21,3 @@ reason = "zvariant_derive merged into zbus 6 (unmaintained notice, no vulnerabil
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0141"
 reason = "bincode 1.3.3 is unmaintained (no vulnerability); reached only through waylode (src-tauri), by way of waylode-gpui-views' waylode-backend feature and a dev-dependency -> syntect, which decodes only its own syntax dump compiled into the binary"
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0724"
-reason = "zbus 5 has no fix, and accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 require it; denial of service from the own session bus, Linux only, in a crate that is not shipped. zbus 6.6.0 in this lockfile moves to the fixed 6.9.0 once that is old enough for the resolver"
