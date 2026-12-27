@@ -51,6 +51,7 @@ pub mod diff;
 pub mod docs;
 pub mod engine;
 pub mod enterprise_console;
+pub mod enterprise_install;
 pub mod enterprise_policy;
 pub mod enterprise_status;
 pub mod env_compat;
