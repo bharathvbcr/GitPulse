@@ -382,3 +382,255 @@ fn end_to_end_incremental_reload_preserves_lanes_and_handles_rewrites() {
     );
     assert!(total_rows <= 150_000, "rows cap exceeded: {total_rows}");
 }
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+}
+
+fn assert_no_cell_collisions(rows: &[VisualCommitRow], seed: u64) {
+    let max_lane = rows
+        .iter()
+        .flat_map(|r| std::iter::once(r.lane).chain(r.active_lanes.iter().copied()))
+        .max()
+        .unwrap_or(0) as usize;
+    let mut lane_commit_rows: Vec<Vec<usize>> = vec![Vec::new(); max_lane + 1];
+
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.active_lanes.len(), row.active_lane_colors.len());
+        assert!(row.active_lanes.windows(2).all(|w| w[0] < w[1]));
+        let pos = row
+            .active_lanes
+            .binary_search(&row.lane)
+            .unwrap_or_else(|_| panic!("seed {seed:#x} row {i}: own lane missing"));
+        assert_eq!(row.active_lane_colors[pos], row.color_index);
+        lane_commit_rows[row.lane as usize].push(i);
+    }
+
+    for (i, row) in rows.iter().enumerate() {
+        for (k, conn) in row.connections.iter().enumerate() {
+            if conn.is_dangling {
+                continue;
+            }
+            let target = i + conn.to_row_offset as usize;
+            assert!(target < rows.len());
+            assert_eq!(
+                conn.to_lane, rows[target].lane,
+                "seed {seed:#x} row {i} conn {k}: parent-lane landing mismatch"
+            );
+            if k == 0 && conn.from_lane != conn.to_lane {
+                let col_rows = &lane_commit_rows[conn.from_lane as usize];
+                let idx = col_rows.partition_point(|&r| r <= i);
+                if let Some(&mid_row) = col_rows.get(idx) {
+                    assert!(
+                        mid_row >= target,
+                        "seed {seed:#x} cell collision at ({mid_row}, {})",
+                        conn.from_lane
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Generates a wide multi-worktree graph (newest-first) with `worktrees`
+/// concurrent branches, merges, and shared release bases, returning the commits
+/// along with `(main_tip_id, shared_base_id, worktree_tip_ids)`.
+fn generate_wide_worktree_graph(
+    total_commits: usize,
+    worktrees: usize,
+    seed: u64,
+) -> (Vec<RawCommitNode>, String, String, Vec<String>) {
+    let mut rng = SplitMix64::new(seed);
+    let mut oldest_first: Vec<RawCommitNode> = Vec::with_capacity(total_commits);
+    let id_of = |idx: usize| format!("wt{seed:04x}_{idx:06}");
+
+    oldest_first.push(make_commit(&id_of(0), vec![]));
+    let mut main_head = 0usize;
+    let mut shared_base = 0usize;
+    let mut branch_heads: Vec<usize> = vec![0; worktrees];
+
+    for b in 0..worktrees {
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(&id_of(idx), vec![&id_of(0)]));
+        branch_heads[b] = idx;
+    }
+
+    let body_limit = total_commits - (worktrees + 2);
+    while oldest_first.len() < body_limit {
+        let idx = oldest_first.len();
+        let roll = rng.range(100);
+        if roll < 14 {
+            let parents = if roll < 7 {
+                let b = rng.range(worktrees);
+                let bh = branch_heads[b];
+                if bh != main_head {
+                    branch_heads[b] = shared_base;
+                    vec![id_of(main_head), id_of(bh)]
+                } else {
+                    vec![id_of(main_head)]
+                }
+            } else {
+                vec![id_of(main_head)]
+            };
+            oldest_first.push(make_commit(
+                &id_of(idx),
+                parents.iter().map(String::as_str).collect(),
+            ));
+            main_head = idx;
+            if idx % 1024 < 16 {
+                shared_base = main_head;
+            }
+        } else if roll < 24 {
+            let b1 = rng.range(worktrees);
+            let b2 = (b1 + 1 + rng.range(worktrees - 1)) % worktrees;
+            let p1 = branch_heads[b1];
+            let p2 = branch_heads[b2];
+            let parents = if p1 != p2 {
+                vec![id_of(p1), id_of(p2)]
+            } else {
+                vec![id_of(p1)]
+            };
+            oldest_first.push(make_commit(
+                &id_of(idx),
+                parents.iter().map(String::as_str).collect(),
+            ));
+            branch_heads[b1] = idx;
+        } else {
+            let b = rng.range(worktrees);
+            let p = branch_heads[b];
+            oldest_first.push(make_commit(&id_of(idx), vec![&id_of(p)]));
+            branch_heads[b] = idx;
+        }
+    }
+
+    for b in 0..worktrees {
+        let idx = oldest_first.len();
+        let p = branch_heads[b];
+        oldest_first.push(make_commit(&id_of(idx), vec![&id_of(p)]));
+        branch_heads[b] = idx;
+    }
+    while oldest_first.len() < total_commits {
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(&id_of(idx), vec![&id_of(main_head)]));
+        main_head = idx;
+    }
+
+    let main_tip_id = id_of(main_head);
+    let shared_base_id = id_of(shared_base);
+    let worktree_tip_ids: Vec<String> = branch_heads.into_iter().map(id_of).collect();
+    oldest_first.reverse();
+    (oldest_first, main_tip_id, shared_base_id, worktree_tip_ids)
+}
+
+#[test]
+fn zero_lane_moves_on_wide_generated_multi_worktree_graphs() {
+    let cases: [(usize, usize, u64); 2] = [(100_000, 60, 0x7001), (20_000, 72, 0x7002)];
+
+    for (total_commits, worktrees, seed) in cases {
+        let (base_commits, main_tip, shared_base, worktree_tips) =
+            generate_wide_worktree_graph(total_commits, worktrees, seed);
+        let mainline = MainlineHint {
+            branch_tips: vec![main_tip.clone()],
+            fallback_tip: None,
+        };
+        let initial = LaneSolver::new(12).solve_with_mainline(base_commits.clone(), &mainline);
+        assert_no_cell_collisions(&initial, seed);
+        let peak_width = initial.iter().map(|r| r.lane).max().unwrap_or(0) + 1;
+        assert!(
+            peak_width >= 50,
+            "seed {seed:#x}: expected >=50 concurrent lanes, got {peak_width}"
+        );
+        let hints = hints_from(&initial);
+
+        // 1. Append a new commit on mainline: 0 surviving nodes may move.
+        let new_main_id = format!("wt{seed:04x}_main_next");
+        let mut after_main = Vec::with_capacity(base_commits.len() + 1);
+        after_main.push(make_commit(&new_main_id, vec![&main_tip]));
+        after_main.extend(base_commits.iter().cloned());
+        let mainline_next = MainlineHint {
+            branch_tips: vec![new_main_id.clone()],
+            fallback_tip: None,
+        };
+        let solved_main = LaneSolver::new(12).solve_with_hints(after_main, &mainline_next, &hints);
+        assert_no_cell_collisions(&solved_main, seed);
+        assert_eq!(
+            count_moved_nodes(&initial, &solved_main),
+            0,
+            "seed {seed:#x}: appending a commit on mainline moved unaffected nodes"
+        );
+
+        // 2. Introduce a brand-new worktree branch above all 60+ existing
+        // worktrees anchored to the shared release base: 0 unaffected nodes may move.
+        let new_wt_id = format!("wt{seed:04x}_new_worktree_tip");
+        let mut after_new_branch = Vec::with_capacity(base_commits.len() + 1);
+        after_new_branch.push(make_commit(&new_wt_id, vec![&shared_base]));
+        after_new_branch.extend(base_commits.iter().cloned());
+        let solved_new_branch =
+            LaneSolver::new(12).solve_with_hints(after_new_branch, &mainline, &hints);
+        assert_no_cell_collisions(&solved_new_branch, seed);
+        assert_eq!(
+            count_moved_nodes(&initial, &solved_new_branch),
+            0,
+            "seed {seed:#x}: introducing a new worktree branch moved unaffected nodes"
+        );
+
+        // 3. Advance 5 worktree branches while leaving 55+ other worktrees
+        // untouched: 0 surviving nodes may move.
+        let mut after_wt_commits = Vec::with_capacity(base_commits.len() + 5);
+        for (i, tip) in worktree_tips.iter().take(5).enumerate() {
+            after_wt_commits.push(make_commit(
+                &format!("wt{seed:04x}_adv_{i}"),
+                vec![tip.as_str()],
+            ));
+        }
+        after_wt_commits.extend(base_commits.iter().cloned());
+        let solved_wt_adv =
+            LaneSolver::new(12).solve_with_hints(after_wt_commits, &mainline, &hints);
+        assert_no_cell_collisions(&solved_wt_adv, seed);
+        assert_eq!(
+            count_moved_nodes(&initial, &solved_wt_adv),
+            0,
+            "seed {seed:#x}: advancing 5 worktrees moved unaffected nodes"
+        );
+
+        // 4. Incremental prefix solve on a mainline commit must also preserve
+        // every surviving node's `(lane, color_index)` when it converges.
+        let prefix = vec![make_commit(&new_main_id, vec![&main_tip])];
+        if let Some(inc) = LaneSolver::new(12).solve_incremental_prefix(
+            &prefix,
+            &initial,
+            base_commits.len() + 1,
+            &mainline_next,
+            Some(&main_tip),
+            None,
+        ) {
+            let mut combined = inc.prefix_rows;
+            combined.extend(initial[inc.converged_at_old_row..].iter().cloned());
+            assert_no_cell_collisions(&combined, seed);
+            assert_eq!(
+                count_moved_nodes(&initial, &combined),
+                0,
+                "seed {seed:#x}: incremental prefix solve moved unaffected nodes"
+            );
+        }
+    }
+}

@@ -1362,113 +1362,14 @@ impl LaneSolver {
             // target was unallocated at birth. Only relocates into existing
             // free columns in `1..width` (preserving optimal peak width) and
             // never moves Phase 2a hinted segments or overlaps `placed_cols`.
-            if !deferred_close.is_empty() {
-                const MAX_REFINEMENT_PASSES: usize = 2;
-                for _pass in 0..MAX_REFINEMENT_PASSES {
-                    let mut moved_any = false;
-                    for &s in &deferred_close {
-                        let cur_col = segments[s].column;
-                        let start = segments[s].alloc_from;
-                        let until = segments[s].alloc_until(window_end);
-
-                        let mut anchors = [(0u32, 0usize); 2];
-                        let mut anchor_len = 0usize;
-                        if let Some(p) = segments[s].spawn_from {
-                            anchors[anchor_len] = (segments[p].column, start);
-                            anchor_len += 1;
-                        }
-                        if let Some(t) = segments[s].close_into {
-                            let close_row =
-                                segments[s].close_target.unwrap_or(segments[s].last_row);
-                            anchors[anchor_len] = (segments[t].column, close_row);
-                            anchor_len += 1;
-                        }
-                        if anchor_len == 0 {
-                            continue;
-                        }
-                        let anchors = &anchors[..anchor_len];
-
-                        let cur_cost = crossing_cost_at_rows(
-                            cur_col,
-                            anchors,
-                            &placed_cols,
-                            &segments,
-                            |s| segments[s].alloc_until(window_end),
-                            |s| segments[s].last_row,
-                        );
-                        if cur_cost == 0 {
-                            continue;
-                        }
-
-                        let mut best: Option<(usize, u32)> = None;
-                        let mut consider = |cand: u32| {
-                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
-                                return;
-                            }
-                            if col_overlaps(
-                                &placed_cols[cand as usize],
-                                &segments,
-                                |s| segments[s].alloc_until(window_end),
-                                start,
-                                until,
-                            ) {
-                                return;
-                            }
-                            let cost = crossing_cost_at_rows(
-                                cand,
-                                anchors,
-                                &placed_cols,
-                                &segments,
-                                |s| segments[s].alloc_until(window_end),
-                                |s| segments[s].last_row,
-                            );
-                            if cost < cur_cost {
-                                match best {
-                                    None => best = Some((cost, cand)),
-                                    Some((best_cost, best_col))
-                                        if cost < best_cost
-                                            || (cost == best_cost && cand < best_col) =>
-                                    {
-                                        best = Some((cost, cand));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        };
-
-                        if width <= 64 {
-                            for cand in 1..width {
-                                consider(cand);
-                            }
-                        } else {
-                            for cand in 1..64.min(width) {
-                                consider(cand);
-                            }
-                            for &(anchor_col, _) in anchors {
-                                let lo = anchor_col.saturating_sub(16).max(1);
-                                let hi = anchor_col.saturating_add(16).min(width - 1);
-                                for cand in lo..=hi {
-                                    consider(cand);
-                                }
-                            }
-                        }
-
-                        if let Some((_, best_col)) = best {
-                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
-                            insert_placed_segment(
-                                &mut placed_cols[best_col as usize],
-                                s,
-                                &segments,
-                            );
-                            segments[s].column = best_col;
-                            moved_any = true;
-                        }
-                    }
-                    if !moved_any {
-                        break;
-                    }
-                }
-            }
+            refine_deferred_close_segments(
+                &deferred_close,
+                width,
+                &mut placed_cols,
+                &mut segments,
+                |_s, seg| seg.alloc_until(window_end),
+                |_s, seg| seg.last_row,
+            );
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
 
@@ -2455,113 +2356,14 @@ impl LaneSolver {
                 busy.push(Reverse((until, column)));
             }
 
-            if !deferred_close.is_empty() {
-                const MAX_REFINEMENT_PASSES: usize = 2;
-                for _pass in 0..MAX_REFINEMENT_PASSES {
-                    let mut moved_any = false;
-                    for &s in &deferred_close {
-                        let cur_col = segments[s].column;
-                        let start = segments[s].alloc_from;
-                        let until = effective_until(s, &segments[s]);
-
-                        let mut anchors = [(0u32, 0usize); 2];
-                        let mut anchor_len = 0usize;
-                        if let Some(p) = segments[s].spawn_from {
-                            anchors[anchor_len] = (segments[p].column, start);
-                            anchor_len += 1;
-                        }
-                        if let Some(t) = segments[s].close_into {
-                            let close_row =
-                                segments[s].close_target.unwrap_or(segments[s].last_row);
-                            anchors[anchor_len] = (segments[t].column, close_row);
-                            anchor_len += 1;
-                        }
-                        if anchor_len == 0 {
-                            continue;
-                        }
-                        let anchors = &anchors[..anchor_len];
-
-                        let cur_cost = crossing_cost_at_rows(
-                            cur_col,
-                            anchors,
-                            &placed_cols,
-                            &segments,
-                            |s| effective_until(s, &segments[s]),
-                            |s| effective_visual_end(s, &segments[s]),
-                        );
-                        if cur_cost == 0 {
-                            continue;
-                        }
-
-                        let mut best: Option<(usize, u32)> = None;
-                        let mut consider = |cand: u32| {
-                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
-                                return;
-                            }
-                            if col_overlaps(
-                                &placed_cols[cand as usize],
-                                &segments,
-                                |s| effective_until(s, &segments[s]),
-                                start,
-                                until,
-                            ) {
-                                return;
-                            }
-                            let cost = crossing_cost_at_rows(
-                                cand,
-                                anchors,
-                                &placed_cols,
-                                &segments,
-                                |s| effective_until(s, &segments[s]),
-                                |s| effective_visual_end(s, &segments[s]),
-                            );
-                            if cost < cur_cost {
-                                match best {
-                                    None => best = Some((cost, cand)),
-                                    Some((best_cost, best_col))
-                                        if cost < best_cost
-                                            || (cost == best_cost && cand < best_col) =>
-                                    {
-                                        best = Some((cost, cand));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        };
-
-                        if width <= 64 {
-                            for cand in 1..width {
-                                consider(cand);
-                            }
-                        } else {
-                            for cand in 1..64.min(width) {
-                                consider(cand);
-                            }
-                            for &(anchor_col, _) in anchors {
-                                let lo = anchor_col.saturating_sub(16).max(1);
-                                let hi = anchor_col.saturating_add(16).min(width - 1);
-                                for cand in lo..=hi {
-                                    consider(cand);
-                                }
-                            }
-                        }
-
-                        if let Some((_, best_col)) = best {
-                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
-                            insert_placed_segment(
-                                &mut placed_cols[best_col as usize],
-                                s,
-                                &segments,
-                            );
-                            segments[s].column = best_col;
-                            moved_any = true;
-                        }
-                    }
-                    if !moved_any {
-                        break;
-                    }
-                }
-            }
+            refine_deferred_close_segments(
+                &deferred_close,
+                width,
+                &mut placed_cols,
+                &mut segments,
+                effective_until,
+                effective_visual_end,
+            );
             #[cfg(test)]
             {
                 placed_cols_check = placed_cols;
@@ -3154,6 +2956,7 @@ fn col_active_at(
 /// Counts horizontal crossings for placing a segment on `col` across all
 /// `(anchor_col, check_row)` pairs using exact visual occupancy at each
 /// anchor's own row.
+#[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
 #[inline]
 fn crossing_cost_at_rows(
     col: u32,
@@ -3177,6 +2980,395 @@ fn crossing_cost_at_rows(
         }
     }
     cost
+}
+
+/// Builds a direct prefix-sum array of length `placed_cols.len() + 1` where
+/// `prefix[c + 1] - prefix[c]` is `1` iff column `c` is visually active on
+/// `row`. Used as the bounded-memory fallback when the Fenwick cache cap is
+/// reached and for wide (`width > 128`) `choose_free_column` queries.
+fn build_row_occupancy_prefix(
+    row: usize,
+    placed_cols: &[Vec<usize>],
+    segments: &[Segment],
+    alloc_end: impl Fn(usize) -> usize,
+    visual_end: impl Fn(usize) -> usize,
+) -> Vec<u32> {
+    let mut prefix = Vec::with_capacity(placed_cols.len() + 1);
+    prefix.push(0);
+    let mut acc = 0u32;
+    for col_segs in placed_cols {
+        if col_active_at(col_segs, segments, &alloc_end, &visual_end, row) {
+            acc += 1;
+        }
+        prefix.push(acc);
+    }
+    prefix
+}
+
+/// Mutable 1-indexed Fenwick tree (Binary Indexed Tree) storing exact binary
+/// visual occupancy (`0` or `1`) across columns `0..width` at a single row.
+///
+/// Built in `O(W log N)` from `placed_cols`, queried for range sums in
+/// `O(log W)`, and updated in place in `O(log W)` whenever a segment relocates.
+struct RowOccupancyFenwick {
+    width: usize,
+    tree: Vec<i32>,
+}
+
+impl RowOccupancyFenwick {
+    fn from_placed_cols(
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) -> Self {
+        let width = placed_cols.len();
+        let mut tree = vec![0i32; width + 1];
+        for (c, col_segs) in placed_cols.iter().enumerate() {
+            if col_active_at(col_segs, segments, &alloc_end, &visual_end, row) {
+                tree[c + 1] = 1;
+            }
+        }
+        // Linear-time Fenwick tree construction from leaf occupancy counts.
+        for i in 1..=width {
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= width {
+                tree[parent] += tree[i];
+            }
+        }
+        Self { width, tree }
+    }
+
+    #[inline]
+    fn add(&mut self, col: usize, delta: i32) {
+        debug_assert!(col < self.width);
+        let mut i = col + 1;
+        while i <= self.width {
+            self.tree[i] += delta;
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    #[inline]
+    fn prefix_sum(&self, count: usize) -> usize {
+        let mut sum = 0i32;
+        let mut i = count.min(self.width);
+        while i > 0 {
+            sum += self.tree[i];
+            i &= i - 1;
+        }
+        debug_assert!(sum >= 0, "Fenwick occupancy prefix sum underflowed: {sum}");
+        sum as usize
+    }
+
+    /// Returns the number of visually active columns in `start..end`.
+    #[inline]
+    fn range_sum(&self, start: usize, end: usize) -> usize {
+        let end = end.min(self.width);
+        if start >= end {
+            return 0;
+        }
+        self.prefix_sum(end) - self.prefix_sum(start)
+    }
+}
+
+/// Hard cap on cached anchor rows in [`RowOccupancyCache`].
+const MAX_ROW_OCCUPANCY_CACHE_ENTRIES: usize = 1024;
+/// Hard cap on heap memory (bytes) held by [`RowOccupancyCache`] across a
+/// deferred-close refinement pass.
+const MAX_ROW_OCCUPANCY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// On-demand, memory-bounded cache of per-row [`RowOccupancyFenwick`] trees
+/// keyed by row index in a [`BTreeMap`] so segment relocations update only the
+/// cached rows intersecting `[visual_from, visual_end]` in `O(log C + K log W)`.
+struct RowOccupancyCache {
+    width: usize,
+    max_entries: usize,
+    rows: BTreeMap<usize, RowOccupancyFenwick>,
+}
+
+/// Occupancy lookup source for one anchor row during a single segment's
+/// candidate evaluation: either a cached Fenwick tree or a temporary
+/// per-segment prefix sum when the cache cap is reached.
+enum AnchorOccupancy<'a> {
+    Cached(&'a RowOccupancyFenwick),
+    Prefix(Vec<u32>),
+}
+
+impl AnchorOccupancy<'_> {
+    #[inline]
+    fn range_sum(&self, start: usize, end: usize) -> usize {
+        match self {
+            Self::Cached(tree) => tree.range_sum(start, end),
+            Self::Prefix(prefix) => {
+                let end = end.min(prefix.len().saturating_sub(1));
+                if start >= end {
+                    0
+                } else {
+                    (prefix[end] - prefix[start]) as usize
+                }
+            }
+        }
+    }
+}
+
+impl RowOccupancyCache {
+    fn new(width: usize) -> Self {
+        let bytes_per_row = width
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i32>())
+            .max(1);
+        let max_entries =
+            (MAX_ROW_OCCUPANCY_CACHE_BYTES / bytes_per_row).min(MAX_ROW_OCCUPANCY_CACHE_ENTRIES);
+        Self::with_max_entries(width, max_entries)
+    }
+
+    fn with_max_entries(width: usize, max_entries: usize) -> Self {
+        Self {
+            width,
+            max_entries,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// Populates `row` in the cache if it is not already present and the cache
+    /// has remaining capacity.
+    fn ensure_row(
+        &mut self,
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) {
+        if self.rows.len() >= self.max_entries || self.rows.contains_key(&row) {
+            return;
+        }
+        let tree = RowOccupancyFenwick::from_placed_cols(
+            row,
+            placed_cols,
+            segments,
+            alloc_end,
+            visual_end,
+        );
+        self.rows.insert(row, tree);
+    }
+
+    /// Resolves occupancy for `row`, borrowing the cached Fenwick tree when
+    /// present or falling back to a direct per-segment prefix sum when the
+    /// cache cap has been reached.
+    fn anchor_occupancy(
+        &self,
+        row: usize,
+        placed_cols: &[Vec<usize>],
+        segments: &[Segment],
+        alloc_end: impl Fn(usize) -> usize,
+        visual_end: impl Fn(usize) -> usize,
+    ) -> AnchorOccupancy<'_> {
+        if let Some(tree) = self.rows.get(&row) {
+            AnchorOccupancy::Cached(tree)
+        } else {
+            AnchorOccupancy::Prefix(build_row_occupancy_prefix(
+                row,
+                placed_cols,
+                segments,
+                alloc_end,
+                visual_end,
+            ))
+        }
+    }
+
+    /// Updates all cached rows intersecting a relocated segment's visual span
+    /// `[vis_from, vis_end]` in place from `old_col` to `new_col`.
+    fn relocate_segment(&mut self, vis_from: usize, vis_end: usize, old_col: u32, new_col: u32) {
+        if vis_from > vis_end || old_col == new_col || self.rows.is_empty() {
+            return;
+        }
+        let old_col = old_col as usize;
+        let new_col = new_col as usize;
+        debug_assert!(old_col < self.width && new_col < self.width);
+        for tree in self.rows.range_mut(vis_from..=vis_end).map(|(_, t)| t) {
+            tree.add(old_col, -1);
+            tree.add(new_col, 1);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+/// Evaluates horizontal crossings for placing a segment on `col` against
+/// pre-resolved `(anchor_col, AnchorOccupancy)` pairs.
+#[inline]
+fn crossing_cost_with_occupancy(
+    col: u32,
+    anchors: &[Option<(u32, AnchorOccupancy<'_>)>],
+    width: usize,
+) -> usize {
+    let mut cost = 0usize;
+    for anchor in anchors.iter().flatten() {
+        let (anchor_col, occupancy) = anchor;
+        let lo = col.min(*anchor_col) as usize;
+        let hi = (col.max(*anchor_col) as usize).min(width);
+        if lo + 1 < hi {
+            cost += occupancy.range_sum(lo + 1, hi);
+        }
+    }
+    cost
+}
+
+/// Shared bounded, deterministic deferred-close refinement used by both
+/// `solve_sparse_internal` and `try_solve_prefix_at`.
+///
+/// Only relocates segments in `deferred_close` into existing non-overlapping
+/// columns in `1..width` (preserving peak width and leaving Phase 2a hinted
+/// segments untouched), evaluating candidate crossing costs through a shared
+/// [`RowOccupancyCache`] kept synchronized on every relocation.
+fn refine_deferred_close_segments(
+    deferred_close: &[usize],
+    width: u32,
+    placed_cols: &mut [Vec<usize>],
+    segments: &mut [Segment],
+    alloc_end: impl Fn(usize, &Segment) -> usize,
+    visual_end: impl Fn(usize, &Segment) -> usize,
+) {
+    if deferred_close.is_empty() || width <= 2 {
+        return;
+    }
+    const MAX_REFINEMENT_PASSES: usize = 2;
+    let width_usize = width as usize;
+    let mut occupancy_cache = RowOccupancyCache::new(width_usize);
+
+    for _pass in 0..MAX_REFINEMENT_PASSES {
+        let mut moved_any = false;
+        for &s in deferred_close {
+            let cur_col = segments[s].column;
+            let start = segments[s].alloc_from;
+            let until = alloc_end(s, &segments[s]);
+
+            let mut anchors = [(0u32, 0usize); 2];
+            let mut anchor_len = 0usize;
+            if let Some(p) = segments[s].spawn_from {
+                anchors[anchor_len] = (segments[p].column, start);
+                anchor_len += 1;
+            }
+            if let Some(t) = segments[s].close_into {
+                let close_row = segments[s].close_target.unwrap_or(segments[s].last_row);
+                anchors[anchor_len] = (segments[t].column, close_row);
+                anchor_len += 1;
+            }
+            if anchor_len == 0 {
+                continue;
+            }
+            let anchors = &anchors[..anchor_len];
+
+            for &(_, check_row) in anchors {
+                occupancy_cache.ensure_row(
+                    check_row,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+            }
+
+            let mut resolved_anchors: [Option<(u32, AnchorOccupancy<'_>)>; 2] = [None, None];
+            for (slot, &(anchor_col, check_row)) in anchors.iter().enumerate() {
+                let occ = occupancy_cache.anchor_occupancy(
+                    check_row,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+                resolved_anchors[slot] = Some((anchor_col, occ));
+            }
+            let resolved_slice = &resolved_anchors[..anchor_len];
+
+            let cur_cost = crossing_cost_with_occupancy(cur_col, resolved_slice, width_usize);
+            #[cfg(debug_assertions)]
+            {
+                let direct_cost = crossing_cost_at_rows(
+                    cur_col,
+                    anchors,
+                    placed_cols,
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    |idx| visual_end(idx, &segments[idx]),
+                );
+                debug_assert_eq!(
+                    cur_cost, direct_cost,
+                    "RowOccupancyCache mismatch vs crossing_cost_at_rows for segment {s} at col {cur_col}"
+                );
+            }
+            if cur_cost == 0 {
+                continue;
+            }
+
+            let mut best: Option<(usize, u32)> = None;
+            let mut consider = |cand: u32| {
+                if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
+                    return;
+                }
+                if col_overlaps(
+                    &placed_cols[cand as usize],
+                    segments,
+                    |idx| alloc_end(idx, &segments[idx]),
+                    start,
+                    until,
+                ) {
+                    return;
+                }
+                let cost = crossing_cost_with_occupancy(cand, resolved_slice, width_usize);
+                if cost < cur_cost {
+                    match best {
+                        None => best = Some((cost, cand)),
+                        Some((best_cost, best_col))
+                            if cost < best_cost || (cost == best_cost && cand < best_col) =>
+                        {
+                            best = Some((cost, cand));
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            if width <= 64 {
+                for cand in 1..width {
+                    consider(cand);
+                }
+            } else {
+                for cand in 1..64.min(width) {
+                    consider(cand);
+                }
+                for &(anchor_col, _) in anchors {
+                    let lo = anchor_col.saturating_sub(16).max(1);
+                    let hi = anchor_col.saturating_add(16).min(width - 1);
+                    for cand in lo..=hi {
+                        consider(cand);
+                    }
+                }
+            }
+
+            drop(resolved_anchors);
+
+            if let Some((_, best_col)) = best {
+                let vis_from = segments[s].visual_from;
+                let vis_end = visual_end(s, &segments[s]);
+                remove_placed_segment(&mut placed_cols[cur_col as usize], s);
+                insert_placed_segment(&mut placed_cols[best_col as usize], s, segments);
+                segments[s].column = best_col;
+                occupancy_cache.relocate_segment(vis_from, vis_end, cur_col, best_col);
+                moved_any = true;
+            }
+        }
+        if !moved_any {
+            break;
+        }
+    }
 }
 
 /// Computes a deterministic 64-bit FNV-1a seed from a segment's first commit ID
@@ -3289,13 +3481,16 @@ fn choose_free_column(
     }
 
     // For typical widths (<= 128), precompute per-anchor active-column prefix
-    // sums on the stack so evaluating every free candidate is O(1).
+    // sums on the stack so evaluating every free candidate is O(1). For wider
+    // graphs (> 128), build heap prefix sums once per anchor so wide candidate
+    // scans never fall back to quadratic per-candidate column rescans.
     let width = placed_cols.len();
-    let use_prefix = width <= 128;
-    let mut prefix = [[0u32; 129]; 2];
-    if use_prefix {
+    let use_stack_prefix = width <= 128;
+    let mut stack_prefix = [[0u32; 129]; 2];
+    let mut heap_prefix: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    if use_stack_prefix {
         for (a_idx, &(_, check_row)) in anchors.iter().enumerate() {
-            let row_prefix = &mut prefix[a_idx];
+            let row_prefix = &mut stack_prefix[a_idx];
             let mut acc = 0u32;
             row_prefix[0] = 0;
             for (c, col_segs) in placed_cols.iter().enumerate() {
@@ -3305,22 +3500,32 @@ fn choose_free_column(
                 row_prefix[c + 1] = acc;
             }
         }
+    } else {
+        for (a_idx, &(_, check_row)) in anchors.iter().enumerate() {
+            heap_prefix[a_idx] = build_row_occupancy_prefix(
+                check_row,
+                placed_cols,
+                segments,
+                &alloc_end,
+                &visual_end,
+            );
+        }
     }
 
     let crossing_cost = |col: u32| -> usize {
-        if use_prefix {
-            let mut cost = 0usize;
-            for (a_idx, &(anchor_col, _)) in anchors.iter().enumerate() {
-                let lo = col.min(anchor_col) as usize;
-                let hi = (col.max(anchor_col) as usize).min(width);
-                if lo + 1 < hi {
-                    cost += (prefix[a_idx][hi] - prefix[a_idx][lo + 1]) as usize;
+        let mut cost = 0usize;
+        for (a_idx, &(anchor_col, _)) in anchors.iter().enumerate() {
+            let lo = col.min(anchor_col) as usize;
+            let hi = (col.max(anchor_col) as usize).min(width);
+            if lo + 1 < hi {
+                if use_stack_prefix {
+                    cost += (stack_prefix[a_idx][hi] - stack_prefix[a_idx][lo + 1]) as usize;
+                } else {
+                    cost += (heap_prefix[a_idx][hi] - heap_prefix[a_idx][lo + 1]) as usize;
                 }
             }
-            cost
-        } else {
-            crossing_cost_at_rows(col, anchors, placed_cols, segments, &alloc_end, &visual_end)
         }
+        cost
     };
 
     let mut best: Option<(usize, u32)> = None;
@@ -4536,5 +4741,180 @@ mod tests {
             boundary_past_last_row_cases >= 50,
             "expected substantial visual_active_at_end coverage, got {boundary_past_last_row_cases}"
         );
+    }
+
+    #[test]
+    fn fenwick_row_occupancy_cache_matches_crossing_cost_at_rows_after_relocations() {
+        // Build a wide (>128) segment layout with overlapping and disjoint spans,
+        // populate cached rows, relocate segments multiple times, and assert that
+        // every queried crossing cost matches `crossing_cost_at_rows` identically.
+        let width: usize = 160;
+        let window_end: usize = 40;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new(); width];
+
+        // Mainline pinned across the whole window on column 0.
+        let mut ml = Segment::new(0, 0, window_end);
+        ml.pinned = true;
+        ml.column = 0;
+        segments.push(ml);
+        placed_cols[0].push(0);
+
+        // Populate every third column with 2 disjoint segments spanning different rows.
+        for col in (1..width).step_by(3) {
+            let s1_idx = segments.len();
+            let mut s1 = Segment::new(2, 3, 18);
+            s1.close_target = Some(20);
+            s1.column = col as u32;
+            segments.push(s1);
+            insert_placed_segment(&mut placed_cols[col], s1_idx, &segments);
+
+            let s2_idx = segments.len();
+            let mut s2 = Segment::new(22, 22, 35);
+            s2.column = col as u32;
+            segments.push(s2);
+            insert_placed_segment(&mut placed_cols[col], s2_idx, &segments);
+        }
+
+        let probe_rows = [0usize, 2, 3, 10, 18, 20, 22, 30, 35, 40];
+        let mut cache = RowOccupancyCache::new(width);
+        for &r in &probe_rows {
+            cache.ensure_row(
+                r,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+        }
+        assert_eq!(cache.len(), probe_rows.len());
+
+        let assert_exact_parity =
+            |cache: &RowOccupancyCache, placed_cols: &[Vec<usize>], segments: &[Segment]| {
+                for &r1 in &probe_rows {
+                    for &r2 in &[3usize, 18, 22, 35] {
+                        let anchors = [(12u32, r1), (145u32, r2)];
+                        let resolved = [
+                            Some((
+                                anchors[0].0,
+                                cache.anchor_occupancy(
+                                    anchors[0].1,
+                                    placed_cols,
+                                    segments,
+                                    |idx| segments[idx].alloc_until(window_end),
+                                    |idx| segments[idx].last_row,
+                                ),
+                            )),
+                            Some((
+                                anchors[1].0,
+                                cache.anchor_occupancy(
+                                    anchors[1].1,
+                                    placed_cols,
+                                    segments,
+                                    |idx| segments[idx].alloc_until(window_end),
+                                    |idx| segments[idx].last_row,
+                                ),
+                            )),
+                        ];
+                        for cand in [0u32, 1, 12, 50, 127, 128, 129, 145, 159] {
+                            let cached_cost = crossing_cost_with_occupancy(cand, &resolved, width);
+                            let direct_cost = crossing_cost_at_rows(
+                                cand,
+                                &anchors,
+                                placed_cols,
+                                segments,
+                                |idx| segments[idx].alloc_until(window_end),
+                                |idx| segments[idx].last_row,
+                            );
+                            assert_eq!(
+                                cached_cost, direct_cost,
+                                "mismatch at cand={cand} anchors={anchors:?}"
+                            );
+                        }
+                    }
+                }
+            };
+
+        assert_exact_parity(&cache, &placed_cols, &segments);
+
+        // Relocate several segments to empty columns and verify exact parity after each move.
+        for move_idx in 0..10usize {
+            let seg_idx = 1 + move_idx * 2;
+            let old_col = segments[seg_idx].column;
+            let new_col = (old_col + 1) % (width as u32);
+            assert!(
+                !col_overlaps(
+                    &placed_cols[new_col as usize],
+                    &segments,
+                    |idx| segments[idx].alloc_until(window_end),
+                    segments[seg_idx].alloc_from,
+                    segments[seg_idx].alloc_until(window_end),
+                ),
+                "target column must be free for test relocation"
+            );
+            let vis_from = segments[seg_idx].visual_from;
+            let vis_end = segments[seg_idx].last_row;
+            remove_placed_segment(&mut placed_cols[old_col as usize], seg_idx);
+            insert_placed_segment(&mut placed_cols[new_col as usize], seg_idx, &segments);
+            segments[seg_idx].column = new_col;
+            cache.relocate_segment(vis_from, vis_end, old_col, new_col);
+            assert_exact_parity(&cache, &placed_cols, &segments);
+        }
+    }
+
+    #[test]
+    fn row_occupancy_cache_bounds_memory_and_falls_back_to_prefix_sums() {
+        let width: usize = 64;
+        let window_end: usize = 30;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new(); width];
+        for col in 0..width {
+            let idx = segments.len();
+            let mut seg = Segment::new(0, col % 5, 25);
+            seg.column = col as u32;
+            segments.push(seg);
+            placed_cols[col].push(idx);
+        }
+
+        // Cap at 2 entries: rows beyond the cap must not grow cache len and must
+        // fall back to direct prefix sums with identical crossing costs.
+        let mut capped = RowOccupancyCache::with_max_entries(width, 2);
+        for row in 0..10usize {
+            capped.ensure_row(
+                row,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+            assert!(
+                capped.len() <= 2,
+                "cache exceeded configured cap: {}",
+                capped.len()
+            );
+            let occ = capped.anchor_occupancy(
+                row,
+                &placed_cols,
+                &segments,
+                |idx| segments[idx].alloc_until(window_end),
+                |idx| segments[idx].last_row,
+            );
+            let resolved = [Some((50u32, occ))];
+            for cand in [1u32, 10, 32, 63] {
+                let got = crossing_cost_with_occupancy(cand, &resolved, width);
+                let expected = crossing_cost_at_rows(
+                    cand,
+                    &[(50u32, row)],
+                    &placed_cols,
+                    &segments,
+                    |idx| segments[idx].alloc_until(window_end),
+                    |idx| segments[idx].last_row,
+                );
+                assert_eq!(
+                    got, expected,
+                    "cap fallback mismatch at row={row} cand={cand}"
+                );
+            }
+        }
     }
 }
