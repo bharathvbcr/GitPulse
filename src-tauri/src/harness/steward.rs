@@ -733,7 +733,7 @@ fn is_claude_by_default(manvi: &ManviStatus) -> bool {
 /// `claude_allowed`. Every model call asks this, with the settings as they are
 /// at that moment.
 pub(crate) fn may_ask_model(settings: &ManviStewardSettings, manvi: &ManviStatus) -> bool {
-    !is_claude_by_default(manvi) || settings.claude_allowed
+    !is_manvi_ready(manvi) || manvi_use::person_allows(manvi, settings.claude_allowed)
 }
 
 /// Whether a cloud model may choose what a cleanup removes.

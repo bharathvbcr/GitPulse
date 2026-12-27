@@ -137,7 +137,7 @@ export interface AiSelection {
 export interface ManviStatus {
   state: "ready" | "not_chosen" | "not_installed" | "needs_update" | "failed";
   detail: string;
-  /** `cloud`, `local` or `other`. */
+  /** `cloud`, `local`, `bedrock` or `other`. */
   mode: string;
   provider: string;
   provider_from: string;

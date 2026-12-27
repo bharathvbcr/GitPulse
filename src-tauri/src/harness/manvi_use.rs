@@ -14,7 +14,8 @@
 //! Anthropic account exists is GitPulse's own check
 //! (`cmd_claude_key_status`), made where the key is read.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -72,7 +73,7 @@ pub struct ManviStatus {
     pub state: String,
     /// Why the state is not `ready`; empty when it is.
     pub detail: String,
-    /// `cloud`, `local` or `other`.
+    /// `cloud`, `local`, `bedrock` or `other`.
     pub mode: String,
     pub provider: String,
     pub provider_from: String,
@@ -193,7 +194,10 @@ pub(crate) fn parse(stdout: &[u8]) -> Result<UseStatus, String> {
     }
     let status: UseStatus =
         serde_json::from_slice(stdout).map_err(|e| format!("the answer is not a status: {e}"))?;
-    if !matches!(status.mode.as_str(), "cloud" | "local" | "other") {
+    if !matches!(
+        status.mode.as_str(),
+        "cloud" | "local" | "bedrock" | "other"
+    ) {
         return Err(format!("unknown mode `{}`", status.mode));
     }
     Ok(status)
@@ -242,6 +246,82 @@ pub(crate) fn present(status: &UseStatus) -> ManviStatus {
 /// status [`promote_default_cloud`] made usable, which is still nobody's choice.
 pub(crate) fn is_mode_unchosen(status: &ManviStatus) -> bool {
     status.provider_from == PROVIDER_FROM_DEFAULT
+}
+
+/// Whether the person has said yes to the model `status` names: they chose it,
+/// or `answer` is their yes to Manvi's default.
+pub(crate) fn person_allows(status: &ManviStatus, answer: bool) -> bool {
+    answer || !is_mode_unchosen(status)
+}
+
+/// How long one answer of `manvi use --json` serves [`read_cached`].
+const CACHE_FOR: Duration = Duration::from_secs(60);
+/// How long a readable answer stands in while a read is deferred under load.
+const KEEP_GOOD_FOR: Duration = Duration::from_secs(600);
+
+/// The last answers of `manvi use`, for readers that ask often.
+#[derive(Default)]
+struct UseCache {
+    last: Option<(Instant, ManviStatus)>,
+    good: Option<(Instant, ManviStatus)>,
+}
+
+impl UseCache {
+    fn keep(&mut self, now: Instant, status: ManviStatus) {
+        if matches!(status.state.as_str(), "ready" | "not_chosen") {
+            self.good = Some((now, status.clone()));
+        }
+        self.last = Some((now, status));
+    }
+
+    /// `None` when the read was deferred under load and no readable answer is
+    /// recent enough to stand in: that says nothing about Manvi.
+    fn get(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Result<ManviStatus, crate::ipc_error::CommandError>,
+    ) -> Option<ManviStatus> {
+        let young = |at: Instant, limit| now.saturating_duration_since(at) < limit;
+        if let Some((at, status)) = &self.last {
+            if young(*at, CACHE_FOR) {
+                return Some(status.clone());
+            }
+        }
+        match read() {
+            Ok(status) => self.keep(now, status),
+            Err(error)
+                if crate::engine::process::is_deferred_under_load(error.message())
+                    || crate::engine::process::is_slot_wait_timeout(error.message()) =>
+            {
+                return self
+                    .good
+                    .as_ref()
+                    .filter(|(at, _)| young(*at, KEEP_GOOD_FOR))
+                    .map(|(_, status)| status.clone());
+            }
+            Err(error) => self.keep(
+                now,
+                ManviStatus::unavailable(
+                    "failed",
+                    format!("Could not ask Manvi: {why}", why = error.message()),
+                ),
+            ),
+        }
+        self.last.as_ref().map(|(_, status)| status.clone())
+    }
+}
+
+static USE_CACHE: Mutex<Option<UseCache>> = Mutex::new(None);
+
+fn with_use_cache<T>(f: impl FnOnce(&mut UseCache) -> T) -> T {
+    let mut slot = crate::supervisor::lock_or_recover(&USE_CACHE);
+    f(slot.get_or_insert_with(UseCache::default))
+}
+
+/// Manvi's choice for a reader that asks often: at most one `manvi use` a
+/// minute. See [`UseCache::get`] for `None`.
+pub(crate) fn read_cached() -> Option<ManviStatus> {
+    with_use_cache(|cache| cache.get(Instant::now(), try_read))
 }
 
 /// Whether `status` represents Manvi's built-in default cloud mode
@@ -467,6 +547,8 @@ pub fn write(
         args.extend(["--base-url", base_url]);
     }
     args.push("--json");
+    // Whatever was read before no longer holds, also when the write fails.
+    with_use_cache(|cache| *cache = UseCache::default());
     let run = run_use(&binary, &args)?;
     if !run.success {
         let why = run.stderr.trim();
@@ -477,7 +559,10 @@ pub fn write(
         });
     }
     match interpret(run) {
-        status if status.state == "ready" => Ok(status),
+        status if status.state == "ready" => {
+            with_use_cache(|cache| cache.keep(Instant::now(), status.clone()));
+            Ok(status)
+        }
         status => Err(status.detail),
     }
 }
@@ -701,5 +786,51 @@ mod manvi_use_tests {
         assert_eq!(read_from(&old).state, "needs_update");
 
         assert_eq!(read_from("/nonexistent/manvi").state, "failed");
+    }
+
+    #[test]
+    fn a_read_deferred_under_load_keeps_the_last_good_answer_for_ten_minutes() {
+        use crate::ipc_error::{CommandError, IpcErrorKind};
+        let deferred = || {
+            Err(CommandError::typed(
+                IpcErrorKind::DeferredUnderLoad,
+                "manvi use deferred under load after 0.000s: busy",
+            ))
+        };
+        let good = ManviStatus {
+            state: "ready".into(),
+            mode: "local".into(),
+            ..ManviStatus::default()
+        };
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut cache = UseCache::default();
+        assert_eq!(cache.get(at(0), deferred), None);
+        assert_eq!(cache.get(at(1), || Ok(good.clone())), Some(good.clone()));
+        // Within the minute nothing is asked again.
+        assert_eq!(
+            cache.get(at(30), || panic!("a second process inside a minute")),
+            Some(good.clone())
+        );
+        assert_eq!(cache.get(at(120), deferred), Some(good.clone()));
+        assert_eq!(cache.get(at(602), deferred), None);
+        // Any other failure is an answer of its own, never the old one.
+        let failed = cache.get(at(700), || Err("manvi use: timed out".to_string().into()));
+        assert_eq!(failed.map(|s| s.state), Some("failed".into()));
+    }
+
+    #[test]
+    fn bedrock_is_a_readable_choice_and_a_default_needs_an_answer() {
+        let chosen = ManviStatus {
+            provider_from: "config".into(),
+            ..ManviStatus::default()
+        };
+        let default = ManviStatus {
+            provider_from: "default".into(),
+            ..ManviStatus::default()
+        };
+        assert!(person_allows(&chosen, false));
+        assert!(!person_allows(&default, false));
+        assert!(person_allows(&default, true));
     }
 }
