@@ -168,6 +168,8 @@ export interface ToolConfigView {
     cursor_command_gate?: boolean;
     /** What agents may start on their own; absent is off. Read with `agentStarts`. */
     agent_starts?: AgentStartsBlock;
+    /** Whether pull requests offer a review by Manvi; absent is off. */
+    manvi_pr_review?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

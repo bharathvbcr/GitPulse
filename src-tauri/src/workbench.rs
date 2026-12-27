@@ -1336,6 +1336,17 @@ impl WorkbenchState {
         }
     }
 
+    /// Runs Manvi's `work.review.pr` on the worker for `selection`, which was
+    /// started for exactly that model.
+    #[cfg(feature = "gui")]
+    pub(crate) fn call_pr_review(
+        &self,
+        selection: crate::harness::sidecar::ModelSelection,
+        params: Value,
+    ) -> Result<Value, WorkbenchError> {
+        self.worker_call("work.review.pr", params, Some(selection))
+    }
+
     /// Whether the worker for `selection` serves `work.assist.complete`
     /// (its handshake lists the op). Builds that worker, which is the one the
     /// call would use anyway. An error is the worker not starting (Manvi not

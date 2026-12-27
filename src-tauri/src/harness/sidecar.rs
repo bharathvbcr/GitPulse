@@ -70,6 +70,10 @@ pub const ASSIST_TIMEOUT: Duration = Duration::from_secs(180);
 /// minute, which is Manvi's deadline for the request.
 pub const SCAN_START_TIMEOUT: Duration = Duration::from_secs(65);
 
+/// How long `work.review.pr` may take: several reviewers read the change one
+/// after the other, so it gets the longest wait any op may have.
+pub const PR_REVIEW_TIMEOUT: Duration = MAX_ADVERTISED_TIMEOUT;
+
 /// The built-in deadline for one profile-worker operation, used only when the
 /// sidecar's `hello` does not advertise one for it (see [`advertised_timeout`]).
 /// The one fallback table: a caller does
@@ -82,6 +86,7 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.review.pr" => PR_REVIEW_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }
@@ -2455,10 +2460,11 @@ const HOSTED_OPS: [&str; 2] = [OP_SERVE_STATUS, OP_SERVE_STOP_ALL];
 
 /// Ops whose answer depends on the model the server was started with.
 #[cfg(unix)]
-const MODEL_BOUND_OPS: [&str; 3] = [
+const MODEL_BOUND_OPS: [&str; 4] = [
     "work.enhancements.generate",
     "work.enhancements.refine",
     "work.assist.complete",
+    "work.review.pr",
 ];
 
 /// How the profile worker came to ask for a hosted server.
@@ -3407,6 +3413,7 @@ fn missing_op_message(op: &str) -> String {
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
+        "work.review.pr" => "pull request reviews",
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
@@ -3707,6 +3714,7 @@ impl ProfileConnection {
                 | "work.scan.cancel"
                 | "work.tasks.suggest"
                 | "work.tasks.organize"
+                | "work.review.pr"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),
@@ -5145,6 +5153,27 @@ done
             .get_envs()
             .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV
                 && value == Some(bin.as_os_str())));
+    }
+
+    /// Closed before the call, so an allowed op stops at "shutting down" and
+    /// one that is not allowed is refused before that.
+    #[test]
+    fn a_pull_request_review_is_an_allowed_profile_op_with_time_to_finish() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let connection = ProfileConnection::new(dir.path().join("profile.sqlite"), None).unwrap();
+        assert!(connection.shutdown());
+        let refused = |op: &str| connection.call(op, serde_json::json!({})).unwrap_err();
+        assert!(matches!(
+            refused("work.review.pr"),
+            HarnessError::Unavailable(_)
+        ));
+        assert!(matches!(
+            refused("work.review.other"),
+            HarnessError::Protocol(_)
+        ));
+        assert_eq!(op_deadline("work.review.pr"), PR_REVIEW_TIMEOUT);
+        assert!(missing_op_message("work.review.pr")
+            .contains("Update Manvi to use pull request reviews"));
     }
 
     /// The harness runs a model-driven tool loop in a repository the user may

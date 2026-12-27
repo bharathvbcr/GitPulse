@@ -72,7 +72,7 @@ pub enum AiReviewSeverity {
 impl AiReviewSeverity {
     /// The severity a model meant. An unknown word is `Medium`: neither
     /// dropped to the bottom of the list nor raised above what was named.
-    fn read(raw: &str) -> Self {
+    pub(crate) fn read(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "critical" | "blocker" => Self::Critical,
             "high" | "error" | "major" => Self::High,
@@ -424,7 +424,7 @@ fn read_finding(item: &Value) -> Option<AiReviewFinding> {
 }
 
 /// One line of model text: hidden characters gone, whitespace collapsed.
-fn line(value: Option<&Value>, max: usize) -> String {
+pub(crate) fn line(value: Option<&Value>, max: usize) -> String {
     let raw = value.and_then(Value::as_str).unwrap_or("");
     let words: Vec<&str> = raw.split_whitespace().collect();
     // `display_safe` drops whitespace with the control characters, so each
@@ -438,7 +438,7 @@ fn line(value: Option<&Value>, max: usize) -> String {
 }
 
 /// Several lines of model text, indentation kept.
-fn block(value: Option<&Value>, max: usize) -> String {
+pub(crate) fn block(value: Option<&Value>, max: usize) -> String {
     let raw = value.and_then(Value::as_str).unwrap_or("");
     let cleaned: String = raw
         .chars()

@@ -2834,6 +2834,14 @@ pub struct ToolConfig {
         skip_serializing_if = "AgentStartSettings::is_default"
     )]
     pub agent_starts: AgentStartSettings,
+    /// Whether pull requests offer a review by Manvi, which sends their changes
+    /// to a model. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub manvi_pr_review: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3135,6 +3143,7 @@ impl Default for ToolConfig {
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
             agent_starts: AgentStartSettings::default(),
+            manvi_pr_review: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -5414,6 +5423,9 @@ pub fn save_confirmed_from(
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
+            if next.manvi_pr_review == base.manvi_pr_review {
+                next.manvi_pr_review = own.manvi_pr_review;
+            }
         }
         next.ai_review_ended_runs = own
             .as_ref()
@@ -5942,6 +5954,12 @@ pub fn cursor_command_gate_shown() -> Option<bool> {
         Ok(cfg) => Some(cfg.cursor_command_gate),
         Err(_) => cursor_command_gate().then_some(true),
     }
+}
+
+/// Whether pull requests may be sent to Manvi for a review. A file that cannot
+/// be read is "no".
+pub fn manvi_pr_review() -> bool {
+    load().is_ok_and(|cfg| cfg.manvi_pr_review)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7209,6 +7227,30 @@ mod tests {
                 review_gate_enabled("/repo/.git").unwrap(),
                 "cleared to the default"
             );
+        });
+    }
+
+    #[test]
+    fn pull_request_reviews_by_manvi_are_on_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!manvi_pr_review());
+            for (raw, on) in [
+                (r#"{"version":1,"manvi_pr_review":true}"#, true),
+                (r#"{"version":1,"manvi_pr_review":"yes"}"#, false),
+                (r#"{"version":1,"manvi_pr_review":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(manvi_pr_review(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"manvi_pr_review":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(load().unwrap().cursor_command_gate);
+            assert!(!manvi_pr_review(), "an old copy turned it on");
         });
     }
 

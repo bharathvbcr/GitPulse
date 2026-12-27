@@ -747,6 +747,15 @@ fn scan_turn_for_secrets(turn: &Turn, destination: &str) -> Result<(), CommandEr
     let mut tally = crate::leak_scan::Tally::default();
     tally.scan_blob("system prompt", turn.system.as_bytes());
     tally.scan_blob("prompt", turn.user.as_bytes());
+    refuse_secrets(&tally, destination)
+}
+
+/// The refusal for `tally`, when it found anything, of a request that would
+/// have gone to `destination`.
+pub(crate) fn refuse_secrets(
+    tally: &crate::leak_scan::Tally,
+    destination: &str,
+) -> Result<(), CommandError> {
     if tally.hits_total == 0 {
         return Ok(());
     }
@@ -761,7 +770,9 @@ fn scan_turn_for_secrets(turn: &Turn, destination: &str) -> Result<(), CommandEr
     for hit in tally.hits.iter().take(NAMED_PROMPT_SECRET_HITS) {
         message.push_str(&format!(
             "\n  {} at {} line {}",
-            hit.rule, hit.path, hit.line
+            hit.rule,
+            crate::ledger::redact::full_text(&hit.path),
+            hit.line
         ));
     }
     let unnamed = tally
@@ -776,7 +787,7 @@ fn scan_turn_for_secrets(turn: &Turn, destination: &str) -> Result<(), CommandEr
     let hits: Vec<Value> = tally
         .hits
         .iter()
-        .map(|hit| serde_json::json!({ "rule": hit.rule, "path": hit.path, "line": hit.line }))
+        .map(|hit| serde_json::json!({ "rule": hit.rule, "path": crate::ledger::redact::full_text(&hit.path), "line": hit.line }))
         .collect();
     let detail = serde_json::json!({
         "gate": "ai_prompt",

@@ -188,6 +188,7 @@
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
   import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
+  import ManviPrReviewSetting from "./ManviPrReviewSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -2538,7 +2539,7 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools", "manvi-pr-review"])}>
                   <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
                     <h4 class="gp-label">
                       External CLIs
@@ -2563,6 +2564,9 @@
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>
+                  </div>
+                  <div data-setting="manvi-pr-review" hidden={!shown("manvi-pr-review")}>
+                    <ManviPrReviewSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>

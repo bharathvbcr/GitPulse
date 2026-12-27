@@ -139,7 +139,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin", "cursor-command-gate"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools", "manvi-pr-review"] },
 
   { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },
   { section: "integrations", label: "Issue trackers", settings: ["integration-linear", "integration-jira"] },

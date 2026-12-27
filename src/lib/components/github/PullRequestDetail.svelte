@@ -103,6 +103,7 @@
   import PullRequestByline from "./PullRequestByline.svelte";
   import ReviewThreadCard from "./ReviewThreadCard.svelte";
   import AiReviewPanel from "../AiReviewPanel.svelte";
+  import ManviReviewSection from "./ManviReviewSection.svelte";
   import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
@@ -1767,6 +1768,7 @@
           target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
           subject={`#${number}`}
         />
+        <ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />
       {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
