@@ -211,7 +211,8 @@ describe("the CodeQL ignore list", () => {
     }
     expect(shipped).toEqual([]);
     expect([...ignored].filter((file) => !isCrateTarget(file, "tests") && !declared.has(file))).toEqual([]);
-  });
+    // It reads every Rust file twice: about four seconds on an idle machine.
+  }, 30_000);
 });
 
 describe("the module reader behind that check", () => {
