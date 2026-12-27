@@ -783,9 +783,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What is known about the repositories `roots` are in, read again when it is old or a
-/// repository has changed.
-///
 /// Whether Windows reads `path` differently in the plain spelling than behind `\\?\`: a
 /// name that ends in a dot or a space loses it there, and a device's name is the device,
 /// with whatever extension. Saying so too often only remembers a root under its own name.
@@ -810,6 +807,9 @@ pub(super) fn only_verbatim(path: &str) -> bool {
     })
 }
 
+/// What is known about the repositories `roots` are in, read again when it is old or a
+/// repository has changed.
+///
 /// Remembered by where the system finds the roots now, not by how they are written: a link
 /// on the way, or a `..` behind one, can lead elsewhere the next time. One that is gone is
 /// remembered as it is written, so both are put in the plain spelling, unless that one
