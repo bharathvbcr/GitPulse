@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-26: import reads Sublime Merge
+
+- Waylode's import also lists Sublime Merge's recent and open repositories. "Import from other tools" stays ✅ †; its note names the seventh source.
+- P2 stays open for Tower, Fork, Conductor, T3 Code and Orca.
+
 ## 2026-12-26: import reads GitHub Desktop
 
 - Waylode's import also lists GitHub Desktop's repositories. "Import from other tools" stays ✅ †; its note names the sixth source.
