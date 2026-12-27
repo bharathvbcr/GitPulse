@@ -13,6 +13,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **MCP servers and plugins in Mavi.** `/mcp` opens a panel with the servers a Claude
+  Code thread reported, their status and errors, and the ones the repository declares.
+  **Settings → Agents → Reconnect MCP servers from Mavi**, off by default, lets it
+  reconnect a server or reload plugins in the running agent.
+- **Your own commands in Mavi's `/` menu.** The menu is now grouped and says where each
+  entry comes from. **Settings → Agents → List your own commands and skills in Mavi**,
+  off by default, adds the ones in your home folder's `.claude`.
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,
