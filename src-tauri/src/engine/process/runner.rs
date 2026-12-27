@@ -623,6 +623,16 @@ pub(super) fn next_poll_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(POLL_BACKOFF_MAX)
 }
 
+/// The step the poll loop starts at: [`POLL_BACKOFF_START`], or the one a
+/// test set for this thread (`with_first_poll_step`).
+fn first_poll_step() -> Duration {
+    #[cfg(test)]
+    if let Some(step) = FIRST_POLL_STEP.get() {
+        return step;
+    }
+    POLL_BACKOFF_START
+}
+
 /// Waits up to `limit` for `child` to exit, returning as soon as it has.
 ///
 /// The poll loop's Windows wait. Unix waits on the child's pipes, which close
@@ -1285,6 +1295,22 @@ thread_local! {
     #[cfg(test)]
     static FORCED_FAILURE_ARG: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The first step of the poll loop, for [`with_first_poll_step`].
+    #[cfg(test)]
+    static FIRST_POLL_STEP: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Every run on this thread inside `body` starts its poll loop at `step`
+/// instead of [`POLL_BACKOFF_START`]. With a step far longer than the child
+/// lives, a loop that sleeps its step out and one that wakes at the exit are
+/// told apart by the step, not by milliseconds. Later steps are the normal
+/// ones: [`next_poll_backoff`] caps them.
+#[cfg(test)]
+pub(super) fn with_first_poll_step<T>(step: Duration, body: impl FnOnce() -> T) -> T {
+    let _restore = std::mem::DropGuard::new(FIRST_POLL_STEP.replace(Some(step)), |prev| {
+        FIRST_POLL_STEP.set(prev);
+    });
+    body()
 }
 
 /// Child processes on this thread that produced no answer at all: refused or
@@ -1918,7 +1944,7 @@ fn run_admitted_inner(
         }
     };
 
-    let mut backoff = POLL_BACKOFF_START;
+    let mut backoff = first_poll_step();
     #[cfg(unix)]
     let mut pipes_closed = false;
     let mut cursors = [0; 2];

@@ -1578,6 +1578,73 @@ fn the_ramp_starts_again_once_when_the_last_pipe_closes() {
     );
 }
 
+/// The runner itself waits for the child, not for its poll step. Its first
+/// step is made far longer than the child lives: a loop that sleeps the step
+/// out returns late, and one that polls on a fixed interval polls many times.
+/// Neither depends on what starting a process costs, which on Windows is as
+/// much as the 15 ms interval this keeps out.
+#[test]
+fn a_run_ends_when_its_child_does_not_when_its_poll_step_does() {
+    use std::cell::Cell;
+    struct CountsPolls<'a>(&'a Cell<u32>);
+    impl ProcessObserver for CountsPolls<'_> {
+        fn cancelled(&self) -> bool {
+            self.0.set(self.0.get() + 1);
+            false
+        }
+    }
+    // A child of about two seconds: some 130 polls at a fixed 15 ms.
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut child = Command::new("sleep");
+        child.arg("2");
+        child
+    };
+    // Windows' own ping by its path: three echoes, a second apart.
+    #[cfg(windows)]
+    let mut child = {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let mut child = Command::new(Path::new(&root).join("System32").join("PING.EXE"));
+        child.args(["-n", "3", "127.0.0.1"]);
+        child
+    };
+    let step = crate::test_support::coverage_relaxed(Duration::from_secs(30));
+    let polls = Cell::new(0);
+    let started = Instant::now();
+    let run = super::runner::with_first_poll_step(step, || {
+        super::runner::run_admitted(
+            &mut child,
+            "two seconds",
+            RunOptions::new(step + Duration::from_secs(60)),
+            None,
+            MAX_OUTPUT_BYTES,
+            &mut CountsPolls(&polls),
+            spawn_gate(),
+            // The gate asks the observer too while a start queues.
+            &|| polls.set(0),
+        )
+    })
+    .expect("the child runs");
+    let took = started.elapsed();
+    let polls = polls.get();
+    assert!(run.success, "the child failed: {}", run.status_code);
+    assert!(
+        polls >= 2,
+        "the child was gone at the first poll, so no wait was tested"
+    );
+    assert!(
+        took < step / 2,
+        "the run took {took:?}: it slept out its {step:?} step after the child had exited"
+    );
+    // One wait, which the exit ends. Unix may add some: the two pipes close one
+    // after the other, and on a loaded host well before the child can be reaped.
+    assert!(
+        polls < 40,
+        "{polls} polls while one child ran: the loop polls on a fixed interval \
+         instead of waiting for the child"
+    );
+}
+
 #[test]
 fn reaching_the_ceiling_costs_a_bounded_number_of_polls() {
     // The whole ramp must be cheap: if getting to the ceiling took
