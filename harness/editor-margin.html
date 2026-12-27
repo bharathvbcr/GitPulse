@@ -232,7 +232,9 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   button("Show file before this change", card()).click();
   await until(() => shown() === 19, "the version before the blamed change");
   check("a blamed line leads to the file before that change, in the file's history", () => Boolean(panel()) && /^Version 42 of/.test(label()), label);
-  await until(() => !card(), "the card goes"); await wait(150);
+  await cardGone("the card goes");
+  // The list takes the keyboard once its commits are read and drawn.
+  await until(() => document.activeElement.closest("[data-history-stop]"), "the keyboard in the list of commits");
   check("the keyboard goes with it, to the commits", () => Boolean(document.activeElement.closest("[data-history-stop]")), () => document.activeElement.outerHTML.slice(0, 120));
   check("and the card does not stay over it", () => !card());
   check("read under the name the file had then", () => calls.filter(([cmd, args]) => cmd === "cmd_get_file_blob" && args.commitId === id(19)).every(([, args]) => args.filePath === oldName));
@@ -281,8 +283,10 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   await until(() => /1 error/.test(guardPanel().textContent) && !button("Move { up", guardPanel()).disabled, "the finding returns");
   await typeAt(area(), 0, "// top\n");
   check("a fix made for older text can't be pressed", () => button("Move { up", guardPanel()).disabled);
-  area().scrollTop = 0; await wait(80);
-  check("marks follow the text as it is typed", () => names().some(name => name.startsWith("Added line 1")), names);
+  area().scrollTop = 0;
+  // Only marks near the view are drawn, and the view follows the scroll a frame later.
+  const atTop = () => names().some(name => name.startsWith("Added line 1")); await until(atTop, "the marks at the top");
+  check("marks follow the text as it is typed", atTop, names);
   await until(() => !button("Move { up", guardPanel()).disabled, "checked again");
   button("Turn checks off", guardPanel()).click(); await wait(80);
   check("the checks can be turned off, and say so", () => /Language checks are off/.test(guardPanel().textContent) && localStorage.getItem("waylode.editor.languageGuards") === "off");
