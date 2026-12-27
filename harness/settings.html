@@ -524,12 +524,14 @@
           if (cmd === "cmd_manvi_steward_status" || cmd === "cmd_manvi_steward_save" || cmd === "cmd_manvi_steward_set_repo" || cmd === "cmd_manvi_steward_run_now") {
             if (!window.__gpSteward) {
               window.__gpSteward = {
-                settings: { enabled: true, interval_secs: 180, message_agents: true, slow_critical: true, clean_critical: true, clean_retention_days: 3, repositories: {} },
+                settings: { enabled: true, interval_secs: 180, message_agents: true, slow_critical: true, clean_critical: true, clean_retention_days: 3, claude_allowed: false, repositories: {} },
+                byDefault: false,
                 runs: 0,
               };
             }
             if (cmd === "cmd_manvi_steward_save" && args?.settings) {
-              window.__gpSteward.settings = structuredClone(args.settings);
+              const kept = args.claudeAnswer ?? window.__gpSteward.settings.claude_allowed;
+              window.__gpSteward.settings = { ...structuredClone(args.settings), claude_allowed: kept };
             }
             if (cmd === "cmd_manvi_steward_set_repo" && args?.repoPath) {
               const key = `${args.repoPath}/.git`;
@@ -556,10 +558,11 @@
               repo_common_dir: common,
               env_override: null,
               env_forced: null,
-              manvi_state: "ready",
+              manvi_state: window.__gpSteward.byDefault && !s.claude_allowed ? "needs_consent" : "ready",
               manvi_mode: "cloud",
               manvi_model: "claude-sonnet-4-6",
               manvi_detail: "Claude API via Manvi",
+              claude_by_default: window.__gpSteward.byDefault,
               running: false,
               critical_throttle_active: false,
               throttled_count: 0,
@@ -1200,7 +1203,24 @@
           check("changing the steward interval persists interval_secs to cmd_manvi_steward_save", window.__gpSteward?.settings?.interval_secs === 300 && stewardIntervalFive.getAttribute("aria-pressed") === "true");
           stewardRunBtn.click();
           await until(() => window.__gpSteward?.runs === 1 && stewardCard.textContent.includes("Host load and storage are clear") && !stewardRunBtn.disabled);
-          check("Run check on the steward card invokes cmd_manvi_steward_run_now and renders the latest check", window.__gpSteward?.runs === 1 && stewardCard.textContent.includes("Host load and storage are clear"));
+          // Claude as Manvi's default: nothing is allowed until the button is pressed.
+          const allowClaude = () => stewardCard.querySelector('[data-testid="manvi-steward-allow-claude"]');
+          const claudeSwitch = () => stewardCard.querySelector('[role="switch"][aria-label="Let the steward use Claude"]');
+          check("the steward does not ask about a model the person chose", !allowClaude() && !claudeSwitch());
+          window.__gpSteward.byDefault = true;
+          stewardRunBtn.click();
+          await until(() => allowClaude() && !allowClaude().disabled);
+          check("the steward asks before it uses Claude by default", window.__gpSteward.settings.claude_allowed === false && claudeSwitch()?.getAttribute("aria-checked") === "false");
+          allowClaude().click();
+          await until(() => !allowClaude() && !stewardRunBtn.disabled);
+          check("Allow Claude saves the yes and stops asking", window.__gpSteward.settings.claude_allowed === true && window.__gpSteward.settings.interval_secs === 300 && claudeSwitch()?.getAttribute("aria-checked") === "true");
+          claudeSwitch().click();
+          await until(() => allowClaude() && !allowClaude().disabled);
+          check("turning the switch off takes the yes back", window.__gpSteward.settings.claude_allowed === false);
+          window.__gpSteward.byDefault = false;
+          stewardRunBtn.click();
+          await until(() => !allowClaude() && !stewardRunBtn.disabled);
+          check("Run check on the steward card invokes cmd_manvi_steward_run_now and renders the latest check", window.__gpSteward?.runs === 3 && stewardCard.textContent.includes("Host load and storage are clear"));
 
           tab("appearance").click();
           await wait(60);

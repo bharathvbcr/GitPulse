@@ -32,6 +32,8 @@ export interface ManviStewardSettings {
   slow_critical: boolean;
   clean_critical: boolean;
   clean_retention_days: number;
+  /** The person's yes to Claude when it is only Manvi's built-in default. */
+  claude_allowed: boolean;
   repositories: Record<string, RepoStewardOverride>;
 }
 
@@ -78,6 +80,8 @@ export interface ManviStewardStatus {
   manvi_mode: string;
   manvi_model: string;
   manvi_detail: string;
+  /** Claude is only Manvi's built-in default, so `settings.claude_allowed` decides. */
+  claude_by_default: boolean;
   running: boolean;
   critical_throttle_active: boolean;
   throttled_count: number;

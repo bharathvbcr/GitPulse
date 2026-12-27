@@ -2231,6 +2231,12 @@ pub struct ManviStewardSettings {
     pub clean_critical: bool,
     #[serde(default = "steward_default_retention_days")]
     pub clean_retention_days: u32,
+    /// Whether the steward may use Claude when Manvi is on its built-in cloud
+    /// default, which nobody chose. Off until a person allows it. It covers the
+    /// machine, not one repository, and is not asked for once `manvi use` names
+    /// a model: that is the person's own choice.
+    #[serde(default = "steward_default_false")]
+    pub claude_allowed: bool,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, RepoStewardOverride>,
     /// Unknown keys from newer builds, preserved across round-trips.
@@ -2247,6 +2253,7 @@ impl Default for ManviStewardSettings {
             slow_critical: false,
             clean_critical: false,
             clean_retention_days: STEWARD_DEFAULT_RETENTION_DAYS,
+            claude_allowed: false,
             repositories: std::collections::BTreeMap::new(),
             extra: serde_json::Map::new(),
         }
@@ -2368,6 +2375,7 @@ impl ManviStewardSettings {
             "clean_retention_days",
             &mut settings.clean_retention_days,
         );
+        field(object, "claude_allowed", &mut settings.claude_allowed);
         if let Some(repos_val) = object.get("repositories") {
             match repos_val.as_object() {
                 Some(repos_map) => {
@@ -2411,6 +2419,7 @@ impl ManviStewardSettings {
                     | "slow_critical"
                     | "clean_critical"
                     | "clean_retention_days"
+                    | "claude_allowed"
                     | "repositories"
             ) {
                 settings.extra.insert(k.clone(), v.clone());
@@ -5156,7 +5165,9 @@ fn confirm_executable_changes(
 ///
 /// The page sends back a whole config it may have read a while ago, so the
 /// `browser` block stays as it is on disk: only [`save_browser_settings`]
-/// changes it, and an old copy cannot lift the limit.
+/// changes it, and an old copy cannot lift the limit. The person's yes to Claude
+/// for the steward is kept the same way: only [`set_manvi_steward_settings`]
+/// records an answer.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -5188,6 +5199,9 @@ pub fn save_confirmed_from(
             let own = own.as_ref().map_err(Clone::clone)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
+        next.manvi_steward.claude_allowed = own
+            .as_ref()
+            .is_ok_and(|cfg| cfg.manvi_steward.claude_allowed);
         next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
         Ok(())
     })
@@ -6200,11 +6214,22 @@ pub fn manvi_steward_settings_in(dir: &Path) -> ManviStewardSettings {
 
 /// Saves validated [`ManviStewardSettings`], sanitizing intervals, retention
 /// bounds, and repository override entries.
-pub fn set_manvi_steward_settings(next: ManviStewardSettings) -> Result<(), String> {
+///
+/// `claude_answer` is the person's answer about Claude, when this save is one.
+/// `next.claude_allowed` is not read: a window that has not heard that the yes
+/// was taken back would otherwise put it back with any other change.
+pub fn set_manvi_steward_settings(
+    next: ManviStewardSettings,
+    claude_answer: Option<bool>,
+) -> Result<(), String> {
     next.validate()?;
     let clean = next.sanitized();
     update(|cfg| {
-        cfg.manvi_steward = clean;
+        let claude_allowed = claude_answer.unwrap_or(cfg.manvi_steward.claude_allowed);
+        cfg.manvi_steward = ManviStewardSettings {
+            claude_allowed,
+            ..clean
+        };
         Ok(())
     })
 }
@@ -9302,35 +9327,44 @@ mod model_setting_tests {
             assert_eq!(manvi_steward_settings(), ManviStewardSettings::default());
 
             // Saving defaults leaves `manvi_steward` absent from tools.json.
-            set_manvi_steward_settings(ManviStewardSettings::default()).unwrap();
+            set_manvi_steward_settings(ManviStewardSettings::default(), None).unwrap();
             let raw: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert!(raw.get("manvi_steward").is_none());
 
             // Reject invalid intervals, retentions, and relative repo keys.
-            assert!(set_manvi_steward_settings(ManviStewardSettings {
-                interval_secs: 10,
-                ..ManviStewardSettings::default()
-            })
+            assert!(set_manvi_steward_settings(
+                ManviStewardSettings {
+                    interval_secs: 10,
+                    ..ManviStewardSettings::default()
+                },
+                None
+            )
             .is_err());
-            assert!(set_manvi_steward_settings(ManviStewardSettings {
-                clean_retention_days: 2,
-                ..ManviStewardSettings::default()
-            })
+            assert!(set_manvi_steward_settings(
+                ManviStewardSettings {
+                    clean_retention_days: 2,
+                    ..ManviStewardSettings::default()
+                },
+                None
+            )
             .is_err());
             assert!(set_manvi_steward_repo_override("relative/.git", None).is_err());
 
             // Save custom global settings + per-repository override ("glocal").
-            set_manvi_steward_settings(ManviStewardSettings {
-                enabled: true,
-                interval_secs: 300,
-                message_agents: true,
-                slow_critical: true,
-                clean_critical: false,
-                clean_retention_days: 14,
-                repositories: std::collections::BTreeMap::new(),
-                ..Default::default()
-            })
+            set_manvi_steward_settings(
+                ManviStewardSettings {
+                    enabled: true,
+                    interval_secs: 300,
+                    message_agents: true,
+                    slow_critical: true,
+                    clean_critical: false,
+                    clean_retention_days: 14,
+                    repositories: std::collections::BTreeMap::new(),
+                    ..Default::default()
+                },
+                None,
+            )
             .unwrap();
             let updated = set_manvi_steward_repo_override(
                 alpha,
@@ -9417,6 +9451,7 @@ mod model_setting_tests {
         assert!(defaults.enabled && defaults.message_agents);
         assert!(!defaults.clean_critical, "deleting build caches is opt-in");
         assert!(!defaults.slow_critical, "slowing agents is opt-in");
+        assert!(!defaults.claude_allowed, "using Claude is opt-in");
         // A settings file that never named them reads the same defaults.
         let unnamed =
             ManviStewardSettings::from_stored(serde_json::json!({ "interval_secs": 300 }));
@@ -9427,6 +9462,51 @@ mod model_setting_tests {
             "slow_critical": true
         }));
         assert!(chosen.clean_critical && chosen.slow_critical);
+    }
+
+    #[test]
+    fn the_steward_may_use_claude_only_after_a_saved_yes() {
+        for stored in [
+            serde_json::json!({ "enabled": true, "message_agents": true }),
+            serde_json::json!({ "claude_allowed": "true" }),
+            serde_json::json!({ "claude_allowed": 1 }),
+            serde_json::json!({ "claude_allowed": null }),
+        ] {
+            assert!(
+                !ManviStewardSettings::from_stored(stored.clone()).claude_allowed,
+                "{stored}"
+            );
+        }
+        with_temp_config(|_| {
+            let with = |claude_allowed| ManviStewardSettings {
+                claude_allowed,
+                ..ManviStewardSettings::default()
+            };
+            let saved = || manvi_steward_settings().claude_allowed;
+            set_manvi_steward_settings(with(true), None).unwrap();
+            assert!(!saved(), "another setting's save is not an answer");
+            set_manvi_steward_settings(with(false), Some(true)).unwrap();
+            assert!(saved());
+            assert!(manvi_steward_settings().extra.is_empty());
+            set_manvi_steward_settings(with(false), None).unwrap();
+            assert!(saved(), "another setting's save does not take the yes back");
+            set_manvi_steward_settings(with(true), Some(false)).unwrap();
+            // A window that still shows the old yes saves something else.
+            set_manvi_steward_settings(with(true), None).unwrap();
+            assert!(!saved(), "a withdrawn yes stays withdrawn");
+
+            // Nor can a page that sends back the whole config it read before.
+            let mut stale = load().unwrap();
+            stale.manvi_steward.claude_allowed = true;
+            for base in [None, Some(stale.clone())] {
+                save_confirmed_from(&stale, base.as_ref(), &|_, _| true).unwrap();
+                assert!(!saved(), "an old whole config is not an answer");
+            }
+            set_manvi_steward_settings(with(false), Some(true)).unwrap();
+            stale.manvi_steward.claude_allowed = false;
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            assert!(saved(), "nor does it take a yes back");
+        });
     }
 
     #[test]
@@ -9457,7 +9537,7 @@ mod model_setting_tests {
             );
         }
         with_temp_config(|_| {
-            set_manvi_steward_settings(ManviStewardSettings::default()).unwrap();
+            set_manvi_steward_settings(ManviStewardSettings::default(), None).unwrap();
             assert_eq!(manvi_steward_settings().clean_retention_days, 3);
         });
     }

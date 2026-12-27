@@ -332,6 +332,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **The Manvi system steward asks before it uses Claude.** A Claude account or key on
+  this machine used to be enough for it to send memory, processor and disk figures to
+  Claude while the machine was under load. Now it sends nothing until you press
+  **Allow Claude** in **Settings → Agents → Manvi system steward**, and your agents get
+  its built-in message instead. If you chose Claude for Manvi yourself, nothing changes.
 - **Searching files in the palette no longer stalls typing in large repositories.**
   Files are ranked in native code on another thread instead of in the window, and the
   list is prepared before you open the palette. Text typed with no prefix now
@@ -532,11 +537,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   now prints at most a screen of repeats for each sequence, and cuts scroll, line and
   tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
 - **The privacy notice names every known use of the network that is on by default.** It listed
-  two things and left out four: the pull requests, issues, workflow runs and releases
+  two things and left out three: the pull requests, issues, workflow runs and releases
   the Work view reads from GitHub; the dependency audit that starts when Health is
-  open; CI watch; and the Manvi system steward, which sends memory, processor and
-  disk figures to Claude while the machine is under load, if Manvi has a Claude
-  account or key to use. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  open; and CI watch. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
   where to turn it off. The Work view's reads have no setting for that, and the notice
   says so.
 - **The terminal dock no longer looks clear after an overlap check that stopped short.**
