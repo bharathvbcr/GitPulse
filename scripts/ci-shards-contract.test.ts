@@ -130,6 +130,10 @@ export function linuxBuildProblems(workflows: Record<string, string>): string[] 
           if (!build) continue;
           if (!room) problems.push(`${where}: builds src-tauri's tests on Linux without ${BUILD_SCRIPT} before it`);
           if (build === "lib") {
+            // One compile job holds rustc to one code generation thread.
+            if (scripted && always && env.get("CARGO_BUILD_JOBS") !== "1" && !/\bCARGO_BUILD_JOBS=1\b/.test(command)) {
+              problems.push(`${where}: builds the library's unit tests with more than one compile job`);
+            }
             if (scripted && always) libFirst ??= env;
           } else if (!libFirst) {
             problems.push(`${where}: builds the suite before the library's unit tests were built on their own (--lib)`);
@@ -501,6 +505,12 @@ describe("Linux builds of src-tauri's tests", () => {
       has(broken(file, libStep, "\n"), "before the library's unit tests");
     }
   });
+  it("rejects a unit test build with more than one compile job", () => {
+    const crowded = expect.arrayContaining([expect.stringContaining("unit tests with more than one compile job")]);
+    for (const file of ["ci.yml", "release.yml", "test-parallel.yml", "manvi-compat.yml", "coverage.yml"]) {
+      expect(broken(file, /CARGO_BUILD_JOBS(: "|=)1\b/g, "CARGO_BUILD_JOBS$14"), file).toEqual(crowded);
+    }
+  });
   it("rejects a new Linux job with a full test build", () => {
     const added = (run: string) =>
       linuxBuildProblems({
@@ -551,7 +561,7 @@ describe("Linux builds of src-tauri's tests", () => {
   });
   it("rejects coverage without its swap", () => {
     has(broken("coverage.yml", /\n      - name: Make Room in Memory for the Library's Test Build\n        run: [^\n]*\n/, "\n").concat(
-      broken("coverage.yml", /bash scripts\/ci-linux-rust-build\.sh (?=cargo llvm-cov)/, ""),
+      broken("coverage.yml", /bash scripts\/ci-linux-rust-build\.sh (?=cargo llvm-cov[^\n]*--lib )/, ""),
     ), "before the library's unit tests");
   });
 });
