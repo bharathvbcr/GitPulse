@@ -22,7 +22,7 @@
    * column, the customize popover and the end-agent dialog stay with the page
    * (`MaviView`), which points them at the focused pane.
    */
-  import { onMount, tick, type Snippet } from "svelte";
+  import { onMount, tick, untrack, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import Columns2 from "@lucide/svelte/icons/columns-2";
@@ -79,6 +79,7 @@
   import MaviUsageLimit from "./MaviUsageLimit.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviMcpStatus from "./MaviMcpStatus.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -671,6 +672,18 @@
     timelineRef.openFind();
   }
 
+  // The message search opened this thread: its find field starts on the words,
+  // once, when the conversation is there to look in.
+  $effect(() => {
+    const find = maviStore.pendingFind;
+    if (!find || !focused || showNew || find.key !== record?.key || !timelineRef) return;
+    const timeline = timelineRef;
+    untrack(() => {
+      maviStore.pendingFind = null;
+      timeline.openFind(find.query);
+    });
+  });
+
   onMount(() => {
     document.addEventListener("keydown", onFindChord);
     return () => document.removeEventListener("keydown", onFindChord);
@@ -842,6 +855,7 @@
           >
             <Search size={14} aria-hidden="true" />
           </button>
+          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus servers={thread.mcpServers} />{/if}
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button

@@ -37,6 +37,7 @@ pub mod codex;
 pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
+pub mod message_search;
 pub mod session;
 mod spend_gate;
 pub mod ssh;
@@ -140,6 +141,8 @@ pub struct MaviState {
     closing: Arc<AtomicBool>,
     /// The threads these threads handed work to.
     delegates: Arc<delegate::Registry>,
+    /// Counts the message searches: a newer one ends the one before it.
+    searches: Arc<AtomicU64>,
 }
 
 impl crate::workbench::ci_watch::MaviThreads for MaviState {
@@ -1967,6 +1970,18 @@ fn load_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
 #[tauri::command(async)]
 pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
     off_thread(move || load_history(request)).await
+}
+
+/// Looks for words in the saved messages of local Claude Code threads. Reads
+/// only what [`cmd_mavi_history`] reads, and like it is not gated on repository
+/// trust: no agent and no git runs, and nothing is written.
+#[tauri::command(async)]
+pub async fn cmd_mavi_search_messages(
+    state: tauri::State<'_, MaviState>,
+    request: message_search::MessageSearchRequest,
+) -> Result<message_search::MaviMessageSearch, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || message_search::search(request, &state.searches)).await
 }
 
 /// Whether a conversation can be resumed in `repo_path`: its transcript is

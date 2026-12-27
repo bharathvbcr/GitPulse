@@ -65,6 +65,18 @@ describe("an allowed edit, then a background command (live stream)", () => {
 });
 
 describe("what the agent says it offers", () => {
+  it("keeps the MCP servers an init lists, and only well-formed ones", () => {
+    const thread = emptyThread();
+    expect(thread.mcpServers).toEqual([]);
+    const init = (servers: unknown) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", mcp_servers: servers }));
+    init([{ name: "devmap", status: "connected" }, { name: "x" }, null, "y"]);
+    expect(thread.mcpServers).toEqual([{ name: "devmap", status: "connected" }]);
+    applyLine(thread, JSON.stringify({ type: "system", subtype: "init" }));
+    expect(thread.mcpServers).toHaveLength(1);
+    init([]);
+    expect(thread.mcpServers).toEqual([]);
+  });
+
   it("keeps the names from its last turn, and only names", () => {
     const thread = emptyThread();
     const init = (extra: object) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", ...extra }));

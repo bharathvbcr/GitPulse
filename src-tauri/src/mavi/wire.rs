@@ -1423,6 +1423,28 @@ const MAX_PATCH_HUNKS: usize = 64;
 /// and the longest name among them.
 const MAX_COMMAND_NAMES: usize = 200;
 const MAX_COMMAND_NAME_BYTES: usize = 160;
+/// The most MCP servers an `init` lists, and characters of one's name and status.
+const MAX_MCP_SERVERS: usize = 64;
+const MAX_MCP_NAME_CHARS: usize = 160;
+const MAX_MCP_STATUS_CHARS: usize = 64;
+
+/// What the page shows of the MCP servers an `init` lists: names and statuses.
+fn slim_mcp_servers(servers: &[Value]) -> Vec<Value> {
+    let plain = |server: &Value, key: &str, max: usize| -> Option<String> {
+        let text = server.get(key)?.as_str()?;
+        Some(text.chars().filter(|c| !c.is_control()).take(max).collect())
+    };
+    servers
+        .iter()
+        .filter_map(|server| {
+            Some(json!({
+                "name": plain(server, "name", MAX_MCP_NAME_CHARS)?,
+                "status": plain(server, "status", MAX_MCP_STATUS_CHARS)?,
+            }))
+        })
+        .take(MAX_MCP_SERVERS)
+        .collect()
+}
 
 fn cut_text(text: &str, max: usize) -> Option<String> {
     if text.len() <= max {
@@ -1465,6 +1487,10 @@ pub(crate) fn slim(value: &mut Value) {
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
                 object.retain(|key, value| {
+                    if let ("mcp_servers", Value::Array(servers)) = (key.as_str(), &mut *value) {
+                        *servers = slim_mcp_servers(servers);
+                        return true;
+                    }
                     if let ("slash_commands" | "skills", Value::Array(names)) =
                         (key.as_str(), value)
                     {
@@ -1829,6 +1855,23 @@ mod tests {
         assert_eq!(kept.len(), MAX_COMMAND_NAMES);
         assert_eq!(kept[..2], [json!("deploy"), json!("c0")]);
         assert!(init.get("skills").is_none(), "not a list of names");
+
+        let mut servers = vec![
+            json!({"name":"wayl\node","status":"connected","url":"https://example.com"}),
+            json!({"name":"no status"}),
+            json!("devmap"),
+            json!({"name":"n".repeat(500),"status":"failed"}),
+        ];
+        servers.extend((0..100).map(|n| json!({"name":format!("s{n}"),"status":"pending"})));
+        let mut init = json!({"type":"system","subtype":"init","mcp_servers":servers});
+        slim(&mut init);
+        let kept = init["mcp_servers"].as_array().unwrap();
+        assert_eq!(kept.len(), MAX_MCP_SERVERS);
+        assert_eq!(kept[0], json!({"name":"waylode","status":"connected"}));
+        assert_eq!(
+            kept[1]["name"].as_str().map(str::len),
+            Some(MAX_MCP_NAME_CHARS)
+        );
 
         let big = "x".repeat(MAX_RESULT_TEXT * 2);
         let mut edit = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":big}]},

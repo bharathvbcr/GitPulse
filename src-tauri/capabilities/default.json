@@ -370,6 +370,7 @@
     "allow-cmd-mavi-events",
     "allow-cmd-mavi-file-diff",
     "allow-cmd-mavi-history",
+    "allow-cmd-mavi-search-messages",
     "allow-cmd-mavi-inspect-attachments",
     "allow-cmd-mavi-interrupt",
     "allow-cmd-mavi-schedule-resume",

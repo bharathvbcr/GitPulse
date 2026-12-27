@@ -279,6 +279,18 @@ read over ssh, so opening it connects to that host. When there is nothing to
 show, the thread says why (saved for another directory, not saved, or not
 readable; the last is tried again the next time the thread is opened).
 
+**Searching messages.** With six or more threads the list has a filter, and
+under what it finds **Search messages for "…"**. Nothing is read until you
+choose it. Conversations already loaded are searched in the app, whichever agent
+they belong to; the saved transcripts of your other local Claude Code threads
+are read with the bounds and redaction above (`cmd_mavi_search_messages`). Only
+your prompts and the agent's answers are searched, not tool output or thinking.
+A search shows the three newest matches of a thread, stops after five seconds or
+128 MiB, and says so when it stopped early. It keeps no index and writes
+nothing. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
+counted as not searched. Choosing a match opens the thread with its find field
+on the same words.
+
 A transcript shared into another thread, or given to the work summary, is cut
 at 24,000 characters. A longer one keeps its first message and its newest
 turns, and says that earlier turns were left out.

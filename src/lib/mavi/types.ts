@@ -110,6 +110,33 @@ export interface MaviConversationCheck {
   readonly root: string | null;
 }
 
+/** `MaviMessageHit` in mavi/message_search.rs: a match in what the person wrote or the agent answered. */
+export interface MaviMessageHit {
+  readonly key: string;
+  readonly turn: number;
+  /** `user` or `assistant`. */
+  readonly role: string;
+  /** When its turn was sent (Unix ms), when that is known. */
+  readonly at: number | null;
+  readonly before: string;
+  readonly matched: string;
+  readonly after: string;
+}
+
+/** `MaviUnreadThread` in mavi/message_search.rs. */
+export interface MaviUnreadThread {
+  readonly key: string;
+  readonly reason: string;
+}
+
+/** `MaviMessageSearch` in mavi/message_search.rs (`cmd_mavi_search_messages`). */
+export interface MaviMessageSearch {
+  readonly hits: MaviMessageHit[];
+  readonly searched: number;
+  readonly unread: MaviUnreadThread[];
+  readonly partial: boolean;
+}
+
 /** `MaviProjectCommand` in mavi/commands.rs: a command or skill the repository keeps for Claude Code. */
 export interface MaviProjectCommand {
   /** What is typed after the slash. */
@@ -190,6 +217,12 @@ export interface MaviAttachmentDraft {
   readonly previewDataUrl?: string | null;
   readonly dataBase64?: string | null;
   readonly warning?: string | null;
+}
+
+export interface MaviMcpServer {
+  readonly name: string;
+  /** The agent's own word: `connected`, `failed`, `needs-auth`, `pending`. */
+  readonly status: string;
 }
 
 export interface UserItem {
@@ -362,6 +395,8 @@ export interface ThreadState {
   /** Names Claude Code listed at its last turn, without the slash; the skills can be in both. */
   slashCommands: string[];
   skills: string[];
+  /** The MCP servers Claude Code listed at its last turn. */
+  mcpServers: MaviMcpServer[];
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
   /** The agent is compacting its context: it writes nothing until that is done. */

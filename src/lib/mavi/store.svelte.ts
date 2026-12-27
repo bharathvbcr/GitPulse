@@ -221,6 +221,8 @@ class MaviStore {
   /** Counts requests apart from the current one, which goes once it is taken. */
   #composeId = 0;
   errors = $state<Record<string, string>>({});
+  /** Words the pane showing `key` opens its find field on, once. */
+  pendingFind = $state<{ key: string; query: string } | null>(null);
   /**
    * Why a thread's session could not be replayed. Its timeline then holds only
    * the lines that arrived live, so it does not count as loaded: opening the

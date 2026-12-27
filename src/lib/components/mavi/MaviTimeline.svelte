@@ -150,8 +150,13 @@
     return historyStatus?.status === "found" ? "The saved transcript has nothing to show." : "This thread has no saved conversation.";
   });
 
-  export function openFind() {
+  /** Opens the find field, on `words` when they are given. */
+  export function openFind(words?: string) {
     findOpen = true;
+    if (words !== undefined) {
+      findQuery = words;
+      activeMatchIdx = 0;
+    }
     void tick().then(() => {
       findInputEl?.focus();
       findInputEl?.select();

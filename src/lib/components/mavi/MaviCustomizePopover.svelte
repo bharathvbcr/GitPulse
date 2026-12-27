@@ -265,6 +265,11 @@
               onchange={(next) => (maviPrefs.showTurnMeta = next)}
             />
             <Toggle
+              label="Show MCP server status"
+              checked={maviPrefs.showMcpStatus}
+              onchange={(next) => (maviPrefs.showMcpStatus = next)}
+            />
+            <Toggle
               label="Summarize work on end"
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}

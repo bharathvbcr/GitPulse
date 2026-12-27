@@ -255,6 +255,7 @@ describe("MaviChanges cross-worktree actions", () => {
       agentVersion: null,
       slashCommands: [],
       skills: [],
+      mcpServers: [],
       activity: null,
       compacting: false,
       usageLimit: null,

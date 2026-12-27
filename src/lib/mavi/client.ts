@@ -9,6 +9,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { readAnswerHandle } from "./answerHandle";
+import type { MessageSearchRequest } from "./messageSearch";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
@@ -19,6 +20,7 @@ import type {
   MaviFileDiff,
   MaviHistory,
   MaviHistoryRequest,
+  MaviMessageSearch,
   MaviProbe,
   MaviProjectCommand,
   MaviReplay,
@@ -103,6 +105,8 @@ export const maviClient = {
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
+  /** Reads saved transcripts; a later search ends an earlier one. */
+  searchMessages: (request: MessageSearchRequest) => invoke<MaviMessageSearch>("cmd_mavi_search_messages", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
