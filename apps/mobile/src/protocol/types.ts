@@ -30,6 +30,8 @@ import type {
   SteeringConfirmReq as WireSteeringConfirmReq,
 } from "@waylode/core/protocol";
 
+export { MAX_MAVI_CONTROL_PAYLOAD_BYTES } from "@waylode/core/protocol";
+
 export type {
   ApprovalChannel,
   ApprovalDecisionKind,
@@ -39,6 +41,10 @@ export type {
   CapabilitySet,
   ControlPlaneEvent,
   DeviceCertificate,
+  MaviPhaseWire,
+  MaviTargetWire,
+  MaviThreadSummary,
+  MaviWireEntry,
   OuterFrame,
   PairedDeviceInfo,
   HostProbeGap as ProbeGap,

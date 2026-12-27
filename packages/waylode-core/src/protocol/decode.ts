@@ -10,9 +10,15 @@
  * reported instead of leaving `undefined` in a client's state.
  */
 
-import type { ApprovalTicket, ControlPlaneEvent, SessionSnapshot } from "./types";
+import type {
+  ApprovalTicket,
+  ControlPlaneEvent,
+  MaviThreadSummary,
+  MaviWireEntry,
+  SessionSnapshot,
+} from "./types";
 
-type Kind = "string" | "number" | "object" | "array";
+type Kind = "string" | "number" | "boolean" | "object" | "array";
 type Fields = Readonly<Record<string, Kind>>;
 
 const EVENT_FIELDS: Readonly<Record<ControlPlaneEvent["type"], Fields>> = {
@@ -39,6 +45,40 @@ const EVENT_FIELDS: Readonly<Record<ControlPlaneEvent["type"], Fields>> = {
   pty_consent_granted: { grant: "object" },
   pty_consent_revoked: { session_key: "string", consent_grant_id: "string", reason: "string" },
   revocation_list_update: { list: "object" },
+  mavi_list_req: { request_id: "string" },
+  mavi_list_resp: { request_id: "string" },
+  mavi_start_req: { request_id: "string", repo_path: "string", mode: "string" },
+  mavi_start_resp: { request_id: "string" },
+  mavi_events_req: { request_id: "string", thread_id: "string", after_seq: "number" },
+  mavi_events_resp: { request_id: "string", thread_id: "string", next_seq: "number" },
+  mavi_event_batch: { thread_id: "string", entries: "array" },
+  mavi_status_update: { summary: "object" },
+  mavi_send_req: { request_id: "string", thread_id: "string", text: "string" },
+  mavi_send_resp: { request_id: "string", thread_id: "string", ok: "boolean" },
+  mavi_interrupt_req: { request_id: "string", thread_id: "string" },
+  mavi_interrupt_resp: { request_id: "string", thread_id: "string", ok: "boolean" },
+  mavi_answer_req: {
+    request_id: "string",
+    thread_id: "string",
+    permission_request_id: "string",
+    decision: "object",
+  },
+  mavi_answer_resp: {
+    request_id: "string",
+    thread_id: "string",
+    permission_request_id: "string",
+    ok: "boolean",
+  },
+  mavi_file_diff_req: { request_id: "string", thread_id: "string", path: "string" },
+  mavi_file_diff_resp: {
+    request_id: "string",
+    thread_id: "string",
+    path: "string",
+    patch: "string",
+    chunk_index: "number",
+    total_chunks: "number",
+    truncated: "boolean",
+  },
   ping: { ts_ms: "number" },
   pong: { ts_ms: "number" },
 };
@@ -77,6 +117,25 @@ const PREVIEW_RESP: Fields = {
   delivery_mode: "string",
 };
 const CONFIRM_RESP: Fields = { request_id: "string", session_key: "string", status: "string" };
+const MAVI_SUMMARY: Fields = {
+  id: "string",
+  backend: "string",
+  target: "object",
+  mode: "string",
+  phase: "string",
+  pending: "number",
+  turns: "number",
+  cost_usd: "number",
+  background_tasks: "number",
+  started_at_ms: "number",
+  last_activity_ms: "number",
+  exit_ok: "boolean",
+};
+const MAVI_ENTRY: Fields = {
+  seq: "number",
+  line: "string",
+  at_ms: "number",
+};
 
 export class ControlPlaneDecodeError extends Error {
   constructor(message: string) {
@@ -93,6 +152,8 @@ function matches(value: unknown, kind: Kind): boolean {
       return typeof value === "object" && value !== null && !Array.isArray(value);
     case "number":
       return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
     case "string":
       return typeof value === "string";
   }
@@ -129,6 +190,18 @@ function session(value: unknown, where: string): SessionSnapshot {
 
 function ticket(value: unknown, where: string): ApprovalTicket {
   return check(value, TICKET, where) as unknown as ApprovalTicket;
+}
+
+function maviSummary(value: unknown, where: string): MaviThreadSummary {
+  const s = check(value, MAVI_SUMMARY, where);
+  return {
+    ...s,
+    touched: list(s.touched, `${where}.touched`),
+  } as unknown as MaviThreadSummary;
+}
+
+function maviEntry(value: unknown, where: string): MaviWireEntry {
+  return check(value, MAVI_ENTRY, where) as unknown as MaviWireEntry;
 }
 
 /**
@@ -177,6 +250,39 @@ export function decodeControlPlaneEvent(value: unknown): ControlPlaneEvent | nul
     case "revocation_list_update":
       check(e.list, { version: "number", revoked_device_ids: "array" }, `${type}.list`);
       break;
+    case "mavi_list_resp":
+      return {
+        ...e,
+        threads: list(e.threads, `${type}.threads`).map((t, i) =>
+          maviSummary(t, `${type}.threads[${i}]`),
+        ),
+      } as unknown as ControlPlaneEvent;
+    case "mavi_start_resp":
+      return {
+        ...e,
+        ...(e.thread !== undefined ? { thread: maviSummary(e.thread, `${type}.thread`) } : {}),
+      } as unknown as ControlPlaneEvent;
+    case "mavi_events_resp":
+      return {
+        ...e,
+        entries: list(e.entries, `${type}.entries`).map((item, i) =>
+          maviEntry(item, `${type}.entries[${i}]`),
+        ),
+        has_more: typeof e.has_more === "boolean" ? e.has_more : false,
+        ...(e.summary !== undefined ? { summary: maviSummary(e.summary, `${type}.summary`) } : {}),
+      } as unknown as ControlPlaneEvent;
+    case "mavi_event_batch":
+      return {
+        ...e,
+        entries: (e.entries as unknown[]).map((item, i) =>
+          maviEntry(item, `${type}.entries[${i}]`),
+        ),
+      } as unknown as ControlPlaneEvent;
+    case "mavi_status_update":
+      return {
+        ...e,
+        summary: maviSummary(e.summary, `${type}.summary`),
+      } as unknown as ControlPlaneEvent;
     default:
       break;
   }
