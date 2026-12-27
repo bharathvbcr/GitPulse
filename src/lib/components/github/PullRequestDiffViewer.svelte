@@ -382,21 +382,24 @@
   let dragSelection = $state<DragSelectionState | null>(null);
   let suppressNextClick = false;
 
+  const dragging = $derived(dragSelection !== null);
+
+  function endLineDrag(): void {
+    if (dragSelection?.moved) {
+      // The click that ends a drag comes right after this event, if at all.
+      suppressNextClick = true;
+      setTimeout(() => (suppressNextClick = false), 0);
+    }
+    dragSelection = null;
+  }
+
   $effect(() => {
-    if (!dragSelection) return;
-    const stop = () => {
-      if (dragSelection?.moved) {
-        // The click that ends a drag comes right after this event, if at all.
-        suppressNextClick = true;
-        setTimeout(() => (suppressNextClick = false), 0);
-      }
-      dragSelection = null;
-    };
-    window.addEventListener("pointerup", stop);
-    window.addEventListener("pointercancel", stop);
+    if (!dragging) return;
+    window.addEventListener("pointerup", endLineDrag);
+    window.addEventListener("pointercancel", endLineDrag);
     return () => {
-      window.removeEventListener("pointerup", stop);
-      window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("pointerup", endLineDrag);
+      window.removeEventListener("pointercancel", endLineDrag);
     };
   });
 

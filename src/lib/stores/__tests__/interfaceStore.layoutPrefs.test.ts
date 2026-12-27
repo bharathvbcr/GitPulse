@@ -109,7 +109,7 @@ describe("interfaceStore layout, section and profile preferences", () => {
           keymapOverrides: {
             "palette.open": "CmdOrCtrl+J",
             "dock.toggle": "CmdOrCtrl+Shift+`",
-            "surface.fleet": "CmdOrCtrl+Shift+O",
+            "surface.fleet": "CmdOrCtrl+Alt+J",
           },
         }),
       });
@@ -127,7 +127,7 @@ describe("interfaceStore layout, section and profile preferences", () => {
       expect("keymapOverrides" in get(freshIface)).toBe(false);
       expect(freshKeymap.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
       expect(freshKeymap.chordForAction("terminal.dock")).toBe("CmdOrCtrl+Shift+`");
-      expect(freshKeymap.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+O");
+      expect(freshKeymap.chordForAction("fleet.open")).toBe("CmdOrCtrl+Alt+J");
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");

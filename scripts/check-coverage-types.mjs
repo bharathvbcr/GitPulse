@@ -17,7 +17,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 243 contracts over
- * 663 structs, spanning both wire surfaces: command returns and event payloads.
+ * 667 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -272,7 +272,7 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "FailedRunJob", "FailedRunJobsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch", "GitHubWriteTarget"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestCommit", "PullRequestCommitsReport", "PullRequestCompare", "PullRequestFileContent", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch", "GitHubWriteTarget"] },
   { label: "github-review-requests", rustPath: rust("github", "inbox_sync.rs"), tsPath: ts("github", "types.ts"), structs: ["ReviewRequest", "ReviewRequestInbox"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },

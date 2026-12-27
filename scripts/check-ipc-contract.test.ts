@@ -532,7 +532,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 627 with cmd_turn_checkpoint_mavi_save (turn checkpoints of local Mavi threads).
     // 630 with cmd_mavi_schedule_resume and _cancel_resume (go on after a usage limit).
     // 631 with cmd_mavi_manvi_status (whether Manvi can run a thread, and on which model).
-      expect(found.size).toBe(631);
+    // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
+    // commits, one commit range, and a file's text for context lines).
+      expect(found.size).toBe(634);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
