@@ -7240,8 +7240,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
-        // Prepend the PATH `git` wrapper symlink directory for host-local
-        // managed agent terminals so plain `git commit` (including
+        // Off unless the person turned it on (`agent_git_wrapper`): prepend the
+        // PATH `git` wrapper symlink directory for host-local managed agent
+        // terminals so plain `git commit` (including
         // `--no-verify`) records deterministic session notes without touching
         // commit messages.
         let on_host = isolation.as_ref().is_none_or(|spec| {

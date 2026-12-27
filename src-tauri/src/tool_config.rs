@@ -2884,6 +2884,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub mavi_manvi_threads: bool,
+    /// Whether `git commit` in an agent terminal records the session as a local
+    /// note, through a `git` wrapper first on that terminal's `PATH`
+    /// (`hooks::git_wrapper`). Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub agent_git_wrapper: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3188,6 +3197,7 @@ impl Default for ToolConfig {
             manvi_pr_review: false,
             continue_after_usage_limit: false,
             mavi_manvi_threads: false,
+            agent_git_wrapper: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -3733,6 +3743,7 @@ fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: 
         return matches!(
             name,
             "lease-bin"
+                | "git-bin"
                 | "spawn-budget.v2"
                 | "host-load.v1"
                 | "host-load.v1.json"
@@ -4091,6 +4102,7 @@ const HELPER_ENTRIES: &[&str] = &[
     "agent-mailbox",
     "agy-workspaces",
     "bin",
+    "git-bin",
     "host-load.v1",
     "host-load.v1.json",
     "lease-bin",
@@ -5478,6 +5490,9 @@ pub fn save_confirmed_from(
             if next.mavi_manvi_threads == base.mavi_manvi_threads {
                 next.mavi_manvi_threads = own.mavi_manvi_threads;
             }
+            if next.agent_git_wrapper == base.agent_git_wrapper {
+                next.agent_git_wrapper = own.agent_git_wrapper;
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.manvi_steward.claude_allowed = own
@@ -6028,6 +6043,12 @@ pub fn continue_after_usage_limit() -> bool {
 /// "no".
 pub fn mavi_manvi_threads() -> bool {
     load().is_ok_and(|cfg| cfg.mavi_manvi_threads)
+}
+
+/// Whether agent terminals run `git` through Waylode's wrapper. A file that
+/// cannot be read is "no". Read by the wrapper itself too, at each commit.
+pub fn agent_git_wrapper() -> bool {
+    load().is_ok_and(|cfg| cfg.agent_git_wrapper)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7371,6 +7392,29 @@ mod tests {
             next.continue_after_usage_limit = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(continue_after_usage_limit());
+        });
+    }
+
+    #[test]
+    fn the_git_wrapper_is_on_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!agent_git_wrapper(), "off by default");
+            for (raw, on) in [
+                (r#"{"version":1,"agent_git_wrapper":true}"#, true),
+                (r#"{"version":1,"agent_git_wrapper":1}"#, false),
+                (r#"{"version":1,"agent_git_wrapper":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(agent_git_wrapper(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"agent_git_wrapper":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!agent_git_wrapper(), "an old copy turned it on");
         });
     }
 
@@ -11131,6 +11175,8 @@ mod model_setting_tests {
         .unwrap();
         fs::write(legacy.join("host-load.v1.json"), "{}").unwrap();
         fs::write(legacy.join("lease-bin/cargo"), "shim").unwrap();
+        fs::create_dir_all(legacy.join("git-bin")).unwrap();
+        fs::write(legacy.join("git-bin/git"), "shim").unwrap();
 
         // Create a real WAL-mode SQLite database with data written in WAL.
         let src_db = legacy.join("task-sidecar.sqlite");
@@ -11153,6 +11199,7 @@ mod model_setting_tests {
         fs::create_dir_all(target.join("pty-host/receipts")).unwrap();
         fs::create_dir_all(target.join("pty-host/transcripts")).unwrap();
         fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::create_dir_all(target.join("git-bin")).unwrap();
         fs::write(target.join("spawn-budget.v2"), "budget").unwrap();
         fs::write(target.join("host-load.v1.json"), "{}").unwrap();
         fs::write(target.join("mcp-install-v2.json"), "{\"version\":2}").unwrap();
@@ -11173,6 +11220,7 @@ mod model_setting_tests {
         // Path-bound/volatile files were skipped; mcp-install-v2.json preserved.
         assert!(!target.join("manvi-host/host.json").exists());
         assert!(!target.join("lease-bin/cargo").exists());
+        assert!(!target.join("git-bin/git").exists());
         assert_eq!(
             fs::read_to_string(target.join("mcp-install-v2.json")).unwrap(),
             "{\"version\":2}"

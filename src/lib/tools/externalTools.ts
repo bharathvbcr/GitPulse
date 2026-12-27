@@ -174,6 +174,8 @@ export interface ToolConfigView {
     continue_after_usage_limit?: boolean;
     /** Whether Mavi offers threads that Manvi runs; absent is off. */
     mavi_manvi_threads?: boolean;
+    /** Whether a commit in an agent terminal gets a local session note; absent is off. */
+    agent_git_wrapper?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

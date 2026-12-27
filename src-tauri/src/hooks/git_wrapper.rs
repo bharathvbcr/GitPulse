@@ -3,8 +3,11 @@
 
 //! PATH `git` wrapper mode for `waylode-hook`.
 //!
-//! Managed Waylode agent terminals prepend `<state_dir>/git-bin` (containing a
-//! `git` symlink to `waylode-hook`) to `PATH`. When an agent runs a plain
+//! Off unless the person turns it on (`agent_git_wrapper` in `tools.json`,
+//! **Settings → Agents**). While it is on, managed Waylode agent terminals
+//! prepend `<state_dir>/git-bin` (containing a `git` symlink to `waylode-hook`)
+//! to `PATH`. The setting is read again at each commit, so turning it off also
+//! stops the notes of terminals that are already open. When an agent runs a plain
 //! `git commit` (including `git commit --no-verify`) under `WAYLODE_SESSION_ID`,
 //! this wrapper:
 //!
@@ -13,7 +16,9 @@
 //!    status (`WAYLODE_GIT_WRAPPER_ACTIVE=1` prevents nested interception).
 //! 3. If `git commit` succeeds and advances `HEAD`, writes a deterministic
 //!    [`SessionEpisodeNote`] (`attribution: "recorded"`) to
-//!    `refs/notes/gitpulse/sessions` under the repository mutation lock.
+//!    `refs/notes/gitpulse/sessions` under the repository mutation lock. The
+//!    commit is done by then, so a lock another process keeps past
+//!    [`NOTE_LOCK_WAIT`] costs the note, not the agent's time.
 //!
 //! For all non-`commit` invocations, missing `WAYLODE_SESSION_ID`, or nested
 //! calls (`WAYLODE_GIT_WRAPPER_ACTIVE=1`), the wrapper immediately `execve`s
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 /// Explicit subcommand for invoking the git wrapper directly:
 /// `waylode-hook git-wrapper [--] <git-args...>`.
-pub const SUBCOMMAND: &str = "git-wrapper";
+pub const SUBCOMMAND: &str = super::BINARY_MODE_GIT_WRAPPER;
 
 /// Environment variable set on managed agent terminals naming the `git-bin`
 /// directory prepended to `PATH`.
@@ -37,29 +42,71 @@ pub const ACTIVE_ENV: &str = "WAYLODE_GIT_WRAPPER_ACTIVE";
 /// Subdirectory under Waylode's state directory holding the `git` symlink.
 const BIN_DIR_NAME: &str = "git-bin";
 
+/// How long a finished commit waits for the repository lock before its note is
+/// left out.
+pub const NOTE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Returns `<config_dir>/git-bin`.
 pub fn bin_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(BIN_DIR_NAME)
+}
+
+/// Whether the binary `link` reaches serves wrapper mode
+/// ([`crate::sysload::lease::check_hook_mode`]). An older `waylode-hook` run as
+/// `git` does nothing and exits 0, so every `git` call would look like it
+/// worked: only a binary that says it has the mode counts.
+#[cfg(unix)]
+fn check_link(link: &Path) -> crate::sysload::lease::HookCheck {
+    use crate::sysload::lease::{check_hook_mode, HookCheck};
+    match std::fs::canonicalize(link) {
+        Ok(target) if target.is_file() => check_hook_mode(&target, SUBCOMMAND),
+        Ok(_) => HookCheck::NotAWrapper(format!("{} does not point at a file", link.display())),
+        Err(e) => HookCheck::NotAWrapper(format!("cannot follow {}: {e}", link.display())),
+    }
 }
 
 /// Ensures `<config_dir>/git-bin/git` is a symlink pointing to `hook`.
 ///
 /// Replaces a missing or stale link via atomic rename so running terminals
 /// never observe a missing `git` symlink.
+///
+/// `hook` must say that it serves wrapper mode ([`check_link`]). When it says
+/// it does not, nothing is linked to it, and a link already there that
+/// certainly reaches no wrapper is removed, so a session whose `PATH` starts
+/// with the folder finds the real `git` behind it. When it could not be asked,
+/// nothing changes.
 #[cfg(unix)]
 pub fn ensure_link(config_dir: &Path, hook: &Path) -> Result<(), String> {
-    if !hook.is_file() {
-        return Err(format!(
-            "{} does not exist, so git wrapper symlink was not created",
-            hook.display()
-        ));
-    }
+    use crate::sysload::lease::HookCheck;
     let bin = bin_dir(config_dir);
+    let link = bin.join("git");
+    match check_link(hook) {
+        HookCheck::Serves => {}
+        HookCheck::Unverified(why) => {
+            return Err(format!(
+                "{} could not be verified as a git wrapper, so no link was made or changed for it: {why}",
+                hook.display()
+            ));
+        }
+        HookCheck::NotAWrapper(why) => {
+            if link.symlink_metadata().is_err()
+                || !matches!(check_link(&link), HookCheck::NotAWrapper(_))
+            {
+                return Err(why);
+            }
+            return Err(match std::fs::remove_file(&link) {
+                Ok(()) => format!("{why}; removed the git link that did not reach a git wrapper"),
+                Err(e) => format!(
+                    "{why}; and could NOT remove {}, so git through it may do nothing: {e}",
+                    link.display()
+                ),
+            });
+        }
+    }
     std::fs::create_dir_all(config_dir)
         .map_err(|e| format!("cannot create {}: {e}", config_dir.display()))?;
     super::advisory_once::private_dir(&bin)
         .map_err(|why| format!("cannot use {}: {why}", bin.display()))?;
-    let link = bin.join("git");
     if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
         return Ok(());
     }
@@ -75,7 +122,8 @@ pub fn ensure_link(config_dir: &Path, hook: &Path) -> Result<(), String> {
 }
 
 /// Environment mutations that prepend `<config_dir>/git-bin` to `PATH` when
-/// the `git` symlink is installed and usable.
+/// `enabled` is set and the `git` symlink reaches a binary that says it is a
+/// git wrapper.
 pub fn launch_env(
     config_dir: Option<&Path>,
     existing_path: Option<&OsStr>,
@@ -84,7 +132,10 @@ pub fn launch_env(
     #[cfg(unix)]
     {
         let bin = config_dir.map(bin_dir);
-        let usable = enabled && bin.as_deref().is_some_and(|dir| dir.join("git").is_file());
+        let usable = enabled
+            && bin.as_deref().is_some_and(|dir| {
+                check_link(&dir.join("git")) == crate::sysload::lease::HookCheck::Serves
+            });
         if let (true, Some(bin)) = (usable, bin) {
             let new_path = crate::sysload::lease::path_with_bin_first(&bin, existing_path);
             return vec![
@@ -98,10 +149,15 @@ pub fn launch_env(
     vec![(BIN_ENV, None)]
 }
 
-/// [`launch_env`] for a host-local managed agent terminal.
+/// [`launch_env`] for a host-local managed agent terminal: nothing is added
+/// unless the person turned the wrapper on.
 pub fn agent_launch_env(existing_path: Option<&OsStr>) -> Vec<(&'static str, Option<OsString>)> {
     let config = crate::path_layout::state_dir();
-    launch_env(config.as_deref(), existing_path, cfg!(unix))
+    launch_env(
+        config.as_deref(),
+        existing_path,
+        crate::tool_config::agent_git_wrapper(),
+    )
 }
 
 /// Extracts git arguments when this process was invoked as `git` (via the
@@ -188,6 +244,7 @@ pub fn parse_commit_invocation(args: &[OsString]) -> Option<Vec<OsString>> {
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
+    use crate::engine::git_writer::{repo_mutation_lock, AskerDeadline};
     use crate::engine::provenance::{SessionEpisodeNote, SESSION_NOTES_REF};
     use crate::procguard::LockedSpawn;
     use std::ffi::CString;
@@ -195,6 +252,7 @@ mod unix_impl {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
+    use std::time::Instant;
 
     /// Runs the PATH `git` wrapper if this process was invoked as `git` or
     /// `waylode-hook git-wrapper`. Returns `None` for normal hook invocations.
@@ -239,7 +297,7 @@ mod unix_impl {
 
         let nested = std::env::var_os(ACTIVE_ENV).is_some_and(|v| !v.is_empty());
         let commit_global_args = if !nested && session_id.is_some() {
-            parse_commit_invocation(args)
+            parse_commit_invocation(args).filter(|_| crate::tool_config::agent_git_wrapper())
         } else {
             None
         };
@@ -335,6 +393,9 @@ mod unix_impl {
         .map(PathBuf::from)
         .and_then(|p| std::fs::canonicalize(p).ok())
         .or_else(|| std::env::current_dir().ok());
+        let Some(repo_root) = repo_root else {
+            return;
+        };
 
         let actor_kind = crate::env_compat::var_compat(
             super::super::AGENT_KIND_ENV,
@@ -363,10 +424,15 @@ mod unix_impl {
             return;
         };
 
-        let _lock = repo_root
-            .as_deref()
-            .map(crate::engine::git_writer::repo_mutation_lock);
-        let _guard = _lock.as_ref().and_then(|lock| lock.lock().ok());
+        let lock = repo_mutation_lock(&repo_root);
+        let deadline = AskerDeadline::new(Instant::now(), NOTE_LOCK_WAIT);
+        let Ok(_guard) = lock.lock_asked(Some(deadline)) else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "waylode: the commit is done, but its session note was not written: the repository is busy"
+            );
+            return;
+        };
 
         let ref_arg = format!("--ref={SESSION_NOTES_REF}");
         let out = Command::new(real_git)
@@ -459,6 +525,60 @@ mod tests {
 
     fn os(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    /// A stand-in for a `waylode-hook` whose `--version` names `modes`, and
+    /// that answers anything else by doing nothing and exiting 0, as one from
+    /// before the wrapper does.
+    #[cfg(unix)]
+    fn fake_hook(path: &Path, modes: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n\
+             printf 'waylode-hook 0.0.0-test\\nsubcommands: command-gate{modes}\\n'\nfi\nexit 0\n"
+        );
+        let tmp = path.with_extension("tmp-hook");
+        std::fs::write(&tmp, body).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_without_wrapper_mode_is_never_linked_and_its_old_link_goes() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let link = bin_dir(&config).join("git");
+        let old = temp.path().join("old-hook");
+        fake_hook(&old, ", lease");
+        let refused = ensure_link(&config, &old).unwrap_err();
+        assert!(
+            refused.contains("does not serve git-wrapper mode"),
+            "{refused}"
+        );
+        assert!(link.symlink_metadata().is_err());
+
+        // Another install's working wrapper keeps its link.
+        let good = temp.path().join("good-hook");
+        fake_hook(&good, ", lease, git-wrapper");
+        ensure_link(&config, &good).unwrap();
+        ensure_link(&config, &old).unwrap_err();
+        assert_eq!(std::fs::read_link(&link).unwrap(), good);
+        let path = |enabled| {
+            launch_env(Some(&config), Some(OsStr::new("/usr/bin")), enabled)
+                .into_iter()
+                .any(|(name, _)| name == "PATH")
+        };
+        assert!(path(true));
+        assert!(!path(false), "nothing is added while the setting is off");
+
+        // A link to a hook without the mode is not used, and is taken away.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        assert!(!path(true), "a hook that would do nothing must not be git");
+        let refused = ensure_link(&config, &old).unwrap_err();
+        assert!(refused.contains("removed the git link"), "{refused}");
+        assert!(link.symlink_metadata().is_err());
     }
 
     #[test]

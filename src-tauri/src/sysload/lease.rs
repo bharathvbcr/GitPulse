@@ -517,6 +517,16 @@ const HOOK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 /// binary serves (`hooks::identity`, `hooks::BINARY_MODES`). `Err` says what it
 /// printed instead.
 pub fn identity_serves_lease(stdout: &str) -> Result<(), String> {
+    identity_serves_mode(stdout, crate::hooks::BINARY_MODE_LEASE)
+}
+
+/// [`identity_serves_lease`] for any of `hooks::BINARY_MODES`.
+pub fn identity_serves_mode(stdout: &str, mode: &str) -> Result<(), String> {
+    let (programs, feature) = if mode == crate::hooks::BINARY_MODE_LEASE {
+        ("cargo or go", "build leases")
+    } else {
+        ("git", "the git wrapper")
+    };
     let mut lines = stdout.lines().map(str::trim);
     let first = lines.next().unwrap_or("");
     if !first.starts_with("waylode-hook ") && !first.starts_with("gitpulse-hook ") {
@@ -529,22 +539,27 @@ pub fn identity_serves_lease(stdout: &str) -> Result<(), String> {
     }
     let served = lines
         .find_map(|line| line.strip_prefix("subcommands:"))
-        .map(|list| list.split(',').map(str::trim).any(|name| name == "lease"));
+        .map(|list| list.split(',').map(str::trim).any(|name| name == mode));
     match served {
         Some(true) => Ok(()),
         Some(false) => Err(format!(
-            "{first} does not serve lease mode: it predates build leases, and run as cargo or go it would do nothing and exit 0"
+            "{first} does not serve {mode} mode: it predates {feature}, and run as {programs} it would do nothing and exit 0"
         )),
         None => Err(format!(
-            "{first} lists no subcommands, so it predates build leases: run as cargo or go it would do nothing and exit 0"
+            "{first} lists no subcommands, so it predates {feature}: run as {programs} it would do nothing and exit 0"
         )),
     }
 }
 
-/// What asking a binary whether it is a lease wrapper found.
+/// The most of a `--version` answer that is kept. An identity is a few hundred
+/// bytes; a program that prints more is not a waylode-hook.
+const IDENTITY_MAX_CHARS: usize = 4_096;
+
+/// What asking a binary what it is found.
 enum HookAnswer {
-    /// It answered, and the answer is final for this file.
-    Known(Result<(), String>),
+    /// It answered, and the answer is final for this file: what it printed, or
+    /// why it can never be asked.
+    Known(Result<String, String>),
     /// It could not be asked (no spawn, a timeout, a crash): ask again later.
     Unknown(String),
 }
@@ -573,16 +588,20 @@ fn ask_hook(target: &Path) -> HookAnswer {
             target.display(),
             out.status_code
         )),
-        Ok(out) => HookAnswer::Known(identity_serves_lease(&out.stdout_text())),
+        Ok(out) => HookAnswer::Known(Ok(out
+            .stdout_text()
+            .chars()
+            .take(IDENTITY_MAX_CHARS)
+            .collect())),
     }
 }
 
-/// What asking whether a binary is a build-lease wrapper found.
+/// What asking whether a binary serves a wrapper mode found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookCheck {
-    /// It answered `--version` as a lease wrapper.
+    /// It answered `--version` with the mode among what it serves.
     Serves,
-    /// It is not one, for certain: it answered without `lease`, or it is not
+    /// It does not, for certain: it answered without the mode, or it is not
     /// there to run.
     NotAWrapper(String),
     /// It could not be asked: a spawn refused or deferred under load, a
@@ -608,10 +627,17 @@ pub fn hook_serves_lease(target: &Path) -> Result<(), String> {
 
 /// [`hook_serves_lease`], keeping "is not one" apart from "could not be asked".
 pub fn check_hook(target: &Path) -> HookCheck {
+    check_hook_mode(target, crate::hooks::BINARY_MODE_LEASE)
+}
+
+/// [`check_hook`] for any of `hooks::BINARY_MODES`. What a binary printed is
+/// remembered, not one verdict on it, so asking about a second mode costs no
+/// second process.
+pub fn check_hook_mode(target: &Path, mode: &str) -> HookCheck {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type Key = (PathBuf, u64, u64, u64, i128);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Result<(), String>>>> = OnceLock::new();
+    static KNOWN: OnceLock<Mutex<HashMap<Key, Result<String, String>>>> = OnceLock::new();
     let meta = match std::fs::metadata(target) {
         Ok(meta) => meta,
         Err(e) => return HookCheck::NotAWrapper(format!("cannot read {}: {e}", target.display())),
@@ -632,9 +658,15 @@ pub fn check_hook(target: &Path) -> HookCheck {
         (target.to_path_buf(), dev, ino, meta.len(), mtime)
     };
     let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
-    let as_check = |answer: &Result<(), String>| match answer {
-        Ok(()) => HookCheck::Serves,
-        Err(why) => HookCheck::NotAWrapper(why.clone()),
+    let as_check = |answer: &Result<String, String>| {
+        let served = match answer {
+            Ok(printed) => identity_serves_mode(printed, mode),
+            Err(why) => Err(why.clone()),
+        };
+        match served {
+            Ok(()) => HookCheck::Serves,
+            Err(why) => HookCheck::NotAWrapper(why),
+        }
     };
     if let Some(answer) = known
         .lock()

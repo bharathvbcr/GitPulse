@@ -418,6 +418,9 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
     waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
         .expect("ensure git wrapper symlink");
 
+    let settings = state_dir.path().join("tools.json");
+    std::fs::write(&settings, r#"{"version":1,"agent_git_wrapper":true}"#).expect("turn it on");
+
     let base_path = std::env::var_os("PATH").unwrap_or_default();
     let launch_env =
         waylode_lib::hooks::git_wrapper::launch_env(Some(state_dir.path()), Some(&base_path), true);
@@ -441,6 +444,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", msg])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
         .env(waylode_lib::hooks::AGENT_KIND_ENV, "claude")
@@ -481,6 +485,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", "chore: no session"])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
         .env_remove(waylode_lib::alerts::bridge::LEGACY_SESSION_ENV)
@@ -502,6 +507,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", "chore: nested"])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
         .env(waylode_lib::hooks::git_wrapper::ACTIVE_ENV, "1")
@@ -514,6 +520,52 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         None,
         "nested git commit must bypass wrapper interception"
     );
+
+    let commit_in_terminal = |file: &str| {
+        std::fs::write(clone_a.join(file), "text\n").expect("write file");
+        git(&clone_a, &["add", file]);
+        let out = Command::new("git")
+            .current_dir(&clone_a)
+            .args(["commit", "-q", "-m", file])
+            .env("PATH", &wrapped_path)
+            .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
+            .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
+            .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
+            .env_remove(waylode_lib::hooks::git_wrapper::ACTIVE_ENV)
+            .output_locked()
+            .expect("spawn wrapped git commit");
+        assert!(out.status.success(), "{file}: {out:?}");
+        let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+        let note = read_session_note(a_path, &sha).expect("read note");
+        (note, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // 4. A repository another process keeps busy costs the note, not a minute
+    //    of the agent's time: the commit is already done.
+    {
+        let root = clone_a.canonicalize().expect("canonical clone");
+        let lock = waylode_lib::engine::git_writer::repo_mutation_lock(&root);
+        let _busy = lock.lock().expect("hold the repository lock");
+        let started = std::time::Instant::now();
+        let (note, said) = commit_in_terminal("busy.txt");
+        assert_eq!(note, None, "nothing is written without the lock");
+        assert!(said.contains("session note was not written"), "{said}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the commit waited {:?} for the lock",
+            started.elapsed()
+        );
+    }
+
+    // 5. Off, and off by default, also for a terminal opened while it was on.
+    for off in [
+        r#"{"version":1,"agent_git_wrapper":false}"#,
+        r#"{"version":1}"#,
+    ] {
+        std::fs::write(&settings, off).expect("turn it off");
+        let (note, _) = commit_in_terminal(&format!("off-{}.txt", off.len()));
+        assert_eq!(note, None, "a note was written with {off}");
+    }
 }
 
 #[cfg(feature = "gui")]
