@@ -2396,6 +2396,43 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check("a stopped legacy session leaves the list", () => visible('[data-testid="legacy-sessions"]').length === 0);
             }
           }
+          if (!fallback) {
+            // --- Screen reader mode: accessible command input bar + direct-input bypass ---
+            interfaceStore.setScreenReaderMode("on");
+            try {
+              const barReady = await settled(() => visible('[data-testid="accessible-terminal-bar"]').length > 0 && visible('[data-testid="accessible-terminal-input"]').length > 0, 5000);
+              const srPane = visible("[data-terminal-session]")[0];
+              check("enabling screen reader mode switches the terminal to xterm with the accessible command input bar", () =>
+                barReady && srPane?.dataset.engine === "xterm" && visible('[data-testid="accessible-terminal-input"]').length === 1);
+              const cmdInput = visible('[data-testid="accessible-terminal-input"]')[0];
+              if (cmdInput) {
+                const writesBefore = written.length;
+                cmdInput.focus();
+                cmdInput.value = "echo accessible-ok";
+                cmdInput.dispatchEvent(new Event("input", { bubbles: true }));
+                cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+                const sent = await settled(() => written.length > writesBefore && written.at(-1) === "echo accessible-ok\r" && cmdInput.value === "", 3000);
+                check("submitting a command from the accessible input bar writes it to the PTY and clears the input", () =>
+                  sent && cmdInput.value === "", () => JSON.stringify({ last: written.at(-1), value: cmdInput.value }));
+                cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+                await wait(40);
+                check("ArrowUp in the accessible input bar recalls the previous command", () => cmdInput.value === "echo accessible-ok", () => cmdInput.value);
+                const directToggle = () => visible('[data-testid="accessible-terminal-direct-toggle"]')[0];
+                directToggle()?.click();
+                await wait(60);
+                const barAfterToggle = visible('[data-testid="accessible-terminal-bar"]')[0];
+                check("Direct input bypass toggles off the command input for full-screen TUIs", () =>
+                  barAfterToggle?.dataset.directMode === "true" && directToggle()?.getAttribute("aria-pressed") === "true" && visible('[data-testid="accessible-terminal-input"]').length === 0);
+                directToggle()?.click();
+                await wait(60);
+                check("toggling Direct input off restores the accessible command input", () =>
+                  visible('[data-testid="accessible-terminal-input"]').length === 1);
+              }
+            } finally {
+              interfaceStore.setScreenReaderMode("auto");
+              await settled(() => visible('[data-testid="accessible-terminal-bar"]').length === 0, 5000);
+            }
+          }
           check("no runtime errors", () => report.errors.length === 0);
         } catch (error) {
           stopped(error);

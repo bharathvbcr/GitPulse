@@ -18,6 +18,7 @@
   import { mount } from "svelte";
   import MaviView from "../src/lib/components/mavi/MaviView.svelte";
   import PromptModal from "../src/lib/components/PromptModal.svelte";
+  import ScreenReaderAnnouncer from "../src/lib/components/ScreenReaderAnnouncer.svelte";
   import { mainLines, doneLines, summary, MAIN_SESSION, DONE_SESSION, SNAPSHOT_PATCH, ROOT, delegationList, childWaitingLines, deliveredResultsLine } from "./maviFixture.ts";
   import historyText from "../src/lib/mavi/__fixtures__/history-allow-edit.jsonl?raw";
 
@@ -482,6 +483,7 @@
   mount(MaviView, { target: document.getElementById("app") });
   // The app shell mounts this once; without it a question such as Remove's is never shown.
   mount(PromptModal, { target: document.body });
+  mount(ScreenReaderAnnouncer, { target: document.body });
   if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
     await maviStore.init();

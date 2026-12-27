@@ -1237,6 +1237,7 @@
       onwheel={handleGraphWheel}
       onscroll={handleGraphScroll}
       role="presentation"
+      aria-hidden="true"
     >
       <div style={graphContentBoxStyle(graphContentWidth)}>
         <canvas bind:this={canvas} class="gp-gpu w-full h-full block"></canvas>
@@ -1257,6 +1258,8 @@
   >
     <div style="height: {totalCommits * rowHeight}px; width: 100%; position: relative;">
       <div
+        role="list"
+        aria-label="Commit history"
         class="gp-gpu {previousFilterShown ? 'opacity-60' : ''}"
         style="transform: translate3d(0, {visibleStartIndex * rowHeight}px, 0); width: 100%;"
       >

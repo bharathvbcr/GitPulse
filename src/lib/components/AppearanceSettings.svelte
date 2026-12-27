@@ -6,7 +6,8 @@
   import Check from "@lucide/svelte/icons/check";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { interfaceStore, type ScreenReaderMode } from "../stores/interfaceStore";
+  import { osScreenReaderState, screenReaderActive } from "../ui/screenReader";
   import { hostPlatform } from "../stores/platformStore";
   import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
@@ -94,6 +95,12 @@
     { value: "auto", label: "Auto", title: "Follow the system's Reduce Transparency setting" },
     { value: "reduced", label: "Reduced", title: "Always draw solid surfaces" },
   ] as const;
+
+  const SCREEN_READER_OPTIONS: readonly { value: ScreenReaderMode; label: string; title: string }[] = [
+    { value: "auto", label: "Auto", title: "Follow the operating system screen reader state (e.g. macOS VoiceOver)" },
+    { value: "on", label: "On", title: "Always enable screen reader mode, xterm accessibility tree, and accessible terminal command input" },
+    { value: "off", label: "Off", title: "Keep screen reader mode off even if an OS screen reader is active" },
+  ];
 
   const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
     [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
@@ -735,18 +742,27 @@
     data-group="terminal"
   >
     <h3 class="gp-label">Terminal</h3>
-    <div data-setting="terminal-screen-reader" hidden={!shown("terminal-screen-reader")}>
-      <SettingToggle
-        label="Terminal screen reader support"
-        description="Builds an accessible row-by-row tree of the terminal grid and announces new output. Without it the terminal is a picture of text to assistive technology."
-        ariaLabel="Terminal screen reader support"
-        checked={prefs.terminalScreenReader}
-        onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
+    <div data-setting="terminal-screen-reader" hidden={!shown("terminal-screen-reader")} class="flex flex-col gap-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <div class="text-meta font-medium text-textPrimary">Screen reader mode</div>
+        <span class="text-micro text-textMuted" data-testid="screen-reader-effective-status">
+          {#if $screenReaderActive}
+            Active{prefs.screenReaderMode === "auto" && $osScreenReaderState === "active" ? " (OS detected)" : ""}
+          {:else}
+            Inactive
+          {/if}
+        </span>
+      </div>
+      <SettingSegment
+        ariaLabel="Screen reader mode"
+        options={SCREEN_READER_OPTIONS}
+        value={prefs.screenReaderMode}
+        onselect={(mode) => interfaceStore.setScreenReaderMode(mode)}
       />
       <p class="text-micro text-textMuted">
-        Off by default because the tree is rebuilt as output arrives, which costs time on a session that prints
-        continuously. It does not make the shell's input line an editable field: text-expansion tools that rewrite
-        the focused field still cannot act inside a terminal.
+        Auto detects macOS VoiceOver when running. When active, terminals switch to xterm's accessible row tree
+        and show an editable command input bar beside the terminal output, with a direct-input bypass for
+        full-screen terminal programs.
       </p>
     </div>
 

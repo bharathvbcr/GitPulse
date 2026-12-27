@@ -366,8 +366,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "terminal-screen-reader",
     section: "appearance",
-    label: "Terminal screen reader support",
-    keywords: "terminal screen reader voiceover accessibility a11y announce assistive shell console",
+    label: "Screen reader mode",
+    keywords: "terminal screen reader voiceover nvda jaws orca accessibility a11y announce assistive shell console auto",
   },
   {
     id: "terminal-option-as-meta",
@@ -937,6 +937,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalSmoothWheel",
     "terminalGpu",
     "terminalRustEngine",
+    "screenReaderMode",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],

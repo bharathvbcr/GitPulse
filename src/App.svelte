@@ -71,6 +71,11 @@
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
+  import ScreenReaderAnnouncer from "./lib/components/ScreenReaderAnnouncer.svelte";
+  import { applyScreenReaderAttribute, screenReaderActive } from "./lib/ui/screenReader";
+  $effect(() => {
+    applyScreenReaderAttribute($screenReaderActive);
+  });
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
@@ -1861,8 +1866,9 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
+  <!-- Global Toast Notification Queue & Screen Reader Live Regions -->
   <ToastContainer />
+  <ScreenReaderAnnouncer />
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   {#if !isPopoutMode}
     <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />

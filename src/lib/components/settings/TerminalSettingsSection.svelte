@@ -145,10 +145,22 @@
       checked={$interfaceStore.terminalRustEngine}
       onchange={(next) => interfaceStore.setTerminalRustEngine(next)}
     />
-    <Checkbox
-      label="Screen-reader accessibility tree (VoiceOver)"
-      checked={$interfaceStore.terminalScreenReader}
-      onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
-    />
+    <label class="flex items-center justify-between gap-2 text-meta text-textPrimary">
+      <span>Screen reader mode (VoiceOver)</span>
+      <select
+        aria-label="Screen reader mode"
+        class="gp-select text-micro"
+        data-size="sm"
+        value={$interfaceStore.screenReaderMode}
+        onchange={(e) => {
+          const val = (e.currentTarget as HTMLSelectElement).value;
+          interfaceStore.setScreenReaderMode(val === "on" || val === "off" ? val : "auto");
+        }}
+      >
+        <option value="auto">Auto (detect OS)</option>
+        <option value="on">On</option>
+        <option value="off">Off</option>
+      </select>
+    </label>
   </section>
 {/if}
