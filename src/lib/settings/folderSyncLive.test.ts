@@ -114,11 +114,14 @@ describe("applying", () => {
     expect(get(interfaceStore).density).toBe("spacious");
   });
 
-  it("does not take what could not be saved, and puts it back", async () => {
+  it.each([
+    ["is full", { localStorage: { getItem: () => null, setItem: () => { throw new Error("full"); } } }],
+    ["is blocked", { get localStorage(): Storage { throw new Error("SecurityError"); } }],
+  ])("does not take what could not be saved, and puts it back, when storage %s", async (_why, blocked) => {
     const before = readSyncedSettings();
     const shortcuts = { ...(before.keybindings as object), leaderKey: "Alt+Space" };
     keymapStore.setPersistenceHandler(async () => false);
-    vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => { throw new Error("full"); } } });
+    vi.stubGlobal("window", blocked);
     try {
       const { values, problem } = await applySyncedSettings({ keybindings: shortcuts, density: "spacious" });
       expect(values).toEqual({});

@@ -1105,8 +1105,10 @@ function readPrefs(): InterfacePrefs {
 
 /** False when there is storage and it did not take the preferences. */
 function persist(prefs: InterfacePrefs): boolean {
-  if (typeof window === "undefined" || !window.localStorage) return true;
+  if (typeof window === "undefined") return true;
   try {
+    // Inside the try: where storage is blocked, only looking at it throws.
+    if (!window.localStorage) return true;
     const payload = {
       ...preservedUnknownKeys,
       ...prefs,
