@@ -332,6 +332,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Waylode asks before it checks finished tasks with Claude.** If you never chose a
+  model for Manvi, a finished task now waits in Review until you answer. **Settings →
+  Agents → Verify finished tasks automatically** turns the checks on or off. If you
+  chose a model, nothing changes. While they are off, waves merge nothing.
 - **The Manvi system steward asks before it uses Claude.** A Claude account or key on
   this machine used to be enough for it to send memory, processor and disk figures to
   Claude while the machine was under load. Now it sends nothing until you press
@@ -550,8 +554,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   model has been chosen; and the Manvi system steward, which sends memory, processor
   and disk figures to Claude while the machine is under load, once you allow it or
   have chosen Claude for Manvi. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
-  where to turn it off. The Work view's reads and the check of a done task have no
-  setting for that, and the notice says so.
+  where to turn it off. The Work view's reads have no setting for that, and the notice
+  says so.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set

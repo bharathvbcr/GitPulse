@@ -81,6 +81,7 @@ const BY_ITSELF: readonly { row: string; telemetry: string; feature: string | nu
     row: "Automatic Task Verification",
     telemetry: "When an agent reports a task done",
     feature: null,
+    off: settingPath("auto-verify"),
     file: "src-tauri/src/lib.rs",
     starts: "workbench::verification_driver::install(",
   },

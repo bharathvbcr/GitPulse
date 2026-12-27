@@ -1472,6 +1472,11 @@ for the commit it names and a clean worktree at that commit; anything not establ
 fixed vocabulary, counts and criterion numbers: no command output, environment, diff hunks
 or free text. The request is `gh api`; Waylode never reads, stores or logs the token.
 
+Without a model chosen in Manvi, Waylode sends a finished task to Claude to be checked only
+after you allow it, and only the app's window records that answer: no MCP tool, workbench
+method or config import does. A process running as you can still edit `tools.json` or
+Manvi's own configuration outside the app.
+
 ## macOS Keep Awake & Lid-Closed Power Boundary
 
 When enabled on macOS under **Settings → Keep Awake**, Waylode keeps the host awake for active work — optionally with the laptop lid closed — under strict least-privilege, crash-recovery, and hardware-safety invariants (`src-tauri/src/desktop/awake/`):

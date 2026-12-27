@@ -113,7 +113,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Manvi assist**: refine, suggest and field locks.
 - **Launch an agent from a card**: model, effort and advisor per launch (where the vendor takes them), in the selected checkout, or in a new worktree when you choose one or that checkout is busy. Each run is a separate tracked attempt; when the agent stops, review it, merge the commit that was verified, or discard it.
 - **Verification chips.** `waylode_complete_task(done)` needs a passed Manvi verification for the worktree's
-  current head; otherwise the card goes to Review.
+  current head; otherwise the card goes to Review. With no model chosen in Manvi, Waylode asks before the first check.
 - **GitHub issue to task** and an archive dock with a Deleted view.
 - **Review gate** (opt-in, off by default, per repository; beta.1 and `main`): see section 2.
 - **Agents file tasks over MCP**, with duplicate gating, `expected_revision` protection and
