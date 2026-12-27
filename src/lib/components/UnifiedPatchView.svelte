@@ -57,6 +57,11 @@
     changedSinceViewed?: ReadonlySet<string>;
     /** Gives every file a "Viewed" box. Without it none is drawn. */
     onToggleViewed?: (path: string, viewed: boolean) => void;
+    /** Places a thread in an agent's prompt. */
+    onSendThread?: (thread: PullRequestReviewThread) => void;
+    sendingThread?: boolean;
+    /** The checkout the threads' `#12` references belong to. */
+    threadsRepoPath?: string;
   }
 
   let {
@@ -81,6 +86,9 @@
     viewedPaths,
     changedSinceViewed,
     onToggleViewed,
+    onSendThread,
+    sendingThread = false,
+    threadsRepoPath,
   }: Props = $props();
 
   interface DraftAnchor {
@@ -361,6 +369,9 @@
     draftKey={threadDraftKey?.(thread.id)}
     onReply={onReplyThread}
     onResolve={onResolveThread}
+    onSend={onSendThread}
+    sending={sendingThread}
+    repoPath={threadsRepoPath}
   />
 {/snippet}
 

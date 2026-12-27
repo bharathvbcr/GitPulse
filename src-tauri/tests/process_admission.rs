@@ -323,7 +323,6 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("native_status_material.rs", "no git spawn: desktop window material"),
     ("native_watcher_faults.rs", "child-process gate: RepoFileWatcher::watch runs in a re-executed child, which has a gate of its own"),
     ("notify_stdin_process.rs", "subprocess-only: drives the hook binary; alerts::bridge env names"),
-    ("pr_conversation.rs", "no spawn: builds the query and parses answers; its load calls are refused before `gh` runs"),
     ("process_admission.rs", "measures the process-wide admission switches and the per-user budget; lifting the cap would change what it measures"),
     ("process_admission_stress.rs", "measures the admission gate under load; lifting the cap would change what it measures"),
     ("process_spawn_timing.rs", "measures the timing contract of the production spawn seam"),
