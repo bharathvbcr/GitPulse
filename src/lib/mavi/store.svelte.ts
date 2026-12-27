@@ -58,6 +58,7 @@ import type {
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviMcpActionResult,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -1403,6 +1404,19 @@ class MaviStore {
     const rules = await maviClient.clearRules(record.sessionId);
     const thread = this.timelines[key];
     if (thread) thread.sessionRules = rules;
+  }
+
+  /** Dispatches a live MCP control action (`reload_plugins` or `reconnect`) to a running session. */
+  async mcpAction(
+    key: string,
+    action: "reload_plugins" | "reconnect",
+    serverName?: string,
+  ): Promise<MaviMcpActionResult> {
+    const record = this.record(key);
+    if (!record?.sessionId) {
+      return { ok: false, requiresRestart: true, message: "This thread's agent is not running." };
+    }
+    return await maviClient.mcpAction(record.sessionId, action, serverName);
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {

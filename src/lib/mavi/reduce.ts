@@ -27,6 +27,8 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviMcpServer,
+  MaviPluginInfo,
   PlanStep,
   NoticeItem,
   SessionRule,
@@ -54,7 +56,9 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     slashCommands: [],
+    terminalSlashCommands: [],
     skills: [],
+    plugins: [],
     mcpServers: [],
     activity: null,
     compacting: false,
@@ -667,6 +671,58 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   push(state, end);
 }
 
+function parsePlugins(raw: unknown): MaviPluginInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MaviPluginInfo[] = [];
+  for (const item of raw) {
+    const entry = obj(item);
+    const name = entry ? str(entry.name) : null;
+    if (!name) continue;
+    out.push({
+      name,
+      source: str(entry!.source),
+      version: str(entry!.version),
+    });
+  }
+  return out;
+}
+
+function parseMcpServers(raw: unknown): MaviMcpServer[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MaviMcpServer[] = [];
+  for (const item of raw) {
+    const entry = obj(item);
+    const name = entry ? str(entry.name) : null;
+    const status = entry ? str(entry.status) : null;
+    // The list is keyed by name, so a name the agent gave twice is shown once.
+    if (!name || !status || out.some((server) => server.name === name)) continue;
+    const source = str(entry!.source);
+    const error = str(entry!.error);
+    out.push({ name, status, ...(source ? { source } : {}), ...(error ? { error } : {}) });
+  }
+  return out;
+}
+
+function applyExtensibilityCatalog(state: ThreadState, line: Json): void {
+  if (Array.isArray(line.slash_commands)) {
+    state.slashCommands = line.slash_commands.filter((name): name is string => typeof name === "string");
+  }
+  if (Array.isArray(line.terminal_slash_commands)) {
+    state.terminalSlashCommands = line.terminal_slash_commands.filter(
+      (name): name is string => typeof name === "string",
+    );
+  }
+  if (Array.isArray(line.skills)) {
+    state.skills = line.skills.filter((name): name is string => typeof name === "string");
+  }
+  if (Array.isArray(line.plugins)) {
+    state.plugins = parsePlugins(line.plugins);
+  }
+  if (Array.isArray(line.mcp_servers)) {
+    state.mcpServers = parseMcpServers(line.mcp_servers);
+  }
+}
+
 function onSystem(state: ThreadState, line: Json, s: Scratch): void {
   switch (line.subtype) {
     case "init":
@@ -675,15 +731,7 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
-      if (Array.isArray(line.slash_commands)) state.slashCommands = line.slash_commands.filter((name) => typeof name === "string");
-      if (Array.isArray(line.skills)) state.skills = line.skills.filter((name) => typeof name === "string");
-      if (Array.isArray(line.mcp_servers)) {
-        state.mcpServers = line.mcp_servers.flatMap((server) => {
-          const name = str(server?.name);
-          const status = str(server?.status);
-          return name && status ? [{ name, status }] : [];
-        });
-      }
+      applyExtensibilityCatalog(state, line);
       break;
     case "status":
       // `status` also reports a mode change (null) and each request
@@ -933,6 +981,10 @@ function onMavi(state: ThreadState, line: Json): void {
         tone: "info",
         text: model ? `Model changed to ${model}.` : "Model changed to the agent's default.",
       });
+      break;
+    }
+    case "mavi_mcp_update": {
+      applyExtensibilityCatalog(state, line);
       break;
     }
     case "mavi_interrupt":

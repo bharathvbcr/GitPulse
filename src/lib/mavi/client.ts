@@ -23,6 +23,8 @@ import type {
   MaviHistory,
   MaviHistoryRequest,
   MaviManviStatus,
+  MaviMcpActionResult,
+  MaviMcpContext,
   MaviMessageSearch,
   MaviProbe,
   MaviProjectCommand,
@@ -124,6 +126,13 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
+  mcpAction: (id: string, action: "reconnect" | "reload_plugins", serverName?: string | null) =>
+    invoke<MaviMcpActionResult>("cmd_mavi_mcp_action", {
+      id,
+      action,
+      serverName: serverName ?? null,
+    }),
+  mcpContext: (repoPath: string | null) => invoke<MaviMcpContext>("cmd_mavi_mcp_context", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 

@@ -2975,6 +2975,23 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub agent_git_wrapper: bool,
+    /// Whether a running Mavi thread's MCP servers may be reconnected and its
+    /// plugins reloaded, which starts their programs. Off by default; only a
+    /// real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_mcp_actions: bool,
+    /// Whether Mavi's `/` menu also lists the commands and skills in the home
+    /// folder's `.claude`. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_user_commands: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3281,6 +3298,8 @@ impl Default for ToolConfig {
             continue_after_usage_limit: false,
             mavi_manvi_threads: false,
             agent_git_wrapper: false,
+            mavi_mcp_actions: false,
+            mavi_user_commands: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -5583,6 +5602,12 @@ pub fn save_confirmed_from(
             if next.agent_git_wrapper == base.agent_git_wrapper {
                 next.agent_git_wrapper = own.agent_git_wrapper;
             }
+            if next.mavi_mcp_actions == base.mavi_mcp_actions {
+                next.mavi_mcp_actions = own.mavi_mcp_actions;
+            }
+            if next.mavi_user_commands == base.mavi_user_commands {
+                next.mavi_user_commands = own.mavi_user_commands;
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.manvi_steward.claude_allowed = own
@@ -6187,6 +6212,18 @@ pub fn mavi_manvi_threads() -> bool {
 /// cannot be read is "no". Read by the wrapper itself too, at each commit.
 pub fn agent_git_wrapper() -> bool {
     load().is_ok_and(|cfg| cfg.agent_git_wrapper)
+}
+
+/// Whether a running Mavi thread's MCP servers may be reconnected and its
+/// plugins reloaded. A file that cannot be read is "no".
+pub fn mavi_mcp_actions() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_mcp_actions)
+}
+
+/// Whether Mavi's `/` menu reads the home folder's commands and skills. A file
+/// that cannot be read is "no".
+pub fn mavi_user_commands() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_user_commands)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7587,6 +7624,37 @@ mod tests {
             next.cursor_command_gate = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(!mavi_manvi_threads(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn mavi_mcp_actions_and_user_commands_need_a_real_true() {
+        with_temp_config(|path| {
+            let both = || (mavi_mcp_actions(), mavi_user_commands());
+            assert_eq!(both(), (false, false));
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_mcp_actions":true}"#, (true, false)),
+                (r#"{"version":1,"mavi_user_commands":true}"#, (false, true)),
+                (
+                    r#"{"version":1,"mavi_mcp_actions":1,"mavi_user_commands":"yes"}"#,
+                    (false, false),
+                ),
+                (r#"{"version":1,"mavi_mcp_actions":true"#, (false, false)),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(both(), on, "{raw}");
+            }
+            // Another setting saved from a page read while these were on.
+            write_raw(
+                path,
+                r#"{"version":1,"mavi_mcp_actions":true,"mavi_user_commands":true}"#,
+            );
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert_eq!(both(), (false, false), "an old copy turned them on");
         });
     }
 

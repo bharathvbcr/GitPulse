@@ -35,10 +35,12 @@
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
+  import MaviMcpDrawer from "./MaviMcpDrawer.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviContinueDialog from "./MaviContinueDialog.svelte";
+  import { canRestartAgent, openShellHere, restartAgent } from "../../mavi/handoff";
   import { canResumeConversation } from "../../mavi/providers";
   import { backendOf } from "../../mavi/threads";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
@@ -64,6 +66,7 @@
 
   let railOpen = $state(readFlag(RAIL_KEY, true));
   let changesOpen = $state(readFlag(CHANGES_KEY, true));
+  let mcpOpen = $state(false);
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
@@ -280,8 +283,10 @@
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
+  let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let running = $derived(!!summary && summary.phase !== "ended");
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let endRecord = $derived(endDialogTarget ? maviStore.record(endDialogTarget.key) : undefined);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
@@ -296,7 +301,7 @@
   $effect(() => {
     if (record && hasChanges && !announced.has(record.key)) {
       announced.add(record.key);
-      if (!hiddenByReader && maviPrefs.autoOpenChanges) changesOpen = true;
+      if (!hiddenByReader && !mcpOpen && maviPrefs.autoOpenChanges) changesOpen = true;
     }
   });
 
@@ -316,9 +321,36 @@
     changesOpen = false;
   }
 
+  function openChanges() {
+    mcpOpen = false;
+    changesOpen = true;
+  }
+
   function toggleChanges() {
     if (changesOpen) hideChanges();
-    else changesOpen = true;
+    else openChanges();
+  }
+
+  function openMcp() {
+    changesOpen = false;
+    mcpOpen = true;
+  }
+
+  function toggleMcp() {
+    if (mcpOpen) mcpOpen = false;
+    else openMcp();
+  }
+
+  function hideMcp() {
+    mcpOpen = false;
+  }
+
+  let restartCheck = $derived(record ? canRestartAgent(record) : null);
+
+  async function openShellForFocused() {
+    if (!record) return;
+    const result = await openShellHere(record.key);
+    if (!result.ok) toastStore.warning(result.reason);
   }
 
   $effect(() => writeFlag(RAIL_KEY, railOpen));
@@ -326,13 +358,13 @@
 
   function showFile(path: string) {
     focusPath = path;
-    changesOpen = true;
+    openChanges();
   }
 
   function showTurn(turn: number) {
     focusTurn = turn;
     focusPath = null;
-    changesOpen = true;
+    openChanges();
   }
 
   async function confirmEndSession(
@@ -406,6 +438,7 @@
           showRailToggle={index === 0}
           {railOpen}
           {changesOpen}
+          {mcpOpen}
           headerExtra={index === maviStore.panes.length - 1 ? customize : undefined}
           onFocus={() => maviStore.focusPane(pane.id)}
           onToggleRail={() => (railOpen = !railOpen)}
@@ -414,8 +447,10 @@
             void openInSplit(null);
           }}
           onClose={() => closePane(pane.id)}
-          onShowChanges={() => (changesOpen = true)}
+          onShowChanges={openChanges}
           onToggleChanges={toggleChanges}
+          onOpenMcp={openMcp}
+          onToggleMcp={toggleMcp}
           onShowFile={showFile}
           onShowTurn={showTurn}
           onOpenCustomize={() => (customizeOpen = true)}
@@ -445,7 +480,45 @@
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 
-  {#if changesOpen && record && thread && !focusedComposing}
+  {#if mcpOpen && record && thread && !focusedComposing}
+    <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
+      <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize MCP panel"
+        tabindex="0"
+        aria-valuemin={MAVI_CHANGES_WIDTH_BOUNDS.min}
+        aria-valuemax={MAVI_CHANGES_WIDTH_BOUNDS.max}
+        aria-valuenow={maviPrefs.changesWidth}
+        style:z-index={LAYERS.STICKY}
+        class="absolute top-0 left-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+        title="Drag to resize · double-click to reset · ←/→ to nudge"
+        onpointerdown={startChangesResize}
+        onpointermove={moveChangesResize}
+        onpointerup={endChangesResize}
+        onpointercancel={endChangesResize}
+        onkeydown={changesResizeKeydown}
+        ondblclick={() => {
+          if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
+        }}
+      ></div>
+      {#key record.key}
+        <MaviMcpDrawer
+          {thread}
+          {record}
+          sessionId={record.sessionId}
+          {running}
+          onClose={hideMcp}
+          onOpenShell={record.target.kind === "local" ? () => void openShellForFocused() : undefined}
+          onRestart={() => restartAgent(record.key)}
+          restartBlocked={restartCheck && !restartCheck.ok ? restartCheck.reason : null}
+        />
+      {/key}
+    </div>
+  {:else if changesOpen && record && thread && !focusedComposing}
     <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

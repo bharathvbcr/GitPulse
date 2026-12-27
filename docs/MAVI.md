@@ -58,6 +58,18 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   repository's `.claude` folder, and what the running agent said it has. They
   are only read and listed; picking one types its name, and nothing runs until
   you send. For a thread on an SSH host the list is what its agent named.
+  Commands the agent says need a terminal of their own are left out. **Settings →
+  Agents → List your own commands and skills in Mavi**, off by default, adds the
+  ones in your home folder's `.claude`.
+- **The MCP panel** (`/mcp`, for Claude Code threads): the MCP servers the agent
+  reported with their status, and the ones the repository's `.mcp.json` declares.
+  Those are only listed: the agent decides whether one may run. The header shows
+  **MCP** when a server failed or needs you to sign in. **Settings → Agents →
+  Reconnect MCP servers from Mavi**, off by default, lets the panel reconnect a
+  server or reload the plugins, which starts their programs. The host checks that
+  setting and, for a local thread, that the repository is still trusted; it
+  reconnects only a server the agent reported and that is not turned off. If the
+  agent cannot do it, the panel offers to restart the agent between turns.
 - **Threads & spawned child terminal tabs**: Threads can be renamed in place (the pencil, or a double-click on the
   title). Local threads pass `threadKey` on start, setting `WAYLODE_ORCHESTRATE_CALLER` (and legacy `GITPULSE_ORCHESTRATE_CALLER`) to `ext-mavi-<uuid>` so `waylode-mcp` and `waylode-hook` keep stable ownership across resumed turns and render live spawned terminal tabs as cards inside the thread (`MaviChildTabs.svelte`, `mavi-child-state` events including `needs_input`, `cleared`, `done`, and `ended`). Removing/forgetting a thread asks first, says that its agent ends, gives the
   conversation id that still resumes it in a terminal, and invokes `cmd_mavi_close_thread_children({ threadKey })` to stop unprotected child terminals owned by that thread while skipping and counting protected tabs.
@@ -494,7 +506,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   (`cmd_mavi_events`) and then follows live.
 - **Slimming and redaction.** Before a line reaches the page or the ring, the
   host drops what the page never reads (the 35 KB tool catalogue `init`
-  repeats every turn, but for the names of its commands and skills, an edit's whole `originalFile`, a Read's duplicate
+  repeats every turn, but for the names of its commands, skills and plugins and the names, status and
+  errors of its MCP servers, sent again only when they change; how a server is started; an edit's whole `originalFile`, a Read's duplicate
   content), cuts tool output at 32 KiB, and redacts credential shapes with the
   same detector the commit leak scan uses.
 - **Status without replay.** The host keeps a summary per thread (phase,

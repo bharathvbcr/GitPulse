@@ -1040,6 +1040,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_list_commands,
+            mavi::cmd_mavi_mcp_action,
+            mavi::cmd_mavi_mcp_context,
             mavi::cmd_mavi_summarize,
             commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,

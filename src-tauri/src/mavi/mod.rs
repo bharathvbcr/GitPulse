@@ -39,6 +39,7 @@ pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
 pub mod manvi;
+pub mod mcp;
 pub mod message_search;
 pub mod session;
 mod spend_gate;
@@ -2199,7 +2200,8 @@ pub async fn cmd_mavi_conversation_check(
 }
 
 /// The Claude Code commands and skills kept in the checkout at `repo_path`,
-/// for the composer's `/` menu.
+/// for the composer's `/` menu, and those in the home folder's `.claude` once
+/// the person turned that on ([`crate::tool_config::mavi_user_commands`]).
 ///
 /// Not gated on repository trust, as [`cmd_mavi_history`] is not: it runs
 /// nothing in the repository and only reads the names and descriptions.
@@ -2207,7 +2209,73 @@ pub async fn cmd_mavi_conversation_check(
 pub async fn cmd_mavi_list_commands(
     repo_path: String,
 ) -> Result<Vec<commands::MaviProjectCommand>, IpcError> {
-    off_thread(move || Ok(commands::list(&worktree_root(&repo_path)?))).await
+    off_thread(move || {
+        let root = worktree_root(&repo_path)?;
+        let home = if crate::tool_config::mavi_user_commands() {
+            commands::home_dir()
+        } else {
+            None
+        };
+        Ok(commands::list(&root, home.as_deref()))
+    })
+    .await
+}
+
+/// Reconnects one MCP server of a running Claude Code thread, or reloads its
+/// plugins, over its control channel. Both start programs, so this is off
+/// until the person turns it on ([`crate::tool_config::mavi_mcp_actions`]).
+#[tauri::command(async)]
+pub async fn cmd_mavi_mcp_action(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    action: String,
+    server_name: Option<String>,
+) -> Result<session::MaviMcpActionResult, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || mcp_action(&state, &id, &action, server_name)).await
+}
+
+fn mcp_action(
+    state: &MaviState,
+    id: &str,
+    action: &str,
+    server_name: Option<String>,
+) -> Result<session::MaviMcpActionResult, CommandError> {
+    if !crate::tool_config::mavi_mcp_actions() {
+        return Err(CommandError::plain(
+            "Reconnecting MCP servers and reloading plugins is off. Turn it on in Settings → Agents.",
+        ));
+    }
+    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
+    let session = state.get(id)?;
+    // A repository can declare servers and plugins of its own, and its trust
+    // may have been withdrawn since the thread started.
+    if let MaviTarget::Local { root } = session.summary().target {
+        crate::repository_trust::require(Path::new(&root))?;
+    }
+    session
+        .mcp_action(action, server_name)
+        .map_err(CommandError::plain)
+}
+
+/// What the MCP panel shows beside the agent's own report: the servers the
+/// checkout at `repo_path` declares (none is started or approved here), and
+/// whether the panel's actions are on. An SSH thread has no local checkout.
+#[tauri::command(async)]
+pub async fn cmd_mavi_mcp_context(
+    repo_path: Option<String>,
+) -> Result<mcp::MaviMcpContext, IpcError> {
+    off_thread(move || {
+        let workspace_servers = match repo_path {
+            Some(path) => mcp::declared_servers(&worktree_root(&path)?),
+            None => Vec::new(),
+        };
+        Ok(mcp::MaviMcpContext {
+            actions_allowed: crate::tool_config::mavi_mcp_actions(),
+            workspace_servers,
+        })
+    })
+    .await
 }
 
 /// The concrete hosts in `~/.ssh/config`.
@@ -3469,5 +3537,39 @@ mod tests {
         let gate = candidate.launch_gate(root, true).expect("a preflight");
         assert_eq!(gate.extra_text, ["Fix src/lib.rs"]);
         assert!(!gate.override_conflicts);
+    }
+
+    #[test]
+    fn mcp_action_parser_rejects_unknown_actions_and_accepts_reconnect_and_reload() {
+        assert_eq!(
+            session::McpAction::parse("reconnect"),
+            Ok(session::McpAction::Reconnect)
+        );
+        assert_eq!(
+            session::McpAction::parse("reload_plugins"),
+            Ok(session::McpAction::ReloadPlugins)
+        );
+        assert!(session::McpAction::parse("auto_trust").is_err());
+    }
+
+    #[test]
+    fn mcp_actions_are_refused_until_the_person_turns_them_on() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let refusal = || {
+            mcp_action(&MaviState::default(), "none", "reload_plugins", None)
+                .unwrap_err()
+                .into_message()
+        };
+        crate::tool_config::invalidate_cache();
+        assert!(refusal().contains("Settings → Agents"));
+        std::fs::write(&config, r#"{"version":1,"mavi_mcp_actions":true}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        // Allowed now, it goes on to look for the thread.
+        assert!(refusal().contains("not running in this window"));
     }
 }

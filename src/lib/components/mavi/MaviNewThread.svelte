@@ -48,6 +48,7 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    orderSlashCommandsForMenu,
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
@@ -401,10 +402,12 @@
   });
   let slashCommands = $derived(
     activeTrigger?.kind === "/"
-      ? filterSlashCommands(
-          activeTrigger.query,
-          { inThread: false, working: false },
-          leadingSlash ? agentCommands : [],
+      ? orderSlashCommandsForMenu(
+          filterSlashCommands(
+            activeTrigger.query,
+            { inThread: false, working: false },
+            leadingSlash ? agentCommands : [],
+          ),
         )
       : [],
   );

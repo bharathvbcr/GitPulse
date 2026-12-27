@@ -46,9 +46,11 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    orderSlashCommandsForMenu,
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
+    type RuntimeSlashCatalog,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -127,7 +129,7 @@
     /** The checkout whose Claude Code commands and skills `/` offers; null when the agent cannot run them or it is not on this computer. */
     commandRoot?: string | null;
     /** What the running agent said it offers. */
-    listedCommands?: { slashCommands: readonly string[]; skills: readonly string[] } | null;
+    listedCommands?: RuntimeSlashCatalog | null;
     touchedFiles?: readonly string[];
     /** The agent picked with `&`, by the name its button says. */
     pendingHandoff?: { agent: MaviAgentKind; label: string; model: string | null } | null;
@@ -250,10 +252,12 @@
   let leadingSlash = $derived(activeTrigger?.kind === "/" && !text.slice(0, activeTrigger.start).trim());
   let slashCommands = $derived(
     activeTrigger?.kind === "/"
-      ? filterSlashCommands(
-          activeTrigger.query,
-          { inThread: true, working, local: !remote, claude },
-          leadingSlash ? agentCommands : [],
+      ? orderSlashCommandsForMenu(
+          filterSlashCommands(
+            activeTrigger.query,
+            { inThread: true, working, local: !remote, claude },
+            leadingSlash ? agentCommands : [],
+          ),
         )
       : [],
   );

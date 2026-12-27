@@ -178,6 +178,10 @@ export interface ToolConfigView {
     mavi_manvi_threads?: boolean;
     /** Whether a commit in an agent terminal gets a local session note; absent is off. */
     agent_git_wrapper?: boolean;
+    /** Whether Mavi may reconnect MCP servers and reload plugins; absent is off. */
+    mavi_mcp_actions?: boolean;
+    /** Whether Mavi's `/` menu lists the home folder's commands and skills; absent is off. */
+    mavi_user_commands?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {
