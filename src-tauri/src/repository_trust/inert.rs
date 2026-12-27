@@ -745,10 +745,14 @@ pub(crate) fn allowed(
         ("gc", None) if key == "auto" => Ok(()),
         ("lfs", None) if key == "repositoryformatversion" => Ok(()),
         ("feature", None) if key == "manyfiles" => Ok(()),
-        ("waylode", None)
-            if matches!(key.as_str(), "provenancetrailers" | "provenancenotessync") =>
-        {
-            Ok(())
+        ("waylode", None) if key == "provenancetrailers" => Ok(()),
+        // Names no program, but on it sends notes with every push: a person
+        // decides that for a repository that arrives with it on.
+        ("waylode", None) if key == "provenancenotessync" => {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("false" | "no" | "off" | "0") => Ok(()),
+                _ => no("config turns on waylode.provenancenotessync, which sends notes"),
+            }
         }
         ("remote", Some(nick)) if !plain_nick(nick) => no(format!(
             "remote.{nick}.{key}: the remote's name is not a plain name"
@@ -815,6 +819,19 @@ mod tests {
         assess_config(PLAIN).expect("git init's own config is inert");
         assess_config("").expect("an empty config configures nothing");
         assess_config("# only a comment\n; and another\n").expect("comments configure nothing");
+    }
+
+    #[test]
+    fn a_repository_that_arrives_with_notes_sync_on_is_not_inert() {
+        for off in ["= false", "= off", "= 0"] {
+            assess_config(&format!("[waylode]\n\tprovenanceNotesSync {off}\n"))
+                .expect("off sends nothing");
+        }
+        assess_config("[waylode]\n\tprovenanceTrailers = true\n").expect("only a message line");
+        for on in ["= true", "= yes", ""] {
+            let reason = refused(&format!("[waylode]\n\tprovenanceNotesSync {on}\n"));
+            assert!(reason.contains("provenancenotessync"), "{reason}");
+        }
     }
 
     #[test]
