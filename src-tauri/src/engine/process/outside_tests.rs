@@ -674,11 +674,14 @@ fn a_second_question_looks_once_at_a_root_in_no_repository() {
     std::fs::create_dir(disk.at("project")).unwrap();
     let ask = || find(&disk.at("project"), std::slice::from_ref(&outside));
     ask();
-    let (second, found) = disk::counted(ask);
+    let (second, found) = disk::counted(&disk.base, ask);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
     // The root's name, its missing `.git`, the root itself, one for each part of the
-    // folder's path, and two for the program in it.
-    let parts = outside.components().count();
+    // folder's path from the test's own on, and two for the program in it.
+    let own = outside
+        .ancestors()
+        .filter(|dir| dir.starts_with(&disk.base));
+    let parts = own.count();
     assert_eq!(second, 3 + parts + 2);
 }
 
@@ -892,14 +895,17 @@ fn a_second_question_does_not_read_the_repository_again() {
     let outside = disk.at("usr/bin");
     tool_in(&outside);
     let ask = || find(&disk.at("repo"), std::slice::from_ref(&outside));
-    let (first, found) = disk::counted(ask);
+    let (first, found) = disk::counted(&disk.base, ask);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
-    let (second, found) = disk::counted(ask);
+    let (second, found) = disk::counted(&disk.base, ask);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
     assert!(first > 60, "every record is read: {first}");
-    // Three for the repository, one for each part of the folder's path, and two for the
-    // program in it.
-    let parts = outside.components().count();
+    // Three for the repository, one for each part of the folder's path from the test's own
+    // on, and two for the program in it.
+    let own = outside
+        .ancestors()
+        .filter(|dir| dir.starts_with(&disk.base));
+    let parts = own.count();
     assert_eq!(second, 3 + parts + 2);
 }
 
@@ -920,7 +926,9 @@ fn a_command_is_judged_once() {
     let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
     let child = child.and_then(|(_, value)| value).expect("a PATH");
     assert_eq!(std::env::split_paths(child).next().as_ref(), Some(&bin));
-    let (again, ()) = disk::counted(|| default_child_path_with_env(&mut cmd, path, home));
+    let (again, ()) = disk::counted(Path::new(""), || {
+        default_child_path_with_env(&mut cmd, path, home)
+    });
     assert_eq!(again, 0);
     let git = super::env::git_outside(path, home, std::slice::from_ref(&repo));
     let child = git.child_path.expect("a PATH");
@@ -938,16 +946,12 @@ fn a_judged_folder_is_looked_at_once() {
     for dir in &dirs[1..] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    // The least of a few: a test beside this one can change the folder above them all, and
-    // it is judged again then.
     let ask = |some: &[PathBuf]| {
-        let once = |_| {
-            let (asked, found) = disk::counted(|| find(&disk.at("repo"), some));
-            assert_found(&found, &dirs[0], some);
-            asked
-        };
-        (0..20).map(once).min().unwrap()
+        let (asked, found) = disk::counted(&disk.base, || find(&disk.at("repo"), some));
+        assert_found(&found, &dirs[0], some);
+        asked
     };
+    ask(&dirs);
     assert_eq!(ask(&dirs), ask(&dirs[..1]) + 2);
 }
 

@@ -53,49 +53,63 @@ pub(super) mod disk {
 
     #[cfg(test)]
     thread_local! {
-        static ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Written down only while a test counts.
+        static ACCESSES: std::cell::RefCell<Option<Vec<PathBuf>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
-    /// The accesses `body` made on this thread.
+    /// The accesses to `below` and what is in it that `body` made on this thread. Of the
+    /// folders above it a test cannot say how often: every program that uses the temporary
+    /// folder changes one of them, and a folder that changed is judged again.
     #[cfg(test)]
-    pub(in crate::engine::process) fn counted<T>(body: impl FnOnce() -> T) -> (usize, T) {
-        let before = ACCESSES.get();
+    pub(in crate::engine::process) fn counted<T>(
+        below: &Path,
+        body: impl FnOnce() -> T,
+    ) -> (usize, T) {
+        ACCESSES.set(Some(Vec::new()));
         let answer = body();
-        (ACCESSES.get() - before, answer)
+        let made = ACCESSES.take().unwrap_or_default();
+        let counted = made.iter().filter(|path| path.starts_with(below));
+        (counted.count(), answer)
     }
 
-    pub(super) fn count() {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(super) fn count(path: &Path) {
         #[cfg(test)]
-        ACCESSES.set(ACCESSES.get() + 1);
+        ACCESSES.with_borrow_mut(|made| {
+            if let Some(made) = made {
+                made.push(path.to_path_buf());
+            }
+        });
     }
 
     pub(super) fn metadata(path: &Path) -> io::Result<Metadata> {
-        count();
+        count(path);
         std::fs::metadata(path)
     }
 
     pub(super) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
-        count();
+        count(path);
         std::fs::symlink_metadata(path)
     }
 
     pub(super) fn read_link(path: &Path) -> io::Result<PathBuf> {
-        count();
+        count(path);
         std::fs::read_link(path)
     }
 
     pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-        count();
+        count(path);
         std::fs::canonicalize(path)
     }
 
     pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
-        count();
+        count(path);
         std::fs::read(path)
     }
 
     pub(super) fn read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
-        count();
+        count(path);
         std::fs::read_dir(path)
     }
 
@@ -103,7 +117,7 @@ pub(super) mod disk {
     #[cfg(windows)]
     fn open(path: &Path) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
-        count();
+        count(path);
         std::fs::OpenOptions::new()
             .access_mode(0x80) // FILE_READ_ATTRIBUTES
             .share_mode(1 | 2 | 4) // nobody is kept from renaming or removing it
@@ -761,7 +775,7 @@ pub(super) fn search(
         }
     }
     let there = |candidate: &Path| {
-        disk::count();
+        disk::count(candidate);
         executable(candidate)
     };
     let mut found = None;
