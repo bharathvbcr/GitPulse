@@ -15,7 +15,7 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
   const router = useRouter();
-  const { state } = useControlPlane();
+  const { state, startMaviThread } = useControlPlane();
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
@@ -30,9 +30,37 @@ export default function SessionDetailScreen() {
   }
 
   const badges = deriveCapabilityBadges(session);
+  const matchingThread = state.maviThreads.find(
+    (t) => t.target.kind === "local" && t.target.root === session.worktree_path,
+  );
   const sessionTickets = state.openTickets.filter((t) =>
     session.pending_approval_ids.includes(t.ticket_id),
   );
+
+  const handleOpenMaviChat = async () => {
+    if (matchingThread) {
+      router.push({
+        pathname: "/mavi/[threadId]",
+        params: { threadId: encodeURIComponent(matchingThread.id) },
+      });
+      return;
+    }
+    try {
+      const started = await startMaviThread({
+        repo_path: session.worktree_path,
+        mode: "ask",
+      });
+      router.push({
+        pathname: "/mavi/[threadId]",
+        params: { threadId: encodeURIComponent(started.id) },
+      });
+    } catch {
+      router.push({
+        pathname: "/mavi/[threadId]",
+        params: { threadId: encodeURIComponent(session.session_key) },
+      });
+    }
+  };
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -53,6 +81,12 @@ export default function SessionDetailScreen() {
         </View>
 
         <SubagentTree subagents={session.active_subagents} />
+
+        <Pressable style={styles.chatBtn} onPress={() => void handleOpenMaviChat()}>
+          <Text style={styles.chatBtnText}>
+            {matchingThread ? "Open Mavi Chat" : "Start Mavi Chat"}
+          </Text>
+        </Pressable>
 
         <Pressable
           style={styles.ptyBtn}
@@ -124,6 +158,14 @@ const styles = StyleSheet.create({
   title: { color: colors.text, fontSize: 14, marginTop: 4 },
   meta: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
+  chatBtn: {
+    marginTop: spacing.md,
+    backgroundColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingVertical: spacing.sm + 2,
+    alignItems: "center",
+  },
+  chatBtnText: { color: colors.bg, fontSize: 13, fontWeight: "800" },
   ptyBtn: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,
