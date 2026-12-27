@@ -120,6 +120,12 @@ pub(crate) fn has_source_extension(query: &str) -> bool {
             | "php"
             | "vue"
             | "svelte"
+            | "cob"
+            | "cbl"
+            | "vb"
+            | "cfc"
+            | "cfm"
+            | "lean"
     )
 }
 

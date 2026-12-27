@@ -67,12 +67,12 @@ fn main() {
                 .query_row("SELECT max(id) FROM generations", [], |row| row.get(0))
                 .expect("generation id");
             conn.execute(
-                "UPDATE edge_rows SET valid_to = ?1 WHERE valid_to IS NULL",
+                "UPDATE edge_facts SET valid_to = ?1 WHERE valid_to IS NULL",
                 [gen],
             )
             .expect("close edges");
             conn.execute(
-                "UPDATE unresolved_rows SET valid_to = ?1 WHERE valid_to IS NULL",
+                "UPDATE ledger_rows SET valid_to = ?1 WHERE valid_to IS NULL",
                 [gen],
             )
             .expect("close unresolved");

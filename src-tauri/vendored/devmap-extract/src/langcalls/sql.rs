@@ -31,7 +31,7 @@
 //! That is the reference-only-use shape that makes dead-code analysis propose
 //! deleting working code.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{node_span, split_call_target};
@@ -94,6 +94,8 @@ pub fn extract_sql_call(
         callee_name,
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(span),
     });
 }

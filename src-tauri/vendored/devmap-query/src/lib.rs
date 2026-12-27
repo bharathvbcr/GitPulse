@@ -5,11 +5,15 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod access;
 pub mod access_report;
 pub mod api_routes;
 pub mod arch_check;
 pub mod architecture;
+mod artifact_load;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
@@ -20,6 +24,7 @@ pub mod code_graph;
 pub use crate::engine::{context_pack, BLAST_LAYER_NODE_SAMPLE};
 pub mod contract;
 pub mod cypher;
+pub mod definition_lines;
 pub mod delta;
 pub mod diff_check;
 pub mod diff_fingerprint;
@@ -87,10 +92,11 @@ pub use architecture::{
     ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
-    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
-    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
-    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
-    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
+    artifact_stamp_path, remove_own_exports, renew_exports, should_regenerate, write_atomic,
+    write_atomic_streaming, write_consumer_artifacts, write_consumer_artifacts_default,
+    writer_identity, ArtifactCurrency, ArtifactFingerprint, ArtifactHooks, ArtifactRecord,
+    ArtifactStamp, ArtifactWriteCancelled, ConsumerArtifactOutcome, ConsumerArtifactRequest,
+    GuideRefreshMode, NoopArtifactHooks, UnrenewedExports,
 };
 pub use ask::*;
 pub use bounded::{
@@ -155,11 +161,13 @@ pub use federate::{
     FederatedDeadFilter, FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo,
     FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit,
     FederatedImpactReport, FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus,
-    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
-    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
-    MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
+    FederatedSourceFreshness, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
+    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    MAX_INTRA_REPO_EXPANSION_NODES, MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
-pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
+pub use honesty::{
+    HonestyCategory, HonestyCaveat, HonestyEnvelope, HonestySeverity, HonestySummary,
+};
 pub use hybrid::{
     fuse_calibrated, lexical_stale_caveat, lexical_unavailable_caveat, FusionConfig, ScoredPath,
     CALIBRATED_FUSION_K, CALIBRATED_MAX_SYMMETRIC_DEPTH, CALIBRATED_MIN_SYMMETRIC_DEPTH,
@@ -229,7 +237,8 @@ pub use params::{
     SYMBOL_KIND_LABELS,
 };
 pub use repo_map::{
-    build_repo_map, RepoMapQuery, RepoMapReport, RepoMapSymbol, DEFAULT_REPO_MAP_BUDGET,
+    build_repo_map, RepoMapDeclaration, RepoMapFile, RepoMapQuery, RepoMapReport, RepoMapSymbol,
+    DEFAULT_REPO_MAP_BUDGET,
 };
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,

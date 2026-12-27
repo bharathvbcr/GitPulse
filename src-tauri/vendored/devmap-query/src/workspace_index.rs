@@ -1114,6 +1114,8 @@ impl WorkspaceIndexReader {
                         callee_name: name,
                         receiver_expr: None,
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span,
                     },
                 });

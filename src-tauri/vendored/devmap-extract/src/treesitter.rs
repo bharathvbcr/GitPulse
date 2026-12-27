@@ -1,10 +1,11 @@
 use crate::frameworks::extract_framework_routes_in_tree;
 use crate::model::*;
 use crate::source_identity;
+use crate::syntax::{Node, Tree};
 use crate::wiring::extract_wiring_annotations;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Parser};
 
 /// Grammars compiled from vendored C, bound directly to our tree-sitter.
 ///
@@ -70,6 +71,7 @@ pub(crate) use self::calls::*;
 
 mod rust_use;
 pub(crate) use self::rust_use::*;
+pub(crate) use rust_use::rust_attribute_is_cfg_test;
 
 mod references;
 pub(crate) use self::references::*;

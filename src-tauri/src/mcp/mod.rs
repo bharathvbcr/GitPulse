@@ -13338,7 +13338,6 @@ mod tests {
         ("waylode_landed", "one landing record, no list"),
         ("waylode_pr_review", "one review receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
-        ("devmap_preview", "one preview verdict, no list"),
     ];
 
     /// Tools whose array-bearing payload exists only on macOS (currently none:
@@ -15043,6 +15042,11 @@ mod tests {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().expect("name");
+                // Answered by the installed `devmap`: with lists, held to the
+                // budget above, or with a reason and none where it can not.
+                if name == "devmap_preview" {
+                    return None;
+                }
                 let in_list =
                     |list: &[(&str, &str)]| list.iter().any(|(exempt, _)| *exempt == name);
                 let has_array = schema_declares_array(&tool["outputSchema"]);

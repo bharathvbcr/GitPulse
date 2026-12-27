@@ -15,7 +15,7 @@
 //!
 //! The rule here reads the declaration's own modifier list, never its body.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::langdecl::Declaration;
 use crate::model::{SymbolKind, WiringKind};
@@ -147,6 +147,12 @@ pub(crate) fn exemption(
     declaration: &Declaration,
 ) -> Option<(WiringKind, &'static str)> {
     let words = modifier_words(node, source);
+    if lang == "java" && node.kind() == "method_declaration" && has_java_override(node, source) {
+        return Some((
+            WiringKind::StructuralExempt,
+            "Java @Override method — polymorphic dispatch via superclass or interface",
+        ));
+    }
     if lang == "csharp" && declaration.name == "Main" && has(&words, "static") {
         return Some((WiringKind::RuntimeEntryPoint, "C# program entry point"));
     }
@@ -176,4 +182,24 @@ pub(crate) fn exemption(
             "struct_declaration" | "record_struct_declaration" | "enum_declaration"
         );
     (owner_is_public && !sealed).then_some((WiringKind::StructuralExempt, PROTECTED_REASON))
+}
+
+fn has_java_override(node: Node, source: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        let mut mod_cursor = child.walk();
+        for m in child.children(&mut mod_cursor) {
+            if matches!(m.kind(), "marker_annotation" | "annotation") {
+                let text = crate::treesitter::get_node_text(m, source);
+                let trimmed = text.trim();
+                if trimmed == "@Override" || trimmed == "@java.lang.Override" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

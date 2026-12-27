@@ -5,7 +5,7 @@
 //! this module's rule. One clause names several units, so each is emitted
 //! separately rather than collapsed into the clause text.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::file_import;
 use crate::model::ExtractedImport;

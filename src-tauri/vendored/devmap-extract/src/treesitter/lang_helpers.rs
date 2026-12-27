@@ -413,7 +413,7 @@ fn cjs_facts_of(root: Node, source: &str) -> CjsFacts {
 }
 
 /// A file's source address, source length and root node id, with its facts.
-type CjsFactsEntry = ((usize, usize, usize), std::rc::Rc<CjsFacts>);
+type CjsFactsEntry = ((usize, usize, u64), std::rc::Rc<CjsFacts>);
 
 thread_local! {
     /// The facts of the file being walked, keyed by its source and root so a
@@ -1316,7 +1316,7 @@ pub(super) fn rust_function_local_type(item: Node, source: &str, bare: &str) -> 
 /// to every attribute, including `#[test]` and `#[no_mangle]`.
 pub(super) fn rust_attribute_paths(node: Node, source: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut sibling = crate::parent_index::prev_sibling_of(node);
+    let mut sibling = node.prev_sibling();
     while let Some(candidate) = sibling {
         match candidate.kind() {
             "line_comment" | "block_comment" => {}
@@ -1329,7 +1329,7 @@ pub(super) fn rust_attribute_paths(node: Node, source: &str) -> Vec<String> {
             }
             _ => break,
         }
-        sibling = crate::parent_index::prev_sibling_of(candidate);
+        sibling = candidate.prev_sibling();
     }
     paths
 }

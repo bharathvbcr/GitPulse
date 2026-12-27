@@ -14,17 +14,17 @@ pub(super) struct ScopeLocals {
 
 thread_local! {
     pub(super) static SCOPE_LOCALS: RefCell<
-        HashMap<usize, ScopeLocals, crate::parent_index::NodeIdBuildHasher>,
+        HashMap<u64, ScopeLocals, crate::syntax::NodeIdBuildHasher>,
     > = RefCell::new(HashMap::with_hasher(
-        crate::parent_index::NodeIdBuildHasher::default(),
+        crate::syntax::NodeIdBuildHasher::default(),
     ));
     /// Per scope, the JS/TS locals a `const` object pattern destructures from a
     /// call: local name to `(member, receiver)`, `None` when the name is bound
     /// there more than once. See `js_destructured_call_member`.
     pub(super) static DESTRUCTURED_CALL_MEMBERS: RefCell<
-        HashMap<usize, DestructuredCallMembers, crate::parent_index::NodeIdBuildHasher>,
+        HashMap<u64, DestructuredCallMembers, crate::syntax::NodeIdBuildHasher>,
     > = RefCell::new(HashMap::with_hasher(
-        crate::parent_index::NodeIdBuildHasher::default(),
+        crate::syntax::NodeIdBuildHasher::default(),
     ));
     /// The deadline for the current file's extraction, readable by helpers that
     /// the walk calls but does not pass arguments to.
@@ -47,8 +47,6 @@ thread_local! {
     /// walks that derive per-scope tables leave out. See [`set_charged_regions`].
     pub(super) static CHARGED_REGIONS: RefCell<Vec<(usize, usize)>> =
         const { RefCell::new(Vec::new()) };
-    #[cfg(test)]
-    pub(super) static NATIVE_PARENT_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Arms the extraction deadline for exactly as long as one file is being
@@ -71,7 +69,7 @@ thread_local! {
 /// outer file's Swift refusal counts come back the same way: they were zeroed by
 /// the inner `arm` and never restored, so a script or recovery run inside a
 /// Swift file replaced that file's count with its own.
-pub(super) struct BudgetGuard {
+pub(crate) struct BudgetGuard {
     /// The deadline that was armed when this guard was, if one was.
     outer: Option<std::time::Instant>,
     /// The charged regions of the extraction this one runs inside, if any.
@@ -82,7 +80,7 @@ pub(super) struct BudgetGuard {
 }
 
 impl BudgetGuard {
-    pub(super) fn arm(deadline: std::time::Instant) -> Self {
+    pub(crate) fn arm(deadline: std::time::Instant) -> Self {
         let outer = WALK_DEADLINE.with(|slot| slot.get());
         let outer_regions =
             CHARGED_REGIONS.with(|regions| std::mem::take(&mut *regions.borrow_mut()));
@@ -163,11 +161,7 @@ pub(crate) fn bounded_parent(node: Node<'_>) -> Option<Node<'_>> {
     if walk_overran() {
         return None;
     }
-    crate::parent_index::parent(node).unwrap_or_else(|| {
-        #[cfg(test)]
-        NATIVE_PARENT_READS.with(|count| count.set(count.get() + 1));
-        node.parent()
-    })
+    node.parent()
 }
 
 /// Ancestor steps taken between clock reads. See `bounded_parent`.
@@ -190,7 +184,7 @@ pub(super) const PARENT_CHECK_STRIDE: u32 = 64;
 /// counter sat at 1 — a stride is not a bound if one step is unbounded. This
 /// flag is how a helper that stopped early tells the walk to stop too, and it
 /// is a plain `Cell` read so the loop can consult it on every node.
-pub(super) fn walk_overran() -> bool {
+pub(crate) fn walk_overran() -> bool {
     WALK_OVERRAN.with(|slot| slot.get())
 }
 

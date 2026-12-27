@@ -70,6 +70,10 @@ pub struct LspEnrichmentConfig {
     /// Optional `PATH` override for server binary discovery; `None` reads the
     /// process `PATH`.
     pub path_override: Option<std::ffi::OsString>,
+    /// When `true` (under `DEVMAP_EXP_HYBRID_ENRICH=1`), restrict queries to
+    /// `uninferred_receiver` (priority 0) and `unresolved_member` (priority 1)
+    /// sites across the four target languages (TypeScript, Python, Swift, Rust).
+    pub selective_hybrid: bool,
 }
 
 impl Default for LspEnrichmentConfig {
@@ -83,6 +87,7 @@ impl Default for LspEnrichmentConfig {
             rust_offline: true,
             rust_build_scripts: true,
             path_override: None,
+            selective_hybrid: false,
         }
     }
 }
@@ -165,11 +170,39 @@ pub const LSP_SERVERS: &[LspServerSpec] = &[
     },
 ];
 
+/// Four-language target server table used under `DEVMAP_EXP_HYBRID_ENRICH=1`,
+/// matching the pinned offline servers (`typescript-language-server`,
+/// `pyright-langserver`, `sourcekit-lsp`, `rust-analyzer`).
+pub const HYBRID_LSP_SERVERS: &[LspServerSpec] = &[
+    LspServerSpec {
+        binary: "typescript-language-server",
+        args: &["--stdio"],
+        extensions: &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"],
+    },
+    LspServerSpec {
+        binary: "pyright-langserver",
+        args: &["--stdio"],
+        extensions: &[".py", ".pyi"],
+    },
+    LspServerSpec {
+        binary: "sourcekit-lsp",
+        args: &[],
+        extensions: &[".swift"],
+    },
+    LspServerSpec {
+        binary: "rust-analyzer",
+        args: &[],
+        extensions: &[".rs"],
+    },
+];
+
 /// Fallback `(binary, args)` candidates consulted only when the primary server
 /// binary is absent (`LspDidNotRun::MissingBinary`). A refused primary binary
 /// (e.g. inside the repository) always fails closed without falling back.
 pub fn fallback_servers_for(binary: &str) -> &'static [(&'static str, &'static [&'static str])] {
     match binary {
+        "pyright" => &[("pyright-langserver", &["--stdio"])],
+        "pyright-langserver" => &[("pyright", &["--stdio"])],
         "csharp-ls" => &[("omnisharp", &["-lsp"])],
         "ruby-lsp" => &[("solargraph", &["stdio"])],
         _ => &[],
@@ -495,7 +528,7 @@ impl LineIndex {
 /// The receiver text is skipped first, so `run.run()` is asked about the
 /// second `run`. When the name is not spelled inside the span — `with
 /// Engine() as e` records `__enter__` — the span's start is asked instead.
-fn query_byte(source: &str, site: &UnresolvedReference) -> Option<usize> {
+pub(crate) fn query_byte(source: &str, site: &UnresolvedReference) -> Option<usize> {
     let bytes = site.site?;
     let text = source.get(bytes.start..bytes.end.min(source.len()))?;
     let name = site.callee_name.as_str();
@@ -522,7 +555,7 @@ fn query_byte(source: &str, site: &UnresolvedReference) -> Option<usize> {
 }
 
 /// Whether the identifier starting at `byte` in `source` is exactly `name`.
-fn names_symbol_at(source: &str, byte: usize, name: &str) -> bool {
+pub(crate) fn names_symbol_at(source: &str, byte: usize, name: &str) -> bool {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     source.get(byte..).is_some_and(|rest| {
         rest.strip_prefix(name)
@@ -1045,8 +1078,18 @@ fn rust_analyzer_init_options(
 /// Priority bucket for an unresolved site in the LSP enrichment pass.
 ///
 /// Lower numbers are queried first so finite file and wall-clock budgets are
-/// spent on unattributed receiver/path calls before lower-probability rows.
-fn site_priority(site: &UnresolvedReference) -> Option<u8> {
+/// spent on `uninferred_receiver` sites ahead of `unresolved_member` and
+/// lower-probability rows. When `selective_hybrid` is enabled, only
+/// `uninferred_receiver` (priority 0) and `unresolved_member` (priority 1)
+/// sites are queried.
+fn site_priority_for(site: &UnresolvedReference, selective_hybrid: bool) -> Option<u8> {
+    if selective_hybrid {
+        return match &site.class {
+            UnresolvedClass::UninferredReceiver => Some(0),
+            UnresolvedClass::UnresolvedMember => Some(1),
+            _ => None,
+        };
+    }
     match &site.class {
         // Affirmative evidence that the call cannot target an indexed repo symbol.
         UnresolvedClass::Builtin
@@ -1080,6 +1123,10 @@ fn site_priority(site: &UnresolvedReference) -> Option<u8> {
         // Lowest priority: retained for small fixtures and macro-generated names.
         UnresolvedClass::NoNamesake => Some(2),
     }
+}
+
+fn site_priority(site: &UnresolvedReference) -> Option<u8> {
+    site_priority_for(site, false)
 }
 
 /// Read the current resident set size (RSS) in bytes for `pid`, if supported.
@@ -1219,8 +1266,13 @@ pub fn enrich_with_language_servers_with_reuse(
         .then(|| std::env::var_os("PATH"))
         .flatten();
     let path_var = config.path_override.as_deref().or(env_path.as_deref());
+    let servers = if config.selective_hybrid {
+        HYBRID_LSP_SERVERS
+    } else {
+        LSP_SERVERS
+    };
     enrich_with_servers_configured_with_reuse(
-        LSP_SERVERS,
+        servers,
         path_var,
         repo_root,
         extractions,
@@ -1325,7 +1377,7 @@ fn enrich_with_servers_configured_with_reuse(
         if !matches!(site.kind, UnresolvedKind::Call | UnresolvedKind::Reference) {
             continue;
         }
-        let Some(priority) = site_priority(site) else {
+        let Some(priority) = site_priority_for(site, config.selective_hybrid) else {
             continue;
         };
         let Some(spec) = servers

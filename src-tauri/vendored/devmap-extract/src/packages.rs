@@ -65,18 +65,31 @@ impl PackageManifestSet {
     pub fn from_project_manifests(manifests: &ProjectManifests) -> Self {
         let mut packages: BTreeMap<String, PackageBoundary> = BTreeMap::new();
 
+        // Discovery never indexes under `testdata/`, so a fixture manifest
+        // there is a package with no members. Every ecosystem loop filters its
+        // inputs, so fixtures cannot make a dependency target ambiguous either.
+        // Only the fixed rule, so the fingerprint does not depend on the
+        // caller's environment.
+        let rust_crates = || {
+            manifests
+                .rust_crates
+                .iter()
+                .filter(|k| !in_testdata(&k.dir))
+        };
+        let go_modules = || manifests.go_modules.iter().filter(|m| !in_testdata(&m.dir));
+
         // Pre-index Rust crates by normalized root_dir so internal path
         // dependencies (including workspace-inherited paths) resolve
         // deterministically without matching registry dependencies against
         // unrelated crates or testdata stubs.
         let mut rust_by_dir: BTreeMap<String, String> = BTreeMap::new();
-        for krate in &manifests.rust_crates {
+        for krate in rust_crates() {
             let root_dir = normalize_dir(&krate.dir);
             let package_id = format!("rust:{}", dir_key(&root_dir));
             rust_by_dir.insert(root_dir, package_id);
         }
 
-        for krate in &manifests.rust_crates {
+        for krate in rust_crates() {
             let root_dir = normalize_dir(&krate.dir);
             let package_id = format!("rust:{}", dir_key(&root_dir));
             let name = krate
@@ -161,7 +174,7 @@ impl PackageManifestSet {
         // Pre-index Go modules by normalized root_dir and module prefix.
         let mut go_by_dir: BTreeMap<String, String> = BTreeMap::new();
         let mut go_by_prefix: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for module in &manifests.go_modules {
+        for module in go_modules() {
             let root_dir = normalize_dir(&module.dir);
             let package_id = format!("go:{}", dir_key(&root_dir));
             go_by_dir.insert(root_dir, package_id.clone());
@@ -173,7 +186,7 @@ impl PackageManifestSet {
             }
         }
 
-        for module in &manifests.go_modules {
+        for module in go_modules() {
             let root_dir = normalize_dir(&module.dir);
             let package_id = format!("go:{}", dir_key(&root_dir));
             let name = if module.prefix.is_empty() {
@@ -250,7 +263,11 @@ impl PackageManifestSet {
         }
 
         // TypeScript / JavaScript workspace packages.
-        for ws in &manifests.ts_workspaces {
+        for ws in manifests
+            .ts_workspaces
+            .iter()
+            .filter(|w| !in_testdata(&w.dir))
+        {
             let root_dir = normalize_dir(&ws.dir);
             let package_id = format!("ts_workspace:{}", dir_key(&root_dir));
             let name = if ws.name.is_empty() {
@@ -281,7 +298,11 @@ impl PackageManifestSet {
         }
 
         // TypeScript / JavaScript project configs.
-        for proj in &manifests.ts_projects {
+        for proj in manifests
+            .ts_projects
+            .iter()
+            .filter(|p| !in_testdata(&p.dir))
+        {
             let root_dir = normalize_dir(&proj.dir);
             let package_id = format!("ts_project:{}", dir_key(&root_dir));
             let name = dir_label(&root_dir, "ts-root");
@@ -308,7 +329,11 @@ impl PackageManifestSet {
         }
 
         // Python source roots (`pyproject.toml` / `setup.cfg`).
-        for py in &manifests.python_roots {
+        for py in manifests
+            .python_roots
+            .iter()
+            .filter(|p| !in_testdata(&p.dir))
+        {
             let root_dir = normalize_dir(&py.dir);
             let package_id = format!("python:{}", dir_key(&root_dir));
             let name = dir_label(&root_dir, "python-root");
@@ -340,7 +365,11 @@ impl PackageManifestSet {
         }
 
         // Swift targets (`Package.swift` / `project.yml`).
-        for target in &manifests.swift_targets {
+        for target in manifests
+            .swift_targets
+            .iter()
+            .filter(|t| t.paths.is_empty() || !t.paths.iter().all(|p| in_testdata(p)))
+        {
             let prefixes: BTreeSet<String> = target
                 .paths
                 .iter()
@@ -372,7 +401,11 @@ impl PackageManifestSet {
         }
 
         // Gradle settings modules.
-        for gradle in &manifests.gradle_modules {
+        for gradle in manifests
+            .gradle_modules
+            .iter()
+            .filter(|g| !in_testdata(&g.dir))
+        {
             let settings_dir = normalize_dir(&gradle.dir);
             let manifest_path = join_manifest(&settings_dir, "settings.gradle");
             if gradle.modules.is_empty() {
@@ -395,7 +428,7 @@ impl PackageManifestSet {
                 }
                 continue;
             }
-            for module_dir in &gradle.modules {
+            for module_dir in gradle.modules.iter().filter(|m| !in_testdata(m)) {
                 let root_dir = normalize_dir(module_dir);
                 let package_id = format!("gradle:{}", dir_key(&root_dir));
                 let name = dir_label(&root_dir, "gradle-root");
@@ -560,6 +593,13 @@ fn ecosystem_priority(ecosystem: &str) -> u8 {
         "ts_project" => 6,
         _ => 7,
     }
+}
+
+/// Whether a repo-relative directory has a `testdata` segment.
+fn in_testdata(dir: &str) -> bool {
+    normalize_dir(dir)
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("testdata"))
 }
 
 fn normalize_dir(path: &str) -> String {
@@ -780,6 +820,70 @@ mod tests {
             Some("backend/go_orchestrator")
         );
         assert!(first.owner_of("scripts/release.sh").is_none());
+    }
+
+    #[test]
+    fn testdata_manifests_are_not_packages() {
+        let module = |dir: &str, replaces: Vec<(String, String)>| GoModule {
+            prefix: "example.com/lib".to_string(),
+            dir: dir.to_string(),
+            replaces,
+        };
+        let fixture = "tools/testdata/fixture";
+        let manifests = ProjectManifests {
+            rust_crates: vec![RustCrateManifest {
+                dir: fixture.to_string(),
+                ..RustCrateManifest::default()
+            }],
+            go_modules: vec![
+                module("lib", vec![]),
+                module(fixture, vec![]),
+                GoModule {
+                    prefix: "example.com/app".to_string(),
+                    dir: "app".to_string(),
+                    replaces: vec![("example.com/lib".to_string(), "v1.0.0".to_string())],
+                },
+            ],
+            ts_workspaces: vec![WorkspacePackage {
+                dir: "testdata".to_string(),
+                ..WorkspacePackage::default()
+            }],
+            ts_projects: vec![TsProject {
+                dir: fixture.to_string(),
+                mappings: vec![],
+            }],
+            python_roots: vec![PythonSourceRoots {
+                dir: fixture.to_string(),
+                roots: vec![],
+            }],
+            swift_targets: vec![SwiftTarget {
+                name: "Fixture".to_string(),
+                paths: vec![format!("{fixture}/Sources/Fixture")],
+                package: true,
+            }],
+            gradle_modules: vec![
+                GradleSettings {
+                    dir: fixture.to_string(),
+                    modules: vec![format!("{fixture}/app")],
+                },
+                GradleSettings {
+                    dir: "android".to_string(),
+                    modules: vec!["android/testdata/app".to_string()],
+                },
+            ],
+            ..ProjectManifests::default()
+        };
+
+        let set = PackageManifestSet::from_project_manifests(&manifests);
+        let ids: Vec<&str> = set.packages.iter().map(|p| p.package_id.as_str()).collect();
+        assert_eq!(ids, ["go:app", "go:lib"]);
+        // The fixture's duplicate module prefix must not make this ambiguous.
+        assert_eq!(
+            set.package_by_id("go:app").unwrap().dependencies[0]
+                .target_package_id
+                .as_deref(),
+            Some("go:lib")
+        );
     }
 
     #[test]

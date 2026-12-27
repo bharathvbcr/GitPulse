@@ -396,6 +396,8 @@ impl DeltaStore {
                 tx.commit()
             });
         schema.with_context(|| format!("cannot initialize delta schema at {}", path.display()))?;
+        empty_if_outdated(&mut conn)
+            .with_context(|| format!("cannot empty the outdated delta {}", path.display()))?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -568,6 +570,12 @@ impl DeltaStore {
     /// Number of full [`Self::load_snapshot`] calls executed through this handle.
     pub fn load_snapshot_count(&self) -> u64 {
         self.load_snapshot_count.load(Ordering::Relaxed)
+    }
+
+    /// Whether a thread panicked while holding this handle's connection, so
+    /// every later call on it fails closed. A cache must not hand it out again.
+    pub fn is_poisoned(&self) -> bool {
+        self.conn.is_poisoned()
     }
 
     /// SQLite's `PRAGMA data_version` for this connection.
@@ -1366,6 +1374,38 @@ fn insert_file_architecture(
     Ok(())
 }
 
+/// Empty a delta that another extractor wrote. A write stamps the whole file
+/// with the current number, so rows from before may not stay beside it: they
+/// would pass for current, and may hold text that is withheld by now. The next
+/// sync finds their paths uncovered and reads the files again.
+///
+/// The number is written last: until then the pages of deleted rows, these and
+/// earlier ones, are still in the file, and the next open starts over.
+fn empty_if_outdated(conn: &mut Connection) -> Result<()> {
+    const OUTDATED: &str = "outdated";
+    let current = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    if read_extraction_schema_version(conn)?.as_deref() == Some(current) {
+        return Ok(());
+    }
+    let stamp = "INSERT OR REPLACE INTO delta_meta (key, value) VALUES (?1, ?2)";
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tables = tx
+        .prepare(
+            "SELECT name FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    tx.execute(stamp, params![EXTRACTION_SCHEMA_VERSION_KEY, OUTDATED])?;
+    tx.commit()?;
+    conn.execute_batch("VACUUM")?;
+    conn.execute(stamp, params![EXTRACTION_SCHEMA_VERSION_KEY, current])?;
+    Ok(())
+}
+
 fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {
     let has_meta: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_meta'",
@@ -1872,6 +1912,50 @@ mod tests {
         held.execute_batch("COMMIT;").unwrap();
         drop(held);
         DeltaStore::open(&path).expect("once nothing holds it, it converts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Emptying it overwrites what is in it, and a page that was freed earlier
+    /// is not: the file is written anew before it counts as current.
+    #[test]
+    fn an_outdated_delta_is_emptied_with_its_free_pages() {
+        let dir = std::env::temp_dir().join(format!("devmap-delta-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("delta.sqlite");
+        drop(DeltaStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        for (file, text) in [("freed.py", "qzfreed9k"), ("held.py", "qzheld9k")] {
+            conn.execute(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms)
+                 VALUES (?1, 'x', 0, ?2, 1)",
+                params![file, text.repeat(2000)],
+            )
+            .unwrap();
+        }
+        conn.execute("DELETE FROM delta_files WHERE path = 'freed.py'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE delta_meta SET value = '148' WHERE key = ?1",
+            [EXTRACTION_SCHEMA_VERSION_KEY],
+        )
+        .unwrap();
+        drop(conn);
+        let holds = |text: &str| {
+            std::fs::read(&path)
+                .unwrap()
+                .windows(text.len())
+                .any(|here| here == text.as_bytes())
+        };
+        assert!(holds("qzfreed9k") && holds("qzheld9k"));
+        let delta = DeltaStore::open(&path).unwrap();
+        assert_eq!(
+            delta.extraction_schema_version().unwrap().as_deref(),
+            Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
+        );
+        assert_eq!(delta.dirty_file_count().unwrap(), 0);
+        assert!(!holds("qzfreed9k"), "a page that was free before");
+        assert!(!holds("qzheld9k"), "a page that was freed now");
+        drop(delta);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

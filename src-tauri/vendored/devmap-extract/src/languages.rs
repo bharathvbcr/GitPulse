@@ -683,23 +683,30 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
 ];
 
 pub fn find_spec_by_extension(ext: &str) -> Option<&'static LanguageSpec> {
-    let ext_exact = if ext.starts_with('.') {
+    // The tree walk asks this of every file, most often about an extension no
+    // spec claims, which a scan of the registry answers last. The earlier spec
+    // wins in both maps, as it did in the scan.
+    type ByExtension = std::collections::HashMap<String, &'static LanguageSpec>;
+    static INDEX: std::sync::OnceLock<(ByExtension, ByExtension)> = std::sync::OnceLock::new();
+    let (exact, folded) = INDEX.get_or_init(|| {
+        let (mut exact, mut folded) = (ByExtension::new(), ByExtension::new());
+        for spec in LANGUAGE_SPECS.iter() {
+            for extension in spec.extensions.iter() {
+                exact.entry(extension.to_string()).or_insert(spec);
+                folded.entry(extension.to_lowercase()).or_insert(spec);
+            }
+        }
+        (exact, folded)
+    });
+    let dotted = if ext.starts_with('.') {
         ext.to_string()
     } else {
         format!(".{ext}")
     };
-    if let Some(spec) = LANGUAGE_SPECS
-        .iter()
-        .find(|spec| spec.extensions.contains(&ext_exact.as_str()))
-    {
-        return Some(spec);
-    }
-    let ext_lower = ext_exact.to_lowercase();
-    LANGUAGE_SPECS.iter().find(|spec| {
-        spec.extensions
-            .iter()
-            .any(|&e| e.to_lowercase() == ext_lower)
-    })
+    exact
+        .get(&dotted)
+        .or_else(|| folded.get(&dotted.to_lowercase()))
+        .copied()
 }
 
 /// Extractor identity for a path, or `None` when no spec claims the extension.

@@ -8,7 +8,7 @@
 //! Luau shares Lua's grammar and its `require` semantics, so one module serves
 //! both keys — the same reasoning `langcalls::lua` records for its own arm.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;

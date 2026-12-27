@@ -39,7 +39,7 @@ fn a_c_probe_stops_at_the_file_deadline_and_refuses_the_file() {
     assert!(
         !tree.root_node().has_error(),
         "{}",
-        tree.root_node().to_sexp()
+        tree.native().root_node().to_sexp()
     );
     assert_eq!(tree.root_node().end_byte(), text.len());
 }
@@ -62,7 +62,7 @@ fn a_cancelled_parse_leaves_its_parser_ready_for_new_text() {
     assert!(
         !tree.root_node().has_error(),
         "{}",
-        tree.root_node().to_sexp()
+        tree.native().root_node().to_sexp()
     );
     assert_eq!(tree.root_node().end_byte(), text.len());
 }
@@ -87,6 +87,67 @@ fn a_rust_macro_probe_stops_at_the_file_deadline() {
         "past the deadline the probe neither parses nor falls back to a scan: {calls:?}"
     );
     assert!(walk_overran(), "the probe's stop must refuse the file");
+}
+
+/// A body is parsed once however many passes and invocations ask, is asked
+/// again for another file, and a probe the clock stopped is not remembered as a
+/// body with no calls.
+#[test]
+fn a_macro_body_is_probed_once_per_file() {
+    thread_local!(static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    fn count() {
+        STARTS.with(|starts| starts.set(starts.get() + 1));
+    }
+    let _clear = ClearProbeHook;
+    let source = "fn f() { check!(a.work(), helper(b)); check!(a.work(), helper(b)); }";
+    let invocation = |tree: &crate::syntax::Tree| {
+        let mut cursor = tree.root_node().walk();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "macro_invocation" {
+                return node.byte_range();
+            }
+            pending.extend(node.children(&mut cursor));
+        }
+        panic!("no invocation in {source}");
+    };
+    let parse = || {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("the linked grammar");
+        crate::syntax::Tree::new(parser.parse(source, None).expect("a tree"))
+    };
+    let ask = |tree: &crate::syntax::Tree| {
+        PROBE_START_HOOK.with(|hook| hook.set(Some(count)));
+        let range = invocation(tree);
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(range.start, range.end)
+            .expect("the invocation");
+        rust_macro_calls(node, source, "")
+    };
+    let expected = vec![
+        ("helper".to_string(), None),
+        ("work".to_string(), Some("a".to_string())),
+    ];
+    let first = parse();
+    {
+        let _armed = BudgetGuard::arm(Instant::now());
+        assert!(ask(&first).is_empty(), "past the deadline nothing is read");
+    }
+    let _armed = BudgetGuard::arm(Instant::now() + Duration::from_secs(30));
+    STARTS.with(|starts| starts.set(0));
+    assert_eq!(ask(&first), expected, "a stopped probe is not remembered");
+    assert_eq!(ask(&first), expected);
+    assert_eq!(STARTS.with(|starts| starts.get()), 1, "one body, one probe");
+    let second = parse();
+    assert_eq!(ask(&second), expected);
+    assert_eq!(
+        STARTS.with(|starts| starts.get()),
+        2,
+        "another file asks again"
+    );
 }
 
 fn expire_the_armed_deadline() {
@@ -258,7 +319,7 @@ fn post_walk_passes_honor_expired_deadline() {
     let mut parser = Parser::new();
     parser.set_language(&rust_lang).expect("loads");
     let text = "pub(crate) fn f() -> u8 { 1 }";
-    let tree = parser.parse(text, None).unwrap();
+    let tree = crate::syntax::Tree::new(parser.parse(text, None).unwrap());
     let root = tree.root_node();
     let symbols = vec![ExtractedSymbol {
         name: "f".to_string(),
@@ -295,9 +356,11 @@ fn post_walk_passes_honor_expired_deadline() {
         let (_, ts_lang) = grammar_for("typescript").expect("the TS grammar is linked");
         let mut ts_parser = Parser::new();
         ts_parser.set_language(&ts_lang).expect("loads");
-        let ts_tree = ts_parser
-            .parse("declare module 'foo' { export interface Bar {} }", None)
-            .unwrap();
+        let ts_tree = crate::syntax::Tree::new(
+            ts_parser
+                .parse("declare module 'foo' { export interface Bar {} }", None)
+                .unwrap(),
+        );
         let _armed = BudgetGuard::arm(Instant::now());
         let mut wiring = Vec::new();
         ts_ambient_exemptions("foo.ts", ts_tree.root_node(), &symbols, &mut wiring);
@@ -311,7 +374,8 @@ fn post_walk_passes_honor_expired_deadline() {
     {
         let _armed = BudgetGuard::arm(Instant::now());
         let mut syms = symbols.clone();
-        crate::clonesig::stamp_signatures(&mut syms, root, text);
+        let mut bodies = crate::clonesig::BodySignatures::new(root, text);
+        crate::clonesig::stamp_signatures(&mut syms, &mut bodies);
         assert!(walk_overran(), "stamp_signatures must latch walk_overran");
     }
     {

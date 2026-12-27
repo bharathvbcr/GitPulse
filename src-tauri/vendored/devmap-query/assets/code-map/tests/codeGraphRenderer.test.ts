@@ -528,3 +528,74 @@ describe("paintCodeGraph bundled overview edges", () => {
     expect(beziers[0].cp2![1]).toBeCloseTo(0.75 * 320 + 0.25 * ((200 + 2 * 300) / 3), 6);
   });
 });
+
+/** Records each stroke and fill with the style and the shapes it painted. */
+function makePaintLog() {
+  type Paint = { op: "stroke" | "fill"; alpha: number; style: string; segments: number; arcs: Array<[number, number]> };
+  const log: Paint[] = [];
+  let segments = 0;
+  let arcs: Array<[number, number]> = [];
+  const paint = (op: Paint["op"]) =>
+    log.push({ op, alpha: ctx.globalAlpha, style: op === "fill" ? ctx.fillStyle : ctx.strokeStyle, segments, arcs: [...arcs] });
+  const ctx = {
+    globalAlpha: 1, fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "", textBaseline: "",
+    save() {}, restore() {}, clearRect() {}, fillRect() {}, translate() {}, scale() {}, fillText() {}, moveTo() {},
+    beginPath() { segments = 0; arcs = []; },
+    lineTo() { segments++; },
+    bezierCurveTo() { segments++; },
+    arc(x: number, y: number) { arcs.push([x, y]); },
+    fill() { paint("fill"); },
+    stroke() { paint("stroke"); },
+  };
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, log };
+}
+
+describe("paintCodeGraph batching", () => {
+  const node = (id: string, x: number, y: number): LaidOutNode =>
+    ({ id, name: id, label: id, x, y, radius: 4, colorIndex: 0, community: "a" });
+  /** `count` links from a to b, plus one too short to see (c to d). */
+  const dense = (count: number): CodeGraphModel => ({
+    nodes: [node("a", 100, 100), node("b", 300, 100), node("c", 200, 200), node("d", 201, 200)],
+    links: [
+      ...Array.from({ length: count }, () => ({ source: "a", target: "b", sourceIndex: 0, targetIndex: 1 })),
+      { source: "c", target: "d", sourceIndex: 2, targetIndex: 3 },
+    ],
+    communities: [], counts: null, level: null, generationId: null, warnings: [],
+  });
+  const quietStrokes = (model: CodeGraphModel, extra: { scale?: number; selectedId?: string } = {}) => {
+    const out = makePaintLog();
+    paintCodeGraph(out.ctx, {
+      model, widthCss: 800, heightCss: 600, panX: 0, panY: 0, scale: 1,
+      theme: DEFAULT_CODE_GRAPH_THEME, ...extra,
+    });
+    return out.log;
+  };
+  const muted = (log: ReturnType<typeof quietStrokes>) =>
+    log.filter((p) => p.op === "stroke" && p.style === DEFAULT_CODE_GRAPH_THEME.linkMuted && p.segments > 0);
+  const total = (paints: Array<{ segments: number }>) => paints.reduce((n, p) => n + p.segments, 0);
+
+  it("strokes quiet edges in chunks and skips the ones too short to see", () => {
+    const paints = muted(quietStrokes(dense(9000)));
+    expect(paints.map((p) => p.segments)).toEqual([4000, 4000, 1000]);
+  });
+
+  it("holds quiet edges to a budget, lower when zoomed out", () => {
+    expect(total(muted(quietStrokes(dense(30_000))))).toBe(10_000);
+    expect(total(muted(quietStrokes(dense(30_000), { scale: 0.4 })))).toBe(6_000);
+  });
+
+  it("never drops an active edge, however short or numerous", () => {
+    const log = quietStrokes(dense(30_000), { selectedId: "a" });
+    // One stroke: 30,000 edges, each with a two-segment arrowhead.
+    expect(log.filter((p) => p.op === "stroke" && p.segments === 90_000)).toHaveLength(1);
+    const short = quietStrokes(dense(1), { selectedId: "c" });
+    expect(short.filter((p) => p.op === "stroke" && p.segments === 3 && p.alpha === 0.9)).toHaveLength(1);
+  });
+
+  it("fills alike nodes together and the selected node last", () => {
+    const fills = quietStrokes(dense(1), { selectedId: "b" }).filter((p) => p.op === "fill" && p.arcs.length > 0);
+    expect(fills.map((p) => p.arcs.length).reduce((n, k) => n + k, 0)).toBe(5);
+    expect(fills.length).toBeLessThanOrEqual(4);
+    expect(fills.at(-1)?.arcs).toEqual([[300, 100]]);
+  });
+});

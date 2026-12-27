@@ -47,7 +47,7 @@
 //! question the emitter asks, so the two cannot drift. A transcription that
 //! falls behind is an orphaned edge per call site (SC9, SC10).
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{SymbolKind, WiringKind};
 

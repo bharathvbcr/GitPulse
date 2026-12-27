@@ -29,7 +29,7 @@
 //! confidence — a self-loop that is not merely unresolved but wrong, and the
 //! same refusal Java's `super.` and C#'s `base.` already make.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{node_span, split_call_target};
@@ -72,6 +72,8 @@ pub fn extract_pascal_call(
         callee_name,
         receiver_expr: receiver.or(inner_receiver),
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

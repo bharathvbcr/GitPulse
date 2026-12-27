@@ -150,6 +150,10 @@ parse = [
 name = "budget_probe"
 required-features = ["parse"]
 
+[[example]]
+name = "extract_bench"
+required-features = ["parse"]
+
 # Which targets need a grammar.
 #
 # `--no-default-features` is the shape an embedder links, and this crate's test
