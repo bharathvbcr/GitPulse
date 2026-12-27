@@ -35,4 +35,34 @@ describe("ReviewThreadCard", () => {
     expect(shown).toContain("src/\\u202egnp.exe\\u0007:1");
     expect(shown).not.toContain("\u202E");
   });
+
+  it("renders fenced suggestion blocks as diff previews with Apply suggestion when actionable", () => {
+    const hunk = "@@ -1,1 +1,1 @@\n-const x = 1;\n+const x = 2;";
+    const suggestedComment: PullRequestReviewComment = {
+      ...comment,
+      body: "Use 3 instead:\n```suggestion\nconst x = 3;\n```",
+    };
+    const body = render(ReviewThreadCard, {
+      props: {
+        thread: { ...thread, diff_hunk: hunk, comments: [suggestedComment] },
+        onApplySuggestion: async () => ({ ok: true, message: "Applied" }),
+      },
+    }).body;
+    expect(body).toContain('data-testid="review-suggestion-block"');
+    expect(body).toContain('data-suggestion-line="del"');
+    expect(body).toContain("- const x = 2;");
+    expect(body).toContain('data-suggestion-line="add"');
+    expect(body).toContain("+ const x = 3;");
+    expect(body).toContain('data-testid="apply-suggestion-btn"');
+
+    // Outdated threads still preview the suggestion diff, but omit the Apply button.
+    const outdated = render(ReviewThreadCard, {
+      props: {
+        thread: { ...thread, is_outdated: true, diff_hunk: hunk, comments: [suggestedComment] },
+        onApplySuggestion: async () => ({ ok: true, message: "Applied" }),
+      },
+    }).body;
+    expect(outdated).toContain('data-testid="review-suggestion-block"');
+    expect(outdated).not.toContain('data-testid="apply-suggestion-btn"');
+  });
 });
