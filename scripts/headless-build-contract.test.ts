@@ -303,9 +303,11 @@ describe("the musl check covers what the release builds", () => {
     const problems: string[] = [];
     if (cargoArgs(ciJob, "build").join(" ") !== wanted.join(" ")) problems.push("cargo arguments");
     if (toolchain(ciJob) !== toolchain(release)) problems.push("toolchain");
-    for (const name of ["CC_x86_64_unknown_linux_musl", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"]) {
-      if (!release.includes(`${name}=musl-gcc`) || !ciJob.includes(`${name}: musl-gcc`)) problems.push(name);
-    }
+    const compiler = "CC_x86_64_unknown_linux_musl";
+    if (!release.includes(`${compiler}=musl-gcc`) || !ciJob.includes(`${compiler}: musl-gcc`)) problems.push(compiler);
+    // musl-gcc as the linker gives programs that crash or load a musl of the host
+    // (rust-lang/rust#95926): both builds use rustc's own.
+    if (/_MUSL_LINKER\b/.test(release + ciJob)) problems.push("a musl linker override");
     if (!ciJob.includes("apt-get install -y musl-tools")) problems.push("musl-tools");
     return problems;
   }
@@ -314,6 +316,10 @@ describe("the musl check covers what the release builds", () => {
     expect(release).toContain(target);
     expect(cargoArgs(release, "build")).toContain("--no-default-features");
     expect(differences(check)).toEqual([]);
+  });
+
+  it("refuses musl-gcc as the linker", () => {
+    expect(differences(`${check}\n          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc`)).toContain("a musl linker override");
   });
 
   it("refuses a check that drifted from the release build", () => {

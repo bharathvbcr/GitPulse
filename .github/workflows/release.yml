@@ -516,16 +516,16 @@ jobs:
           set -euo pipefail
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           elif [[ "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
             --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
@@ -543,6 +543,7 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
           if [[ "$ARCHIVE" == "zip" ]]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
@@ -744,6 +745,8 @@ jobs:
 
       - name: Stage Unified Headless Suite Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           GOOS: ${{ matrix.goos }}
@@ -784,6 +787,7 @@ jobs:
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done
 
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
           ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
