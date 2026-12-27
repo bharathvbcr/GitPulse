@@ -26,6 +26,7 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "../graph/refScope";
+import { isGraphOrder, type GraphOrder } from "../graph/graphOrder";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -208,6 +209,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   graphRefCap: GraphRefCap;
   /** Whether unlabelled linear commit chains collapse into expandable summary rows. */
   graphCollapseLinearRuns: LinearRunCollapseMode;
+  /** The order the commit graph lists commits in: by branch, main first, or by date. */
+  graphOrder: GraphOrder;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -709,6 +712,7 @@ const DEFAULTS: InterfacePrefs = {
   graphRefScope: "named",
   graphRefCap: "auto",
   graphCollapseLinearRuns: "auto",
+  graphOrder: "topo",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -968,6 +972,7 @@ function readPrefs(): InterfacePrefs {
       graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
+      graphOrder: isGraphOrder(parsed.graphOrder) ? parsed.graphOrder : DEFAULTS.graphOrder,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1276,6 +1281,7 @@ function createInterfaceStore() {
     setGraphRefCap: (cap: GraphRefCap) => patch({ graphRefCap: cap }),
     setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
       patch({ graphCollapseLinearRuns: mode }),
+    setGraphOrder: (order: GraphOrder) => patch({ graphOrder: order }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),

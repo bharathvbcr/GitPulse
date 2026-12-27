@@ -119,6 +119,21 @@ describe("graphRequestKey ref scope", () => {
   });
 });
 
+/** "Commit order" also changes which graph is asked for; the default asks as before. */
+describe("graphRequestKey commit order", () => {
+  const ask = (graphOrder?: unknown) =>
+    graphRequestKey({ path: "/a", query: "", revision: null, graphOrder: graphOrder as never });
+
+  it("gives each order its own request identity", () => {
+    expect(new Set([ask("topo"), ask("mainline_first"), ask("date")]).size).toBe(3);
+  });
+
+  it("treats an absent, default or unrecognized order as one request", () => {
+    expect(ask("topo")).toBe(ask());
+    expect(ask("author_date")).toBe(ask());
+  });
+});
+
 describe("createGraphFetchScheduler", () => {
   it("fires once after the debounce window with the presented arguments", () => {
     const { clock, loads, scheduler } = harness();
@@ -172,6 +187,17 @@ describe("createGraphFetchScheduler", () => {
       clock.advance(GRAPH_FETCH_DEBOUNCE_MS * 2);
     }
     expect(loads).toHaveLength(1);
+  });
+
+  it("refetches once when the commit order changes", () => {
+    const { clock, loads, scheduler } = harness();
+    scheduler.sync({ ...req("/repo"), graphOrder: "topo" });
+    clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
+    for (let i = 0; i < 3; i += 1) {
+      scheduler.sync({ ...req("/repo"), graphOrder: "mainline_first" });
+      clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
+    }
+    expect(loads.map((load) => load.graphOrder)).toEqual(["topo", "mainline_first"]);
   });
 
   it("refetches after reset() (repo closed/reopened or remount)", () => {

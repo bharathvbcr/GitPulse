@@ -6,6 +6,7 @@ pub mod binary;
 pub mod coarsen;
 pub mod collapse;
 pub mod lane_solver;
+pub mod order;
 pub mod ref_scope;
 pub mod refs;
 pub mod session_cache;
@@ -38,6 +39,7 @@ pub use lane_solver::{
     MainlineHint, PrefixSolveResult, RawCommitNode, SolvedCommitRow, SolvedGraph, SolverFrontier,
     VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
 };
+pub use order::{reorder_mainline_first, GraphOrder};
 pub use ref_scope::{
     bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,
     history_rev_args, is_named_ref, HiddenHistory, RefScope, RefScopeBounds,

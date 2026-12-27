@@ -34,6 +34,7 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "./refScope";
+import { DEFAULT_GRAPH_ORDER, isGraphOrder, type GraphOrder } from "./graphOrder";
 
 /** The scope a request without one asks for. */
 const DEFAULT_REF_SCOPE: RefScope = "named";
@@ -58,6 +59,8 @@ export interface GraphFetchRequest {
   refCap?: GraphRefCap;
   /** Virtualized linear-run collapsing mode (`auto`, `on`, `off`). */
   collapseLinearRuns?: LinearRunCollapseMode;
+  /** The order commits are listed in (`topo`, `mainline_first`, `date`). */
+  graphOrder?: GraphOrder;
 }
 
 export interface ScheduledLoad {
@@ -67,6 +70,7 @@ export interface ScheduledLoad {
   refScope: RefScope;
   refCap?: GraphRefCap;
   collapseLinearRuns?: LinearRunCollapseMode;
+  graphOrder?: GraphOrder;
 }
 
 export type SetTimeoutFn = (fn: () => void, ms: number) => unknown;
@@ -112,7 +116,9 @@ export function graphRequestKey(req: GraphFetchRequest): string {
     refCap === DEFAULT_REF_CAP && collapse === DEFAULT_COLLAPSE_MODE
       ? scope
       : `${scope}:${refCap}:${collapse}`;
-  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scopePart}`;
+  const order = isGraphOrder(req.graphOrder) ? req.graphOrder : DEFAULT_GRAPH_ORDER;
+  const orderPart = order === DEFAULT_GRAPH_ORDER ? "" : `:order=${order}`;
+  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scopePart}${orderPart}`;
   const query = normalizeGraphQuery(req.query);
   return query ? `${base}${KEY_SEP}${query}` : base;
 }
@@ -192,6 +198,9 @@ export function createGraphFetchScheduler(
                 ? req.collapseLinearRuns
                 : DEFAULT_COLLAPSE_MODE,
             }
+          : {}),
+        ...(req.graphOrder !== undefined
+          ? { graphOrder: isGraphOrder(req.graphOrder) ? req.graphOrder : DEFAULT_GRAPH_ORDER }
           : {}),
       };
       handle = setTimeoutFn(fire, debounceMs);

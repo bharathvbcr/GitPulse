@@ -120,4 +120,10 @@ describe("appearance and graph preferences", () => {
     interfaceStore.setTerminalScreenReader(true);
     expect(get(interfaceStore)).toMatchObject({ graphRefScope: "all", terminalScreenReader: true });
   });
+
+  it("lists commits by branch until another order is chosen", () => {
+    expect(get(interfaceStore).graphOrder).toBe("topo");
+    interfaceStore.setGraphOrder("mainline_first");
+    expect(get(interfaceStore).graphOrder).toBe("mainline_first");
+  });
 });

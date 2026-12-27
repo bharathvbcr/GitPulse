@@ -155,6 +155,7 @@ fn call(
         Some(false),
         None,
         viewport_rows,
+        None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let body = tauri::ipc::IpcResponse::body(response)
@@ -561,6 +562,7 @@ fn main() {
                     Some(false),
                     None,
                     viewport_rows,
+                    None,
                 ))
                 .expect("before load"),
             );
@@ -584,6 +586,7 @@ fn main() {
                     Some(false),
                     None,
                     viewport_rows,
+                    None,
                 ))
                 .expect("after old"),
             );
@@ -604,6 +607,7 @@ fn main() {
                     Some(false),
                     None,
                     viewport_rows,
+                    None,
                 ))
                 .expect("after spliced"),
             );

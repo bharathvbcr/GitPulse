@@ -1007,7 +1007,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
       asRendered(
-        "Commit graph\nGraph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures",
+        "Commit graph\nGraph: Graph width, Refs drawn, Commit order, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures",
       ),
     );
   });

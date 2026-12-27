@@ -648,6 +648,41 @@ describe("graphStore loadGraph query forwarding", () => {
 });
 
 
+describe("graph commit order", () => {
+  it("sends no order for the default or an unknown one, and holds no token across a change", async () => {
+    const seen: { graphOrder: unknown; asked: boolean; token: unknown }[] = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        seen.push({
+          graphOrder: args?.graphOrder,
+          asked: "graphOrder" in (args ?? {}),
+          token: args?.knownToken,
+        });
+        return { ...payload("a"), graph_token: `t${seen.length}` } as never;
+      }
+      if (cmd === "cmd_get_commit_details") return { id: args?.commitId, changed_files: [] } as never;
+      throw new Error(cmd);
+    };
+    let order: unknown = "topo";
+    const store = createGraphStore({ invoke, graphOrder: () => order as never });
+    store.showRepo("/r/a");
+    await store.loadGraph("/r/a");
+    order = "sideways";
+    await store.loadGraph("/r/a");
+    order = "mainline_first";
+    await store.loadGraph("/r/a");
+    await store.loadGraph("/r/a");
+    expect(seen).toEqual([
+      { graphOrder: undefined, asked: false, token: null },
+      { graphOrder: undefined, asked: false, token: "t1" },
+      // Same rows, another view: the token held was issued for the old order.
+      { graphOrder: "mainline_first", asked: true, token: null },
+      { graphOrder: "mainline_first", asked: true, token: "t3" },
+    ]);
+  });
+});
+
+
 describe("graph ref scope", () => {
   /**
    * The scope decides which refs the backend walks, so two scopes answer the

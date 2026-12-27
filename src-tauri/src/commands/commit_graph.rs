@@ -6,8 +6,9 @@
 use super::*;
 use crate::graph::{
     assemble_commit_graph_full_solved_with_row_hints, encode_commit_graph_slice,
-    global_graph_cache, next_session_handle, CommitGraphSlice, LaneSolver, MainlineHint,
-    SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
+    global_graph_cache, next_session_handle, reorder_mainline_first, CommitGraphSlice, GraphOrder,
+    LaneSolver, MainlineHint, SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph,
+    SolvedGraphSession,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -87,6 +88,9 @@ pub fn commit_graph_slice(
 /// `viewport_rows`, when `Some(n)`, retains the full solved graph in the
 /// bounded backend LRU cache and returns only the initial `0..n` slice on the
 /// wire alongside `handle`, `total_rows`, and `max_lane`.
+///
+/// `graph_order` is the order commits are listed in; `None` is the topological
+/// one. A value this build does not know is refused, as for `ref_scope`.
 // The IPC arguments are flat, as for the other wide commands (cmd_add_worktree,
 // cmd_terminal_spawn): request_id (read cancellation), known_token (graph
 // token), and viewport_rows (server-side viewport windowing) joined the command.
@@ -108,6 +112,7 @@ pub async fn cmd_get_commit_graph(
     collapse_linear_runs: Option<bool>,
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
+    graph_order: Option<GraphOrder>,
 ) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -132,6 +137,7 @@ pub async fn cmd_get_commit_graph(
             collapse_linear_runs,
             expanded_runs,
             viewport_rows,
+            graph_order,
         )?;
         Ok(payload.encode_binary())
     })
@@ -218,12 +224,14 @@ pub(super) fn view_key(
         expanded_span_ids,
         &crate::graph::RefScopeBounds::auto(),
         &crate::graph::LinearRunCollapseOptions::auto(),
+        GraphOrder::default(),
     )
 }
 
 /// The hash of the full page request arguments, including coarsening mode,
-/// expanded spans, bounded ref-scope settings, and linear-run collapse/expansion
-/// options so `graph_token` caching stays exact across all toggles.
+/// expanded spans, bounded ref-scope settings, linear-run collapse/expansion
+/// options, and the commit order, so `graph_token` caching stays exact across
+/// all toggles.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn view_key_with_options(
     repo_path: &str,
@@ -234,6 +242,7 @@ pub(super) fn view_key_with_options(
     expanded_span_ids: &[String],
     bounds: &crate::graph::RefScopeBounds,
     collapse: &crate::graph::LinearRunCollapseOptions,
+    graph_order: GraphOrder,
 ) -> u64 {
     let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
     canonical_spans.sort_unstable();
@@ -249,6 +258,7 @@ pub(super) fn view_key_with_options(
         &bounds.pinned_refs,
         collapse.enabled,
         &collapse.expanded_runs,
+        graph_order,
     ))
 }
 
@@ -649,8 +659,58 @@ pub(super) fn commit_graph_page_full(
         collapse_linear_runs,
         expanded_runs,
         viewport_rows,
+        None,
     )
     .map(CommitGraphWirePayload::into_payload)
+}
+
+/// The first page in a chosen commit order, on the calling thread.
+#[cfg(test)]
+pub(super) fn commit_graph_page_arranged(
+    repo_path: &str,
+    max_commits: usize,
+    revision: Option<&str>,
+    known_token: Option<&str>,
+    graph_order: Option<GraphOrder>,
+) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full_wire(
+        repo_path.to_string(),
+        max_commits,
+        None,
+        revision.map(str::to_string),
+        None,
+        None,
+        known_token.map(str::to_string),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        graph_order,
+    )
+    .map(CommitGraphWirePayload::into_payload)
+}
+
+/// Says that the mainline is not on a page asked to lead with it: the walk
+/// takes the newest commits, so a mainline older than all of them is not there
+/// to be moved up. `None` when a tip is drawn, when none is known, and when
+/// loading more would not help.
+fn mainline_outside_window_notice(
+    window: &[RawCommitNode],
+    has_more: bool,
+    mainline: &ResolvedMainline,
+) -> Option<String> {
+    let (_, name) = mainline.tips.first()?;
+    if !has_more {
+        return None;
+    }
+    let tips: HashSet<&str> = mainline.tips.iter().map(|(id, _)| id.as_str()).collect();
+    (!window
+        .iter()
+        .any(|commit| tips.contains(commit.id.as_str())))
+    .then(|| format!("{name} is outside the loaded window; load more to reach it."))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +729,7 @@ fn commit_graph_page_full_wire(
     collapse_linear_runs: Option<bool>,
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
+    graph_order: Option<GraphOrder>,
 ) -> Result<CommitGraphWirePayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -709,7 +770,7 @@ fn commit_graph_page_full_wire(
             .map(CommitFilter::parse)
             .unwrap_or_default();
         filter.validate().map_err(CommandError::from)?;
-        let walk_filter = crate::engine::HistoryWalkFilter::from_commit_filter(&filter);
+        let mut walk_filter = crate::engine::HistoryWalkFilter::from_commit_filter(&filter);
         let post_filter = filter.for_post_filter();
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
@@ -731,6 +792,14 @@ fn commit_graph_page_full_wire(
         // so a ref that moves during this load makes the token it issues stale
         // on arrival instead of naming a state newer than the rows.
         let tokenable = revision.is_none() && skip.unwrap_or(0) == 0;
+        // Mainline-first moves the tips up within the first page of the whole
+        // repository. One branch's history has nothing to move, and a later
+        // page has no tips to lead with, so both keep the topological order.
+        let graph_order = match graph_order.unwrap_or_default() {
+            GraphOrder::MainlineFirst if !tokenable => GraphOrder::Topo,
+            order => order,
+        };
+        walk_filter.order = graph_order;
         let issued = issue_seconds();
         let stamp_before = if tokenable {
             graph_stamp(&repo_path, ref_scope)
@@ -746,6 +815,7 @@ fn commit_graph_page_full_wire(
             &expanded_span_ids,
             &bounds,
             &collapse_opts,
+            graph_order,
         );
         let mut cached_session = if tokenable && filter.is_empty() {
             known_token
@@ -768,10 +838,14 @@ fn commit_graph_page_full_wire(
         } else {
             None
         };
-        let can_try_splice = cached_session.as_ref().is_some_and(|cached| {
-            rewrite_stamp_before.is_some()
-                && cached.metadata.history_rewrite_stamp == rewrite_stamp_before
-        });
+        // Splicing puts the new commits on top of the page held, which is only
+        // where the topological order would list them.
+        let spliceable_view = graph_order == GraphOrder::Topo;
+        let can_try_splice = spliceable_view
+            && cached_session.as_ref().is_some_and(|cached| {
+                rewrite_stamp_before.is_some()
+                    && cached.metadata.history_rewrite_stamp == rewrite_stamp_before
+            });
         // The probes run before the walk when a token can still hold
         // (`unchanged` fast path) OR when a fresh cached window is eligible
         // for incremental `old-tips..new-tips` splicing. Any other request,
@@ -1013,7 +1087,7 @@ fn commit_graph_page_full_wire(
 
         // Try the incremental `old-tips..new-tips` splice against the unified
         // `SolvedGraphSession` before falling back to the full history walk.
-        let splice_outcome = if history.is_none() && notes.warnings.is_empty() {
+        let splice_outcome = if spliceable_view && history.is_none() && notes.warnings.is_empty() {
             match (cached_session.as_deref(), tip_ids.as_deref()) {
                 (Some(cached), Some(new_tips)) => try_incremental_splice(
                     &repo_path,
@@ -1300,7 +1374,7 @@ fn commit_graph_page_full_wire(
         // The walk runs on its own thread; a refusal there comes back in its
         // error with its kind, so a deferred history read is typed (and
         // retried) as it is when the walk runs inline.
-        let raw_commits = match fallback_spliced_raw {
+        let mut raw_commits = match fallback_spliced_raw {
             Some(raw) => raw,
             None => {
                 let history = match history {
@@ -1317,6 +1391,20 @@ fn commit_graph_page_full_wire(
                 history?
             }
         };
+        if graph_order == GraphOrder::MainlineFirst {
+            // The has_more probe is the row the walk stopped at: it stays last,
+            // so it is the row dropped before lanes are solved.
+            let probe = raw_commits.split_off(raw_commits.len().min(max_commits));
+            if filter.is_empty() {
+                notes.notices.extend(mainline_outside_window_notice(
+                    &raw_commits,
+                    !probe.is_empty(),
+                    &resolved_mainline,
+                ));
+            }
+            raw_commits = reorder_mainline_first(raw_commits, &resolved_mainline.hint);
+            raw_commits.extend(probe);
+        }
         // What the walk returned, before any lane is solved. Computed for both
         // plain and coarsened/collapsed unfiltered views: coarsened and
         // collapsed views include `pinned_ref_boundary_digest` so ref-only

@@ -546,6 +546,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "branches remotes tags namespaces all named checkpoints prefetch",
   },
   {
+    id: "graph-order",
+    section: "graph",
+    label: "Commit order",
+    keywords: "commit order sort date topological main first head buried",
+  },
+  {
     id: "ref-cap",
     section: "graph",
     label: "Branch & remote cap",
@@ -941,7 +947,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalRustEngine",
     "terminalScreenReader",
   ],
-  graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
+  graph: ["graphWidthMode", "graphRefScope", "graphOrder", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
   updates: ["checkForUpdates", "includeBetaUpdates"],

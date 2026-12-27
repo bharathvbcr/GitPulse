@@ -130,6 +130,7 @@
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
   import { parseGraphRefCap, type GraphRefCap, type LinearRunCollapseMode, type RefScope } from "../graph/refScope";
+  import type { GraphOrder } from "../graph/graphOrder";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -1129,6 +1130,12 @@
     },
   ];
 
+  const GRAPH_ORDER_OPTIONS: readonly { value: GraphOrder; label: string; title: string }[] = [
+    { value: "topo", label: "By branch", title: "Keep each branch's commits together" },
+    { value: "mainline_first", label: "Main first", title: "List your current branch and main near the top" },
+    { value: "date", label: "By date", title: "List the newest commits first, whichever branch they are on" },
+  ];
+
   const REF_CAP_OPTIONS: readonly { value: `${GraphRefCap}`; label: string; title: string }[] = [
     {
       value: "auto",
@@ -1853,7 +1860,7 @@
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"])}>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "graph-order", "ref-cap", "linear-run-collapse"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
@@ -1878,6 +1885,20 @@
                       branches nothing in the UI can name. They are left out by default,
                       and whatever is left out is named above the graph rather than
                       silently dropped.
+                    </p>
+                  </div>
+                  <div data-setting="graph-order" hidden={!shown("graph-order")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Commit order</div>
+                    <SettingSegment
+                      ariaLabel="Commit order"
+                      options={GRAPH_ORDER_OPTIONS}
+                      value={$interfaceStore.graphOrder}
+                      onselect={(order) => interfaceStore.setGraphOrder(order)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      By branch keeps each branch's commits together. Main first shows your
+                      current branch and main near the top even when an unmerged branch is
+                      long. By date follows commit dates and can draw more crossings.
                     </p>
                   </div>
                   <div data-setting="ref-cap" hidden={!shown("ref-cap")}>
