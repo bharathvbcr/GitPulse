@@ -552,6 +552,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Deleted worktree folders no longer block a launch.** A worktree whose folder was
+  deleted, and that is not locked, no longer counts as one the launch check and the
+  collision radar could not read.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it

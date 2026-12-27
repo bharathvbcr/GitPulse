@@ -28,7 +28,8 @@ use crate::codeintel::worktree_overlay::{
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::{MergeCandidate, UNRELATED_HISTORIES};
 use crate::engine::worktree::{
-    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
+    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, StatusRead,
+    WorktreeInfo,
 };
 use crate::engine::worktree_move::Relocated;
 use crate::ipc_error::CommandError;
@@ -889,7 +890,8 @@ pub struct ParallelAgentRadarReport {
     /// worktree's changed-file list.
     pub truncated: bool,
     /// Why each unscanned worktree (or skipped layer) produced no answer. A
-    /// worktree whose directory is missing is unscanned without an entry here.
+    /// locked worktree whose directory is missing is unscanned without an entry
+    /// here; an unlocked one is gone and is not counted at all.
     #[serde(default)]
     pub scan_errors: Vec<RadarScanError>,
     /// Set when the symbol-level (semantic) layer was not run although there is
@@ -8204,7 +8206,13 @@ fn scan_parallel_agent_radar_internal(
         crate::repository_trust::require(&repo)?;
     }
     let lanes = list_live_lanes(repo_path)?;
-    let worktrees = list_worktrees_lite(repo_path)?;
+    // An entry whose folder is gone holds no files to collide with, so it is not
+    // a worktree that could not be scanned. A locked one may be on a volume that
+    // is not mounted: the listing calls that a failed read, and it stays.
+    let worktrees: Vec<WorktreeInfo> = list_worktrees_lite(repo_path)?
+        .into_iter()
+        .filter(|w| !matches!(w.status_read, StatusRead::Missing))
+        .collect();
     let non_bare: Vec<_> = worktrees.iter().filter(|w| !w.is_bare).collect();
 
     let anchor_path = non_bare
@@ -11643,6 +11651,51 @@ mod tests {
             !ledger_path(&repo).exists(),
             "checking a launch wrote a ledger"
         );
+    }
+
+    /// A worktree whose folder was deleted holds nothing to collide with. A locked
+    /// one may be on a volume that is not mounted, so it stays an unknown.
+    #[test]
+    fn a_worktree_whose_folder_is_gone_is_absent_and_a_locked_one_is_unscanned() {
+        let repo_dir = crate::test_support::git_repo();
+        let root = repo_dir.path().canonicalize().unwrap();
+        crate::test_support::write(&root, "a.txt", "a\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let gone = lanes.path().join("gone");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "gone",
+                gone.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&gone).unwrap();
+        let launch = || {
+            evaluate_launch_preflight(&LaunchPreflightRequest {
+                repo_path: root.to_str().unwrap().into(),
+                target_branch: Some("next".into()),
+                candidate_files: vec!["a.txt".into()],
+                isolate_worktree: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let absent = launch();
+        assert_eq!(absent.worktrees_unscanned, 0, "{absent:?}");
+        assert!(absent.scan_errors.is_empty(), "{absent:?}");
+        assert!(absent.ok && !absent.degraded, "{absent:?}");
+
+        git(&root, &["worktree", "lock", gone.to_str().unwrap()]);
+        let locked = launch();
+        assert_eq!(locked.worktrees_unscanned, 1, "{locked:?}");
+        assert!(!locked.ok && locked.degraded, "{locked:?}");
     }
 
     fn listed_worktree_with_dirty_files(

@@ -5592,7 +5592,7 @@ fn build_tools() -> Vec<Value> {
                     "truncated": { "type": "boolean" },
                     "scan_errors": {
                         "type": "array",
-                        "description": "Why each unscanned worktree, or skipped layer, produced no answer. `worktrees_unscanned` counts them; a worktree whose directory is missing is unscanned without an entry here.",
+                        "description": "Why each unscanned worktree, or skipped layer, produced no answer. `worktrees_unscanned` counts them; a locked worktree whose directory is missing is unscanned without an entry here, and an unlocked one is gone and not counted.",
                         "items": {
                             "type": "object",
                             "properties": {
