@@ -117,6 +117,13 @@ const Viewer = (await import("../src/lib/components/FileViewer.svelte")).default
 const { results, check, stopped } = createChecks();
 const host = document.getElementById("host");
 const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(30); if (!test()) throw new Error("Timed out: " + label); };
+// A menu closes when anything scrolls, and a list or a page that follows a step can still do so after it.
+const scrollsOver = async () => {
+  let last = performance.now(); const end = last + 8000; const seen = () => { last = performance.now(); };
+  addEventListener("scroll", seen, true);
+  while (performance.now() - last < 200 && performance.now() < end) await wait(30);
+  removeEventListener("scroll", seen, true);
+};
 const all = (selector, from = host) => [...from.querySelectorAll(selector)];
 const group = (n = 0) => all("[data-editor-group]")[n];
 const editor = (n = 0) => group(n).querySelector("[data-editor-current]");
@@ -126,6 +133,9 @@ const marks = (from = editor()) => all("[data-margin-mark]", from);
 const names = from => marks(from).map(mark => mark.getAttribute("aria-label"));
 const mark = (name, from) => marks(from).find(el => el.getAttribute("aria-label").startsWith(name));
 const card = () => document.querySelector('[data-testid="margin-card"]');
+// A card takes the keyboard once it is placed, closes when anything scrolls, and fades out before it leaves the page. All of it can come late on a slow machine.
+const cardHasKeyboard = label => until(() => card()?.contains(document.activeElement), label);
+const cardGone = label => until(() => !card(), label);
 const margin = (from = editor()) => from.querySelector('[data-testid="code-margin"]');
 const area = (n = 0) => editor(n).querySelector("textarea");
 const panel = () => host.querySelector('[data-testid="file-history-panel"]');
@@ -183,21 +193,22 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   press(viewer(), "F5", { altKey: true, shiftKey: true }); await wait(80);
   check("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
   // `click()` is a click without a pointer, as Enter makes it, so the card takes the keyboard.
-  mark("2 lines deleted").click(); await until(card, "the card of the third change"); await wait(60);
+  await scrollsOver(); mark("2 lines deleted").click(); await cardHasKeyboard("the keyboard in the card of the third change");
   check("a mark opened from the keyboard puts the keyboard in its card", () => card().contains(document.activeElement));
-  inCard("Next change").click(); await wait(120);
+  inCard("Next change").click(); await cardGone("the card closes after Next change"); await wait(120);
   check("Next change on a card goes on from its own change, wherever the caret is", () => /Change 4 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
   check("and the keyboard is back in the code, not lost with the card", () => document.activeElement === viewer());
   // Steps until the second change is in view: only marks near the view are drawn.
   const toSecond = async () => {
     for (let i = 0; i < 4 && !mark("Added lines 13"); i++) { press(viewer(), "F5", { altKey: true }); await wait(100); }
+    await scrollsOver();
     return mark("Added lines 13");
   };
-  (await toSecond()).click(); await until(card, "the card of the second change"); await wait(60);
-  press(document.activeElement, "F5", { altKey: true }); await wait(120);
+  (await toSecond()).click(); await cardHasKeyboard("the keyboard in the card of the second change");
+  press(document.activeElement, "F5", { altKey: true }); await cardGone("the card closes after Alt+F5"); await wait(120);
   check("Alt+F5 works inside a card too", () => !card() && /Change 3 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
-  (await toSecond()).click(); await until(card, "the card again"); await wait(60);
-  inCard("Next change").focus(); press(document.activeElement, "Tab"); await wait(120);
+  (await toSecond()).click(); await cardHasKeyboard("the keyboard in the card again");
+  inCard("Next change").focus(); press(document.activeElement, "Tab"); await cardGone("the card closes after Tab"); await wait(120);
   check("Tab past the card's last button closes it and goes back to its mark", () => !card() && document.activeElement === mark("Added lines 13"));
 
   all('[data-testid="code-fold"]', editor())[0].click(); await wait(100);
@@ -326,6 +337,7 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   filter.value = ""; filter.dispatchEvent(new Event("input", { bubbles: true })); await wait(80);
   pageKey("BracketLeft"); await until(() => shown() === 39, "past the rename");
   check("stepping goes on past the rename", () => calls.findLast(([cmd, args]) => cmd === "cmd_get_file_blob" && args.commitId === id(39))[1].filePath === oldName);
+  await scrollsOver();
   const more = all('button[aria-haspopup="menu"]', panel()).at(-1);
   more.click(); await wait(100);
   check("a commit's menu button says its menu is open", () => more.getAttribute("aria-expanded") === "true" && document.querySelector('[role="menu"]'));
