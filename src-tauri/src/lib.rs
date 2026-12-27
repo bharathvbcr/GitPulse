@@ -1035,6 +1035,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_summarize,
             mavi::cmd_mavi_discover_sessions,
             mavi::cmd_mavi_search_sessions,
+            mavi::cmd_mavi_delete_session_index,
             commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,

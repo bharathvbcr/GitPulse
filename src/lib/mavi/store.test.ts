@@ -9,7 +9,7 @@
  */
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInput, MaviDiscoveredSession, MaviEntry, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
 
 /** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
@@ -36,8 +36,9 @@ const host = vi.hoisted(() => {
     setModels: [] as { id: string; model: string | null }[],
     setModelError: null as Error | null,
     discovered: [] as unknown[],
-    searchHits: [] as unknown[],
-    searchCalls: [] as unknown[],
+    discoverPartial: false,
+    discoverError: null as Error | null,
+    discoverCalls: [] as unknown[],
   };
   return state;
 });
@@ -100,10 +101,10 @@ vi.mock("./client", () => ({
     scheduleResume: vi.fn(async (id: string) => summary(id, { resume: { at_ms: 9, attempt: 1, max: 3 } })),
     cancelResume: vi.fn(async (id: string) => summary(id)),
     stop: vi.fn(async () => {}),
-    discoverSessions: vi.fn(async () => host.discovered),
-    searchSessions: vi.fn(async (request: unknown) => {
-      host.searchCalls.push(request);
-      return host.searchHits;
+    discoverSessions: vi.fn(async (request: unknown) => {
+      host.discoverCalls.push(request);
+      if (host.discoverError) throw host.discoverError;
+      return { sessions: host.discovered, partial: host.discoverPartial };
     }),
   },
 }));
@@ -1685,66 +1686,65 @@ describe("panes and the shell facade", () => {
   });
 });
 
-describe("FTS5 transcript search, CLI discovery, and multi-backend adopt", () => {
-  it("always renders rail search without a 6-thread gate and displays snippet & discovery sections", () => {
-    const railSource = readFileSync("src/lib/components/mavi/MaviRail.svelte", "utf8");
-    expect(railSource).not.toContain("records.length >= 6");
-    expect(railSource).toContain('data-testid="mavi-rail-search"');
-    expect(railSource).toContain('data-testid="mavi-search-snippet"');
-    expect(railSource).toContain('data-testid="mavi-discovered-sessions"');
-    expect(railSource).toContain("parseSnippetParts");
-    expect(railSource).toContain("groupDiscoveredSessions");
+describe("saved sessions", () => {
+  const saved = (over: Partial<MaviDiscoveredSession> = {}): MaviDiscoveredSession => ({
+    resumeId: "11111111-2222-3333-4444-555555555555",
+    backend: "claude",
+    repoRoot: "/repo",
+    title: "Add retry backoff",
+    sourcePath: "/home/.claude/projects/-repo/1.jsonl",
+    updatedAtMs: 5_000,
+    turnCount: 4,
+    model: null,
+    ...over,
+  });
+  beforeEach(() => {
+    host.discovered = [];
+    host.discoverPartial = false;
+    host.discoverError = null;
+    host.discoverCalls = [];
   });
 
-  it("discovers external CLI sessions and returns FTS5 search hits with snippets", async () => {
-    host.discovered = [
-      {
-        resumeId: "codex-rollout-01",
-        backend: "codex",
-        repoRoot: "/repo",
-        title: "Add retry backoff",
-        sourcePath: "/home/.codex/sessions/2026/12/21/rollout-01.jsonl",
-        updatedAtMs: 5_000,
-        turnCount: 4,
-        model: "gpt-5-codex",
-        launcherId: null,
-      },
-      {
-        resumeId: "manvi-sess-01",
-        backend: "acp",
-        repoRoot: "/repo",
-        title: "Tune BM25 ranking",
-        sourcePath: "/home/.manvi/sessions/manvi-sess-01.jsonl",
-        updatedAtMs: 6_000,
-        turnCount: 2,
-        model: "qwen3-coder",
-        launcherId: "manvi",
-      },
-    ];
-    host.searchHits = [
-      {
-        ...((host.discovered[0] as Record<string, unknown>)),
-        snippet: "Implemented exponential backoff for [[SQLITE_BUSY]] errors",
-        score: 4.2,
-      },
-    ];
-    host.searchCalls = [];
-
+  it("reads none at start, and none at all while the index is off", async () => {
     const store = await freshStore();
-    await store.discoverSessions();
-    expect(store.discoveredSessions).toHaveLength(2);
-    expect(store.discoveredSessions.map((s) => s.backend)).toEqual(["codex", "acp"]);
-
-    const hits = await store.searchSessions("SQLITE_BUSY");
-    expect(hits).toHaveLength(1);
-    expect(store.searchHits[0]?.snippet).toContain("[[SQLITE_BUSY]]");
-    expect(host.searchCalls).toEqual([{ query: "SQLITE_BUSY" }]);
-
-    store.clearSearch();
-    expect(store.searchHits).toEqual([]);
+    expect(store.conversationIndex).toBe(false);
+    await store.listSaved("/repo");
+    store.setConversationIndex(true);
+    expect(host.discoverCalls).toEqual([]);
   });
 
-  it("adopts discovered Codex and Manvi sessions beyond 60 stored threads without dropping history", async () => {
+  it("lists them when asked, says when some were not read, and forgets them when turned off", async () => {
+    const store = await freshStore();
+    store.setConversationIndex(true);
+    host.discovered = [saved()];
+    host.discoverPartial = true;
+    await store.listSaved("/repo");
+    expect(host.discoverCalls).toEqual([{ repoPath: "/repo", refresh: true }]);
+    expect(store.savedSessions).toHaveLength(1);
+    expect(store.savedState).toBe("partial");
+    host.discoverError = new Error("The conversation index is off.");
+    await store.listSaved("/repo");
+    expect(store).toMatchObject({ savedState: "failed", savedError: "The conversation index is off.", savedSessions: [] });
+    store.setConversationIndex(false);
+    expect(store).toMatchObject({ savedFor: null, savedState: "ready", savedError: null });
+  });
+
+  it("shows one as a stopped thread without starting an agent, which only Resume does", async () => {
+    const store = await freshStore();
+    const started = host.started.length;
+    const key = store.threadForSaved(saved())!;
+    await store.open(key);
+    expect(host.started).toHaveLength(started);
+    expect(host.historyCalls.at(-1)).toEqual({ conversationId: saved().resumeId, repoPath: "/repo" });
+    expect(store.record(key)).toMatchObject({ sessionId: null, title: "Add retry backoff", mode: "ask", conversationId: saved().resumeId });
+    // The same conversation again is the same thread.
+    expect(store.threadForSaved(saved({ title: "Later title" }))).toBe(key);
+    await store.resume(key);
+    expect(host.started).toHaveLength(started + 1);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", mode: "ask", resume: saved().resumeId });
+  });
+
+  it("keeps a Codex one with its own id beyond 60 stored threads, without dropping history", async () => {
     const { THREADS_STORAGE_KEY, readThreadRecords } = await import("./threads");
     const seeded = Array.from({ length: 65 }, (_, i) => ({
       key: `existing-${i}`,
@@ -1760,42 +1760,11 @@ describe("FTS5 transcript search, CLI discovery, and multi-backend adopt", () =>
       movedToTerminalAt: null,
     }));
     storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(seeded));
-
     const store = await freshStore();
     expect(store.records).toHaveLength(65);
-
-    const codexKey = await store.adopt({
-      root: "/repo",
-      conversationId: "codex-rollout-2026-01",
-      mode: "ask",
-      title: "Codex retry backoff",
-      backend: "codex",
-    });
-    expect(store.record(codexKey)).toMatchObject({
-      backend: "codex",
-      conversationId: "codex-rollout-2026-01",
-      title: "Codex retry backoff",
-    });
-
-    const manviKey = await store.adopt({
-      root: "/repo",
-      conversationId: "manvi-sess-20261222-01",
-      mode: "ask",
-      title: "Manvi BM25 tuning",
-      backend: "acp",
-      launcherId: "manvi",
-    });
-    expect(store.record(manviKey)).toMatchObject({
-      backend: "acp",
-      launcherId: "manvi",
-      conversationId: "manvi-sess-20261222-01",
-      title: "Manvi BM25 tuning",
-    });
-
-    // All 67 threads persist beyond the old 60-record cap with non-UUID IDs intact.
+    const key = store.threadForSaved(saved({ backend: "codex", resumeId: "codex-rollout-2026-01" }))!;
     const persisted = readThreadRecords(storage);
-    expect(persisted).toHaveLength(67);
-    expect(persisted.find((r) => r.key === codexKey)?.conversationId).toBe("codex-rollout-2026-01");
-    expect(persisted.find((r) => r.key === manviKey)?.conversationId).toBe("manvi-sess-20261222-01");
+    expect(persisted).toHaveLength(66);
+    expect(persisted.find((r) => r.key === key)).toMatchObject({ backend: "codex", conversationId: "codex-rollout-2026-01" });
   });
 });

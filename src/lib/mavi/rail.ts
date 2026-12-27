@@ -55,6 +55,16 @@ function normRoot(path: string | null | undefined): string {
   return path.trim().replace(/[\\/]+$/, "");
 }
 
+/** Whether `record` is the thread of this saved conversation. */
+export function isSavedAs(record: ThreadRecord, session: MaviDiscoveredSession): boolean {
+  return (
+    record.target.kind === "local" &&
+    backendOf(record) === session.backend &&
+    record.conversationId?.toLowerCase() === session.resumeId.toLowerCase() &&
+    normRoot(record.target.root) === normRoot(session.repoRoot)
+  );
+}
+
 /**
  * Groups discovered external CLI sessions by repository/workspace, excluding
  * sessions that already exist as a tracked Mavi `ThreadRecord`.
@@ -64,19 +74,12 @@ export function groupDiscoveredSessions(
   records: readonly ThreadRecord[],
   query = "",
 ): DiscoveredGroup[] {
-  const existing = new Set<string>();
-  for (const r of records) {
-    if (!r.conversationId) continue;
-    const root = r.target.kind === "local" ? normRoot(r.target.root) : "";
-    existing.add(`${backendOf(r)}:${r.conversationId.toLowerCase()}:${root}`);
-  }
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const groups = new Map<string, { label: string; repoRoot: string | null; sessions: MaviDiscoveredSession[] }>();
 
   for (const session of sessions) {
     const root = normRoot(session.repoRoot);
-    const dedupKey = `${session.backend}:${session.resumeId.toLowerCase()}:${root}`;
-    if (existing.has(dedupKey)) continue;
+    if (records.some((record) => isSavedAs(record, session))) continue;
     const label = root ? targetLabel({ kind: "local", root }) : "External sessions";
     if (tokens.length > 0) {
       const haystack = `${session.title} ${label} ${session.backend} ${session.resumeId}`.toLowerCase();

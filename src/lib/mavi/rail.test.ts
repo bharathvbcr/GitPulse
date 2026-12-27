@@ -48,7 +48,6 @@ describe("discovered CLI sessions and FTS5 snippets", () => {
     updatedAtMs: 100,
     turnCount: 3,
     model: "claude-sonnet-4-6",
-    launcherId: null,
     ...overrides,
   });
 
@@ -60,11 +59,11 @@ describe("discovered CLI sessions and FTS5 snippets", () => {
     const discovered: MaviDiscoveredSession[] = [
       ext({ resumeId: "11111111-2222-3333-4444-555555555555", sourcePath: "/a.jsonl", updatedAtMs: 500 }),
       ext({ resumeId: "codex-rollout-1", backend: "codex", repoRoot: "/code/payments", title: "Retry backoff", sourcePath: "/b.jsonl", updatedAtMs: 300 }),
-      ext({ resumeId: "manvi-sess-01", backend: "acp", launcherId: "manvi", repoRoot: "/code/search", title: "Tune BM25", sourcePath: "/c.jsonl", updatedAtMs: 400 }),
+      ext({ resumeId: "codex-rollout-2", backend: "codex", repoRoot: "/code/search", title: "Tune BM25", sourcePath: "/c.jsonl", updatedAtMs: 400 }),
     ];
     const grouped = groupDiscoveredSessions(discovered, existing);
     expect(grouped.map((g) => [g.label, g.sessions.map((s) => s.resumeId)])).toEqual([
-      ["search", ["manvi-sess-01"]],
+      ["search", ["codex-rollout-2"]],
       ["payments", ["codex-rollout-1"]],
     ]);
     expect(groupDiscoveredSessions(discovered, existing, "bm25").map((g) => g.label)).toEqual(["search"]);

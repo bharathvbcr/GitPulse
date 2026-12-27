@@ -370,6 +370,7 @@
     "allow-cmd-mavi-delegation-stop",
     "allow-cmd-mavi-delegations",
     "allow-cmd-mavi-delegations-forget",
+    "allow-cmd-mavi-delete-session-index",
     "allow-cmd-mavi-discover-sessions",
     "allow-cmd-mavi-events",
     "allow-cmd-mavi-file-diff",

@@ -1,39 +1,54 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Incremental SQLite FTS5 transcript index and multi-backend CLI session scanner.
+//! A stored full-text index of the Claude Code and Codex conversations saved
+//! for one checkout, those started outside Waylode included.
 //!
-//! Discovers local conversation transcripts written by:
-//! - Claude Code (`~/.claude/projects/<encoded-cwd>/<uuid>.jsonl` and multi-account dirs)
-//! - Codex CLI (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`)
-//! - Manvi CLI (`$MANVI_SESSIONS_DIR`, `$XDG_STATE_HOME/manvi/sessions`,
-//!   `~/.manvi/sessions`, `~/.devcouncil/sessions`)
+//! **Off by default.** Nothing here reads a conversation or opens the index
+//! unless the person turned on `mavi_conversation_index`, which every entry
+//! point asks here, in the host. Turning it off deletes the index
+//! ([`delete_index`]). The search that needs no index is
+//! [`super::message_search`].
 //!
-//! All external CLI directories are accessed strictly read-only. Malformed JSONL
-//! lines are ignored gracefully. Every extracted title and message body passes
-//! through [`crate::ledger::redact::full_text`] and size bounds before being
-//! persisted to the WAL-mode SQLite FTS5 index so raw secrets and unbounded blobs
-//! are never stored.
+//! What is read, and only when the person opens the list of saved sessions:
+//! - Claude Code: `<config>/projects/<checkout>/<uuid>.jsonl`, where `<config>`
+//!   is `CLAUDE_CONFIG_DIR` or `~/.claude`. Other account folders are left out.
+//! - Codex: the rollouts under its sessions folder. They are not filed by
+//!   checkout, so the first line of each is read to tell; one from another
+//!   checkout is noted (its path and folder) and read no further.
+//!
+//! The agents' files are only read. Each title and body goes through
+//! [`crate::ledger::redact::full_text`] and a size bound before it is stored,
+//! in one SQLite file only this user can read.
 
 use super::history::MAX_READ_BYTES;
 use super::session::MaviBackend;
 use crate::ledger::redact;
-use rusqlite::{params, Connection};
+use crate::workbench::conversation::claude_project_dir_name;
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Maximum number of transcript files scanned in one sync pass.
 const MAX_SCAN_FILES: usize = 4_096;
 /// Maximum number of directories visited per backend root.
 const MAX_SCAN_DIRS: usize = 4_096;
+/// How long one pass may read. Checked between two files; the next pass goes on
+/// where this one stopped, newest conversations first.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The first line of a Codex rollout, which holds the agent's instructions.
+const MAX_HEAD_BYTES: u64 = 1024 * 1024;
 /// Maximum indexed body bytes stored per session in FTS5.
 const MAX_INDEXED_BODY_BYTES: usize = 512 * 1024;
 /// Maximum title character length stored per session.
 const MAX_TITLE_CHARS: usize = 120;
+const MAX_QUERY_CHARS: usize = 200;
 /// Default discovery limit.
 const DEFAULT_DISCOVER_LIMIT: usize = 100;
 /// Hard discovery limit.
@@ -43,15 +58,28 @@ const DEFAULT_SEARCH_LIMIT: usize = 50;
 /// Hard search limit.
 const MAX_SEARCH_LIMIT: usize = 200;
 
+const INDEX_FILE: &str = "mavi-transcript-index.sqlite";
+const OFF: &str = "The conversation index is off. Turn it on in Settings → Agents.";
+
+/// `PRAGMA user_version` of [`SCHEMA_SQL`]. An index of another version is
+/// built again: it holds nothing the transcripts do not.
+const SCHEMA_VERSION: i64 = 1;
+/// `mavi_indexed_files.state`: its text is in the index.
+const INDEXED: &str = "indexed";
+/// Nothing in the file to index. Kept, so it is not read again until it changes.
+const EMPTY: &str = "empty";
+/// Another checkout's conversation, of which nothing else is stored.
+const ELSEWHERE: &str = "elsewhere";
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS mavi_indexed_files (
     source_path   TEXT PRIMARY KEY,
     backend       TEXT NOT NULL,
+    state         TEXT NOT NULL,
     resume_id     TEXT NOT NULL,
     repo_root     TEXT,
     title         TEXT NOT NULL,
     model         TEXT,
-    launcher_id   TEXT,
     mtime_ms      INTEGER NOT NULL,
     file_size     INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
@@ -66,9 +94,6 @@ CREATE INDEX IF NOT EXISTS idx_mavi_indexed_backend
 
 CREATE VIRTUAL TABLE IF NOT EXISTS mavi_transcript_fts USING fts5(
     source_path UNINDEXED,
-    backend     UNINDEXED,
-    resume_id   UNINDEXED,
-    repo_root,
     title,
     body,
     tokenize='unicode61'
@@ -77,34 +102,32 @@ CREATE VIRTUAL TABLE IF NOT EXISTS mavi_transcript_fts USING fts5(
 
 /// Request payload for `cmd_mavi_discover_sessions`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaviDiscoverSessionsRequest {
-    #[serde(default)]
-    pub repo_path: Option<String>,
+    pub repo_path: String,
     #[serde(default)]
     pub backend: Option<MaviBackend>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Read the transcripts that are new or changed first. Left out, only the
+    /// index is asked.
     #[serde(default)]
-    pub refresh: Option<bool>,
+    pub refresh: bool,
 }
 
-/// Request payload for `cmd_mavi_search_sessions`.
+/// Request payload for `cmd_mavi_search_sessions`, which reads no transcript.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MaviSearchSessionsRequest {
     pub query: String,
-    #[serde(default)]
-    pub repo_path: Option<String>,
+    pub repo_path: String,
     #[serde(default)]
     pub backend: Option<MaviBackend>,
     #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
-    pub refresh: Option<bool>,
 }
 
-/// A discovered local CLI or Mavi session backed by an on-disk transcript.
+/// A conversation saved on this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaviDiscoveredSession {
@@ -116,7 +139,15 @@ pub struct MaviDiscoveredSession {
     pub updated_at_ms: u64,
     pub turn_count: u32,
     pub model: Option<String>,
-    pub launcher_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviDiscoveredSessions {
+    /// Newest first.
+    pub sessions: Vec<MaviDiscoveredSession>,
+    /// The refresh did not get to every transcript: there may be more.
+    pub partial: bool,
 }
 
 /// A ranked FTS5 search hit across indexed transcripts.
@@ -131,7 +162,6 @@ pub struct MaviSessionSearchHit {
     pub updated_at_ms: u64,
     pub turn_count: u32,
     pub model: Option<String>,
-    pub launcher_id: Option<String>,
     pub snippet: String,
     pub score: f64,
 }
@@ -142,59 +172,36 @@ pub struct SyncStats {
     pub indexed: usize,
     pub skipped: usize,
     pub removed: usize,
+    /// A folder or a file could not be read, or the pass stopped early.
+    pub partial: bool,
 }
 
-/// Configured directories to scan for each supported CLI backend.
+/// The checkout whose conversations are wanted, and where agents keep them.
 #[derive(Debug, Clone, Default)]
-pub struct ScanRoots {
-    pub claude_config_dirs: Vec<PathBuf>,
+pub struct ScanScope {
+    /// The checkout, spelled as an agent that ran in it records it.
+    pub root: String,
+    pub claude_config_dir: Option<PathBuf>,
     pub codex_sessions_root: Option<PathBuf>,
-    pub manvi_session_dirs: Vec<PathBuf>,
 }
 
-impl ScanRoots {
-    /// Resolves local CLI transcript directories from the host environment.
-    pub fn from_env() -> Self {
-        let claude_config_dirs = crate::workbench::conversation::claude_config_dirs().dirs;
-        let codex_sessions_root = crate::ingest::codex_sessions_root();
-        let manvi_session_dirs = manvi_session_dirs_from_env();
+impl ScanScope {
+    fn from_env(root: String) -> Self {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
         Self {
-            claude_config_dirs,
-            codex_sessions_root,
-            manvi_session_dirs,
+            root,
+            claude_config_dir: var("CLAUDE_CONFIG_DIR").or_else(|| {
+                var("HOME")
+                    .or_else(|| var("USERPROFILE"))
+                    .map(|home| home.join(".claude"))
+            }),
+            codex_sessions_root: crate::ingest::codex_sessions_root(),
         }
     }
-}
-
-fn manvi_session_dirs_from_env() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push = |path: PathBuf| {
-        if seen.insert(path.clone()) {
-            dirs.push(path);
-        }
-    };
-    if let Some(explicit) = std::env::var_os("MANVI_SESSIONS_DIR").filter(|v| !v.is_empty()) {
-        push(PathBuf::from(explicit));
-    }
-    if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        push(PathBuf::from(xdg_state).join("manvi").join("sessions"));
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-    {
-        let home = PathBuf::from(home);
-        push(home.join(".manvi").join("sessions"));
-        push(home.join(".devcouncil").join("sessions"));
-        push(
-            home.join(".local")
-                .join("state")
-                .join("manvi")
-                .join("sessions"),
-        );
-    }
-    dirs
 }
 
 #[derive(Debug, Clone)]
@@ -206,33 +213,75 @@ struct DiscoveredFile {
     file_size: u64,
 }
 
+/// What one look at the folders found.
+#[derive(Debug, Default)]
+struct Scan {
+    files: Vec<DiscoveredFile>,
+    /// The folders that were listed whole: a file of theirs that is not in
+    /// `files` is gone.
+    listed: Vec<PathBuf>,
+    /// Some folder could not be listed whole.
+    partial: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ParsedTranscript {
     resume_id: String,
-    repo_root: Option<String>,
     title: String,
     body: String,
     updated_at_ms: u64,
     turn_count: u32,
     model: Option<String>,
-    launcher_id: Option<String>,
 }
 
-/// Incremental WAL-mode SQLite FTS5 index for Mavi & external CLI transcripts.
+struct Watermark {
+    mtime_ms: u64,
+    file_size: u64,
+    state: String,
+    repo_root: Option<String>,
+}
+
+/// Incremental WAL-mode SQLite FTS5 index of saved conversations.
 pub struct TranscriptIndex {
     conn: Connection,
 }
 
 impl TranscriptIndex {
-    /// Opens or creates the index at `db_path` in WAL mode.
+    /// Opens or creates the index at `db_path`, private to this user.
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create transcript index dir: {e}"))?;
         }
+        // SQLite gives `-wal` and `-shm` the mode of the database.
+        for file in index_files(db_path) {
+            if file == db_path || file.exists() {
+                make_private(&file)?;
+            }
+        }
         let conn =
             Connection::open(db_path).map_err(|e| format!("open transcript index db: {e}"))?;
         Self::init(conn, true)
+    }
+
+    /// Opens the index for a question. `None` when there is none: asking does
+    /// not create it.
+    fn open_existing(db_path: &Path) -> Result<Option<Self>, String> {
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open transcript index db: {e}"))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| format!("configure transcript index pragmas: {e}"))?;
+        // One another build made, or that is still being made, has no answer.
+        if schema_version(&conn)? != SCHEMA_VERSION {
+            return Ok(None);
+        }
+        Ok(Some(Self { conn }))
     }
 
     /// Opens an in-memory index (used for fast deterministic tests).
@@ -243,154 +292,177 @@ impl TranscriptIndex {
         Self::init(conn, false)
     }
 
-    /// Opens the default durable index under Waylode's state directory.
-    pub fn open_default() -> Result<Self, String> {
-        let dir = crate::path_layout::state_dir()
-            .ok_or_else(|| "Could not determine Waylode state directory.".to_owned())?;
-        Self::open(&dir.join("mavi-transcript-index.sqlite"))
-    }
-
     fn init(conn: Connection, wal: bool) -> Result<Self, String> {
+        // `secure_delete`: text of a conversation that was deleted is
+        // overwritten, not left in a free page.
         let pragmas = if wal {
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;
              PRAGMA temp_store = MEMORY;"
         } else {
             "PRAGMA temp_store = MEMORY;"
         };
         conn.execute_batch(pragmas)
             .map_err(|e| format!("configure transcript index pragmas: {e}"))?;
-        conn.execute_batch(SCHEMA_SQL)
+        if schema_version(&conn)? != SCHEMA_VERSION {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS mavi_transcript_fts;
+                 DROP TABLE IF EXISTS mavi_indexed_files;
+                 {SCHEMA_SQL}
+                 PRAGMA user_version = {SCHEMA_VERSION};
+                 COMMIT;"
+            ))
             .map_err(|e| format!("init transcript index schema: {e}"))?;
+        }
         Ok(Self { conn })
     }
 
-    /// Incrementally scans `roots`, indexing only new or modified files and
-    /// pruning deleted ones.
-    pub fn sync_roots(&mut self, roots: &ScanRoots) -> Result<SyncStats, String> {
-        let files = scan_all_files(roots);
+    /// Indexes the new and changed conversations of `scope`, and removes those
+    /// whose files are gone. `go_on` is asked before each file is read; each
+    /// file is stored by itself, so a pass that stops keeps what it did.
+    pub fn sync(
+        &mut self,
+        scope: &ScanScope,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<SyncStats, String> {
+        let scan = scan_files(scope);
         let existing = self.load_watermarks()?;
+        let mut stats = SyncStats {
+            partial: scan.partial,
+            ..SyncStats::default()
+        };
 
-        let mut seen_paths: HashSet<String> = HashSet::with_capacity(files.len());
-        let mut to_index: Vec<(DiscoveredFile, ParsedTranscript)> = Vec::new();
-        let mut stats = SyncStats::default();
+        let seen: std::collections::HashSet<&str> =
+            scan.files.iter().map(|f| f.source_path.as_str()).collect();
+        for path in existing.keys() {
+            let gone = !seen.contains(path.as_str())
+                && scan
+                    .listed
+                    .iter()
+                    .any(|dir| Path::new(path).starts_with(dir));
+            if gone {
+                self.remove(path)?;
+                stats.removed += 1;
+            }
+        }
 
-        for file in files {
-            seen_paths.insert(file.source_path.clone());
-            if let Some(&(prev_mtime, prev_size)) = existing.get(&file.source_path) {
-                if prev_mtime == file.mtime_ms && prev_size == file.file_size {
+        for file in &scan.files {
+            if let Some(known) = existing.get(&file.source_path) {
+                // One set aside as another checkout's may be this one's.
+                let wanted = known.state == ELSEWHERE
+                    && known.repo_root.as_deref() == Some(scope.root.as_str());
+                if known.mtime_ms == file.mtime_ms && known.file_size == file.file_size && !wanted {
                     stats.skipped += 1;
                     continue;
                 }
             }
-            if let Some(parsed) = parse_transcript_file(&file) {
-                to_index.push((file, parsed));
+            if !go_on() {
+                stats.partial = true;
+                break;
+            }
+            match read_transcript(file, &scope.root) {
+                Ok(Transcript::Text(parsed)) => {
+                    self.store(file, INDEXED, Some(scope.root.as_str()), Some(&parsed))?;
+                    stats.indexed += 1;
+                }
+                Ok(Transcript::Empty) => {
+                    self.store(file, EMPTY, Some(scope.root.as_str()), None)?
+                }
+                Ok(Transcript::Elsewhere(cwd)) => {
+                    self.store(file, ELSEWHERE, cwd.as_deref(), None)?
+                }
+                // Not stored, so the next pass tries again.
+                Err(_) => stats.partial = true,
             }
         }
+        Ok(stats)
+    }
 
-        let to_remove: Vec<String> = existing
-            .keys()
-            .filter(|path| !seen_paths.contains(*path))
-            .cloned()
-            .collect();
-
-        if to_index.is_empty() && to_remove.is_empty() {
-            return Ok(stats);
-        }
-
+    fn remove(&mut self, source_path: &str) -> Result<(), String> {
         let tx = self
             .conn
             .transaction()
             .map_err(|e| format!("begin transcript index tx: {e}"))?;
-
-        for path in &to_remove {
+        for table in ["mavi_indexed_files", "mavi_transcript_fts"] {
             tx.execute(
-                "DELETE FROM mavi_indexed_files WHERE source_path = ?1",
-                params![path],
+                &format!("DELETE FROM {table} WHERE source_path = ?1"),
+                params![source_path],
             )
-            .map_err(|e| format!("delete stale metadata row: {e}"))?;
-            tx.execute(
-                "DELETE FROM mavi_transcript_fts WHERE source_path = ?1",
-                params![path],
-            )
-            .map_err(|e| format!("delete stale fts row: {e}"))?;
-            stats.removed += 1;
+            .map_err(|e| format!("delete stale row: {e}"))?;
         }
-
-        for (file, parsed) in &to_index {
-            let backend_str = backend_to_str(file.backend);
-            tx.execute(
-                "INSERT INTO mavi_indexed_files (
-                    source_path, backend, resume_id, repo_root, title, model,
-                    launcher_id, mtime_ms, file_size, updated_at_ms, turn_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(source_path) DO UPDATE SET
-                    backend = excluded.backend,
-                    resume_id = excluded.resume_id,
-                    repo_root = excluded.repo_root,
-                    title = excluded.title,
-                    model = excluded.model,
-                    launcher_id = excluded.launcher_id,
-                    mtime_ms = excluded.mtime_ms,
-                    file_size = excluded.file_size,
-                    updated_at_ms = excluded.updated_at_ms,
-                    turn_count = excluded.turn_count",
-                params![
-                    file.source_path,
-                    backend_str,
-                    parsed.resume_id,
-                    parsed.repo_root,
-                    parsed.title,
-                    parsed.model,
-                    parsed.launcher_id,
-                    file.mtime_ms as i64,
-                    file.file_size as i64,
-                    parsed.updated_at_ms as i64,
-                    parsed.turn_count as i64,
-                ],
-            )
-            .map_err(|e| format!("upsert indexed file metadata: {e}"))?;
-
-            tx.execute(
-                "DELETE FROM mavi_transcript_fts WHERE source_path = ?1",
-                params![file.source_path],
-            )
-            .map_err(|e| format!("clear prior fts row: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO mavi_transcript_fts (
-                    source_path, backend, resume_id, repo_root, title, body
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    file.source_path,
-                    backend_str,
-                    parsed.resume_id,
-                    parsed.repo_root.as_deref().unwrap_or(""),
-                    parsed.title,
-                    parsed.body,
-                ],
-            )
-            .map_err(|e| format!("insert fts row: {e}"))?;
-            stats.indexed += 1;
-        }
-
         tx.commit()
-            .map_err(|e| format!("commit transcript index tx: {e}"))?;
-        Ok(stats)
+            .map_err(|e| format!("commit transcript index tx: {e}"))
     }
 
-    fn load_watermarks(&self) -> Result<HashMap<String, (u64, u64)>, String> {
+    /// Replaces what is kept of `file`; its text only when there is `parsed`.
+    fn store(
+        &mut self,
+        file: &DiscoveredFile,
+        state: &str,
+        repo_root: Option<&str>,
+        parsed: Option<&ParsedTranscript>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("begin transcript index tx: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO mavi_indexed_files (
+                source_path, backend, state, resume_id, repo_root, title, model,
+                mtime_ms, file_size, updated_at_ms, turn_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                file.source_path,
+                backend_to_str(file.backend),
+                state,
+                parsed.map_or("", |p| p.resume_id.as_str()),
+                repo_root,
+                parsed.map_or("", |p| p.title.as_str()),
+                parsed.and_then(|p| p.model.as_deref()),
+                file.mtime_ms as i64,
+                file.file_size as i64,
+                parsed.map_or(file.mtime_ms, |p| p.updated_at_ms) as i64,
+                parsed.map_or(0, |p| i64::from(p.turn_count)),
+            ],
+        )
+        .map_err(|e| format!("upsert indexed file metadata: {e}"))?;
+        tx.execute(
+            "DELETE FROM mavi_transcript_fts WHERE source_path = ?1",
+            params![file.source_path],
+        )
+        .map_err(|e| format!("clear prior fts row: {e}"))?;
+        if let Some(parsed) = parsed {
+            tx.execute(
+                "INSERT INTO mavi_transcript_fts (source_path, title, body) VALUES (?1, ?2, ?3)",
+                params![file.source_path, parsed.title, parsed.body],
+            )
+            .map_err(|e| format!("insert fts row: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit transcript index tx: {e}"))
+    }
+
+    fn load_watermarks(&self) -> Result<HashMap<String, Watermark>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT source_path, mtime_ms, file_size FROM mavi_indexed_files")
+            .prepare(
+                "SELECT source_path, mtime_ms, file_size, state, repo_root FROM mavi_indexed_files",
+            )
             .map_err(|e| format!("prepare watermark query: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
-                let path: String = row.get(0)?;
-                let mtime_ms: i64 = row.get(1)?;
-                let file_size: i64 = row.get(2)?;
-                Ok((path, (mtime_ms.max(0) as u64, file_size.max(0) as u64)))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Watermark {
+                        mtime_ms: row.get::<_, i64>(1)?.max(0) as u64,
+                        file_size: row.get::<_, i64>(2)?.max(0) as u64,
+                        state: row.get(3)?,
+                        repo_root: row.get(4)?,
+                    },
+                ))
             })
             .map_err(|e| format!("query watermarks: {e}"))?;
         let mut out = HashMap::new();
@@ -401,29 +473,24 @@ impl TranscriptIndex {
         Ok(out)
     }
 
-    /// Lists discovered sessions ordered newest-first.
+    /// The indexed sessions of the checkout `root`, newest first.
     pub fn discover(
         &self,
-        req: &MaviDiscoverSessionsRequest,
+        root: &str,
+        backend: Option<MaviBackend>,
+        limit: Option<usize>,
     ) -> Result<Vec<MaviDiscoveredSession>, String> {
-        let limit = req
-            .limit
+        let limit = limit
             .unwrap_or(DEFAULT_DISCOVER_LIMIT)
             .clamp(1, MAX_DISCOVER_LIMIT) as i64;
-        let repo_filter = req
-            .repo_path
-            .as_deref()
-            .map(normalize_repo_root)
-            .filter(|s| !s.is_empty());
-        let backend_filter = req.backend.map(backend_to_str);
-
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT resume_id, backend, repo_root, title, source_path,
-                        updated_at_ms, turn_count, model, launcher_id
+                        updated_at_ms, turn_count, model
                  FROM mavi_indexed_files
-                 WHERE (?1 IS NULL OR repo_root = ?1)
+                 WHERE state = 'indexed'
+                   AND repo_root = ?1
                    AND (?2 IS NULL OR backend = ?2)
                  ORDER BY updated_at_ms DESC, source_path ASC
                  LIMIT ?3",
@@ -431,7 +498,7 @@ impl TranscriptIndex {
             .map_err(|e| format!("prepare discover query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![repo_filter, backend_filter, limit], |row| {
+            .query_map(params![root, backend.map(backend_to_str), limit], |row| {
                 let backend_str: String = row.get(1)?;
                 Ok(MaviDiscoveredSession {
                     resume_id: row.get(0)?,
@@ -442,7 +509,6 @@ impl TranscriptIndex {
                     updated_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
                     turn_count: row.get::<_, i64>(6)?.max(0) as u32,
                     model: row.get(7)?,
-                    launcher_id: row.get(8)?,
                 })
             })
             .map_err(|e| format!("execute discover query: {e}"))?;
@@ -454,33 +520,31 @@ impl TranscriptIndex {
         Ok(out)
     }
 
-    /// Runs a ranked FTS5 search across indexed transcripts with highlighted snippets.
+    /// Runs a ranked FTS5 search across the indexed transcripts of `root`, with
+    /// highlighted snippets.
     pub fn search(
         &self,
-        req: &MaviSearchSessionsRequest,
+        query: &str,
+        root: &str,
+        backend: Option<MaviBackend>,
+        limit: Option<usize>,
     ) -> Result<Vec<MaviSessionSearchHit>, String> {
-        let terms = tokenize_query(&req.query);
+        let terms = tokenize_query(query);
         let Some(and_expr) = build_fts5_match_expr(&terms, false) else {
             return Ok(Vec::new());
         };
-        let limit = req
-            .limit
+        let limit = limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT);
-        let repo_filter = req
-            .repo_path
-            .as_deref()
-            .map(normalize_repo_root)
-            .filter(|s| !s.is_empty());
-        let backend_filter = req.backend.map(backend_to_str);
+        let backend = backend.map(backend_to_str);
 
-        let hits = self.run_fts_query(&and_expr, repo_filter.as_deref(), backend_filter, limit)?;
+        let hits = self.run_fts_query(&and_expr, root, backend, limit)?;
         if !hits.is_empty() {
             return Ok(hits);
         }
         if let Some(or_expr) = build_fts5_match_expr(&terms, true) {
             if or_expr != and_expr {
-                return self.run_fts_query(&or_expr, repo_filter.as_deref(), backend_filter, limit);
+                return self.run_fts_query(&or_expr, root, backend, limit);
             }
         }
         Ok(hits)
@@ -489,8 +553,8 @@ impl TranscriptIndex {
     fn run_fts_query(
         &self,
         match_expr: &str,
-        repo_filter: Option<&str>,
-        backend_filter: Option<&str>,
+        root: &str,
+        backend: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MaviSessionSearchHit>, String> {
         let mut stmt = self
@@ -504,14 +568,13 @@ impl TranscriptIndex {
                         f.updated_at_ms,
                         f.turn_count,
                         f.model,
-                        f.launcher_id,
-                        snippet(mavi_transcript_fts, 5, '[[', ']]', '…', 20) AS body_snippet,
-                        bm25(mavi_transcript_fts, 0.0, 0.0, 0.0, 1.0, 2.0, 1.0) AS rank_score
+                        snippet(mavi_transcript_fts, 2, '[[', ']]', '…', 20) AS body_snippet,
+                        bm25(mavi_transcript_fts, 0.0, 2.0, 1.0) AS rank_score
                  FROM mavi_transcript_fts
                  JOIN mavi_indexed_files f
                    ON f.source_path = mavi_transcript_fts.source_path
                  WHERE mavi_transcript_fts MATCH ?1
-                   AND (?2 IS NULL OR f.repo_root = ?2)
+                   AND f.repo_root = ?2
                    AND (?3 IS NULL OR f.backend = ?3)
                  ORDER BY rank_score ASC, f.updated_at_ms DESC
                  LIMIT ?4",
@@ -519,34 +582,30 @@ impl TranscriptIndex {
             .map_err(|e| format!("prepare fts search query: {e}"))?;
 
         let rows = stmt
-            .query_map(
-                params![match_expr, repo_filter, backend_filter, limit as i64],
-                |row| {
-                    let backend_str: String = row.get(1)?;
-                    let title: String = row.get(3)?;
-                    let raw_snippet: String = row.get(9)?;
-                    let bm25_score: f64 = row.get(10)?;
-                    let snippet = if raw_snippet.trim().is_empty() {
-                        title.clone()
-                    } else {
-                        raw_snippet
-                    };
-                    Ok(MaviSessionSearchHit {
-                        resume_id: row.get(0)?,
-                        backend: backend_from_str(&backend_str),
-                        repo_root: row.get(2)?,
-                        title,
-                        source_path: row.get(4)?,
-                        updated_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                        turn_count: row.get::<_, i64>(6)?.max(0) as u32,
-                        model: row.get(7)?,
-                        launcher_id: row.get(8)?,
-                        snippet,
-                        // SQLite bm25() is more negative for better matches; negate for intuitive positive score.
-                        score: -bm25_score,
-                    })
-                },
-            )
+            .query_map(params![match_expr, root, backend, limit as i64], |row| {
+                let backend_str: String = row.get(1)?;
+                let title: String = row.get(3)?;
+                let raw_snippet: String = row.get(8)?;
+                let bm25_score: f64 = row.get(9)?;
+                let snippet = if raw_snippet.trim().is_empty() {
+                    title.clone()
+                } else {
+                    raw_snippet
+                };
+                Ok(MaviSessionSearchHit {
+                    resume_id: row.get(0)?,
+                    backend: backend_from_str(&backend_str),
+                    repo_root: row.get(2)?,
+                    title,
+                    source_path: row.get(4)?,
+                    updated_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                    turn_count: row.get::<_, i64>(6)?.max(0) as u32,
+                    model: row.get(7)?,
+                    snippet,
+                    // SQLite bm25() is more negative for better matches; negate for intuitive positive score.
+                    score: -bm25_score,
+                })
+            })
             .map_err(|e| format!("execute fts search query: {e}"))?;
 
         let mut out = Vec::new();
@@ -557,31 +616,131 @@ impl TranscriptIndex {
     }
 }
 
+fn schema_version(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("read transcript index version: {e}"))
+}
+
+/// The database and the two files SQLite keeps beside it.
+fn index_files(db_path: &Path) -> [PathBuf; 3] {
+    let beside = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    [db_path.to_path_buf(), beside("-wal"), beside("-shm")]
+}
+
+/// Leaves a file that is private already unopened: closing a descriptor of it
+/// would drop the locks another connection in this process holds.
+fn make_private(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0o600)
+        {
+            return Ok(());
+        }
+    }
+    crate::fs_entry::precreate_private_file(path)
+}
+
+/// One pass at a time. Held by [`delete_index`] too, so no pass writes to an
+/// index that is being deleted.
+static SYNC: Mutex<()> = Mutex::new(());
+/// Counts the deletions: a pass that sees it change stops.
+static STOPS: AtomicU64 = AtomicU64::new(0);
+
+fn index_path() -> Option<PathBuf> {
+    Some(crate::path_layout::state_dir()?.join(INDEX_FILE))
+}
+
+/// The person's choice, asked before anything is opened or read.
+fn allowed() -> Result<PathBuf, String> {
+    if !crate::tool_config::mavi_conversation_index() {
+        return Err(OFF.into());
+    }
+    index_path().ok_or_else(|| "Could not determine Waylode's state folder.".to_owned())
+}
+
+/// The checkout that holds `repo_path`, spelled as an agent records it.
+fn checkout(repo_path: &str) -> Result<String, String> {
+    let root = super::worktree_root(repo_path)?;
+    Ok(crate::engine::process::plain_path_text(
+        &root.to_string_lossy(),
+    ))
+}
+
+/// Whether the pass was partial. One that is already running is left to it.
+fn refresh(db_path: &Path, scope: &ScanScope) -> Result<bool, String> {
+    let stops = STOPS.load(Ordering::Acquire);
+    let _one = match SYNC.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return Ok(true),
+    };
+    // Again, now that a deletion would wait: it may have been turned off since.
+    allowed()?;
+    let until = Instant::now() + TIME_LIMIT;
+    let mut index = TranscriptIndex::open(db_path)?;
+    let stats = index.sync(scope, &|| {
+        Instant::now() < until && STOPS.load(Ordering::Acquire) == stops
+    })?;
+    Ok(stats.partial)
+}
+
 /// Top-level helper for `cmd_mavi_discover_sessions` (runs inside `off_thread`).
 pub(crate) fn discover_sessions(
     req: MaviDiscoverSessionsRequest,
-) -> Result<Vec<MaviDiscoveredSession>, String> {
-    let mut index = TranscriptIndex::open_default()?;
-    if req.refresh.unwrap_or(true) {
-        let roots = ScanRoots::from_env();
-        let _ = index.sync_roots(&roots)?;
-    }
-    index.discover(&req)
+) -> Result<MaviDiscoveredSessions, String> {
+    let db_path = allowed()?;
+    let root = checkout(&req.repo_path)?;
+    let partial = req.refresh && refresh(&db_path, &ScanScope::from_env(root.clone()))?;
+    let sessions = match TranscriptIndex::open_existing(&db_path)? {
+        Some(index) => index.discover(&root, req.backend, req.limit)?,
+        None => Vec::new(),
+    };
+    Ok(MaviDiscoveredSessions { sessions, partial })
 }
 
 /// Top-level helper for `cmd_mavi_search_sessions` (runs inside `off_thread`).
 pub(crate) fn search_sessions(
     req: MaviSearchSessionsRequest,
 ) -> Result<Vec<MaviSessionSearchHit>, String> {
-    if req.query.trim().is_empty() {
-        return Ok(Vec::new());
+    let db_path = allowed()?;
+    if req.query.chars().count() > MAX_QUERY_CHARS {
+        return Err(format!("Search for at most {MAX_QUERY_CHARS} characters."));
     }
-    let mut index = TranscriptIndex::open_default()?;
-    if req.refresh.unwrap_or(true) {
-        let roots = ScanRoots::from_env();
-        let _ = index.sync_roots(&roots)?;
+    let root = checkout(&req.repo_path)?;
+    match TranscriptIndex::open_existing(&db_path)? {
+        Some(index) => index.search(&req.query, &root, req.backend, req.limit),
+        None => Ok(Vec::new()),
     }
-    index.search(&req)
+}
+
+/// Deletes the index, whether or not it is on. Whether there was one.
+pub(crate) fn delete_index() -> Result<bool, String> {
+    index_path().map_or(Ok(false), |path| delete_at(&path))
+}
+
+fn delete_at(db_path: &Path) -> Result<bool, String> {
+    STOPS.fetch_add(1, Ordering::AcqRel);
+    let _one = SYNC.lock().unwrap_or_else(|p| p.into_inner());
+    let mut deleted = false;
+    for file in index_files(db_path) {
+        match std::fs::remove_file(&file) {
+            Ok(()) => deleted = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Couldn't delete the conversation index ({}): {error}",
+                    file.display()
+                ))
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 fn backend_to_str(backend: MaviBackend) -> &'static str {
@@ -589,13 +748,16 @@ fn backend_to_str(backend: MaviBackend) -> &'static str {
         MaviBackend::Claude => "claude",
         MaviBackend::Codex => "codex",
         MaviBackend::Acp => "acp",
+        MaviBackend::Manvi => "manvi",
     }
 }
 
+/// Only [`scan_files`]'s two kinds are ever stored.
 fn backend_from_str(s: &str) -> MaviBackend {
     match s {
         "codex" => MaviBackend::Codex,
         "acp" => MaviBackend::Acp,
+        "manvi" => MaviBackend::Manvi,
         _ => MaviBackend::Claude,
     }
 }
@@ -622,195 +784,205 @@ fn file_watermark(path: &Path) -> Option<(u64, u64)> {
     Some((mtime_ms, meta.len()))
 }
 
-fn scan_all_files(roots: &ScanRoots) -> Vec<DiscoveredFile> {
-    let mut out = Vec::new();
-    let mut seen_paths = HashSet::new();
-
-    for config_dir in &roots.claude_config_dirs {
-        scan_claude_projects(config_dir, &mut out, &mut seen_paths);
-        if out.len() >= MAX_SCAN_FILES {
-            return out;
-        }
+/// The transcripts that may be of `scope`, newest first.
+fn scan_files(scope: &ScanScope) -> Scan {
+    let mut scan = Scan::default();
+    if let Some(config_dir) = &scope.claude_config_dir {
+        let projects = config_dir.join("projects");
+        let name = claude_project_dir_name(Path::new(&scope.root));
+        scan_claude_project(&projects, &name, &mut scan);
     }
-
-    if let Some(codex_root) = &roots.codex_sessions_root {
-        scan_codex_root(codex_root, &mut out, &mut seen_paths);
-        if out.len() >= MAX_SCAN_FILES {
-            return out;
-        }
+    if let Some(codex_root) = &scope.codex_sessions_root {
+        scan_codex_root(codex_root, &mut scan);
     }
-
-    for manvi_dir in &roots.manvi_session_dirs {
-        scan_manvi_dir(manvi_dir, &mut out, &mut seen_paths);
-        if out.len() >= MAX_SCAN_FILES {
-            return out;
-        }
-    }
-
-    out
+    scan.files
+        .sort_by_key(|file| std::cmp::Reverse(file.mtime_ms));
+    scan
 }
 
-fn push_discovered_file(
-    path: PathBuf,
-    backend: MaviBackend,
-    out: &mut Vec<DiscoveredFile>,
-    seen_paths: &mut HashSet<String>,
-) {
-    if out.len() >= MAX_SCAN_FILES {
-        return;
-    }
+fn push_file(path: PathBuf, backend: MaviBackend, scan: &mut Scan) {
+    // Empty, or gone since the folder was listed.
     let Some((mtime_ms, file_size)) = file_watermark(&path) else {
         return;
     };
-    let source_path = path.to_string_lossy().into_owned();
-    if !seen_paths.insert(source_path.clone()) {
-        return;
-    }
-    out.push(DiscoveredFile {
+    scan.files.push(DiscoveredFile {
+        source_path: path.to_string_lossy().into_owned(),
         path,
-        source_path,
         backend,
         mtime_ms,
         file_size,
     });
 }
 
-/// Scans `<config_dir>/projects/<encoded-project>/*.jsonl` read-only.
-fn scan_claude_projects(
-    config_dir: &Path,
-    out: &mut Vec<DiscoveredFile>,
-    seen_paths: &mut HashSet<String>,
-) {
-    let projects_dir = config_dir.join("projects");
-    let Ok(project_entries) = std::fs::read_dir(&projects_dir) else {
-        return;
+fn is_jsonl(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+}
+
+/// Lists `<projects>/<name>/<uuid>.jsonl`, the conversations Claude Code saved
+/// for one checkout. A link is not followed.
+fn scan_claude_project(projects: &Path, name: &str, scan: &mut Scan) {
+    let dir = projects.join(name);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Gone, or never there, only if the folder above it can be read.
+            if std::fs::read_dir(projects).is_ok() {
+                scan.listed.push(dir);
+            }
+            return;
+        }
+        Err(_) => {
+            scan.partial = true;
+            return;
+        }
     };
-    let mut dirs_visited = 0usize;
-    for project_entry in project_entries.flatten() {
-        if dirs_visited >= MAX_SCAN_DIRS || out.len() >= MAX_SCAN_FILES {
+    let mut whole = true;
+    for entry in entries {
+        if scan.files.len() >= MAX_SCAN_FILES {
+            whole = false;
             break;
         }
-        let Ok(ft) = project_entry.file_type() else {
+        let Some((path, kind)) = entry
+            .ok()
+            .and_then(|e| Some((e.path(), e.file_type().ok()?)))
+        else {
+            whole = false;
             continue;
         };
-        if !ft.is_dir() {
-            continue;
+        let named_by_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(super::ssh::is_uuid);
+        if kind.is_file() && is_jsonl(&path) && named_by_id {
+            push_file(path, MaviBackend::Claude, scan);
         }
-        dirs_visited += 1;
-        let Ok(files) = std::fs::read_dir(project_entry.path()) else {
-            continue;
-        };
-        for file_entry in files.flatten() {
-            if out.len() >= MAX_SCAN_FILES {
-                break;
-            }
-            let path = file_entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            push_discovered_file(path, MaviBackend::Claude, out, seen_paths);
-        }
+    }
+    if whole {
+        scan.listed.push(dir);
+    } else {
+        scan.partial = true;
     }
 }
 
-/// Scans `<codex_root>/YYYY/MM/DD/rollout-*.jsonl` (and direct `*.jsonl`) read-only.
-fn scan_codex_root(
-    codex_root: &Path,
-    out: &mut Vec<DiscoveredFile>,
-    seen_paths: &mut HashSet<String>,
-) {
+/// Lists `<codex_root>/YYYY/MM/DD/rollout-*.jsonl` (and direct `*.jsonl`),
+/// newest days first. A link is not followed.
+fn scan_codex_root(codex_root: &Path, scan: &mut Scan) {
+    if !codex_root.exists() {
+        return;
+    }
     let mut pending = vec![(codex_root.to_path_buf(), 0u8)];
     let mut dirs_visited = 0usize;
+    let mut whole = true;
     while let Some((dir, depth)) = pending.pop() {
-        if dirs_visited >= MAX_SCAN_DIRS || out.len() >= MAX_SCAN_FILES {
+        if dirs_visited >= MAX_SCAN_DIRS || scan.files.len() >= MAX_SCAN_FILES {
+            whole = false;
             break;
         }
         dirs_visited += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            whole = false;
             continue;
         };
         let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
-            if out.len() >= MAX_SCAN_FILES {
+        for entry in entries {
+            if scan.files.len() >= MAX_SCAN_FILES {
+                whole = false;
                 break;
             }
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
+            let Some((path, kind)) = entry
+                .ok()
+                .and_then(|e| Some((e.path(), e.file_type().ok()?)))
+            else {
+                whole = false;
                 continue;
             };
-            if ft.is_dir() && depth < 3 {
+            if kind.is_dir() && depth < 3 {
                 subdirs.push((path, depth + 1));
-            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                push_discovered_file(path, MaviBackend::Codex, out, seen_paths);
+            } else if kind.is_file() && is_jsonl(&path) {
+                push_file(path, MaviBackend::Codex, scan);
             }
         }
         subdirs.sort();
         pending.extend(subdirs);
     }
-}
-
-/// Scans Manvi CLI session directories recursively (up to depth 4) for `*.jsonl`.
-fn scan_manvi_dir(root: &Path, out: &mut Vec<DiscoveredFile>, seen_paths: &mut HashSet<String>) {
-    let mut pending = vec![(root.to_path_buf(), 0u8)];
-    let mut dirs_visited = 0usize;
-    while let Some((dir, depth)) = pending.pop() {
-        if dirs_visited >= MAX_SCAN_DIRS || out.len() >= MAX_SCAN_FILES {
-            break;
-        }
-        dirs_visited += 1;
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
-            if out.len() >= MAX_SCAN_FILES {
-                break;
-            }
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() && depth < 4 {
-                subdirs.push((path, depth + 1));
-            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                push_discovered_file(path, MaviBackend::Acp, out, seen_paths);
-            }
-        }
-        subdirs.sort();
-        pending.extend(subdirs);
+    if whole {
+        scan.listed.push(codex_root.to_path_buf());
+    } else {
+        scan.partial = true;
     }
 }
 
 /// Reads at most `MAX_READ_BYTES` from the tail of `path`, dropping a partial
 /// first line when cut.
-fn read_tail_bounded(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+fn read_tail_bounded(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
     let cut = len > MAX_READ_BYTES;
     if cut {
-        file.seek(SeekFrom::Start(len - MAX_READ_BYTES)).ok()?;
+        file.seek(SeekFrom::Start(len - MAX_READ_BYTES))?;
     }
-    let mut bytes = Vec::with_capacity(len.min(MAX_READ_BYTES) as usize);
-    file.take(MAX_READ_BYTES).read_to_end(&mut bytes).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
-    if cut {
-        Some(
-            text.split_once('\n')
-                .map(|(_, rest)| rest.to_owned())
-                .unwrap_or_default(),
-        )
+    Ok(if cut {
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_default()
     } else {
-        Some(text.into_owned())
-    }
+        text.into_owned()
+    })
 }
 
-fn parse_transcript_file(file: &DiscoveredFile) -> Option<ParsedTranscript> {
-    let text = read_tail_bounded(&file.path)?;
-    match file.backend {
-        MaviBackend::Claude => parse_claude_transcript(&file.path, &text, file.mtime_ms),
-        MaviBackend::Codex => parse_codex_transcript(&file.path, &text, file.mtime_ms),
-        MaviBackend::Acp => parse_manvi_transcript(&file.path, &text, file.mtime_ms),
-    }
+enum Transcript {
+    Text(ParsedTranscript),
+    /// Nobody said anything in it.
+    Empty,
+    /// It ran in another folder, when it says which.
+    Elsewhere(Option<String>),
+}
+
+/// Reads one transcript, whose agent must have run in `root`.
+fn read_transcript(file: &DiscoveredFile, root: &str) -> std::io::Result<Transcript> {
+    let parsed = match file.backend {
+        MaviBackend::Codex => {
+            let head = read_codex_head(&file.path)?;
+            if head.cwd.as_deref() != Some(root) {
+                return Ok(Transcript::Elsewhere(head.cwd));
+            }
+            let text = read_tail_bounded(&file.path)?;
+            parse_codex_transcript(&file.path, head, &text, file.mtime_ms)
+        }
+        _ => {
+            let text = read_tail_bounded(&file.path)?;
+            // Two folders can share a project name, so what the agent wrote down
+            // decides. It may have moved to a folder inside the checkout.
+            if let Some(cwd) = claude_cwd(&text) {
+                if !Path::new(&cwd).starts_with(root) {
+                    return Ok(Transcript::Elsewhere(Some(cwd)));
+                }
+            }
+            parse_claude_transcript(&file.path, &text, file.mtime_ms)
+        }
+    };
+    Ok(parsed.map_or(Transcript::Empty, Transcript::Text))
+}
+
+/// A field of `value` that holds words.
+fn string_at(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn claude_cwd(text: &str) -> Option<String> {
+    text.lines()
+        .filter(|line| line.contains("\"cwd\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|entry| string_at(&entry, "cwd"))
+        .map(|cwd| normalize_repo_root(&cwd))
 }
 
 fn push_bounded_text(body: &mut String, segment: &str) {
@@ -833,10 +1005,9 @@ fn push_bounded_text(body: &mut String, segment: &str) {
     }
 }
 
-fn derive_title(explicit: Option<&str>, first_prompt: Option<&str>, fallback: &str) -> String {
-    let raw = explicit
+fn derive_title(first_prompt: Option<&str>, fallback: &str) -> String {
+    let raw = first_prompt
         .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
-        .or_else(|| first_prompt.and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty())))
         .unwrap_or(fallback);
     let redacted = redact::full_text(raw);
     let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -905,12 +1076,9 @@ fn extract_claude_assistant_text(entry: &Value) -> Option<String> {
 }
 
 fn parse_claude_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<ParsedTranscript> {
-    let stem = path.file_stem()?.to_str()?.trim();
-    if stem.is_empty() {
-        return None;
-    }
-    let mut resume_id = stem.to_owned();
-    let mut repo_root: Option<String> = None;
+    // Claude Code finds a conversation by its file's name. A forked one starts
+    // with entries that still name the conversation it came from.
+    let resume_id = path.file_stem()?.to_str()?.to_ascii_lowercase();
     let mut model: Option<String> = None;
     let mut first_prompt: Option<String> = None;
     let mut body = String::new();
@@ -923,24 +1091,6 @@ fn parse_claude_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<Par
         };
         if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
-        }
-        if let Some(sid) = entry
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            resume_id = sid.to_owned();
-        }
-        if repo_root.is_none() {
-            if let Some(cwd) = entry
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(normalize_repo_root)
-                .filter(|s| !s.is_empty())
-            {
-                repo_root = Some(cwd);
-            }
         }
         if let Some(ts) = entry
             .get("timestamp")
@@ -982,18 +1132,13 @@ fn parse_claude_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<Par
         return None;
     }
 
-    let title = derive_title(None, first_prompt.as_deref(), &resume_id);
-    let redacted_body = redact::full_text(&body);
-
     Some(ParsedTranscript {
+        title: derive_title(first_prompt.as_deref(), &resume_id),
+        body: redact::full_text(&body),
         resume_id,
-        repo_root,
-        title,
-        body: redacted_body,
         updated_at_ms,
         turn_count,
         model,
-        launcher_id: None,
     })
 }
 
@@ -1042,249 +1187,100 @@ fn codex_resume_id_from_filename(path: &Path) -> Option<String> {
     Some(stem.to_owned())
 }
 
-fn parse_codex_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<ParsedTranscript> {
-    let mut resume_id = codex_resume_id_from_filename(path)?;
-    let mut repo_root: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut first_prompt: Option<String> = None;
-    let mut body = String::new();
-    let mut turn_count: u32 = 0;
-    let mut updated_at_ms = mtime_ms;
+/// What a Codex rollout says of itself on its first line.
+#[derive(Debug, Default)]
+struct CodexHead {
+    id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+}
 
-    for raw in text.lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(raw) else {
-            continue;
-        };
-        if let Some(ts) = entry
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(crate::ledger::ids::parse_event_time)
-        {
-            if ts > updated_at_ms {
-                updated_at_ms = ts;
-            }
-        }
-        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = entry.get("payload").unwrap_or(&Value::Null);
-        match kind {
-            "session_meta" => {
-                if let Some(id) = payload
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    resume_id = id.to_owned();
-                }
-                if let Some(cwd) = payload
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(normalize_repo_root)
-                    .filter(|s| !s.is_empty())
-                {
-                    repo_root = Some(cwd);
-                }
-                if model.is_none() {
-                    model = payload
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                }
-            }
-            "turn_context" => {
-                if repo_root.is_none() {
-                    if let Some(cwd) = payload
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(normalize_repo_root)
-                        .filter(|s| !s.is_empty())
-                    {
-                        repo_root = Some(cwd);
-                    }
-                }
-                if model.is_none() {
-                    model = payload
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                }
-            }
-            "response_item" => {
-                if payload.get("type").and_then(Value::as_str) == Some("message") {
-                    let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-                    if let Some(msg) = extract_codex_message_text(payload) {
-                        if role == "user" {
-                            turn_count = turn_count.saturating_add(1);
-                            if first_prompt.is_none() {
-                                first_prompt = Some(msg.clone());
-                            }
-                            push_bounded_text(&mut body, &msg);
-                        } else if role == "assistant" {
-                            push_bounded_text(&mut body, &msg);
-                        }
-                    }
-                }
-            }
-            "event_msg" => {
-                let ev_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                if ev_type == "user_message" {
-                    if let Some(msg) = extract_codex_message_text(payload) {
-                        turn_count = turn_count.saturating_add(1);
-                        if first_prompt.is_none() {
-                            first_prompt = Some(msg.clone());
-                        }
-                        push_bounded_text(&mut body, &msg);
-                    }
-                } else if ev_type == "agent_message" {
-                    if let Some(msg) = extract_codex_message_text(payload) {
-                        push_bounded_text(&mut body, &msg);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if body.is_empty() && turn_count == 0 {
-        return None;
-    }
-
-    let title = derive_title(None, first_prompt.as_deref(), &resume_id);
-    let redacted_body = redact::full_text(&body);
-
-    Some(ParsedTranscript {
-        resume_id,
-        repo_root,
-        title,
-        body: redacted_body,
-        updated_at_ms,
-        turn_count,
-        model,
-        launcher_id: None,
+fn read_codex_head(path: &Path) -> std::io::Result<CodexHead> {
+    let file = std::fs::File::open(path)?;
+    let mut line = Vec::new();
+    BufReader::new(file.take(MAX_HEAD_BYTES)).read_until(b'\n', &mut line)?;
+    let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
+        return Ok(CodexHead::default());
+    };
+    let Some(meta) = entry
+        .get("payload")
+        .filter(|_| entry.get("type").and_then(Value::as_str) == Some("session_meta"))
+    else {
+        return Ok(CodexHead::default());
+    };
+    Ok(CodexHead {
+        id: string_at(meta, "id"),
+        cwd: string_at(meta, "cwd").map(|cwd| normalize_repo_root(&cwd)),
+        model: string_at(meta, "model"),
     })
 }
 
-fn extract_generic_content(entry: &Value) -> Option<String> {
-    for key in ["text", "content", "message"] {
-        if let Some(val) = entry.get(key) {
-            match val {
-                Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
-                Value::Array(blocks) => {
-                    let joined = blocks
-                        .iter()
-                        .filter_map(|b| b.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !joined.trim().is_empty() {
-                        return Some(joined);
-                    }
-                }
-                Value::Object(obj) => {
-                    if let Some(inner) = obj.get("content").or_else(|| obj.get("text")) {
-                        if let Some(s) = inner.as_str().filter(|s| !s.trim().is_empty()) {
-                            return Some(s.to_owned());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+/// Codex writes its instructions and the environment as messages of the user.
+fn is_codex_preamble(text: &str) -> bool {
+    let text = text.trim_start();
+    [
+        "<environment_context>",
+        "<user_instructions>",
+        "# AGENTS.md instructions",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
 }
 
-fn parse_manvi_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<ParsedTranscript> {
-    let stem = path.file_stem()?.to_str()?.trim();
-    if stem.is_empty() {
-        return None;
-    }
-    let mut resume_id = stem.to_owned();
-    let mut repo_root: Option<String> = None;
-    let mut explicit_title: Option<String> = None;
-    let mut model: Option<String> = None;
+fn parse_codex_transcript(
+    path: &Path,
+    head: CodexHead,
+    text: &str,
+    mtime_ms: u64,
+) -> Option<ParsedTranscript> {
+    let resume_id = head.id.or_else(|| codex_resume_id_from_filename(path))?;
+    let mut model = head.model;
     let mut first_prompt: Option<String> = None;
     let mut body = String::new();
     let mut turn_count: u32 = 0;
     let mut updated_at_ms = mtime_ms;
+    // A rollout can hold each message twice, as an event and as what was sent to
+    // the model. The events are then the ones read.
+    let has_events = text.contains("\"user_message\"");
 
     for raw in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
-        if let Some(sid) = entry
-            .get("session_id")
-            .or_else(|| entry.get("sessionId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            resume_id = sid.to_owned();
-        }
-        if repo_root.is_none() {
-            if let Some(cwd) = entry
-                .get("cwd")
-                .or_else(|| entry.get("repo_root"))
-                .or_else(|| entry.get("repoRoot"))
-                .or_else(|| entry.get("workspace"))
-                .and_then(Value::as_str)
-                .map(normalize_repo_root)
-                .filter(|s| !s.is_empty())
-            {
-                repo_root = Some(cwd);
-            }
-        }
-        if explicit_title.is_none() {
-            explicit_title = entry
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
-        if model.is_none() {
-            model = entry
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
         if let Some(ts) = entry
             .get("timestamp")
-            .or_else(|| entry.get("ts"))
             .and_then(Value::as_str)
             .and_then(crate::ledger::ids::parse_event_time)
         {
-            if ts > updated_at_ms {
-                updated_at_ms = ts;
-            }
+            updated_at_ms = updated_at_ms.max(ts);
         }
-
-        let role = entry
-            .get("role")
-            .or_else(|| entry.get("type"))
-            .or_else(|| entry.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = entry.get("payload").unwrap_or(&Value::Null);
+        let what = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        let role = match (kind, what) {
+            ("turn_context", _) => {
+                model = model.or_else(|| string_at(payload, "model"));
+                continue;
+            }
+            ("response_item", "message") if !has_events => {
+                payload.get("role").and_then(Value::as_str).unwrap_or("")
+            }
+            ("event_msg", "user_message") => "user",
+            ("event_msg", "agent_message") if has_events => "assistant",
+            _ => continue,
+        };
+        let Some(message) = extract_codex_message_text(payload) else {
+            continue;
+        };
         match role {
-            "user" | "user_message" | "prompt" => {
-                if let Some(msg) = extract_generic_content(&entry) {
-                    turn_count = turn_count.saturating_add(1);
-                    if first_prompt.is_none() {
-                        first_prompt = Some(msg.clone());
-                    }
-                    push_bounded_text(&mut body, &msg);
+            "user" if !is_codex_preamble(&message) => {
+                turn_count = turn_count.saturating_add(1);
+                push_bounded_text(&mut body, &message);
+                if first_prompt.is_none() {
+                    first_prompt = Some(message);
                 }
             }
-            "assistant" | "assistant_message" | "response" => {
-                if let Some(msg) = extract_generic_content(&entry) {
-                    push_bounded_text(&mut body, &msg);
-                }
-            }
+            "assistant" => push_bounded_text(&mut body, &message),
             _ => {}
         }
     }
@@ -1293,22 +1289,13 @@ fn parse_manvi_transcript(path: &Path, text: &str, mtime_ms: u64) -> Option<Pars
         return None;
     }
 
-    let title = derive_title(
-        explicit_title.as_deref(),
-        first_prompt.as_deref(),
-        &resume_id,
-    );
-    let redacted_body = redact::full_text(&body);
-
     Some(ParsedTranscript {
+        title: derive_title(first_prompt.as_deref(), &resume_id),
+        body: redact::full_text(&body),
         resume_id,
-        repo_root,
-        title,
-        body: redacted_body,
         updated_at_ms,
         turn_count,
         model,
-        launcher_id: Some("manvi".to_owned()),
     })
 }
 
@@ -1351,17 +1338,21 @@ pub fn build_fts5_match_expr(tokens: &[String], any: bool) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
+
+    const CLAUDE_ID: &str = "11111111-2222-3333-4444-555555555555";
+    const CODEX_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
     fn write_claude_transcript(
         claude_dir: &Path,
-        project_slug: &str,
+        checkout: &str,
         session_id: &str,
         cwd: &str,
         user_msg: &str,
         assistant_msg: &str,
     ) -> PathBuf {
-        let dir = claude_dir.join("projects").join(project_slug);
+        let dir = claude_dir
+            .join("projects")
+            .join(claude_project_dir_name(Path::new(checkout)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{session_id}.jsonl"));
         let content = [
@@ -1430,132 +1421,134 @@ mod tests {
         path
     }
 
-    fn write_manvi_transcript(
-        manvi_dir: &Path,
-        session_id: &str,
-        cwd: &str,
-        user_msg: &str,
-        assistant_msg: &str,
-    ) -> PathBuf {
-        std::fs::create_dir_all(manvi_dir).unwrap();
-        let path = manvi_dir.join(format!("{session_id}.jsonl"));
-        let content = [
-            json!({
-                "type": "session_start",
-                "session_id": session_id,
-                "cwd": cwd,
-                "model": "qwen3-coder",
-                "timestamp": "2026-12-22T09:00:00.000Z"
-            })
-            .to_string(),
-            json!({
-                "role": "user",
-                "content": user_msg,
-                "timestamp": "2026-12-22T09:00:02.000Z"
-            })
-            .to_string(),
-            json!({
-                "role": "assistant",
-                "content": assistant_msg,
-                "timestamp": "2026-12-22T09:00:09.000Z"
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        std::fs::write(&path, content).unwrap();
-        path
+    fn scope(root: &str, claude: Option<&Path>, codex: Option<&Path>) -> ScanScope {
+        ScanScope {
+            root: root.to_owned(),
+            claude_config_dir: claude.map(Path::to_path_buf),
+            codex_sessions_root: codex.map(Path::to_path_buf),
+        }
+    }
+
+    fn sync(index: &mut TranscriptIndex, scope: &ScanScope) -> SyncStats {
+        index.sync(scope, &|| true).unwrap()
+    }
+
+    fn titles(index: &TranscriptIndex, root: &str) -> Vec<String> {
+        let found = index.discover(root, None, None).unwrap();
+        found.into_iter().map(|session| session.title).collect()
+    }
+
+    fn states(index: &TranscriptIndex) -> Vec<String> {
+        let mut states: Vec<String> = index
+            .load_watermarks()
+            .unwrap()
+            .into_values()
+            .map(|known| known.state)
+            .collect();
+        states.sort();
+        states
     }
 
     #[test]
-    fn discovers_and_searches_across_claude_codex_and_manvi_backends() {
+    fn discovers_and_searches_the_claude_and_codex_sessions_of_one_checkout() {
         let tmp = tempfile::tempdir().unwrap();
         let claude_dir = tmp.path().join("claude");
         let codex_dir = tmp.path().join("codex-sessions");
-        let manvi_dir = tmp.path().join("manvi-sessions");
-
-        let claude_id = "11111111-2222-3333-4444-555555555555";
-        let codex_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let manvi_id = "manvi-sess-20261222-01";
-
         write_claude_transcript(
             &claude_dir,
-            "-code-payments",
-            claude_id,
             "/code/payments",
+            CLAUDE_ID,
+            "/code/payments/src",
             "Investigate stripe webhook signature mismatch",
             "Fixed HMAC verification in webhook_handler.rs",
         );
         write_codex_transcript(
             &codex_dir,
-            codex_id,
+            CODEX_ID,
             "/code/payments",
             "Add retry backoff to ledger writer",
             "Implemented exponential backoff for SQLITE_BUSY",
         );
-        write_manvi_transcript(
-            &manvi_dir,
-            manvi_id,
-            "/code/search",
-            "Tune BM25 ranking weights for transcripts",
-            "Updated title weight to 2.0 in FTS5 query",
-        );
-
-        let roots = ScanRoots {
-            claude_config_dirs: vec![claude_dir],
-            codex_sessions_root: Some(codex_dir),
-            manvi_session_dirs: vec![manvi_dir],
-        };
+        let payments = scope("/code/payments", Some(&claude_dir), Some(&codex_dir));
 
         let mut index = TranscriptIndex::open_in_memory().unwrap();
-        let stats = index.sync_roots(&roots).unwrap();
-        assert_eq!(stats.indexed, 3);
-        assert_eq!(stats.skipped, 0);
+        let stats = sync(&mut index, &payments);
+        assert_eq!((stats.indexed, stats.skipped, stats.partial), (2, 0, false));
 
-        let discovered = index
-            .discover(&MaviDiscoverSessionsRequest::default())
-            .unwrap();
-        assert_eq!(discovered.len(), 3);
-        assert!(discovered.iter().any(|s| s.backend == MaviBackend::Claude));
-        assert!(discovered.iter().any(|s| s.backend == MaviBackend::Codex));
-        assert!(discovered.iter().any(|s| s.backend == MaviBackend::Acp));
-
-        let manvi_entry = discovered
+        let discovered = index.discover("/code/payments", None, None).unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered
             .iter()
-            .find(|s| s.backend == MaviBackend::Acp)
+            .all(|s| s.repo_root.as_deref() == Some("/code/payments")));
+        let codex_only = index
+            .discover("/code/payments", Some(MaviBackend::Codex), None)
             .unwrap();
-        assert_eq!(manvi_entry.resume_id, manvi_id);
-        assert_eq!(manvi_entry.launcher_id.as_deref(), Some("manvi"));
+        assert_eq!(codex_only.len(), 1);
+        assert_eq!(codex_only[0].resume_id, CODEX_ID);
 
-        let claude_hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: "HMAC webhook_handler".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        let find = |query: &str| index.search(query, "/code/payments", None, None).unwrap();
+        let claude_hits = find("HMAC webhook_handler");
         assert_eq!(claude_hits.len(), 1);
-        assert_eq!(claude_hits[0].resume_id, claude_id);
+        assert_eq!(claude_hits[0].resume_id, CLAUDE_ID);
         assert_eq!(claude_hits[0].backend, MaviBackend::Claude);
         assert!(claude_hits[0].snippet.contains("[[HMAC]]"));
-
-        let codex_hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: "SQLITE_BUSY".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        let codex_hits = find("SQLITE_BUSY");
         assert_eq!(codex_hits.len(), 1);
-        assert_eq!(codex_hits[0].resume_id, codex_id);
+        assert_eq!(codex_hits[0].resume_id, CODEX_ID);
         assert_eq!(codex_hits[0].backend, MaviBackend::Codex);
+        // The folder's name is no match for every conversation in it.
+        assert!(find("payments").is_empty());
+    }
 
-        let manvi_hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: "BM25 ranking".into(),
-                ..Default::default()
-            })
+    #[test]
+    fn stores_no_text_of_another_checkouts_conversations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        let codex_dir = tmp.path().join("codex");
+        // Both checkouts share Claude Code's project name `-code-a-b`.
+        write_claude_transcript(
+            &claude_dir,
+            "/code/a-b",
+            CLAUDE_ID,
+            "/code/a/b",
+            "One",
+            "Two",
+        );
+        write_claude_transcript(
+            &claude_dir,
+            "/code/other",
+            CLAUDE_ID,
+            "/code/other",
+            "Three",
+            "Four",
+        );
+        write_codex_transcript(
+            &codex_dir,
+            CODEX_ID,
+            "/code/other",
+            "Private words",
+            "Reply",
+        );
+
+        let mut index = TranscriptIndex::open_in_memory().unwrap();
+        let mine = scope("/code/a-b", Some(&claude_dir), Some(&codex_dir));
+        assert_eq!(sync(&mut index, &mine).indexed, 0);
+        assert_eq!(states(&index), [ELSEWHERE, ELSEWHERE]);
+        let texts: i64 = index
+            .conn
+            .query_row("SELECT count(*) FROM mavi_transcript_fts", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(manvi_hits.len(), 1);
-        assert_eq!(manvi_hits[0].resume_id, manvi_id);
-        assert_eq!(manvi_hits[0].backend, MaviBackend::Acp);
+        assert_eq!(texts, 0);
+
+        // Asked for in its own checkout, the rollout set aside is read.
+        let other = scope("/code/other", None, Some(&codex_dir));
+        assert_eq!(sync(&mut index, &other).indexed, 1);
+        assert_eq!(titles(&index, "/code/other"), ["Private words"]);
+        assert!(titles(&index, "/code/a-b").is_empty());
+        assert!(index
+            .search("private", "/code/a-b", None, None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1564,39 +1557,23 @@ mod tests {
         let claude_dir = tmp.path().join("claude");
         let path = write_claude_transcript(
             &claude_dir,
-            "-code-app",
-            "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "/code/app",
+            CLAUDE_ID,
             "/code/app",
             "Initial prompt about caching",
             "Initial reply about redis",
         );
-
-        let roots = ScanRoots {
-            claude_config_dirs: vec![claude_dir],
-            codex_sessions_root: None,
-            manvi_session_dirs: vec![],
+        let app = scope("/code/app", Some(&claude_dir), None);
+        let counted = |indexed, skipped, removed| SyncStats {
+            indexed,
+            skipped,
+            removed,
+            partial: false,
         };
 
         let mut index = TranscriptIndex::open_in_memory().unwrap();
-        let first = index.sync_roots(&roots).unwrap();
-        assert_eq!(
-            first,
-            SyncStats {
-                indexed: 1,
-                skipped: 0,
-                removed: 0
-            }
-        );
-
-        let second = index.sync_roots(&roots).unwrap();
-        assert_eq!(
-            second,
-            SyncStats {
-                indexed: 0,
-                skipped: 1,
-                removed: 0
-            }
-        );
+        assert_eq!(sync(&mut index, &app), counted(1, 0, 0));
+        assert_eq!(sync(&mut index, &app), counted(0, 1, 0));
 
         // Append a new turn (changes file size and mtime).
         let mut content = std::fs::read_to_string(&path).unwrap();
@@ -1609,72 +1586,140 @@ mod tests {
             .to_string(),
         );
         std::fs::write(&path, content).unwrap();
-
-        let third = index.sync_roots(&roots).unwrap();
-        assert_eq!(
-            third,
-            SyncStats {
-                indexed: 1,
-                skipped: 0,
-                removed: 0
-            }
-        );
-
-        let hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: "memcached".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        assert_eq!(sync(&mut index, &app), counted(1, 0, 0));
+        let hits = index.search("memcached", "/code/app", None, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("[[memcached]]"));
 
         // Delete file and verify pruning.
         std::fs::remove_file(&path).unwrap();
-        let fourth = index.sync_roots(&roots).unwrap();
-        assert_eq!(
-            fourth,
-            SyncStats {
-                indexed: 0,
-                skipped: 0,
-                removed: 1
-            }
+        assert_eq!(sync(&mut index, &app), counted(0, 0, 1));
+        assert!(titles(&index, "/code/app").is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_keeps_its_part_of_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        write_claude_transcript(
+            &claude_dir,
+            "/code/app",
+            CLAUDE_ID,
+            "/code/app",
+            "Kept",
+            "Yes",
         );
-        assert!(index
-            .discover(&MaviDiscoverSessionsRequest::default())
-            .unwrap()
-            .is_empty());
+        let app = scope("/code/app", Some(&claude_dir), None);
+        let mut index = TranscriptIndex::open_in_memory().unwrap();
+        sync(&mut index, &app);
+
+        // The whole folder is away, as on a disk that is not mounted.
+        let away = tmp.path().join("away");
+        std::fs::rename(&claude_dir, &away).unwrap();
+        assert_eq!(sync(&mut index, &app).removed, 0);
+        assert_eq!(titles(&index, "/code/app"), ["Kept"]);
+
+        // The checkout's own folder was deleted from one that can be read.
+        std::fs::create_dir_all(claude_dir.join("projects")).unwrap();
+        assert_eq!(sync(&mut index, &app).removed, 1);
+    }
+
+    #[test]
+    fn a_transcript_with_no_words_is_read_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        let path =
+            write_claude_transcript(&claude_dir, "/code/app", CLAUDE_ID, "/code/app", "x", "y");
+        std::fs::write(&path, "{\"type\":\"summary\"}\nnot json\n").unwrap();
+        let app = scope("/code/app", Some(&claude_dir), None);
+        let mut index = TranscriptIndex::open_in_memory().unwrap();
+        assert_eq!(sync(&mut index, &app).skipped, 0);
+        assert_eq!(states(&index), [EMPTY]);
+        assert_eq!(sync(&mut index, &app).skipped, 1);
+        assert!(titles(&index, "/code/app").is_empty());
+    }
+
+    #[test]
+    fn a_pass_that_is_stopped_keeps_what_it_did_and_says_it_is_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        for i in 0..3 {
+            write_claude_transcript(
+                &claude_dir,
+                "/code/app",
+                &format!("00000000-0000-4000-8000-{i:012x}"),
+                "/code/app",
+                "Hello",
+                "Hi",
+            );
+        }
+        let app = scope("/code/app", Some(&claude_dir), None);
+        let mut index = TranscriptIndex::open_in_memory().unwrap();
+        let asked = std::cell::Cell::new(0);
+        let stats = index
+            .sync(&app, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() < 2
+            })
+            .unwrap();
+        assert_eq!((stats.indexed, stats.partial), (1, true));
+        // The next pass goes on from there.
+        let stats = sync(&mut index, &app);
+        assert_eq!((stats.indexed, stats.skipped, stats.partial), (2, 1, false));
+    }
+
+    #[test]
+    fn a_codex_message_kept_twice_counts_once_and_its_preamble_is_no_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_codex_transcript(
+            tmp.path(),
+            CODEX_ID,
+            "/code/app",
+            "<environment_context>cwd</environment_context>",
+            "Done",
+        );
+        let head = || read_codex_head(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let plain = parse_codex_transcript(&path, head(), &text, 1).unwrap();
+        assert_eq!((plain.turn_count, plain.body.as_str()), (0, "Done"));
+
+        let event = |kind: &str, message: &str| {
+            json!({"type": "event_msg", "payload": {"type": kind, "message": message}}).to_string()
+        };
+        let text = [
+            text,
+            event("user_message", "Fix the build"),
+            event("agent_message", "Done"),
+        ]
+        .join("\n");
+        let parsed = parse_codex_transcript(&path, head(), &text, 1).unwrap();
+        assert_eq!(parsed.title, "Fix the build");
+        assert_eq!(parsed.turn_count, 1);
+        assert_eq!(parsed.body, "Fix the build\nDone");
     }
 
     #[test]
     fn ignores_malformed_jsonl_lines_and_redacts_secrets() {
         let tmp = tempfile::tempdir().unwrap();
-        let manvi_dir = tmp.path().join("manvi");
-        std::fs::create_dir_all(&manvi_dir).unwrap();
+        let claude_dir = tmp.path().join("claude");
         let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-        let path = manvi_dir.join("broken-and-secret.jsonl");
-        let content = format!(
-            "not json at all\n{{truncated\n{}\n{}\n",
-            json!({"role": "user", "cwd": "/code/sec", "content": format!("Rotate token {secret} for deploy")}),
-            json!({"role": "assistant", "content": "Rotated the deployment credential safely"})
+        let path = write_claude_transcript(
+            &claude_dir,
+            "/code/sec",
+            CLAUDE_ID,
+            "/code/sec",
+            &format!("Rotate token {secret} for deploy"),
+            "Rotated the deployment credential safely",
         );
-        std::fs::write(&path, content).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("not json at all\n{{truncated\n{content}\n")).unwrap();
 
-        let roots = ScanRoots {
-            claude_config_dirs: vec![],
-            codex_sessions_root: None,
-            manvi_session_dirs: vec![manvi_dir],
-        };
         let mut index = TranscriptIndex::open_in_memory().unwrap();
-        let stats = index.sync_roots(&roots).unwrap();
+        let stats = sync(&mut index, &scope("/code/sec", Some(&claude_dir), None));
         assert_eq!(stats.indexed, 1);
 
-        let hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: "Rotate deploy".into(),
-                ..Default::default()
-            })
-            .unwrap();
+        let find = |query: &str| index.search(query, "/code/sec", None, None).unwrap();
+        let hits = find("Rotate deploy");
         assert_eq!(hits.len(), 1);
         assert!(
             !hits[0].snippet.contains(&secret),
@@ -1684,17 +1729,117 @@ mod tests {
             !hits[0].title.contains(&secret),
             "raw secret must never appear in session title"
         );
-
-        let secret_hits = index
-            .search(&MaviSearchSessionsRequest {
-                query: secret,
-                ..Default::default()
-            })
-            .unwrap();
         assert!(
-            secret_hits.is_empty(),
+            find(&secret).is_empty(),
             "raw secret must never be indexed in FTS5"
         );
+    }
+
+    /// A checkout, transcripts for it, and the setting `on` or off.
+    fn with_setting(on: bool, check: impl FnOnce(&str, &Path)) {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let tools = root.join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools)
+            .set("WAYLODE_STATE_DIR", root.join("state"))
+            .set("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .set("CODEX_HOME", root.join("codex"))
+            .invalidating(crate::tool_config::invalidate_cache);
+        let saved = json!({"version": 1, "mavi_conversation_index": on});
+        std::fs::write(&tools, saved.to_string()).unwrap();
+        crate::tool_config::invalidate_cache();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo = crate::engine::process::plain_path_text(&repo.to_string_lossy());
+        write_claude_transcript(
+            &root.join("claude"),
+            &repo,
+            CLAUDE_ID,
+            &repo,
+            "Find the leak",
+            "Found it",
+        );
+        check(&repo, &root.join("state").join(INDEX_FILE));
+    }
+
+    fn ask(repo: &str, refresh: bool) -> Result<MaviDiscoveredSessions, String> {
+        discover_sessions(MaviDiscoverSessionsRequest {
+            repo_path: repo.to_owned(),
+            refresh,
+            ..Default::default()
+        })
+    }
+
+    fn look_for(repo: &str, query: &str) -> Result<Vec<MaviSessionSearchHit>, String> {
+        search_sessions(MaviSearchSessionsRequest {
+            query: query.to_owned(),
+            repo_path: repo.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn while_off_both_questions_are_refused_and_nothing_is_stored() {
+        with_setting(false, |repo, db| {
+            assert_eq!(ask(repo, true).unwrap_err(), OFF);
+            assert_eq!(look_for(repo, "leak").unwrap_err(), OFF);
+            assert!(!db.exists());
+        });
+    }
+
+    #[test]
+    fn transcripts_are_read_only_for_a_refresh_and_the_index_can_be_deleted() {
+        with_setting(true, |repo, db| {
+            // Neither a search nor a plain list reads a transcript.
+            assert_eq!(ask(repo, false).unwrap(), MaviDiscoveredSessions::default());
+            assert!(look_for(repo, "leak").unwrap().is_empty());
+            assert!(!db.exists());
+
+            let found = ask(repo, true).unwrap();
+            assert_eq!(found.sessions.len(), 1);
+            assert!(!found.partial);
+            assert_eq!(look_for(repo, "leak").unwrap().len(), 1);
+
+            assert!(delete_index().unwrap());
+            assert!(index_files(db).iter().all(|file| !file.exists()));
+            assert!(!delete_index().unwrap());
+            assert!(look_for(repo, "leak").unwrap().is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_index_and_the_files_beside_it_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state").join(INDEX_FILE);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        {
+            let _index = TranscriptIndex::open(&db).unwrap();
+            for file in index_files(&db) {
+                assert_eq!(mode(&file), 0o600, "{}", file.display());
+            }
+        }
+        // One left wider is narrowed.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _index = TranscriptIndex::open(&db).unwrap();
+        assert_eq!(mode(&db), 0o600);
+    }
+
+    #[test]
+    fn an_index_of_another_version_is_built_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(INDEX_FILE);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE mavi_indexed_files (source_path TEXT);")
+            .unwrap();
+        assert!(TranscriptIndex::open_existing(&db).unwrap().is_none());
+        let index = TranscriptIndex::open(&db).unwrap();
+        assert!(titles(&index, "/code/app").is_empty());
+        assert!(TranscriptIndex::open_existing(&db).unwrap().is_some());
     }
 
     #[test]
@@ -1702,12 +1847,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let claude_dir = tmp.path().join("claude");
         let codex_dir = tmp.path().join("codex");
-        let manvi_dir = tmp.path().join("manvi");
 
-        for i in 0..40 {
+        for i in 0..60 {
             write_claude_transcript(
                 &claude_dir,
-                "-code-monorepo",
+                "/code/monorepo",
                 &format!("00000000-0000-4000-8000-{i:012x}"),
                 "/code/monorepo",
                 &format!("Investigate worker pool contention issue #{i} in scheduler"),
@@ -1720,8 +1864,6 @@ mod tests {
                     }
                 ),
             );
-        }
-        for i in 0..40 {
             write_codex_transcript(
                 &codex_dir,
                 &format!("11111111-1111-4111-8111-{i:012x}"),
@@ -1729,7 +1871,7 @@ mod tests {
                 &format!("Refactor parser grammar rule #{i} for diagnostics"),
                 &format!(
                     "Updated AST node spans for rule {i}. {}",
-                    if i == 23 {
+                    if i % 40 == 3 {
                         "Added regression test for deadlock_sentinel_alpha recovery."
                     } else {
                         "All unit tests pass."
@@ -1737,61 +1879,32 @@ mod tests {
                 ),
             );
         }
-        for i in 0..40 {
-            write_manvi_transcript(
-                &manvi_dir,
-                &format!("manvi-bench-{i:03}"),
-                "/code/monorepo",
-                &format!("Audit policy gate rule #{i} for worktree writes"),
-                &format!(
-                    "Verified fnmatch glob parity for rule {i}. {}",
-                    if i == 31 {
-                        "Documented deadlock_sentinel_alpha mitigation in policy."
-                    } else {
-                        "No regressions detected."
-                    }
-                ),
-            );
-        }
-
-        let roots = ScanRoots {
-            claude_config_dirs: vec![claude_dir],
-            codex_sessions_root: Some(codex_dir),
-            manvi_session_dirs: vec![manvi_dir],
-        };
 
         let db_path = tmp.path().join("bench-index.sqlite");
         let mut index = TranscriptIndex::open(&db_path).unwrap();
-        let stats = index.sync_roots(&roots).unwrap();
-        assert_eq!(stats.indexed, 120);
+        let monorepo = scope("/code/monorepo", Some(&claude_dir), Some(&codex_dir));
+        assert_eq!(sync(&mut index, &monorepo).indexed, 120);
 
-        let req = MaviSearchSessionsRequest {
-            query: "deadlock_sentinel_alpha".into(),
-            limit: Some(20),
-            ..Default::default()
+        let find = || {
+            index
+                .search("deadlock_sentinel_alpha", "/code/monorepo", None, Some(20))
+                .unwrap()
         };
-
         // Warm-up query
-        let warmup = index.search(&req).unwrap();
-        assert_eq!(warmup.len(), 3);
+        assert_eq!(find().len(), 3);
 
         // 10 repeated query iterations
         let mut latencies_ms = Vec::with_capacity(10);
         for _ in 0..10 {
             let start = Instant::now();
-            let hits = index.search(&req).unwrap();
+            let hits = find();
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(hits.len(), 3);
             latencies_ms.push(elapsed_ms);
         }
         latencies_ms.sort_by(|a, b| a.total_cmp(b));
-        let min_ms = latencies_ms[0];
         let p50_ms = latencies_ms[4];
         let p95_ms = latencies_ms[9];
-        let max_ms = latencies_ms[9];
-        eprintln!(
-            "FTS5 120-transcript latency (10 runs): min={min_ms:.3}ms p50={p50_ms:.3}ms p95={p95_ms:.3}ms max={max_ms:.3}ms"
-        );
         assert!(p50_ms < 25.0, "p50 latency {p50_ms:.3}ms exceeded 25ms SLA");
         assert!(p95_ms < 75.0, "p95 latency {p95_ms:.3}ms exceeded 75ms SLA");
     }

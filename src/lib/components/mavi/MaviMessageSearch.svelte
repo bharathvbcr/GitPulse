@@ -5,12 +5,17 @@
   /**
    * Under the thread filter: look for the same words in the messages. Nothing
    * is read until the reader chooses it, and what is found is shown as text.
+   * With the index of saved conversations on (Settings), the same search also
+   * asks it, for the sessions of this repository that are not threads here.
    */
   import Search from "@lucide/svelte/icons/search";
   import { maviClient } from "../../mavi/client";
-  import { searchable, searchMessages, type MessageSearchResult } from "../../mavi/messageSearch";
+  import { searchable, searchMessages, searchSaved, type MessageSearchResult } from "../../mavi/messageSearch";
+  import { parseSnippetParts } from "../../mavi/rail";
   import { maviStore } from "../../mavi/store.svelte";
+  import type { MaviSessionSearchHit } from "../../mavi/types";
   import { formatAge } from "../../storage/format";
+  import { currentRepoPath } from "../../stores/repoStore";
 
   let { query, onOpenHit }: { query: string; onOpenHit: (key: string, query: string) => void } = $props();
 
@@ -18,8 +23,10 @@
   let busy = $state<string | null>(null);
   let shown = $state<{ words: string; result: MessageSearchResult } | null>(null);
   let failed = $state<{ words: string; reason: string } | null>(null);
+  let saved = $state<{ words: string; hits: readonly MaviSessionSearchHit[]; reason: string | null } | null>(null);
   // An answer belongs to the words it was asked for, and goes when they change.
   let result = $derived(shown?.words === words ? shown.result : null);
+  let savedResult = $derived(maviStore.conversationIndex && saved?.words === words ? saved : null);
 
   /** The timeline that holds a thread's conversation, not one that says why it could not be read. */
   function loaded(key: string) {
@@ -34,6 +41,8 @@
     const asked = words;
     busy = asked;
     failed = null;
+    const repoPath = $currentRepoPath;
+    if (maviStore.conversationIndex && repoPath) void runSaved(asked, repoPath);
     try {
       const found = await searchMessages(asked, maviStore.records, loaded, maviClient.searchMessages);
       if (busy === asked) shown = { words: asked, result: found };
@@ -42,6 +51,22 @@
     } finally {
       if (busy === asked) busy = null;
     }
+  }
+
+  async function runSaved(asked: string, repoPath: string) {
+    let hits: readonly MaviSessionSearchHit[] = [];
+    let reason: string | null = null;
+    try {
+      hits = await searchSaved(asked, repoPath, maviStore.records, maviClient.searchSessions);
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    if (asked === words) saved = { words: asked, hits, reason };
+  }
+
+  function openSaved(hit: MaviSessionSearchHit) {
+    const key = maviStore.threadForSaved(hit);
+    if (key) onOpenHit(key, words);
   }
 
   const title = (key: string) => maviStore.record(key)?.title ?? "A removed thread";
@@ -80,6 +105,24 @@
                 <span class="text-micro text-textMuted shrink-0">turn {hit.turn}{hit.at ? ` · ${formatAge(hit.at)}` : ""}</span>
               </span>
               <span class="mavi-messages-text text-meta text-textMuted">{hit.role === "user" ? "You: " : ""}{hit.before}<mark>{hit.matched}</mark>{hit.after}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if savedResult?.reason}
+      <p class="mavi-messages-note text-meta text-danger" role="alert">Couldn't search the saved sessions: {savedResult.reason}</p>
+    {:else if savedResult && savedResult.hits.length > 0}
+      <h3 class="mavi-messages-note gp-label">Other saved sessions</h3>
+      <ul data-testid="mavi-search-hits">
+        {#each savedResult.hits as hit (hit.sourcePath)}
+          <li>
+            <button type="button" class="mavi-messages-row rounded-lg block" title="Open this conversation. No agent starts until you resume it." onclick={() => openSaved(hit)}>
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class="text-xs text-textPrimary truncate min-w-0">{hit.title}</span>
+                <span class="text-micro text-textMuted shrink-0">{formatAge(hit.updatedAtMs)}</span>
+              </span>
+              <span class="mavi-messages-text text-meta text-textMuted" data-testid="mavi-search-snippet">{#each parseSnippetParts(hit.snippet) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
             </button>
           </li>
         {/each}
