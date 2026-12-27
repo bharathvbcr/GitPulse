@@ -216,7 +216,7 @@ describe("ManviStewardSettings", () => {
       expect(body).toContain("Let the steward use Claude?");
       expect(body).toContain("Until you allow it, nothing is sent");
       expect(body).not.toContain('data-testid="manvi-steward-model-ready"');
-      expect(body).toContain("it also sends the folder paths and sizes of build");
+      expect(body).toContain("even when no agent is working");
 
       const text = stripHtmlTags(body);
       expect(findBannedTerms(text, BANNED_UI_TERMS)).toEqual([]);
@@ -228,7 +228,7 @@ describe("ManviStewardSettings", () => {
       const settings = { ...DEFAULT_MANVI_STEWARD_SETTINGS, enabled: false };
       const body = shown({ ...asking, settings });
       expect(body).toContain("The steward is switched off");
-      expect(body).not.toContain("agents get a built-in message");
+      expect(body).not.toContain("any message to your agents");
     });
 
     it("keeps the switch in reach after a yes, and hides it once the person chose a model", () => {

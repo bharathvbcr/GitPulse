@@ -272,10 +272,10 @@
           agent sessions and what it has already slowed or cleaned up, and Claude writes the
           message to your agents. That happens only while this computer is under load or short of
           disk space: when an agent is working, or when you press Run check. If cache cleanup is on
-          when disk space is critically low, it also sends the folder paths and sizes of build
-          caches, and Claude picks which to remove.
+          when disk space is critically low, it sends the folder paths and sizes of build caches
+          even when no agent is working, and Claude picks which to remove.
           {stewardOn
-            ? "Until you allow it, nothing is sent and agents get a built-in message."
+            ? "Until you allow it, nothing is sent, and any message to your agents is a built-in one."
             : "The steward is switched off, so nothing is sent now."}
         </p>
         {#if view.manvi_detail}

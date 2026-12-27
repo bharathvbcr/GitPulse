@@ -5165,7 +5165,9 @@ fn confirm_executable_changes(
 ///
 /// The page sends back a whole config it may have read a while ago, so the
 /// `browser` block stays as it is on disk: only [`save_browser_settings`]
-/// changes it, and an old copy cannot lift the limit.
+/// changes it, and an old copy cannot lift the limit. The person's yes to Claude
+/// for the steward is kept the same way: only [`set_manvi_steward_settings`]
+/// records an answer.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -5197,6 +5199,9 @@ pub fn save_confirmed_from(
             let own = own.as_ref().map_err(Clone::clone)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
+        next.manvi_steward.claude_allowed = own
+            .as_ref()
+            .is_ok_and(|cfg| cfg.manvi_steward.claude_allowed);
         next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
         Ok(())
     })
@@ -9489,6 +9494,18 @@ mod model_setting_tests {
             // A window that still shows the old yes saves something else.
             set_manvi_steward_settings(with(true), None).unwrap();
             assert!(!saved(), "a withdrawn yes stays withdrawn");
+
+            // Nor can a page that sends back the whole config it read before.
+            let mut stale = load().unwrap();
+            stale.manvi_steward.claude_allowed = true;
+            for base in [None, Some(stale.clone())] {
+                save_confirmed_from(&stale, base.as_ref(), &|_, _| true).unwrap();
+                assert!(!saved(), "an old whole config is not an answer");
+            }
+            set_manvi_steward_settings(with(false), Some(true)).unwrap();
+            stale.manvi_steward.claude_allowed = false;
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            assert!(saved(), "nor does it take a yes back");
         });
     }
 

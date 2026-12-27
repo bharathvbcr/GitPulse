@@ -8125,7 +8125,14 @@ Trailing note {done}."#;
     /// the check fails too, for another reason.
     #[test]
     fn the_live_model_call_refuses_claude_without_a_saved_yes() {
+        let serial = crate::test_support::env::env_serial();
         let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
         let host = WorkbenchState::for_profile(&dir.path().join("profile.sqlite"));
         let deps = LiveDeps {
             workbench: &host,
