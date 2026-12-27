@@ -5,9 +5,12 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import PullRequestDiffViewer from "./PullRequestDiffViewer.svelte";
 import { unhighlight } from "../../__tests__/unhighlight";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
+import { viewedFilesStore } from "../../diff/viewedFiles";
 import { mapReviewCommentsToGitHub } from "../../github/prActions";
+import { createViewedSync, type ViewedFiles } from "../../github/prViewedSync";
 import type { PullRequestReviewThread } from "../../github/types";
 import { composerDraftStore, prReplyDraftKey } from "../../stores/composerDraftStore";
 
@@ -317,5 +320,101 @@ describe("review threads sent to an agent", () => {
     expect(source).toContain('headOid: subject.kind === "threads" ? threadsHead : detail.head_oid');
     // A file path in the conversation is spelled out as the thread card spells it.
     expect(source).toContain("{visiblePath(rc.path)}");
+  });
+});
+
+describe("PullRequestDiffViewer shared DiffViewer parity", () => {
+  const buildLargeTsPatch = (lineCount: number) =>
+    [
+      "diff --git a/src/large_review.ts b/src/large_review.ts",
+      "index 0000000..aaaa111 100644",
+      "--- /dev/null",
+      "+++ b/src/large_review.ts",
+      `@@ -0,0 +1,${lineCount} @@`,
+      ...Array.from({ length: lineCount }, (_, i) => `+export const item_${i + 1}: number = ${i + 1};`),
+    ].join("\n");
+
+  it("renders a 2,500-line remote PR file in split mode with syntax tokens and line 2,400 reachability", () => {
+    const patch = buildLargeTsPatch(2500);
+    // Scroll to row 2400 (ROW_HEIGHT = 20px) so VirtualList windows around line 2,400.
+    const { body } = render(PullRequestDiffViewer, {
+      props: {
+        patch,
+        initialViewMode: "split",
+        initialScrollTop: 2400 * 20,
+        onAddComment: () => {},
+        onLoadFileContent: async () => null,
+        onToggleViewed: () => {},
+        commits: [
+          {
+            sha: "1111111222222233333334444444555555566666",
+            short_sha: "1111111",
+            message_subject: "feat: large refactor",
+            author_name: "Alice",
+            author_login: "alice",
+            authored_at: "2026-01-01T00:00:00Z",
+            parents: ["0000000111111122222223333333444444455555"],
+          },
+        ],
+        onSelectRange: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="pr-diff-split-viewport"');
+    expect(body).toContain('data-testid="pr-diff-split-row"');
+    expect(body).toContain('data-testid="pr-diff-commit-filter"');
+    expect(body).toContain('data-testid="pr-diff-toggle-syntax"');
+    expect(body).toContain('data-testid="pr-diff-toggle-wrap"');
+    // Line 2,400 is reachable past the legacy 2,000-line cap in UnifiedPatchView.
+    expect(body).toContain('data-line-new="2400"');
+    expect(unhighlight(body)).toContain("item_2400");
+    // Syntax highlighting token classes are emitted on TypeScript keywords/types/numbers.
+    expect(body).toContain('<span class="text-syntax-keyword font-medium">export</span>');
+    expect(body).toContain('<span class="text-syntax-type">number</span>');
+    expect(body).toContain('<span class="text-syntax-number">2400</span>');
+  });
+
+  it("invalidates locally persisted viewed state when a file's blob SHA changes on a new commit", async () => {
+    const scope = "pr:/repo:42";
+    viewedFilesStore.clearScope(scope);
+    let latest: ViewedFiles | null = null;
+
+    const sync = createViewedSync({
+      read: async () => {
+        throw new Error("offline");
+      },
+      write: async () => "",
+      local: {
+        paths: () => viewedFilesStore.getSet(scope),
+        stale: () => viewedFilesStore.getStaleSet(scope),
+        set: (path, viewed, id) => void viewedFilesStore.setViewed(scope, path, viewed, id ?? ""),
+        reconcile: (ids) => viewedFilesStore.reconcile(scope, ids),
+      },
+      onChange: (next) => {
+        latest = next;
+      },
+    });
+
+    await sync.load();
+    sync.toggle("src/auth.ts", true, "sha-v1-1111111");
+    sync.toggle("src/stable.ts", true, "sha-stable-2222222");
+    expect((latest as ViewedFiles | null)?.viewed.has("src/auth.ts")).toBe(true);
+    expect((latest as ViewedFiles | null)?.viewed.has("src/stable.ts")).toBe(true);
+
+    // New commit changes src/auth.ts blob SHA while src/stable.ts keeps the same SHA.
+    sync.reconcile(
+      new Map([
+        ["src/auth.ts", "sha-v2-9999999"],
+        ["src/stable.ts", "sha-stable-2222222"],
+      ]),
+    );
+
+    const after = latest as ViewedFiles | null;
+    expect(after?.viewed.has("src/auth.ts")).toBe(false);
+    expect(after?.changed.has("src/auth.ts")).toBe(true);
+    expect(after?.viewed.has("src/stable.ts")).toBe(true);
+    expect(after?.changed.has("src/stable.ts")).toBe(false);
+
+    viewedFilesStore.clearScope(scope);
   });
 });

@@ -525,6 +525,8 @@ export interface PullRequestDiff {
 
 /** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
 export interface PullRequestFileEntry {
+  /** Git blob SHA of the file revision, used for content-hash viewed tracking and blob loading. */
+  sha?: string;
   filename: string;
   previous_filename: string | null;
   status: string;
@@ -532,6 +534,46 @@ export interface PullRequestFileEntry {
   deletions: number;
   /** `null` when GitHub left it out: a binary file or a large diff. */
   patch: string | null;
+}
+
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommit {
+  sha: string;
+  short_sha: string;
+  message_subject: string;
+  author_name: string;
+  author_login: string;
+  authored_at: string;
+  parents: string[];
+}
+
+/** Mirrors `PullRequestCommitsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommitsReport {
+  number: number;
+  commits: PullRequestCommit[];
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestCompare` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCompare {
+  base_sha: string;
+  head_sha: string;
+  total_commits: number;
+  ahead_by: number;
+  behind_by: number;
+  files: PullRequestFileEntry[];
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestFileContent` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileContent {
+  path: string;
+  ref_name: string;
+  sha: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+  is_binary: boolean;
 }
 
 /** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */

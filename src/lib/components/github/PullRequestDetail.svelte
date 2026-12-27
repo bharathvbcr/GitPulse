@@ -48,8 +48,12 @@
     PrPreflightReport,
     PrReviewVerdict,
     PullRequestCheckRun,
+    PullRequestCommit,
+    PullRequestCommitsReport,
+    PullRequestCompare,
     PullRequestDetail,
     PullRequestDiff,
+    PullRequestFileContent,
     PullRequestFileDiff,
     PullRequestFilesPage,
     PullRequestReviewThread,
@@ -63,9 +67,9 @@
   import { formatDate, shortHash } from "../../format";
   import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PullRequestDiffViewer, { type RemoteCommitRangeSelection } from "./PullRequestDiffViewer.svelte";
   import { appendPullRequestFiles, withLoadedFileDiff } from "../../diff/pullRequestFiles";
-  import type { UnifiedPatchFile, UnifiedPatchFileState } from "../../diff/unifiedPatch";
+  import { splitUnifiedPatch, type UnifiedPatchFile, type UnifiedPatchFileState } from "../../diff/unifiedPatch";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -758,6 +762,15 @@
   let prFilesHasMore = $state(false);
   let prFilesLoading = $state(false);
   let prFilesError = $state<string | null>(null);
+  let prCommits = $state<PullRequestCommit[]>([]);
+  let commitsLoadedKey = $state("");
+  let commitsGuard: AsyncGuard | null = null;
+  let activeRange = $state<RemoteCommitRangeSelection>({ mode: "all" });
+  let rangeFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  let rangeFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
+  let rangeLoading = $state(false);
+  let rangeError = $state<string | null>(null);
+  let rangeGuard: AsyncGuard | null = null;
   /** The number and head on screen when the files were asked for. */
   let loadedDiffKey = $state("");
   let threads = $state<PullRequestThreadsReport | null>(null);
@@ -993,17 +1006,82 @@
     viewedSync?.dispose();
     viewedKey = key;
     // Bound now: a write can outlive this row, which a list reload may take away.
-    const [repo, pr, scope, shown] = [repoPath, number, `pr:${key}`, detail?.repository ?? ""];
+    // Scope local marks per PR (not per head_oid) so blob-SHA reconciliation keeps
+    // unchanged files viewed across pushes and invalidates modified ones.
+    const [repo, pr, scope, shown] = [repoPath, number, `pr:${repoPath}:${number}`, detail?.repository ?? ""];
     viewedSync = createViewedSync({
       read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
       write: (id, path, viewed) => setPullRequestFileViewed(repo, shown, pr, id, path, viewed),
       local: {
         paths: () => viewedFilesStore.getSet(scope),
-        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+        stale: () => viewedFilesStore.getStaleSet(scope),
+        set: (path, viewed, id) => void viewedFilesStore.setViewed(scope, path, viewed, id ?? ""),
+        reconcile: (ids) => viewedFilesStore.reconcile(scope, ids),
       },
       onChange: (next) => (viewedFiles = next),
     });
     void viewedSync.load();
+  }
+
+  async function loadCommits() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (commitsLoadedKey === key) return;
+    commitsGuard?.cancel();
+    const guard = createAsyncGuard();
+    commitsGuard = guard;
+    try {
+      const report = await invoke<PullRequestCommitsReport>("cmd_github_pr_commits", { repoPath, number });
+      if (guard.isLive()) {
+        prCommits = report.commits;
+        commitsLoadedKey = key;
+      }
+    } catch {
+      // Commit filter is optional enhancement; keep full-PR diff usable if unavailable.
+    }
+  }
+
+  async function selectCommitRange(selection: RemoteCommitRangeSelection) {
+    rangeGuard?.cancel();
+    rangeError = null;
+    if (selection.mode === "all") {
+      activeRange = { mode: "all" };
+      rangeFiles = null;
+      rangeFileStates = {};
+      rangeLoading = false;
+      return;
+    }
+    const base = selection.baseSha || detail?.base_ref || "";
+    const head = selection.headSha || detail?.head_oid || "";
+    if (!base || !head) return;
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    activeRange = selection;
+    rangeLoading = true;
+    try {
+      const compared = await invoke<PullRequestCompare>("cmd_github_pr_compare", { repoPath, base, head });
+      if (!guard.isLive()) return;
+      const listed = appendPullRequestFiles([], {}, compared.files);
+      rangeFiles = listed.files;
+      rangeFileStates = listed.states;
+    } catch (error) {
+      if (guard.isLive()) {
+        rangeError = failure("compare", `${base.slice(0, 7)}...${head.slice(0, 7)}`, error);
+        rangeFiles = null;
+        rangeFileStates = {};
+      }
+    } finally {
+      if (guard.isLive()) rangeLoading = false;
+    }
+  }
+
+  async function loadPrFileContent(path: string, blobSha?: string): Promise<PullRequestFileContent | null> {
+    const refName = activeRange.headSha || detail?.head_oid || detail?.head_ref || "HEAD";
+    return invoke<PullRequestFileContent>("cmd_github_pr_file_content", {
+      repoPath,
+      filePath: path,
+      refName,
+      blobSha: blobSha || null,
+    });
   }
 
   const viewedError = $derived.by(() => {
@@ -1243,6 +1321,8 @@
     triageGuard?.cancel();
     timelineGuard?.cancel();
     threadsGuard?.cancel();
+    commitsGuard?.cancel();
+    rangeGuard?.cancel();
     conversationOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
@@ -1264,6 +1344,13 @@
     prFilesHasMore = false;
     prFilesLoading = false;
     prFilesError = null;
+    prCommits = [];
+    commitsLoadedKey = "";
+    activeRange = { mode: "all" };
+    rangeFiles = null;
+    rangeFileStates = {};
+    rangeLoading = false;
+    rangeError = null;
     loadedDiffKey = "";
     threads = null;
     threadsLoading = false;
@@ -1282,6 +1369,8 @@
       triageGuard?.cancel();
       timelineGuard?.cancel();
       threadsGuard?.cancel();
+      commitsGuard?.cancel();
+      rangeGuard?.cancel();
       viewedSync?.dispose();
     };
   });
@@ -1305,11 +1394,23 @@
     const head = detail?.head_oid;
     if (activeTab !== "files" || head === undefined) return;
     untrack(loadViewed);
+    untrack(() => void loadCommits());
     if (threadsLoading || threadsError) return;
     // By key alone: an answer that held nothing was still an answer, and asking
     // again for it would never end.
     if (loadedThreadsKey === `${repoPath}:${number}:${head}`) return;
     untrack(() => void loadThreads());
+  });
+
+  // Reconcile persisted viewed-file blob SHAs whenever the loaded file list changes.
+  $effect(() => {
+    const sourceFiles = rangeFiles ?? prFiles ?? (diff?.patch ? splitUnifiedPatch(diff.patch) : null);
+    if (!sourceFiles || !viewedSync) return;
+    const shas = new Map<string, string>();
+    for (const file of sourceFiles) {
+      if (file.sha) shas.set(file.path, file.sha);
+    }
+    if (shas.size > 0) untrack(() => viewedSync?.reconcile(shas));
   });
 </script>
 
@@ -1972,12 +2073,19 @@
             {/if}
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff?.patch ?? ""}
-          fileList={prFiles}
-          fileStates={prFileStates}
+        {#if rangeError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{rangeError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void selectCommitRange({ mode: "all" })}>Show full PR</button>
+          </div>
+        {/if}
+        <PullRequestDiffViewer
+          patch={rangeFiles ? "" : (diff?.patch ?? "")}
+          fileList={rangeFiles ?? prFiles}
+          fileStates={rangeFiles ? rangeFileStates : prFileStates}
           onLoadFile={(path) => void loadPrFile(path)}
-          truncated={!prFiles && diff?.truncated}
+          onLoadFileContent={loadPrFileContent}
+          truncated={!rangeFiles && !prFiles && diff?.truncated}
           totalBytes={diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
@@ -1991,10 +2099,14 @@
           onResolveThread={resolveThread}
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
+          onToggleViewed={(path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
+          commits={prCommits}
+          {activeRange}
+          {rangeLoading}
+          onSelectRange={(selection) => void selectCommitRange(selection)}
         />
       {/if}
     {/if}

@@ -37,6 +37,7 @@ export function patchFileFromEntry(entry: PullRequestFileEntry): UnifiedPatchFil
     additions: entry.additions,
     deletions: entry.deletions,
     binary: false,
+    ...(entry.sha ? { sha: entry.sha } : {}),
     // An entry's patch is bare hunks, with no file header.
     hunks: entry.patch ? splitUnifiedPatch(entry.patch).flatMap((part) => part.hunks) : [],
   };
