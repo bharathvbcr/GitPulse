@@ -4087,7 +4087,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[role="tabpanel"]').length === 1);
 
           pushOutput(ptyB, "\r\nhidden-sibling-line\r\n\u001b]7501;status;blocked;Approve migration\u0007");
-          const hiddenAlertEl = await waitFor(() => visible('[data-testid="terminal-hidden-split-alert"]')[0]);
+          // The alert is up for the unread output first; the engine reads the status out of that output a little later.
+          await waitFor(() => ["hidden-split", "zoomed-hidden"].every((kind) =>
+            (visible(`[data-testid="terminal-${kind}-alert"]`)[0]?.textContent ?? "").includes("Needs input")));
+          const hiddenAlertEl = visible('[data-testid="terminal-hidden-split-alert"]')[0];
 
           check("C1: zoomed pane shows hidden unread badge and Needs input banners for off-screen sibling", () => {
             const panes = visible('[role="tabpanel"]');
@@ -4126,9 +4129,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const besideTerminal = [...paneBox(tabA).querySelectorAll('[data-testid="terminal-split-pane-header"] button')].find((el) => el.getClientRects().length);
           if (!besideTerminal) throw new Error(`Missing header button on ${tabA}`);
           besideTerminal.focus();
+          // Chromium sends no focus events while its window is not in front, and on a CI machine another window can
+          // take that place. The event is then given here: without it the pane stays inactive and C4 selects nothing.
+          if (!document.hasFocus()) besideTerminal.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
           await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal);
+          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal && paneBox(tabA)?.getAttribute("data-split-active") === "true", () => JSON.stringify({ active: document.activeElement?.id || document.activeElement?.className, pane: paneBox(tabA)?.getAttribute("data-split-active"), windowFocused: document.hasFocus() }));
           const outside = document.getElementById(`terminal-tab-${tabA}`);
           outside.focus();
           pushOutput(findSessionEntry(get(terminalSessions), tabA)?.sessionId, "\u001b]0;a new title\u0007");
