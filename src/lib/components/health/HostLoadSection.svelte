@@ -152,6 +152,9 @@
       const mode = steward.manvi_mode === "cloud" ? "cloud" : "local";
       return `Active (${mode} · ${steward.manvi_model}) · checks every ${mins} min`;
     }
+    if (steward.manvi_state === "needs_consent") {
+      return `Active with built-in messages · Claude needs your permission in Settings · checks every ${mins} min`;
+    }
     if (steward.manvi_state === "rejected") {
       return "Anthropic rejected the API key";
     }

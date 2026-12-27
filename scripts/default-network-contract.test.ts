@@ -42,16 +42,11 @@ function featurePath(id: string): string {
   return `Settings → Features → ${feature.label}`;
 }
 
-const STEWARD: Networked = { row: "Manvi System Steward", off: settingPath("manvi-steward"), unasked: true };
-
 const NETWORK: Readonly<Record<string, Networked>> = {
   "interface showGithubAvatars": { row: "GitHub Profile Pictures", off: settingPath("github-avatars"), unasked: true },
   "interface autoScanGithubAlerts": { row: "GitHub Alert Check", off: settingPath("auto-github-alerts"), unasked: true },
   "interface offerCrashReports": { row: "Crash Report (after a crash)", off: settingPath("crash-reports"), unasked: false },
   "feature bg:ci-watch": { row: "CI Watch", off: featurePath("bg:ci-watch"), unasked: true },
-  "tools ManviStewardSettings.enabled": STEWARD,
-  // With nobody to message, an automatic check does not call a cloud model.
-  "tools ManviStewardSettings.message_agents": STEWARD,
 };
 
 /** These send nothing off this machine. */
@@ -83,6 +78,10 @@ const LOCAL: readonly string[] = [
   "mavi showTurnMeta",
   "tools HostLoadSettings.enabled",
   "tools HostLoadSettings.govern_launches",
+  // The steward asks no cloud model until the person chooses one for Manvi or
+  // turns on `claude_allowed`, which is off (`claude_is_not_asked_until_the_person_allows_it`).
+  "tools ManviStewardSettings.enabled",
+  "tools ManviStewardSettings.message_agents",
   "tools NotificationPreferences.desktop_banners",
   "tools NotificationPreferences.sound",
   "tools SessionAlertSettings.configure_agents",

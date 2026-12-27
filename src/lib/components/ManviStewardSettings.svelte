@@ -19,6 +19,7 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import {
+    isMasterStewardEnabled,
     manviSteward,
     refreshManviSteward,
     runManviStewardNow,
@@ -68,6 +69,7 @@
     repoCommonDir ? settings.repositories[repoCommonDir] : undefined,
   );
   const hasRepoOverride = $derived(view.effective.overridden && currentRepoOverride !== undefined);
+  const stewardOn = $derived(isMasterStewardEnabled(settings, view.env_forced));
   const latestTick = $derived(view.history.length > 0 ? view.history[0] : null);
   type Choice = { value: string; label: string; title: string };
   /** The presets, plus the stored value when it is none of them (a hand-edited
@@ -135,13 +137,14 @@
     }
   }
 
-  async function saveGlobal(patch: Partial<StewardSettingsModel>) {
+  async function saveGlobal(patch: Partial<StewardSettingsModel>, claudeAnswer?: boolean) {
     if (busy || !readOk) return;
     busy = true;
     error = "";
     try {
       await saveManviStewardSettings({ ...settings, ...patch }, repoPath, {
         preserveRepoContext: false,
+        claudeAnswer,
       });
     } catch (cause) {
       error = explainError(cause);
@@ -239,9 +242,9 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
-    CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
-    steward messages active sessions. Slowing agents under critical load and reclaiming leftover
+    Watches memory pressure, CPU load, thermal state and free disk space every few minutes. When
+    this computer is under load, the steward messages active agent sessions, in words from your
+    Manvi model (cloud or local) or its own. Slowing agents under critical load and reclaiming leftover
     build caches when disk space is critical stay off until you switch them on below, and apply
     only in trusted repositories.
   </p>
@@ -256,6 +259,38 @@
         {#if view.manvi_detail}
           <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
         {/if}
+      </div>
+    </div>
+  {:else if view.manvi_state === "needs_consent"}
+    <div class="gp-notice" data-tone="unknown" data-testid="manvi-steward-claude-consent" data-waylode-protected="true">
+      <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+      <div class="min-w-0 flex-1 space-y-1.5">
+        <div class="font-medium">Let the steward use Claude?</div>
+        <p class="text-textMuted text-micro leading-relaxed">
+          Manvi can use Claude on this computer, but you haven't chosen it. If you allow it, the
+          steward sends Anthropic your memory, swap, processor and disk use, the number of open
+          agent sessions and what it has already slowed or cleaned up, and Claude writes the
+          message to your agents. That happens only while this computer is under load or short of
+          disk space: when an agent is working, or when you press Run check. If cache cleanup is on
+          when disk space is critically low, it also sends the folder paths and sizes of build
+          caches, and Claude picks which to remove.
+          {stewardOn
+            ? "Until you allow it, nothing is sent and agents get a built-in message."
+            : "The steward is switched off, so nothing is sent now."}
+        </p>
+        {#if view.manvi_detail}
+          <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="manvi-steward-allow-claude"
+          disabled={busy || !readOk}
+          onclick={() => void saveGlobal({}, true)}
+        >
+          Allow Claude
+        </button>
       </div>
     </div>
   {:else if view.manvi_state === "rejected"}
@@ -341,11 +376,21 @@
   <div class="space-y-1">
     <SettingToggle
       label="Enable Manvi system steward (global default)"
-      description="On by default once Manvi has a configured cloud model (explicit cloud selection, ~/.anthropic-accounts, or a saved Keychain Claude key) or local model. Runs on the interval below and wakes early when host load enters severe pressure."
+      description="On by default once Manvi has a model you chose, or a Claude account or key it could use. It asks before it uses Claude unless you chose Claude for Manvi yourself. Runs on the interval below and wakes early when host load enters severe pressure."
       checked={settings.enabled}
       disabled={busy || !readOk}
       onchange={(next) => void saveGlobal({ enabled: next })}
     />
+
+    {#if view.claude_by_default || settings.claude_allowed}
+      <SettingToggle
+        label="Let the steward use Claude"
+        description="Off until you allow it. Applies while Claude is only Manvi's default; a model you choose for Manvi is used without asking."
+        checked={settings.claude_allowed}
+        disabled={busy || !readOk}
+        onchange={(next) => void saveGlobal({}, next)}
+      />
+    {/if}
 
     <div class="space-y-1 pt-1" data-testid="manvi-steward-interval">
       <p class="text-textPrimary">Check interval</p>
@@ -379,7 +424,7 @@
 
     <SettingToggle
       label="Clean leftover Cargo and build caches when storage is critical"
-      description="Reclaims producer-verified ignored build directories, idle worktree Cargo targets, leftover agent Cargo scratch builds (in trusted repositories and finished system-temp session scratchpads), and prunable shared Go, npm, uv, and pnpm caches (preserving Cargo registry downloads). When Manvi cloud is configured, it evaluates the candidate inventory and selects idle items to reclaim (including recent idle scratch builds when disk space is critical). Under severe memory pressure, local-model calls are skipped so loading weights never worsens RAM usage."
+      description="Reclaims producer-verified ignored build directories, idle worktree Cargo targets, leftover agent Cargo scratch builds (in trusted repositories and finished system-temp session scratchpads), and prunable shared Go, npm, uv, and pnpm caches (preserving Cargo registry downloads). When Manvi uses Claude, the folder paths and sizes go to Anthropic: it evaluates the candidate inventory and selects idle items to reclaim (including recent idle scratch builds when disk space is critical). Under severe memory pressure, local-model calls are skipped so loading weights never worsens RAM usage."
       checked={settings.clean_critical}
       disabled={busy || !readOk || !settings.enabled}
       onchange={(next) => void saveGlobal({ clean_critical: next })}
@@ -438,6 +483,7 @@
           />
           <SettingToggle
             label="Clean critical storage in this repository"
+            description="When Manvi uses Claude, the folder paths and sizes of build caches here go to Anthropic."
             checked={currentRepoOverride.clean_critical ?? settings.clean_critical}
             disabled={busy || !readOk || !(currentRepoOverride.enabled ?? settings.enabled)}
             onchange={(next) => void updateRepoOverride({ clean_critical: next })}

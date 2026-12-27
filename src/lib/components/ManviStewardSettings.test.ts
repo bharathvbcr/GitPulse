@@ -77,6 +77,7 @@ describe("ManviStewardSettings", () => {
       manvi_mode: "local",
       manvi_model: "qwen2.5-coder:14b",
       manvi_detail: "Local model via Manvi",
+      claude_by_default: false,
       running: false,
       critical_throttle_active: true,
       throttled_count: 3,
@@ -193,6 +194,57 @@ describe("ManviStewardSettings", () => {
     expect(findBannedTerms(visibleText, BANNED_UI_TERMS)).toEqual([]);
     expect(findBannedTerms(visibleText, RETIRED_VERB_TERMS)).toEqual([]);
     expect(findBannedTerms(visibleText, VOICE_TERMS)).toEqual([]);
+  });
+
+  describe("when Claude is only Manvi's default", () => {
+    const asking = {
+      ...EMPTY_MANVI_STEWARD_STATUS,
+      manvi_state: "needs_consent",
+      manvi_mode: "cloud",
+      manvi_model: "claude-sonnet-5-5",
+      manvi_detail: "Claude API via Manvi default (claude-sonnet-5-5, Keychain key)",
+      claude_by_default: true,
+    };
+    const shown = (status: typeof asking) => {
+      setManviStewardForTest(status);
+      return render(ManviStewardSettings, { props: { active: false, repoPath: null } }).body;
+    };
+
+    it("asks, and says what would be sent, before Claude is used", () => {
+      const body = shown(asking);
+      expect(body).toContain('data-testid="manvi-steward-allow-claude"');
+      expect(body).toContain("Let the steward use Claude?");
+      expect(body).toContain("Until you allow it, nothing is sent");
+      expect(body).not.toContain('data-testid="manvi-steward-model-ready"');
+      expect(body).toContain("it also sends the folder paths and sizes of build");
+
+      const text = stripHtmlTags(body);
+      expect(findBannedTerms(text, BANNED_UI_TERMS)).toEqual([]);
+      expect(findBannedTerms(text, RETIRED_VERB_TERMS)).toEqual([]);
+      expect(findBannedTerms(text, VOICE_TERMS)).toEqual([]);
+    });
+
+    it("does not promise messages while the steward is off", () => {
+      const settings = { ...DEFAULT_MANVI_STEWARD_SETTINGS, enabled: false };
+      const body = shown({ ...asking, settings });
+      expect(body).toContain("The steward is switched off");
+      expect(body).not.toContain("agents get a built-in message");
+    });
+
+    it("keeps the switch in reach after a yes, and hides it once the person chose a model", () => {
+      const allowed = { ...DEFAULT_MANVI_STEWARD_SETTINGS, claude_allowed: true };
+      const label = "Let the steward use Claude";
+      const yes = shown({ ...asking, manvi_state: "ready", settings: allowed });
+      expect(yes).not.toContain("manvi-steward-allow-claude");
+      expect(yes).toContain(label);
+      // Manvi could not be asked, and the yes can still be taken back.
+      expect(shown({ ...asking, manvi_state: "deferred", claude_by_default: false, settings: allowed })).toContain(label);
+      expect(shown({ ...asking, manvi_state: "ready", claude_by_default: false })).not.toContain(label);
+    });
+
+    it("is off by default", () => {
+      expect(DEFAULT_MANVI_STEWARD_SETTINGS.claude_allowed).toBe(false);
+    });
   });
 
   it("distinguishes deferred or failed Manvi checks from an unchosen model", () => {

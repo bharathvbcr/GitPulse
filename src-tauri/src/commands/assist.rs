@@ -85,10 +85,11 @@ pub async fn cmd_manvi_steward_status(
 #[tauri::command(async)]
 pub async fn cmd_manvi_steward_save(
     settings: crate::tool_config::ManviStewardSettings,
+    claude_answer: Option<bool>,
     repo_path: Option<String>,
 ) -> Result<crate::harness::steward::ManviStewardStatus, IpcError> {
     off_thread(move || {
-        crate::harness::steward::save_settings(settings, repo_path.as_deref())
+        crate::harness::steward::save_settings(settings, claude_answer, repo_path.as_deref())
             .map_err(CommandError::from)
     })
     .await
