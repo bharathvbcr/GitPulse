@@ -79,7 +79,9 @@ diagnostics:
 - **Developer ID vs. ad-hoc signing TCC behavior:**
   - **Team / Developer ID signed builds** preserve a stable team + bundle identifier across updates
     and rebuilds, so macOS TCC permissions and LaunchAgent pins stay valid.
-    Release builds from 0.2.0-beta.2 on are Developer ID signed and notarized by Apple.
+    From 0.2.0-beta.2 on, the release app, DMG and `.pkg` are Developer ID signed and notarized
+    by Apple. The macOS programs in the `waylode-cli-*` and `waylode-suite-*` archives are not
+    Developer ID signed.
   - **Ad-hoc signed builds** (0.2.0-beta.1, and local builds without a certificate) are sealed
     per build hash. macOS treats a replaced ad-hoc build as a new binary for TCC grants (such as
     Automation, Full Disk Access, or LaunchAgent pins). Gatekeeper also blocks a downloaded beta.1
