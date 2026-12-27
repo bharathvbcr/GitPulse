@@ -1080,6 +1080,18 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   Seatbelt-wrapped Contained lanes (grok and raw shells on macOS) also cannot
   reach the Keychain daemon, because their profile denies it (see *Terminal &
   Process Isolation*).
+  **On a Linux desktop** the key goes into the desktop's keyring instead
+  (GNOME Keyring or KWallet, through `secret-tool`;
+  `src-tauri/src/secret_tool.rs`), and only when a person saves one. This is a
+  weaker place: an unlocked keyring gives the key to any process of the same
+  user without asking, an agent at the Native level included. The Manvi pane
+  says so beside the button. The key goes to `secret-tool` on stdin, never in
+  its arguments. A status check never asks to unlock the keyring, and an answer
+  Waylode doesn't recognise is shown as an error rather than "no key saved".
+  Reading the key, when Manvi starts or its credential is first checked, can
+  raise the keyring's own unlock prompt. A provisioned headless source still
+  wins, the headless binaries never reach the keyring, and `claude setup-token`
+  tokens are not kept there. Windows stores no Claude key.
   The key does not travel in Manvi's environment. Waylode writes one JSON
   object (`{"ANTHROPIC_API_KEY": ...}`, at most 16 KiB) into a pipe, closes the
   write end, and gives `manvi serve` the read end as descriptor 3, named by the

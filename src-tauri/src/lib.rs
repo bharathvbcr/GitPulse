@@ -112,6 +112,8 @@ pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) mod secret_tool;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;

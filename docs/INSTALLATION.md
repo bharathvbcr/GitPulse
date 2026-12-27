@@ -358,6 +358,7 @@ starts one Git process for each merge.
 | DevCouncil analysis suite (`dcstore`, `dcverify`, `dcgrep`, `dcredact`) | Task/lease store, deterministic rigor gates, ignore-aware search, and secret redaction used by Manvi |
 | Manvi (`manvi`) | Policy gates for git mutations, profile workbench, and local/cloud agent runs |
 | Local model server | Built-in AI assistance through a configured loopback endpoint (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`, `Jan`) |
+| `secret-tool` (Linux; the `libsecret-tools` package on Debian and Ubuntu) | Saving forge and tracker tokens, and Manvi's Claude API key, in the desktop keyring |
 | Apple Intelligence | Optional task title/description drafting on supported Mac hardware, OS, settings, and builds |
 
 ### Setting up DevCouncil and Manvi
