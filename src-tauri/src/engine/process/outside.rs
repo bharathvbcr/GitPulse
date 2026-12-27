@@ -53,68 +53,106 @@ pub(super) mod disk {
 
     #[cfg(test)]
     thread_local! {
-        static ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Written down only while a test counts.
+        static ACCESSES: std::cell::RefCell<Option<Vec<PathBuf>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
-    /// The accesses `body` made on this thread. Only a test for Unix asks.
-    #[cfg(all(test, unix))]
-    pub(in crate::engine::process) fn counted<T>(body: impl FnOnce() -> T) -> (usize, T) {
-        let before = ACCESSES.get();
+    /// The accesses to `below` and what is in it that `body` made on this thread. Of the
+    /// folders above it a test cannot say how often: every program that uses the temporary
+    /// folder changes one of them, and a folder that changed is judged again.
+    #[cfg(test)]
+    pub(in crate::engine::process) fn counted<T>(
+        below: &Path,
+        body: impl FnOnce() -> T,
+    ) -> (usize, T) {
+        ACCESSES.set(Some(Vec::new()));
         let answer = body();
-        (ACCESSES.get() - before, answer)
+        let made = ACCESSES.take().unwrap_or_default();
+        let counted = made.iter().filter(|path| path.starts_with(below));
+        (counted.count(), answer)
     }
 
-    pub(super) fn count() {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(super) fn count(path: &Path) {
         #[cfg(test)]
-        ACCESSES.set(ACCESSES.get() + 1);
+        ACCESSES.with_borrow_mut(|made| {
+            if let Some(made) = made {
+                made.push(path.to_path_buf());
+            }
+        });
     }
 
     pub(super) fn metadata(path: &Path) -> io::Result<Metadata> {
-        count();
+        count(path);
         std::fs::metadata(path)
     }
 
     pub(super) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
-        count();
+        count(path);
         std::fs::symlink_metadata(path)
     }
 
     pub(super) fn read_link(path: &Path) -> io::Result<PathBuf> {
-        count();
+        count(path);
         std::fs::read_link(path)
     }
 
     pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-        count();
+        count(path);
         std::fs::canonicalize(path)
     }
 
     pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
-        count();
+        count(path);
         std::fs::read(path)
     }
 
     pub(super) fn read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
-        count();
+        count(path);
         std::fs::read_dir(path)
+    }
+
+    /// Opens what is at `path`, a link itself and not where it leads, only to ask about it.
+    #[cfg(windows)]
+    fn open(path: &Path) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        count(path);
+        std::fs::OpenOptions::new()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .share_mode(1 | 2 | 4) // nobody is kept from renaming or removing it
+            .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    fn number_of(file: &std::fs::File) -> Option<super::Number> {
+        let (volume, id) = crate::fs_entry::windows_file_identity(file).ok()?;
+        (id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
     }
 
     /// The number the file system gives what is at `path`, a link itself and not where it
     /// leads. `None` where it cannot be asked or the file system has none to give.
     #[cfg(windows)]
-    pub(super) fn number(path: &Path) -> Option<(u64, [u8; 16])> {
-        use std::os::windows::fs::OpenOptionsExt;
-        count();
-        let file = std::fs::OpenOptions::new()
-            .access_mode(0x80) // FILE_READ_ATTRIBUTES
-            .share_mode(1 | 2 | 4) // nobody is kept from renaming or removing it
-            .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-            .open(path)
-            .ok()?;
-        let (volume, id) = crate::fs_entry::windows_file_identity(&file).ok()?;
-        (id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
+    pub(super) fn number(path: &Path) -> Option<super::Number> {
+        number_of(&open(path).ok()?)
+    }
+
+    /// [`symlink_metadata`] and [`number`] of the same thing, from opening it once. The
+    /// standard library opens it the same way; for what cannot be opened it has another.
+    #[cfg(windows)]
+    pub(super) fn numbered(path: &Path) -> io::Result<(Metadata, Option<super::Number>)> {
+        match open(path) {
+            Ok(file) => Ok((file.metadata()?, number_of(&file))),
+            Err(error) if super::missing(&error) => Err(error),
+            Err(_) => Ok((symlink_metadata(path)?, None)),
+        }
     }
 }
+
+/// What the file system calls a file on Windows: its volume and its number there.
+#[cfg(windows)]
+type Number = (u64, [u8; 16]);
 
 /// What makes two paths the same folder: device and inode, or on Windows the number the
 /// file system gives it, which it keeps when it is renamed. A file system there can have no
@@ -126,7 +164,7 @@ struct FileId(u64, u64);
 #[derive(Clone, Debug)]
 struct FileId {
     name: PathBuf,
-    number: Option<(u64, [u8; 16])>,
+    number: Option<Number>,
 }
 
 /// Either is enough: a doubt counts against a folder.
@@ -326,33 +364,50 @@ struct Watched {
     seen: Option<Seen>,
 }
 
+/// What is at a path, and on Windows its number, which `meta` does not hold there.
+struct Looked {
+    meta: std::fs::Metadata,
+    #[cfg(windows)]
+    number: Option<Number>,
+}
+
+/// Looks at `path`, a link itself and not where it leads.
+fn look(path: &Path) -> io::Result<Looked> {
+    #[cfg(unix)]
+    {
+        disk::symlink_metadata(path).map(|meta| Looked { meta })
+    }
+    #[cfg(windows)]
+    {
+        disk::numbered(path).map(|(meta, number)| Looked { meta, number })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
     #[cfg(unix)]
     id: FileId,
     /// The times alone do not tell two folders apart that were made in one tick.
     #[cfg(windows)]
-    id: (Option<(u64, [u8; 16])>, Option<SystemTime>),
+    id: (Option<Number>, Option<SystemTime>),
     changed: Option<(Option<SystemTime>, u64)>,
 }
 
 impl Seen {
-    /// What `meta` says about `path`.
-    #[cfg_attr(unix, allow(unused_variables))]
-    fn of(path: &Path, meta: &std::fs::Metadata, timed: bool) -> Self {
+    fn of(looked: &Looked, timed: bool) -> Self {
+        let meta = &looked.meta;
         Self {
             #[cfg(unix)]
             id: id_of(meta),
             #[cfg(windows)]
-            id: (disk::number(path), meta.created().ok()),
+            id: (looked.number, meta.created().ok()),
             changed: (timed || !meta.is_dir()).then(|| (meta.modified().ok(), meta.len())),
         }
     }
 }
 
 fn seen(path: &Path, timed: bool) -> Option<Seen> {
-    let meta = disk::symlink_metadata(path).ok()?;
-    Some(Seen::of(path, &meta, timed))
+    Some(Seen::of(&look(path).ok()?, timed))
 }
 
 /// Where a path is, seen from the repositories in question.
@@ -402,6 +457,11 @@ pub(super) struct Boundary {
     /// share most of their way; it is forgotten with each question.
     walked: HashSet<PathBuf>,
     watched: Vec<Watched>,
+    /// The roots' folders that are in no repository, each as it was found there last.
+    /// Nothing in such a folder says what it is, so another one made in its place is
+    /// noticed by its number alone. On Windows its name says it.
+    #[cfg(unix)]
+    alone: Vec<(PathBuf, FileId)>,
 }
 
 impl Boundary {
@@ -453,7 +513,10 @@ impl Boundary {
             self.watch(start.join(".git"), false);
             let top = devcouncil.unwrap_or(start);
             if in_a_repository || !holds_the_home_folder(&top, home) {
-                self.tops.push(file_id(&top)?);
+                let id = file_id(&top)?;
+                #[cfg(unix)]
+                self.alone.push((top, id.clone()));
+                self.tops.push(id);
             }
         }
         Ok(())
@@ -515,17 +578,50 @@ impl Boundary {
             .all(|watched| seen(&watched.path, watched.timed) == watched.seen)
     }
 
-    /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
+    /// Takes in a folder made where a root in no repository was. The one that was there
+    /// stays inside as long as this reading is used: moved, it can still be put on `PATH`.
+    /// Where the path cannot be looked at, that is all there is to do: reading again could
+    /// not place the root either, and nothing behind such a path gets started.
+    #[cfg(unix)]
+    fn follow(&mut self) {
+        for (path, last) in &mut self.alone {
+            let Ok(meta) = disk::symlink_metadata(path) else {
+                continue;
+            };
+            // A link put there leads to another name, which is asked about anew.
+            if !meta.is_dir() {
+                continue;
+            }
+            let now = id_of(&meta);
+            if now == *last {
+                continue;
+            }
+            *last = now.clone();
+            if !self.tops.contains(&now) {
+                self.tops.push(now);
+                // What was judged outside can be this very folder, under another name.
+                self.judged.clear();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn follow(&mut self) {}
+
+    /// Whether `dir`, where `looked` was found, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
-    fn inside(&mut self, dir: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
-        let now = Seen::of(dir, meta, true);
+    fn inside(&mut self, dir: &Path, looked: &Looked) -> io::Result<bool> {
+        let now = Seen::of(looked, true);
         if self.judged.get(dir) == Some(&now) {
             return Ok(false);
         }
         #[cfg(unix)]
-        let id = id_of(meta);
+        let id = id_of(&looked.meta);
         #[cfg(windows)]
-        let id = file_id(dir)?;
+        let id = FileId {
+            name: disk::canonicalize(dir)?,
+            number: looked.number,
+        };
         if self.tops.contains(&id) {
             return Ok(true);
         }
@@ -544,8 +640,12 @@ impl Boundary {
         if self.walked.contains(dir) {
             return Ok(false);
         }
-        let meta = disk::metadata(dir)?;
-        let inside = self.inside(dir, &meta)?;
+        let looked = Looked {
+            meta: disk::metadata(dir)?,
+            #[cfg(windows)]
+            number: disk::number(dir),
+        };
+        let inside = self.inside(dir, &looked)?;
         if !inside {
             self.walked.insert(dir.to_path_buf());
         }
@@ -584,12 +684,12 @@ impl Boundary {
                 current = next;
                 continue;
             }
-            let meta = match disk::symlink_metadata(&next) {
-                Ok(meta) => meta,
+            let looked = match look(&next) {
+                Ok(looked) => looked,
                 Err(error) if missing(&error) => return Ok(Place::Missing),
                 Err(error) => return Err(error),
             };
-            if meta.is_symlink() {
+            if looked.meta.is_symlink() {
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Ok(Place::Unreadable);
@@ -609,8 +709,8 @@ impl Boundary {
                 continue;
             }
             current = next;
-            if meta.is_dir() {
-                if self.inside(&current, &meta)? {
+            if looked.meta.is_dir() {
+                if self.inside(&current, &looked)? {
                     return Ok(Place::Inside);
                 }
                 self.walked.insert(current.clone());
@@ -675,7 +775,7 @@ pub(super) fn search(
         }
     }
     let there = |candidate: &Path| {
-        disk::count();
+        disk::count(candidate);
         executable(candidate)
     };
     let mut found = None;
@@ -744,13 +844,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether Windows reads `path` differently in the plain spelling than behind `\\?\`: a
+/// name that ends in a dot or a space loses it there, and a device's name is the device,
+/// with whatever extension. Saying so too often only remembers a root under its own name.
+pub(super) fn only_verbatim(path: &str) -> bool {
+    path.split('\\').skip(3).any(|name| {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let stem = stem.to_ascii_uppercase();
+        let numbered = ["COM", "LPT"].iter().any(|port| {
+            let number = stem.strip_prefix(port).and_then(|rest| {
+                let mut digits = rest.chars();
+                digits.next().filter(|_| digits.next().is_none())
+            });
+            number.is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c))
+        });
+        name.ends_with(['.', ' '])
+            || numbered
+            || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+    })
+}
+
 /// What is known about the repositories `roots` are in, read again when it is old or a
 /// repository has changed.
 ///
 /// Remembered by where the system finds the roots now, not by how they are written: a link
 /// on the way, or a `..` behind one, can lead elsewhere the next time. One that is gone is
-/// remembered as it is written, so both are put in the plain spelling; what is opened is
-/// not, because Windows reads some names differently in that one.
+/// remembered as it is written, so both are put in the plain spelling, unless that one
+/// would name something else; what is opened is left as it is.
 fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Remembered>>> {
     let found: Vec<PathBuf> = roots
         .iter()
@@ -758,8 +882,10 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
         .collect();
     let roots = &found[..];
     let plain = |root: &PathBuf| match root.to_str() {
-        Some(text) => PathBuf::from(super::plain_path_text(text)),
-        None => root.clone(),
+        Some(text) if !(cfg!(windows) && only_verbatim(text)) => {
+            PathBuf::from(super::plain_path_text(text))
+        }
+        _ => root.clone(),
     };
     let asked = (
         roots.iter().map(plain).collect(),
@@ -772,8 +898,12 @@ fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Reme
     // must not hold up the others.
     if let Some(known) = known {
         let fresh = {
-            let known = lock(&known);
-            known.at.elapsed() < BOUNDARY_AGE && known.boundary.unchanged()
+            let mut known = lock(&known);
+            let fresh = known.at.elapsed() < BOUNDARY_AGE && known.boundary.unchanged();
+            if fresh {
+                known.boundary.follow();
+            }
+            fresh
         };
         if fresh {
             return Ok(known);

@@ -583,6 +583,49 @@ fn a_state_file_that_never_settles_is_an_error() {
     assert_eq!(found.unwrap_err().code, "state_path_changed");
 }
 
+/// A file that stays unreadable is refused with what it said, never taken for
+/// absent. Windows looks again first, within the same bound, because a denial
+/// there can be a deletion under way.
+#[test]
+fn a_state_file_that_stays_unreadable_is_refused() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    // ERROR_ACCESS_DENIED on Windows, EACCES elsewhere.
+    let denial = if cfg!(windows) { 5 } else { 13 };
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+        looks += 1;
+        Err(std::io::Error::from_raw_os_error(denial))
+    });
+    let error = found.unwrap_err();
+    assert_eq!(error.code, "state_path_unreadable", "{error:?}");
+    assert!(error.message.starts_with("resolve "), "{error:?}");
+    assert_eq!(looks, if cfg!(windows) { 64 } else { 1 });
+}
+
+/// While its deletion is under way Windows denies access to a file. It is looked
+/// at again, and once it has gone it is absent.
+#[cfg(windows)]
+#[test]
+fn a_state_file_whose_deletion_is_not_over_is_looked_at_again() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        if looks == 3 {
+            std::fs::remove_file(path).unwrap();
+        }
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 3);
+}
+
 /// Windows answers with a name of its own for a file that is deleted while its path
 /// is resolved. That file is gone; the next look says what is there now. A path that
 /// only looks similar is outside the repository like any other.
@@ -656,16 +699,44 @@ fn a_wal_deleted_while_it_is_checked_counts_as_absent() {
     std::fs::create_dir_all(&state).unwrap();
     let wal = state.join("ledger.sqlite-wal");
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let deleted = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
+            let mut stuck = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::fs::write(&wal, b"").unwrap();
-                let _ = std::fs::remove_file(&wal);
+                match std::fs::write(&wal, b"") {
+                    Ok(()) => {}
+                    // Windows can deny a write to a name whose deletion is under
+                    // way; the next round writes it again.
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(5) => {}
+                    Err(error) => panic!("write {}: {error}", wal.display()),
+                }
+                if std::fs::remove_file(&wal).is_ok() {
+                    deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    stuck = 0;
+                } else {
+                    stuck += 1;
+                    assert!(stuck < 10_000, "no file can be deleted: {}", wal.display());
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
         });
-        let failed = (0..20_000)
-            .find_map(|_| checked_state_file_metadata(&wal, Some(Path::new(&repo))).err());
+        // The checks go on until enough files were deleted beside them, however
+        // slowly the writer gets to run.
+        let mut checks = 0;
+        let failed = loop {
+            if let Err(error) = checked_state_file_metadata(&wal, Some(Path::new(&repo))) {
+                break Some(error);
+            }
+            checks += 1;
+            let enough = deleted.load(std::sync::atomic::Ordering::Relaxed) >= 100;
+            if (checks >= 20_000 && enough) || writer.is_finished() {
+                break None;
+            }
+        };
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(failed.is_none(), "{failed:?}");
     });
+    let deleted = deleted.into_inner();
+    assert!(deleted >= 100, "only {deleted} files were deleted");
 }

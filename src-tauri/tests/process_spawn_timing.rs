@@ -78,6 +78,9 @@ fn a_fast_command_is_not_delayed_by_a_fixed_poll_quantum() {
         }
     }
 
+    // Shown for a green run too (`.config/nextest.toml`): how near the limit is.
+    println!("bare {bare_best:?}, through the bounded runner {bounded_best:?}");
+
     // Comfortably above the ordinary gate, thread, and channel work, and
     // comfortably below the flat 15 ms poll this exists to catch.
     const SLACK: Duration = Duration::from_millis(8);

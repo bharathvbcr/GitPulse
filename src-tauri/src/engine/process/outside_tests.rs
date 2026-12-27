@@ -12,10 +12,9 @@ use super::env::{
     program_to_start, refused_program_message, PathSource,
 };
 use super::outside::{
-    is_outside, known_repositories, note_repository, on_new_repository, search,
+    is_outside, known_repositories, note_repository, on_new_repository, only_verbatim, search,
     with_working_folder, NotFound, Searched,
 };
-#[cfg(unix)]
 use super::{env::default_child_path_with_env, outside::disk};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -582,6 +581,110 @@ fn a_folder_that_takes_anothers_place_is_known_by_its_number() {
     }
 }
 
+/// A folder made where a root in no repository was is that root from the next question on,
+/// not only when what was read about the old one has aged.
+#[test]
+fn a_root_that_is_made_again_is_inside_at_once() {
+    let disk = Disk::new();
+    let (inside, outside) = (disk.at("project/bin"), disk.at("usr/bin"));
+    tool_in(&inside);
+    tool_in(&outside);
+    let dirs = [inside.clone(), outside.clone()];
+    let ask = || find(&disk.at("project"), &dirs);
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+    // Moved and not deleted, so that the new folder cannot get the old one's number.
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    tool_in(&inside);
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
+/// And the one that was moved away stays inside, wherever it is put on `PATH`: taking in
+/// the new folder does not forget the old one. That holds until all is read again, at most
+/// `BOUNDARY_AGE` later, which knows only what is at the root then.
+#[test]
+fn a_root_that_was_moved_away_stays_inside() {
+    let disk = Disk::new();
+    let (moved, outside) = (disk.at("old/bin"), disk.at("usr/bin"));
+    tool_in(&disk.at("project/bin"));
+    tool_in(&outside);
+    let ask = |dirs: &[PathBuf]| find(&disk.at("project"), dirs);
+    assert_found(
+        &ask(std::slice::from_ref(&outside)),
+        &outside,
+        std::slice::from_ref(&outside),
+    );
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    std::fs::create_dir(disk.at("project")).unwrap();
+    for _ in 0..2 {
+        let dirs = [moved.clone(), outside.clone()];
+        assert_found(&ask(&dirs), &outside, std::slice::from_ref(&outside));
+    }
+}
+
+/// Nor when the path of the root can no longer be looked at: reading it all again could
+/// not place the root either, and would forget the folder that was moved.
+#[cfg(unix)]
+#[test]
+fn a_root_behind_a_file_does_not_forget_the_folder_that_was_there() {
+    let disk = Disk::new();
+    let (moved, outside) = (disk.at("old/bin"), disk.at("usr/bin"));
+    tool_in(&disk.at("work/project/bin"));
+    tool_in(&outside);
+    let ask = |dirs: &[PathBuf]| find(&disk.at("work/project"), dirs);
+    assert_found(
+        &ask(std::slice::from_ref(&outside)),
+        &outside,
+        std::slice::from_ref(&outside),
+    );
+    std::fs::rename(disk.at("work/project"), disk.at("old")).unwrap();
+    std::fs::remove_dir(disk.at("work")).unwrap();
+    write(&disk.at("work"), "");
+    let dirs = [moved, outside.clone()];
+    assert_found(&ask(&dirs), &outside, std::slice::from_ref(&outside));
+}
+
+/// A folder judged outside and then made the root is judged anew when it has left again.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_the_root_is_judged_anew() {
+    let disk = Disk::new();
+    let (spare, outside) = (disk.at("spare/bin"), disk.at("usr/bin"));
+    tool_in(&spare);
+    tool_in(&outside);
+    std::fs::create_dir(disk.at("project")).unwrap();
+    let dirs = [spare.clone(), outside.clone()];
+    let ask = || find(&disk.at("project"), &dirs);
+    assert_found(&ask(), &spare, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("old")).unwrap();
+    std::fs::rename(disk.at("spare"), disk.at("project")).unwrap();
+    // Nothing is at `spare` now, so it stays on the `PATH` as a folder that is not there.
+    assert_found(&ask(), &outside, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("spare")).unwrap();
+    std::fs::create_dir(disk.at("project")).unwrap();
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
+/// Looking whether a root in no repository was replaced costs one access.
+#[cfg(unix)]
+#[test]
+fn a_second_question_looks_once_at_a_root_in_no_repository() {
+    let disk = Disk::new();
+    let outside = disk.at("usr/bin");
+    tool_in(&outside);
+    std::fs::create_dir(disk.at("project")).unwrap();
+    let ask = || find(&disk.at("project"), std::slice::from_ref(&outside));
+    ask();
+    let (second, found) = disk::counted(&disk.base, ask);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+    // The root's name, its missing `.git`, the root itself, one for each part of the
+    // folder's path from the test's own on, and two for the program in it.
+    let own = outside
+        .ancestors()
+        .filter(|dir| dir.starts_with(&disk.base));
+    let parts = own.count();
+    assert_eq!(second, 3 + parts + 2);
+}
+
 /// A checkout added after the first question counts at once, and so does a `.git` that
 /// is there only since then.
 #[test]
@@ -755,6 +858,28 @@ fn a_repository_that_becomes_known_is_told_of_once() {
     assert_eq!(TOLD.take(), [true, true]);
 }
 
+/// A root keeps its `\\?\` where Windows would read another name without it.
+#[test]
+fn a_name_that_needs_its_prefix_is_told() {
+    for name in [
+        "a.", "a ", "a. ", "NUL", "nul.txt", "Con", "aux .log", "COM1", "lpt9.a", "COM¹", "CONOUT$",
+    ] {
+        for path in [
+            format!(r"\\?\C:\work\{name}"),
+            format!(r"\\?\C:\work\{name}\repo"),
+            format!(r"\\?\UNC\server\share\{name}"),
+        ] {
+            assert!(only_verbatim(&path), "{path:?}");
+        }
+    }
+    for name in [
+        "a", ".git", "a.b", "nullable", "console", "COM", "COM10", "lpt", "con-fig", "my nul",
+    ] {
+        let path = format!(r"\\?\C:\work\{name}\repo");
+        assert!(!only_verbatim(&path), "{path:?}");
+    }
+}
+
 /// What a question costs, in file accesses. The first about a repository reads it; the
 /// ones after it look only at what tells that it changed, and at the paths themselves.
 #[cfg(unix)]
@@ -770,15 +895,121 @@ fn a_second_question_does_not_read_the_repository_again() {
     let outside = disk.at("usr/bin");
     tool_in(&outside);
     let ask = || find(&disk.at("repo"), std::slice::from_ref(&outside));
-    let (first, found) = disk::counted(ask);
+    let (first, found) = disk::counted(&disk.base, ask);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
-    let (second, found) = disk::counted(ask);
+    let (second, found) = disk::counted(&disk.base, ask);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
     assert!(first > 60, "every record is read: {first}");
-    // Three for the repository, one for each part of the folder's path, and two for the
-    // program in it.
-    let parts = outside.components().count();
+    // Three for the repository, one for each part of the folder's path from the test's own
+    // on, and two for the program in it.
+    let own = outside
+        .ancestors()
+        .filter(|dir| dir.starts_with(&disk.base));
+    let parts = own.count();
     assert_eq!(second, 3 + parts + 2);
+}
+
+/// The folders of `PATH` are walked where a command is put together. The runner, which
+/// gives a `PATH` to one that has none, does not walk them again.
+#[test]
+fn a_command_is_judged_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (repo, home, bin) = (disk.at("repo"), disk.at("home"), disk.at("usr/bin"));
+    tool_in(&bin);
+    let git = if cfg!(windows) { "git.exe" } else { "git" };
+    std::fs::copy(bin.join(tool_file()), bin.join(git)).unwrap();
+    let (path, home) = (Some(bin.as_os_str()), Some(home.as_os_str()));
+    let source = PathSource::Inherited;
+    let mut cmd = build_capture_command_in(TOOL, &[], Some(&repo), &[], path, home, source);
+    assert_eq!(cmd.get_program(), bin.join(tool_file()));
+    let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+    let child = child.and_then(|(_, value)| value).expect("a PATH");
+    assert_eq!(std::env::split_paths(child).next().as_ref(), Some(&bin));
+    let (again, ()) = disk::counted(Path::new(""), || {
+        default_child_path_with_env(&mut cmd, path, home)
+    });
+    assert_eq!(again, 0);
+    let git = super::env::git_outside(path, home, std::slice::from_ref(&repo));
+    let child = git.child_path.expect("a PATH");
+    assert_eq!(std::env::split_paths(&child).next(), Some(bin));
+}
+
+/// So does one whose environment was cut down to what is allowed, npm's for example. The
+/// inherited `PATH` is allowed as well, and the one that was judged takes its place.
+#[test]
+fn a_restricted_command_is_judged_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (repo, home, bin) = (disk.at("repo"), disk.at("home"), disk.at("usr/bin"));
+    let tools = disk.at("repo/tools");
+    tool_in(&tools);
+    tool_in(&bin);
+    let path = std::env::join_paths([&tools, &bin]).unwrap();
+    let home = Some(home.as_os_str());
+    for name in ["Path", "PATH"] {
+        let source = PathSource::Inherited;
+        let mut cmd =
+            build_capture_command_in(TOOL, &[], Some(&repo), &[], Some(&path), home, source);
+        super::env::restrict_env_to_allowlist(&mut cmd, [(name.into(), path.clone())], home);
+        let (again, ()) = disk::counted(Path::new(""), || {
+            default_child_path_with_env(&mut cmd, Some(&path), home)
+        });
+        assert_eq!(again, 0, "{name}");
+        let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+        let child = child.and_then(|(_, value)| value).expect("a PATH");
+        let folders: Vec<PathBuf> = std::env::split_paths(child).collect();
+        assert!(folders.contains(&bin), "{folders:?}");
+        assert!(!folders.contains(&tools), "{folders:?}");
+    }
+}
+
+/// An inherited `PATH` with no judged one beside it does not pass for one, however this
+/// process has it spelled.
+#[cfg(windows)]
+#[test]
+fn an_inherited_path_is_still_judged() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (tools, bin) = (disk.at("repo/tools"), disk.at("usr/bin"));
+    tool_in(&tools);
+    tool_in(&bin);
+    let path = std::env::join_paths([&tools, &bin]).unwrap();
+    let home = disk.at("home");
+    for name in ["Path", "PATH", "path"] {
+        let mut cmd = std::process::Command::new(bin.join(tool_file()));
+        cmd.current_dir(disk.at("repo"));
+        let inherited = [(name.into(), path.clone())];
+        super::env::restrict_env_to_allowlist(&mut cmd, inherited, Some(home.as_os_str()));
+        default_child_path_with_env(&mut cmd, Some(&path), Some(home.as_os_str()));
+        let mut paths = cmd
+            .get_envs()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        let child = paths.next().and_then(|(_, value)| value).expect("a PATH");
+        let folders: Vec<PathBuf> = std::env::split_paths(child).collect();
+        assert_eq!(folders, std::slice::from_ref(&bin), "{name}");
+        assert_eq!(paths.count(), 0, "{name}");
+    }
+}
+
+/// Once a folder was judged, every later question opens it one time to see that it is
+/// still the same. That is what a longer `PATH` adds to each start.
+#[test]
+fn a_judged_folder_is_looked_at_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let dirs = [disk.at("usr/bin"), disk.at("usr/lib"), disk.at("usr/sbin")];
+    tool_in(&dirs[0]);
+    for dir in &dirs[1..] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let ask = |some: &[PathBuf]| {
+        let (asked, found) = disk::counted(&disk.base, || find(&disk.at("repo"), some));
+        assert_found(&found, &dirs[0], some);
+        asked
+    };
+    ask(&dirs);
+    assert_eq!(ask(&dirs), ask(&dirs[..1]) + 2);
 }
 
 /// Windows takes a `..` out of the text of a path, and what a link in front of it means
@@ -922,7 +1153,10 @@ fn a_script_does_not_look_in_the_current_folder_first() {
     write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
     write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
     write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");
-    let path = disk.at("usr/bin").into_os_string();
+    // A folder of the repository, with nothing the script needs in it. The first kind of
+    // child does not get it, the other two do.
+    write(&disk.at("repo/tools/readme.txt"), "");
+    let path = std::env::join_paths([disk.at("repo/tools"), disk.at("usr/bin")]).unwrap();
     let home = disk.at("home");
     let said = |source| {
         let (path, home) = (Some(path.as_os_str()), Some(home.as_os_str()));
