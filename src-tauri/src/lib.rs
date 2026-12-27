@@ -801,6 +801,15 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
                 watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+                // While the spend caps stop agents, the usage they are judged
+                // on is read here, whatever the windows are doing.
+                insights::spend_refresh::install(
+                    app.handle().clone(),
+                    app.state::<workbench::WorkbenchState>().inner().clone(),
+                    app.state::<watcher::WatcherState>().inner().clone(),
+                    app.state::<terminal::TerminalSessions>().inner().clone(),
+                    app.state::<mavi::MaviState>().inner().clone(),
+                );
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two

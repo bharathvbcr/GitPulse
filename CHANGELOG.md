@@ -18,7 +18,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,
   once a cap is reached. Bypass mode does not waive it. A Mavi
   thread takes no further turn then, and says why. Costs are estimates from the
-  usage read so far. The caps can also be changed with no repository open. While it
+  usage read so far. While it is on, Waylode reads the usage once a minute, also with
+  its window hidden. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
 - **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it

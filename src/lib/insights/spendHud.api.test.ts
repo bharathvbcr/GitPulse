@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviSummary } from "../mavi/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
-import { computeLiveSpendHud, spendApi, startSpendCatchUp, type SpendBreakerConfig } from "./spendHud";
+import { computeLiveSpendHud, spendApi, SPEND_USAGE_READ_EVENT, type SpendBreakerConfig } from "./spendHud";
 
 function mavi(overrides: Partial<MaviSummary>): MaviSummary {
   return {
@@ -54,29 +54,24 @@ describe("spendApi", () => {
 });
 
 describe("reading usage while the caps stop agents", () => {
-  afterEach(() => vi.useRealTimers());
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
-  it("catches up every minute, then refreshes, even after a failed pass, until stopped", async () => {
-    vi.useFakeTimers();
-    invoke.mockReset();
-    invoke.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("busy"));
-    const refresh = vi.fn();
-    const stop = startSpendCatchUp("/repo", refresh);
-    expect(invoke).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(invoke).toHaveBeenCalledWith("cmd_catch_up", { repoPath: "/repo" });
-    expect(refresh).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(refresh).toHaveBeenCalledTimes(2);
-    stop();
-    await vi.advanceTimersByTimeAsync(180_000);
-    expect(invoke).toHaveBeenCalledTimes(2);
+  it("is the app's work, not the page's: a hidden window would hold it back", () => {
+    for (const path of ["./spendHud.ts", "../components/LiveSpendHud.svelte"]) {
+      const src = read(path);
+      expect(src, path).not.toContain("cmd_catch_up");
+      expect(src, path).not.toMatch(/setInterval|setTimeout|createAdaptiveTimer/);
+    }
+    expect(read("../../../src-tauri/src/lib.rs")).toContain("insights::spend_refresh::install(");
   });
 
-  it("runs in the indicator only while enforcing", () => {
-    const src = readFileSync(new URL("../components/LiveSpendHud.svelte", import.meta.url), "utf8");
-    expect(src).toContain("summary.breakers.enabled && summary.breakers.enforce");
-    expect(src).toContain('if (!repo || !enforcing || variant === "terminal" || !isTauri()) return;');
+  it("the indicator reads its summary again when the app says usage was read", () => {
+    expect(read("../../../src-tauri/src/insights/spend_refresh.rs")).toContain(
+      `USAGE_READ_EVENT: &str = "${SPEND_USAGE_READ_EVENT}"`,
+    );
+    expect(read("../components/LiveSpendHud.svelte")).toMatch(
+      /listen\(SPEND_USAGE_READ_EVENT, \(\) => \{\s*void refreshSpend\(repo\);/,
+    );
   });
 });
 

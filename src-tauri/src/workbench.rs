@@ -458,7 +458,7 @@ impl WorkbenchState {
         released
     }
 
-    fn check_open(&self) -> Result<(), WorkbenchError> {
+    pub(crate) fn check_open(&self) -> Result<(), WorkbenchError> {
         if self.0.closed.load(Ordering::Acquire) {
             return Err(WorkbenchError::new(
                 "closed",

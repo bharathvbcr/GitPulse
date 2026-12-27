@@ -136,30 +136,11 @@ export const spendApi = {
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
 };
 
-/** How often usage is read again while the caps stop agents. */
-export const SPEND_CATCH_UP_MS = 60_000;
-
 /**
- * Every minute, reads the usage agents have added in `repoPath` and then calls
- * `refresh`, until the returned function is called. The caps are judged on
- * recorded usage, so this runs only while they stop agents, and goes on while
- * the window is hidden, because agents do too.
+ * Sent by the app after it read the usage agents have added, once a minute
+ * while the caps stop agents (`src-tauri/src/insights/spend_refresh.rs`).
  */
-export function startSpendCatchUp(repoPath: string, refresh: () => void): () => void {
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) return;
-    running = true;
-    void invoke("cmd_catch_up", { repoPath })
-      // What was recorded before a failed pass still counts.
-      .catch(() => {})
-      .finally(() => {
-        running = false;
-        refresh();
-      });
-  }, SPEND_CATCH_UP_MS);
-  return () => clearInterval(timer);
-}
+export const SPEND_USAGE_READ_EVENT = "spend-usage-read";
 
 /**
  * Waits for `cmd_main_ready` before invoking `cmd_spend_summary` so the

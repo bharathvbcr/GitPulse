@@ -990,7 +990,7 @@ pub fn spend_summary_in_dir(
 }
 
 /// Walks ancestors of `raw` to locate the enclosing git repository or worktree root.
-fn resolve_git_root_from_path(raw: &str) -> Option<String> {
+pub(super) fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

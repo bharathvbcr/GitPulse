@@ -3,6 +3,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import Coins from "@lucide/svelte/icons/coins";
   import {
@@ -11,10 +12,11 @@
     formatCompactTokens,
     formatUsd,
     SPEND_BREAKERS_UPDATED_EVENT,
-    startSpendCatchUp,
+    SPEND_USAGE_READ_EVENT,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
+  import { createListenerTracker } from "../dom/listenerTracker";
   import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { isTauri } from "../platform";
   import { isMainReady } from "../boot/bootReady";
@@ -81,15 +83,17 @@
     };
   });
 
-  const enforcing = $derived(summary !== null && summary.breakers.enabled && summary.breakers.enforce);
-
-  // The terminal indicator names the status bar's repository, which asks for both.
+  // The app reads usage by itself while the caps stop agents, and says when.
   $effect(() => {
     const repo = repoPath;
-    if (!repo || !enforcing || variant === "terminal" || !isTauri()) return;
-    return startSpendCatchUp(repo, () => {
+    if (!repo || !isTauri()) return;
+    const listeners = createListenerTracker();
+    void listen(SPEND_USAGE_READ_EVENT, () => {
       void refreshSpend(repo);
-    });
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
+    return () => listeners.dispose();
   });
 
   const maviSummaries = $derived(maviSummary.summaries());

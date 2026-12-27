@@ -221,6 +221,18 @@ impl MaviState {
             .collect()
     }
 
+    /// The folder of each live thread on this computer.
+    pub(crate) fn live_local_roots(&self) -> Vec<String> {
+        self.all()
+            .into_iter()
+            .filter(|session| session.is_live())
+            .filter_map(|session| match &session.target {
+                MaviTarget::Local { root } => Some(root.clone()),
+                MaviTarget::Ssh { .. } => None,
+            })
+            .collect()
+    }
+
     /// Number of remaining live Mavi session slots under [`MAX_LIVE`].
     pub(crate) fn available_slots(&self) -> usize {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
