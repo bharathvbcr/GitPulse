@@ -234,9 +234,12 @@ describe("release workflow contracts", () => {
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(reach), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
-    // sign's own block names no secret; the workflow it calls reads the signing key.
+    // sign passes the signing secrets by name to the workflow it calls, which reads
+    // them. It holds no repository token, and it waits for the tests.
     expect(calledWorkflow(job("sign"))).toBe("sign-installers.yml");
-    expect(holdsToken(job("sign"))).toBe(false);
+    expect(job("sign")).not.toMatch(/GH_TOKEN|GITHUB_TOKEN|github\.token/);
+    expect(writeGrants(job("sign"))).toEqual([]);
+    expect(needs("sign")).toContain("tests");
     expect(holdsToken(signWorkflow)).toBe(true);
     for (const name of ["prepare", "publish", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
