@@ -296,14 +296,110 @@ export function staleSources({ products }, days, today) {
 }
 
 /**
+ * Whether the `<` at `at` opens a `<script>` or `<style>` element, or with
+ * `from` 2 closes one. Returns the element's name, or "".
+ * @param {string} html
+ * @param {number} at
+ * @param {number} from
+ */
+function scriptName(html, at, from) {
+  for (const name of ["script", "style"]) {
+    const end = at + from + name.length;
+    if (html.slice(at + from, end).toLowerCase() === name && (end === html.length || /[\s/>]/.test(html[end]))) return name;
+  }
+  return "";
+}
+
+/**
+ * The position of the next `>` at or after a position that never goes back, so
+ * a page of `<` with no `>` is read once and not once per `<`.
+ * @param {string} html
+ */
+function tagEnds(html) {
+  let found = -2;
+  return (/** @type {number} */ from) => {
+    if (found === -2 || (found !== -1 && found < from)) found = html.indexOf(">", from);
+    return found;
+  };
+}
+
+/**
+ * Every `</script>` and `</style>` of a page, in order, spaces before the `>` included.
+ * @param {string} html
+ */
+function scriptClosers(html) {
+  /** @type {Record<string, { start: number, end: number }[]>} */
+  const closers = { script: [], style: [] };
+  const tagEnd = tagEnds(html);
+  for (let at = html.indexOf("</"); at >= 0; at = html.indexOf("</", at + 2)) {
+    const name = scriptName(html, at, 2);
+    if (!name) continue;
+    const gt = tagEnd(at);
+    if (gt >= 0) closers[name].push({ start: at, end: gt + 1 });
+  }
+  return closers;
+}
+
+/**
+ * `html` with each `<script>` and `<style>` element replaced by a space. An
+ * opening tag with no closing tag is left to `withoutTags`: many sources are
+ * Markdown or code, where `<script>` is only a mention.
+ * @param {string} html
+ */
+function withoutScripts(html) {
+  const closers = scriptClosers(html);
+  const passed = { script: 0, style: 0 };
+  let kept = "";
+  let from = 0;
+  for (let at = html.indexOf("<"); at >= 0; ) {
+    const name = /** @type {"" | "script" | "style"} */ (scriptName(html, at, 1));
+    let next = at + 1;
+    if (name) {
+      while (passed[name] < closers[name].length && closers[name][passed[name]].start < at) passed[name] += 1;
+      const close = closers[name][passed[name]];
+      if (close) {
+        kept += `${html.slice(from, at)} `;
+        from = next = close.end;
+      }
+    }
+    at = html.indexOf("<", next);
+  }
+  return kept + html.slice(from);
+}
+
+/**
+ * `html` with each tag replaced by `gap`, read once from left to right. A tag
+ * runs from `<` to the next `>`; a `<` with none is text, except that a `<script`
+ * or `<style` with none takes the rest of the page. For comparing a
+ * page with a quote, not for making markup safe to show.
+ * @param {string} html
+ * @param {string} gap
+ */
+function withoutTags(html, gap) {
+  const tagEnd = tagEnds(html);
+  let kept = "";
+  let from = 0;
+  for (let at = html.indexOf("<"); at >= 0; ) {
+    const gt = tagEnd(at + 1);
+    if (gt < 0) {
+      if (scriptName(html, at, 1)) return kept + html.slice(from, at);
+      at = html.indexOf("<", at + 1);
+      continue;
+    }
+    kept += html.slice(from, at) + gap;
+    from = gt + 1;
+    at = html.indexOf("<", from);
+  }
+  return kept + html.slice(from);
+}
+
+/**
  * Folds the differences between a page's markup and its visible text, so a quote
  * matches whichever of the two was copied.
  * @param {string} text
  */
 export function normalizeText(text) {
-  return text
-    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]*>/g, " ")
+  return withoutTags(withoutScripts(text), " ")
     .replace(/&nbsp;|&#160;/g, " ")
     .replace(/&#x27;|&#39;|&apos;|&rsquo;|[‘’]/g, "'")
     .replace(/&quot;|&ldquo;|&rdquo;|[“”]/g, '"')
@@ -311,6 +407,15 @@ export function normalizeText(text) {
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .toLowerCase()
     .trim();
+}
+
+/**
+ * The two readings of a page that a quote is looked for in: `text` as it is
+ * shown, and `raw` with words joined across tags and script bodies kept.
+ * @param {string} html
+ */
+export function pageReadings(html) {
+  return { raw: normalizeText(withoutTags(html, "")), text: normalizeText(html) };
 }
 
 /** @param {{ products: Record<string, any> }} matrix @param {string | undefined} only */
@@ -324,8 +429,7 @@ async function verifyQuotes({ products }, only) {
     const page = fetch(url, { headers: { "user-agent": "parity-check" }, signal: AbortSignal.timeout(30_000) })
       .then(async (r) => {
         if (!r.ok) return { error: `HTTP ${r.status}` };
-        const raw = await r.text();
-        return { raw: normalizeText(raw.replace(/<[^>]*>/g, "")), text: normalizeText(raw) };
+        return pageReadings(await r.text());
       })
       .catch((e) => ({ error: String(e?.cause?.code ?? e?.name ?? e) }));
     pages.set(url, page);
