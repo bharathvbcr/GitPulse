@@ -140,9 +140,18 @@ this payload.
    admits only `v*` tags. That stays so until the owner decides otherwise. Never
    add `main` as a routine step: it would open the keys to every workflow that runs
    on `main`.
-2. **Add both secrets to that environment**: `TAURI_SIGNING_PRIVATE_KEY` (the key's
-   content, not a path) and, if the key is encrypted,
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+2. **Add the signing secrets to that environment.** Always needed:
+   `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
+   `GPG_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY` (the key's content, not a
+   path). For notarization one whole set: `APPLE_API_KEY`, `APPLE_API_KEY_ID`
+   and `APPLE_API_ISSUER`, or `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`.
+   For stable and beta, which build a `.pkg`: `APPLE_INSTALLER_IDENTITY`. For
+   signed Windows installers: `WINDOWS_SIGNING_CERT_BASE64` and
+   `WINDOWS_SIGNING_CERT_PASSWORD` (step 5 says how to declare them unsigned).
+   Only when they apply: `GPG_PASSPHRASE` and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` for an encrypted key, and
+   `APPLE_INSTALLER_CERTIFICATE` with `APPLE_INSTALLER_CERTIFICATE_PASSWORD`
+   when the installer identity is in a `.p12` of its own.
 3. **Delete any repository-level copies** of any of the signing names. A repository
    secret is readable by a workflow on any branch; only the environment copy is gated.
 4. **Restrict who can create `v*` tags** (Settings, Rules, Rulesets, target tags).
