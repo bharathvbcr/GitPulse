@@ -100,9 +100,11 @@ SUBCOMMANDS:
       With --files, --symbols or --task-id the lane is checked against the other
       lanes before it is created. The finding is advice: `preflight` in the
       answer carries it and the worktree is created. With --require-preflight
-      (which also counts --sparse as scope) a finding refuses, leaves no worktree
-      or branch behind, and exits 10 on a conflict or 3 when the check could not
-      finish or had no scope. Claims held by --agent itself are not a conflict.
+      (which counts --sparse as scope when --files is absent) a finding refuses,
+      leaves no worktree or branch behind, and exits 10 on a conflict or 3 when
+      the check could not finish or had no scope, or the branch is being
+      restacked: that last one --force does not lift, so try again in a moment.
+      Claims held by --agent itself are not a conflict.
 
       A copied DevMap store is refreshed inline before create returns. The answer
       carries devmap_refresh {kind: built|fresh|deferred|cooled_down|busy|failed,
@@ -1794,12 +1796,19 @@ fn worktree_stays(merged: &WorktreeMergeResult) -> Option<String> {
     Some(said)
 }
 
+/// Whether a preflight refusal says that the check has no answer, not that it
+/// found a conflict: nothing was named, it could not finish, or the branch is
+/// being restacked right now.
+fn preflight_has_no_answer(code: &str) -> bool {
+    matches!(
+        code,
+        "preflight_degraded" | "preflight_error" | "branch_held"
+    )
+}
+
 fn preflight_refusal_json(repo: &str, branch: &str, refusal: Box<LaunchGateRefusal>) -> Value {
     let collision = refusal.code == "preflight_conflict";
-    let incomplete = matches!(
-        refusal.code.as_str(),
-        "preflight_degraded" | "preflight_error" | "restack_in_progress"
-    );
+    let incomplete = preflight_has_no_answer(&refusal.code);
     json!({
         "ok": false,
         "refused": true,
@@ -4137,10 +4146,7 @@ fn exit_code_for_value(emitted: bool, val: &Value) -> i32 {
     }
     let incomplete = val["incomplete"] == json!(true)
         || val["devmap_refresh"]["index_current"] == json!(false)
-        || matches!(
-            val["code"].as_str(),
-            Some("preflight_degraded" | "preflight_error" | "restack_in_progress")
-        );
+        || val["code"].as_str().is_some_and(preflight_has_no_answer);
     if incomplete {
         EXIT_INCOMPLETE
     } else {

@@ -2394,6 +2394,53 @@ fn cli_required_preflight_without_scope_exits_three_and_force_audits_the_overrid
     );
 }
 
+/// A branch Waylode is restacking is no conflict with another lane: the refusal
+/// says "not now" with EXIT_INCOMPLETE (3), and `--force` does not lift it.
+#[test]
+fn cli_required_preflight_exits_three_while_the_branch_is_being_restacked() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let branch = "feat/held";
+    // The hold a restack takes, by a process that is alive: this one.
+    let lanes = f.repo.join(".git").join("gitpulse").join("lanes");
+    fs::create_dir_all(&lanes).unwrap();
+    let hold = serde_json::json!({
+        "holds": [{
+            "branch": branch,
+            "worktree": null,
+            "pid": std::process::id(),
+            "start_ns": null,
+            "identity": null
+        }]
+    });
+    fs::write(lanes.join("restack-holds.json"), hold.to_string()).unwrap();
+
+    let create: &[&str] = &["create"];
+    let switch: &[&str] = &["switch", "--create"];
+    for command in [create, switch] {
+        let mut args = command.to_vec();
+        args.extend_from_slice(&[
+            "--branch",
+            branch,
+            "--files",
+            "base.txt",
+            "--require-preflight",
+            "--force",
+            "--devmap-mode",
+            "none",
+        ]);
+        let (code, answer) = f.run(&gate, &args);
+        assert_eq!(answer["code"], "branch_held", "{answer}");
+        assert_eq!(code, 3, "{answer}");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["refused"], true, "{answer}");
+        assert_eq!(answer["incomplete"], true, "{answer}");
+        assert_eq!(answer["collision"], false, "{answer}");
+        assert!(!f.has_branch(branch), "{answer}");
+        assert!(!own_place(&f.repo, branch).exists(), "{answer}");
+    }
+}
+
 #[test]
 fn cli_preflight_and_plan_wave_work_read_only_on_plain_git() {
     let f = Fixture::new();
