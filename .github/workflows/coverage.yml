@@ -257,7 +257,7 @@ jobs:
           # unit tests with one compile job, which also limits rustc to one code
           # generation thread. That build peaked at 15.3 GB plus 4 GB of swap.
           bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --test acl_contract -- --list > /dev/null
-          CARGO_BUILD_JOBS=1 bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --no-clean --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
+          CARGO_BUILD_JOBS=1 bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
           tests=0
           xvfb-run -a dbus-run-session -- cargo llvm-cov --no-clean --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
           test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run

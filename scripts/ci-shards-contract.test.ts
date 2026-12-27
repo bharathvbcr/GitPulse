@@ -396,6 +396,15 @@ describe("ci shards contract", () => {
     expect(archiveRuntimeProblems(sources, new Set(tracked), packed)).toEqual([]);
   });
 
+  it("never gives cargo llvm-cov --no-clean together with --no-report or --no-run", () => {
+    // Either of the two implies --no-clean, and the tool stops with an error when both are given.
+    const both = coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && / --no-clean\b/.test(line) && / --no-(report|run)\b/.test(line));
+    expect(both).toEqual([]);
+    expect(coverage).toMatch(/cargo llvm-cov --no-report /);
+  });
+
   it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml and coverage.yml", () => {
     expect([...REQUIRED_WORKFLOW_JOBS["ci.yml"]].sort()).toEqual(expectedPushJobNames(ci));
     expect([...REQUIRED_WORKFLOW_JOBS["coverage.yml"]].sort()).toEqual(expectedPushJobNames(coverage));
