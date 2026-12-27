@@ -7,7 +7,7 @@ Newest first. Each re-check adds an entry, including one that changed nothing.
 ## 2026-12-27: settings sync through a folder
 
 - Waylode's "Settings sync" stays ◐ with a new note. Settings now follow a file in a folder the user picks, and the user still brings the sync app or repository that moves it.
-- P4 is built and closes when it is merged.
+- P4 is built and its done test is met. The cell stays ◐ on purpose, as the gap says.
 
 ## 2026-12-26: import reads Sublime Merge
 
