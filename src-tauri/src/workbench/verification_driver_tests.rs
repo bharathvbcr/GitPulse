@@ -2428,3 +2428,16 @@ fn the_permit_is_asked_once_a_sweep_and_only_when_a_card_needs_it() {
     driver.sweep(&store, &fake);
     assert_eq!(fake.asked.get(), 1);
 }
+
+#[test]
+fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
+    let (_d, store, repo, id) = setup();
+    let head = head_of(&repo);
+    let fake = Fake::new();
+    fake.refuses.set(true);
+    let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
+    assert_eq!(result, Err("not sent".to_string()));
+    assert_eq!(sleeps, 0);
+    let written = Memo::new().latest(&store, &id).unwrap();
+    assert!(written.is_none(), "{written:?}");
+}
