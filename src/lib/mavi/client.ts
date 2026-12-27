@@ -10,6 +10,7 @@ import { invoke } from "../ipc/invoke";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { readAnswerHandle } from "./answerHandle";
 import type {
+  MaviApprovalDecision,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviBackend,
@@ -24,6 +25,7 @@ import type {
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
+  SessionRule,
   SummarizeRequest,
 } from "./types";
 
@@ -87,10 +89,13 @@ export const maviClient = {
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   /** `handle` is an `answerHandle`, or a bare request id. */
-  answer: (id: string, handle: string, decision: "allow" | "deny", message?: string) => {
+  answer: (id: string, handle: string, decision: MaviApprovalDecision, message?: string) => {
     const { requestId, ask } = readAnswerHandle(handle);
     return invoke<void>("cmd_mavi_answer", { id, requestId, ask, decision, message: message ?? null });
   },
+  revokeRule: (id: string, ruleId: string) =>
+    invoke<SessionRule[]>("cmd_mavi_revoke_rule", { id, ruleId }),
+  clearRules: (id: string) => invoke<SessionRule[]>("cmd_mavi_clear_rules", { id }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   /** `null` is the agent's own default. */

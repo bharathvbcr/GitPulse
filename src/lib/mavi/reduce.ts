@@ -29,6 +29,8 @@ import type {
   MaviHunk,
   PlanStep,
   NoticeItem,
+  SessionRule,
+  SessionRulePreview,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -60,6 +62,7 @@ export function emptyThread(): ThreadState {
     costUsd: 0,
     backgroundTasks: [],
     plan: [],
+    sessionRules: [],
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -538,6 +541,30 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+function parseRulePreview(raw: unknown): SessionRulePreview | null {
+  const item = obj(raw);
+  if (!item) return null;
+  const tool = str(item.tool)?.trim();
+  const kind = item.kind === "bash_prefix" || item.kind === "path_prefix" ? item.kind : null;
+  const pattern = str(item.pattern)?.trim();
+  const label = str(item.label)?.trim();
+  if (!tool || !kind || !pattern || !label) return null;
+  return { tool, kind, pattern, label };
+}
+
+function parseSessionRules(raw: unknown): SessionRule[] {
+  const out: SessionRule[] = [];
+  for (const entry of arr(raw)) {
+    const item = obj(entry);
+    if (!item) continue;
+    const id = str(item.id)?.trim();
+    const preview = parseRulePreview(item);
+    if (!id || !preview) continue;
+    out.push({ id, ...preview });
+  }
+  return out;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -569,6 +596,7 @@ function onControlRequest(state: ThreadState, line: Json): void {
     // The request's own values win: they are what an Allow approves.
     tool.input = { ...tool.input, ...input };
   }
+  const rulePreview = !hidden && tool.name !== "AskUserQuestion" ? parseRulePreview(line.mavi_rule_preview) : null;
   tool.approval = {
     requestId,
     ...(ask === null ? {} : { ask }),
@@ -576,6 +604,7 @@ function onControlRequest(state: ThreadState, line: Json): void {
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(rulePreview ? { rulePreview } : {}),
   };
 }
 
@@ -810,12 +839,39 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_answered": {
       const requestId = str(line.request_id);
       const ask = num(line.ask);
+      const allowed = line.decision === "allow" || line.decision === "allow_session";
+      const source =
+        line.source === "session_rule" || line.source === "allow_session" || line.source === "manual"
+          ? line.source
+          : undefined;
+      const ruleId = str(line.rule_id) ?? undefined;
+      const ruleLabel = str(line.rule_label) ?? undefined;
       for (const item of state.items) {
         // The answer to an earlier request can arrive after the next one.
         if (item.kind === "tool" && item.approval?.requestId === requestId && (ask === null || item.approval.ask === ask)) {
-          item.approval.state = line.decision === "allow" ? "allowed" : "denied";
+          item.approval.state = allowed ? "allowed" : "denied";
+          if (source) item.approval.source = source;
+          if (ruleId) item.approval.ruleId = ruleId;
+          if (ruleLabel) item.approval.ruleLabel = ruleLabel;
         }
       }
+      if (source === "session_rule") {
+        push(state, {
+          kind: "notice",
+          id: `rule:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: ruleLabel
+            ? `Auto-allowed by session rule (${ruleLabel}).`
+            : ruleId
+              ? `Auto-allowed by session rule (${ruleId}).`
+              : "Auto-allowed by session rule.",
+        });
+      }
+      break;
+    }
+    case "mavi_rules": {
+      state.sessionRules = parseSessionRules(line.rules);
       break;
     }
     case "mavi_policy": {
@@ -920,6 +976,7 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
+      state.sessionRules = [];
       settleLost(state);
       const s = scratchOf(state);
       if (s.drop) showDrop(state, s.drop, "warn", "Connection to the host lost.");

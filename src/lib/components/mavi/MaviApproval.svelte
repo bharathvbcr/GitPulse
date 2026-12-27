@@ -24,7 +24,7 @@
   import X from "@lucide/svelte/icons/x";
   import Copy from "@lucide/svelte/icons/copy";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
-  import type { ToolItem } from "../../mavi/types";
+  import type { MaviApprovalDecision, ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { UNANSWERABLE } from "../../mavi/answerHandle";
@@ -46,7 +46,7 @@
   }: {
     tool: ToolItem;
     root: string | null;
-    onAnswer: (decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (decision: MaviApprovalDecision, message?: string) => Promise<void>;
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
@@ -57,7 +57,7 @@
   let sectionEl: HTMLElement | undefined = $state();
 
   let busy = $state(false);
-  let pendingDecision = $state<"allow" | "deny" | null>(null);
+  let pendingDecision = $state<MaviApprovalDecision | null>(null);
   let denying = $state(false);
   let note = $state("");
   let error = $state<string | null>(null);
@@ -80,6 +80,7 @@
   let showAllInput = $state(false);
 
   let inputHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let rulePreview = $derived(!inputHidden && tool.name !== "AskUserQuestion" ? (tool.approval?.rulePreview ?? null) : null);
   let unanswerable = $derived(tool.approval?.ask === undefined);
   let requestId = $derived(tool.approval?.requestId);
   const guard = createApprovalGuard();
@@ -103,7 +104,7 @@
     return () => observer.disconnect();
   });
 
-  async function answer(decision: "allow" | "deny") {
+  async function answer(decision: MaviApprovalDecision) {
     if (busy || unanswerable) return;
     busy = true;
     pendingDecision = decision;
@@ -298,6 +299,14 @@
       </label>
     {/if}
 
+    {#if rulePreview && !denying}
+      <div class="mavi-rule-preview mt-2.5 flex flex-col gap-0.5 text-meta" data-rule-preview>
+        <span class="text-micro font-medium text-textMuted">Session rule preview</span>
+        <span class="text-textPrimary">{rulePreview.label}</span>
+        <code class="font-mono text-micro text-textMuted">{rulePreview.tool}: {rulePreview.pattern}</code>
+      </div>
+    {/if}
+
     <footer class="flex flex-wrap items-center gap-2 mt-3.5">
       {#if unanswerable}
         <p class="text-meta text-warn" role="note" data-unanswerable>{UNANSWERABLE}</p>
@@ -324,6 +333,23 @@
             <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
           {/if}
         </button>
+        {#if rulePreview}
+          <button
+            type="button"
+            class="gp-btn"
+            disabled={busy}
+            data-allow-session
+            onclick={() => answer("allow_session")}
+            title="Approve this call and auto-approve matching calls for this session"
+          >
+            {#if busy && pendingDecision === "allow_session"}
+              <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
+            {:else}
+              <Check size={12} aria-hidden="true" />
+            {/if}
+            Allow matching in session
+          </button>
+        {/if}
         <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           Deny
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
@@ -379,5 +405,11 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-rule-preview {
+    padding: 8px 10px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.45);
+    border: 1px solid var(--gp-edge);
   }
 </style>

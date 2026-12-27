@@ -355,6 +355,9 @@
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();
         return null;
+      case "cmd_mavi_revoke_rule":
+      case "cmd_mavi_clear_rules":
+        return [];
       case "cmd_mavi_set_mode": {
         const id = args?.id;
         const mode = typeof args?.mode === "string" ? args.mode.trim() : "";

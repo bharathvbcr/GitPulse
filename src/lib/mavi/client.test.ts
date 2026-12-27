@@ -40,6 +40,9 @@ describe("maviClient", () => {
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
     await maviClient.answer("s", answerHandle({ requestId: "r3", ask: 4 }), "allow");
+    await maviClient.answer("s", answerHandle({ requestId: "r4", ask: 5 }), "allow_session");
+    await maviClient.revokeRule("s", "rule-1");
+    await maviClient.clearRules("s");
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.setModel("s", "opus");
@@ -65,6 +68,9 @@ describe("maviClient", () => {
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
       ["cmd_mavi_answer", { id: "s", requestId: "r3", ask: 4, decision: "allow", message: null }],
+      ["cmd_mavi_answer", { id: "s", requestId: "r4", ask: 5, decision: "allow_session", message: null }],
+      ["cmd_mavi_revoke_rule", { id: "s", ruleId: "rule-1" }],
+      ["cmd_mavi_clear_rules", { id: "s" }],
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_set_model", { id: "s", model: "opus" }],

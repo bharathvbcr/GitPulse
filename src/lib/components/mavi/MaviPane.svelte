@@ -78,6 +78,7 @@
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviSessionRulesPopover from "./MaviSessionRulesPopover.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -791,6 +792,13 @@
                 <ArrowRightLeft size={11} aria-hidden="true" /> <span class="mavi-head-label">Continue in terminal</span>
               </button>
             {/if}
+          {/if}
+          {#if running && (thread?.sessionRules.length ?? 0) > 0}
+            <MaviSessionRulesPopover
+              rules={thread!.sessionRules}
+              onRevoke={(ruleId) => maviStore.revokeRule(record.key, ruleId)}
+              onClearAll={() => maviStore.clearRules(record.key)}
+            />
           {/if}
           {#if running}
             <button

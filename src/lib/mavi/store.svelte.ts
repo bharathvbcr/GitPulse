@@ -50,6 +50,7 @@ import {
   type Delegation,
 } from "./delegation";
 import type {
+  MaviApprovalDecision,
   MaviAttachmentDraft,
   MaviBackend,
   MaviEntry,
@@ -1369,10 +1370,26 @@ class MaviStore {
     }
   }
 
-  async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
+  async answer(key: string, requestId: string, decision: MaviApprovalDecision, message?: string): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
+  }
+
+  async revokeRule(key: string, ruleId: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const rules = await maviClient.revokeRule(record.sessionId, ruleId);
+    const thread = this.timelines[key];
+    if (thread) thread.sessionRules = rules;
+  }
+
+  async clearRules(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const rules = await maviClient.clearRules(record.sessionId);
+    const thread = this.timelines[key];
+    if (thread) thread.sessionRules = rules;
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
