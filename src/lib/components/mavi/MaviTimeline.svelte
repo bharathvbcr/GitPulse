@@ -57,7 +57,6 @@
   } from "../../mavi/scrollPin";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { LAYERS } from "../../ui/layers";
-  import { announcePolite } from "../../ui/announcer";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import Search from "@lucide/svelte/icons/search";
@@ -366,19 +365,6 @@
     if (working) return "The agent is working.";
     if (thread.ended) return "The agent ended.";
     return thread.turn > 0 ? "The agent finished the turn." : "";
-  });
-
-  // Forward discrete turn-state changes to the app-wide polite announcer so
-  // screen readers hear transitions even if focus is outside the timeline.
-  let lastAnnouncedState = "";
-  $effect(() => {
-    const next = announcement;
-    if (next && next !== lastAnnouncedState) {
-      lastAnnouncedState = next;
-      announcePolite(next);
-    } else if (!next) {
-      lastAnnouncedState = "";
-    }
   });
 
   function jump() {

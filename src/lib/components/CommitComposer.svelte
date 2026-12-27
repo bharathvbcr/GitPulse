@@ -128,6 +128,14 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
+  /** What describes the message box: its chords always, and the amend note under it when one shows. */
+  const describedBy = $derived(
+    isAmending && !commitMessage.trim()
+      ? `${keysId} ${keysId}-amend-hint`
+      : isTrailerOnlyAmend
+        ? `${keysId} ${keysId}-amend-warn`
+        : keysId,
+  );
   let uneditedTemplate = $derived(isUneditedTemplate(commitTemplate, commitMessage));
   let commitDisabled = $derived(
     commitRunning ||
@@ -609,11 +617,7 @@
     oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
     onkeydown={onMessageKeydown}
     aria-label="Commit message"
-    aria-describedby={isAmending && !commitMessage.trim()
-      ? `${keysId} ${keysId}-amend-hint`
-      : isTrailerOnlyAmend
-        ? `${keysId} ${keysId}-amend-warn`
-        : keysId}
+    aria-describedby={describedBy}
     placeholder={commitTarget
       ? commitTarget.kind === "fixup"
         ? "Optional note (leave empty for automatic fixup! message)…"
@@ -685,7 +689,7 @@
   <!-- The refusal's text names shape, path and line only; the toast announces
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
-    <div data-secret-scan-blocked role="alert" class="flex flex-col gap-1.5">
+    <div data-secret-scan-blocked class="flex flex-col gap-1.5">
       <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
       <div class="flex items-center gap-1.5">
         <button
