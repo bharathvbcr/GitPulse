@@ -509,6 +509,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Repeated characters no longer freeze the terminal.** With the terminal's screen
+  reader setting on, a wide character followed by a very large repeat (`CSI Ps b`)
+  could stop the whole window, and one line of output was enough. The xterm terminal
+  now prints at most a screen of repeats for each sequence, and cuts scroll, line and
+  tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
