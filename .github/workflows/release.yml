@@ -461,7 +461,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -596,7 +596,7 @@ jobs:
             goarch: arm64
             archive_ext: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.

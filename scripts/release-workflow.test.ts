@@ -655,8 +655,9 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(Number.isInteger(limit) && limit > 0, `matrix leg ${platform} has no limit`).toBe(true);
     limits.set(platform, limit);
   }
-  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in 47562712800).
-  const slowestOtherLegMinutes = 57.5;
+  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in
+  // 47562712800); ci.yml's ARM bundle on Windows took 71 minutes in run 52030182307.
+  const slowestOtherLegMinutes = 71;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
