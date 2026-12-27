@@ -164,18 +164,22 @@ describe("createRepoLogoStore", () => {
   it("is single-flight per repository and bounded across repositories", async () => {
     let inFlight = 0;
     let peak = 0;
+    let done = 0;
     const list = vi.fn(async () => {
       inFlight++;
       peak = Math.max(peak, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 5));
       inFlight--;
+      done++;
       return [] as string[];
     });
     const store = createRepoLogoStore({ list, blob: vi.fn(), storage: null, concurrency: 2 });
     store.request(target);
     store.request(target);
     for (let i = 0; i < 5; i++) store.request({ key: `path:/r${i}`, repoPath: `/r${i}` });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // A slow machine gets there later than any fixed wait. A seventh look would start as the sixth ends.
+    await vi.waitFor(() => expect(done).toBe(6), { timeout: 5_000 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(list).toHaveBeenCalledTimes(6);
     expect(peak).toBe(2);
   });
@@ -191,7 +195,7 @@ describe("createRepoLogoStore", () => {
     store.request({ key: "a", repoPath: "/a" });
     store.request({ key: "b", repoPath: "/b" });
     store.request({ key: "c", repoPath: "/c" }, { priority: true });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await vi.waitFor(() => expect(order).toHaveLength(3), { timeout: 5_000 });
     expect(order).toEqual(["/a", "/c", "/b"]);
   });
 
