@@ -92,7 +92,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   with every setting it can lock, have it checked as they type, compare it with the
   installed one, and search and export the isolation logs. It changes nothing on the
   machine: you install the file. `wl policy console` serves it without the app.
-  It gives the install commands for macOS, Linux and Windows (PowerShell).
+  It gives the install commands for macOS, Linux and Windows.
+- `wl policy install <file>` checks a `policy.json` and installs it with the right
+  owner and permissions. It refuses a folder that others can change.
 - On Windows, a policy file that is ignored because it does not belong to an
   administrator is listed under **Organization policy** and in `wl policy status`.
 - **Settings → Updates** says when your organization manages updates, and why. A
