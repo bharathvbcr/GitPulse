@@ -15,7 +15,7 @@ let computers = 0;
 
 /** A computer with its own settings and record, as `settings_folder.rs` keeps them. */
 function computer(drive: Drive, settings: Record<string, unknown>, options: { refuses?: string[] } = {}) {
-  const self = { drive, settings: { ...settings }, base: null as string | null, on: true, problem: null as string | null, writes: 0, beforeCommit: null as (() => void) | null, duringApply: null as (() => void) | null, cannotSave: [] as string[], recordFails: false };
+  const self = { drive, settings: { ...settings }, base: null as string | null, on: true, problem: null as string | null, writes: 0, beforeCommit: null as (() => void) | null, duringApply: null as (() => void) | null, cannotSave: [] as string[], recordFails: false, kept: "" };
   const name = `c${(computers += 1)}`;
   const status = (): SettingsFolderStatus =>
     self.on
@@ -35,6 +35,8 @@ function computer(drive: Drive, settings: Record<string, unknown>, options: { re
       return { stale: false, status: status() };
     },
     read: () => ({ ...self.settings }),
+    kept: (computer) => self.kept === computer,
+    keep: (computer) => { self.kept = computer; },
     apply: async (incoming) => {
       const refused = Object.keys(incoming).filter((key) => options.refuses?.includes(key));
       const values: Record<string, unknown> = {};
@@ -264,6 +266,81 @@ describe("settings through a folder", () => {
     expect(b.state().conflicts).toEqual([]);
   });
 
+  it("asks before a feature that is off here is turned back on, and takes one that is turned off", async () => {
+    const drive: Drive = { text: null };
+    const [a, b] = [computer(drive, { disabledFeatures: ["bg:ci-watch"] }), computer(drive, { disabledFeatures: ["bg:ci-watch"] })];
+    await a.sync.sync();
+    await b.sync.sync();
+    // One on and another off in the same change is still a change that turns one on.
+    for (const theirs of [[], ["view:health"]]) {
+      a.settings.disabledFeatures = theirs;
+      await a.sync.sync();
+      await b.sync.sync();
+      expect(b.settings.disabledFeatures).toEqual(["bg:ci-watch"]);
+      expect(b.state().conflicts).toEqual([{ key: "disabledFeatures", local: ["bg:ci-watch"], file: theirs, onlyFile: true }]);
+    }
+    await b.sync.resolve(b.state().conflicts, "file");
+    expect(b.settings.disabledFeatures).toEqual(["view:health"]);
+    a.settings.disabledFeatures = ["view:health", "bg:ci-watch"];
+    await a.sync.sync();
+    await b.sync.sync();
+    expect([b.settings.disabledFeatures, b.state().conflicts]).toEqual([["view:health", "bg:ci-watch"], []]);
+  });
+
+  describe("after this computer lost its preferences", () => {
+    /** A has settings of its own agreed with B, and then its storage is cleared. */
+    async function lost() {
+      const { drive, a, b } = await pair();
+      Object.assign(a.settings, { density: "spacious", tabWidth: 8 });
+      await a.sync.sync();
+      await b.sync.sync();
+      Object.assign(a.settings, START);
+      a.kept = "";
+      return { drive, a, b };
+    }
+    const MINE = { density: "spacious", tabWidth: 8 };
+
+    it("shows the defaults instead of sending them out, however often it looks", async () => {
+      const { drive, a, b } = await lost();
+      for (let i = 0; i < 2; i += 1) {
+        await a.sync.sync();
+        expect(a.state().conflicts).toEqual([
+          { key: "density", local: "compact", file: "spacious" },
+          { key: "tabWidth", local: 2, file: 8 },
+        ]);
+      }
+      await b.sync.sync();
+      expect([inFile(drive), b.settings]).toEqual([MINE, MINE]);
+      // Settling one of them does not send the other.
+      await a.sync.resolve(a.state().conflicts.slice(0, 1), "file");
+      await a.sync.sync();
+      expect([a.state().conflicts.map(({ key }) => key), inFile(drive)]).toEqual([["tabWidth"], MINE]);
+      // Once all are settled, a change here goes out as before.
+      await a.sync.resolve(a.state().conflicts, "file");
+      a.settings.density = "comfortable";
+      await a.sync.sync();
+      expect([a.state().conflicts, inFile(drive)]).toEqual([[], { density: "comfortable", tabWidth: 8 }]);
+    });
+
+    it("writes a file that has gone again from what was agreed, and not from the defaults", async () => {
+      const { drive, a } = await lost();
+      drive.text = null;
+      await a.sync.writeAgain();
+      expect(inFile(drive)).toEqual(MINE);
+      expect(a.state().conflicts.map(({ key }) => key)).toEqual(["density", "tabWidth"]);
+    });
+
+    it("still sends features and shortcuts, which are kept elsewhere", async () => {
+      const drive: Drive = { text: null };
+      const a = computer(drive, { disabledFeatures: ["x"], density: "compact" });
+      await a.sync.sync();
+      a.kept = "";
+      a.settings.disabledFeatures = ["x", "y"];
+      await a.sync.sync();
+      expect([inFile(drive).disabledFeatures, a.state().conflicts]).toEqual([["x", "y"], []]);
+    });
+  });
+
   it("does not take a list in another order for a change", async () => {
     const drive: Drive = { text: null };
     const a = computer(drive, { disabledFeatures: ["x", "y"], viewOrder: ["x", "y"] });
@@ -271,10 +348,10 @@ describe("settings through a folder", () => {
     await a.sync.sync();
     await b.sync.sync();
     expect(b.state().conflicts.map(({ key }) => key)).toEqual(["viewOrder"]);
-    b.settings.disabledFeatures = ["y"];
+    b.settings.disabledFeatures = ["z", "y", "x"];
     await b.sync.sync();
     await a.sync.sync();
-    expect(a.settings.disabledFeatures).toEqual(["y"]);
+    expect(a.settings.disabledFeatures).toEqual(["z", "y", "x"]);
   });
 
   it("sends out a change made here while the file's was being applied", async () => {

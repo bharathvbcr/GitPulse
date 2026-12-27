@@ -6,7 +6,7 @@ import { get } from "svelte/store";
 import { featureStore } from "../features/featureStore";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
-import { keymapStore, serializeKeymapStateToFile } from "../stores/keymapStore";
+import { keymapStore, keysAsLoaded, serializeKeymapStateToFile } from "../stores/keymapStore";
 import { toastStore } from "../stores/toastStore";
 import {
   canonical,
@@ -54,37 +54,58 @@ export function readSyncedSettings(): Record<string, unknown> {
   return settings;
 }
 
-/** Applies the file's values through the check a pasted profile gets. */
+const NOT_SAVED = "This computer could not save its settings, so they are not syncing.";
+
+/**
+ * What may be sent out: only what is saved here. Otherwise a restart would
+ * bring back the older value, which would then look like a new change.
+ */
+async function readSavedSettings(): Promise<Record<string, unknown>> {
+  const keysSaved = await keymapStore.saved();
+  if (!interfaceStore.flush()) throw new Error(NOT_SAVED);
+  const settings = readSyncedSettings();
+  if (!keysSaved) delete settings[PROFILE_KEYBINDINGS_KEY];
+  return settings;
+}
+
+/** Applies the file's values through the check a pasted profile gets, and saves them. */
 export async function applySyncedSettings(settings: SettingValues): Promise<Applied> {
   const wanted = Object.fromEntries(Object.entries(settings).filter(([key]) => key !== "zenMode"));
   const checked = validateProfileImport({ schema: PROFILE_SCHEMA_ID, name: "Settings folder", settings: wanted });
   if (!checked.ok) throw new Error(checked.errors.join("; "));
   interfaceStore.applySettingsPatch(checked.patch);
+  if (!interfaceStore.flush()) throw new Error(NOT_SAVED);
   if (checked.keybindings) {
     const { keys, preset, leaderKey } = checked.keybindings;
     // One change, so one save: a half-applied set must not be read back as the
     // person's and sent out.
     // An empty leader key is a choice (none), which the profile check replaces.
     const none = keys.leader_key === "";
-    keymapStore.applyKeys({ ...keys, preset, leader_key: none ? "" : leaderKey });
+    // Spelled as they will be read back, or the next sync would take a default
+    // that loading adds for a change made here.
+    keymapStore.applyKeys(keysAsLoaded({ ...keys, preset, leader_key: none ? "" : leaderKey }, preset));
   }
   // Read now, before anything is waited for.
   const now = readSyncedSettings();
   const values: Record<string, unknown> = {};
   for (const key of Object.keys(settings)) if (key !== PROFILE_FEATURES_KEY && has(now, key)) values[key] = now[key];
   const refused = [...checked.skippedFields];
-  let problem: string | null = null;
+  const problems: string[] = [];
+  if (checked.keybindings && !(await keymapStore.saved())) {
+    delete values[PROFILE_KEYBINDINGS_KEY];
+    problems.push("Couldn't save the keyboard shortcuts.");
+  }
   if (checked.disabledFeatures !== null) {
     const { managed } = get(featureStore);
     // One save for all of it, so a failure leaves none of it half done.
     const saved = await featureStore.saveDifference(reconcileDisabled([...checked.disabledFeatures, ...managed]));
     if (saved) values[PROFILE_FEATURES_KEY] = ownDisabled();
-    else problem = get(featureStore).error ?? "Couldn't save the feature settings.";
+    else problems.push(get(featureStore).error ?? "Couldn't save the feature settings.");
     for (const id of checked.disabledFeatures) {
       if (managed.includes(id)) refused.push(`${PROFILE_FEATURES_KEY}: ${id} (managed by your organization)`);
     }
   } else if (has(settings, PROFILE_FEATURES_KEY)) values[PROFILE_FEATURES_KEY] = ownDisabled();
-  return { values, refused, problem };
+  return { values, refused, problem: problems.length > 0 ? problems.join(" ") : null };
 }
 
 const has = (values: object, key: string) => Object.prototype.hasOwnProperty.call(values, key);
@@ -94,7 +115,12 @@ export const folderSync: FolderSync = createFolderSync({
   chooseFolder: () => invoke<SettingsFolderStatus>("cmd_settings_folder_choose"),
   stop: () => invoke<SettingsFolderStatus>("cmd_settings_folder_stop"),
   commit: (args) => invoke<SettingsFolderCommit>("cmd_settings_folder_commit", args),
-  read: readSyncedSettings,
+  read: readSavedSettings,
+  kept: (computer) => get(interfaceStore).settingsFolderComputer === computer,
+  keep: (computer) => {
+    interfaceStore.applySettingsPatch({ settingsFolderComputer: computer });
+    interfaceStore.flush();
+  },
   apply: applySyncedSettings,
   now: () => Date.now(),
 });

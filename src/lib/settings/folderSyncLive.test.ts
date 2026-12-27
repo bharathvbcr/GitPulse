@@ -20,6 +20,8 @@ const features = (disabled: string[]) => ({ disabled, managed: [] as string[], u
 let shared: string | null;
 let folder: string | null;
 let base: string | null;
+/** The page's own storage, which outlives a restart of the app. */
+let stored: Map<string, string>;
 const status = () => ({ folder, text: shared, revision: shared, base, computer: "me", problem: null });
 
 function answer(command: string, args?: Record<string, unknown>): unknown {
@@ -40,6 +42,8 @@ function answer(command: string, args?: Record<string, unknown>): unknown {
 
 beforeEach(() => {
   [shared, folder, base] = [null, "/shared", null];
+  stored = new Map();
+  vi.stubGlobal("window", { localStorage: storage() });
   invoke.mockReset();
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => answer(command, args));
   interfaceStore.reset();
@@ -47,7 +51,30 @@ beforeEach(() => {
   keymapStore.resetToDefaults();
   keymapStore.applySnapshot({ ...keymapSnapshot() });
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  keymapStore.setPersistenceHandler(null);
+});
+
+function storage() {
+  return {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => void stored.set(key, value),
+    removeItem: (key: string) => void stored.delete(key),
+  };
+}
+
+/** The app as it starts again: every store reads what was saved. */
+async function restarted() {
+  vi.resetModules();
+  const live = await import("./folderSyncLive");
+  const prefs = (await import("../stores/interfaceStore")).interfaceStore;
+  (await import("../features/featureStore")).featureStore.hydrate(features([]));
+  (await import("../stores/keymapStore")).keymapStore.applySnapshot(keymapSnapshot());
+  return { sync: live.folderSync, prefs };
+}
+const inFile = () => JSON.parse(shared!).settings as Record<string, unknown>;
 
 function keymapSnapshot() {
   const { keys } = keymapStore.getState();
@@ -123,6 +150,101 @@ describe("applying", () => {
     const { values, problem, refused } = await applySyncedSettings({ disabledFeatures: [] });
     expect(invoke.mock.calls[0]![1]).toEqual({ disabled: ["surface:fleet"], base: ["bg:ci-watch", "surface:fleet"] });
     expect([values, problem, refused]).toEqual([{ disabledFeatures: [] }, null, []]);
+  });
+});
+
+describe("what is saved here", () => {
+  it.each([
+    ["cleared", (key: string) => void stored.delete(key)],
+    ["damaged", (key: string) => void stored.set(key, "{")],
+  ])("is asked about, not replaced by defaults in the folder, when storage was %s", async (_how, lose) => {
+    interfaceStore.applySettingsPatch({ density: "spacious", tabWidth: 8 });
+    await folderSync.sync();
+    const key = [...stored.keys()].find((name) => stored.get(name)!.includes('"settingsFolderComputer":"me"'))!;
+    // An ordinary restart is in step, and an edit made there goes out.
+    const usual = await restarted();
+    usual.prefs.applySettingsPatch({ tabWidth: 4 });
+    await usual.sync.sync();
+    expect([get(usual.sync).conflicts, inFile().density, inFile().tabWidth]).toEqual([[], "spacious", 4]);
+
+    lose(key);
+    const after = shared;
+    for (let start = 0; start < 2; start += 1) {
+      const { sync, prefs } = await restarted();
+      await sync.sync();
+      expect(get(sync).conflicts.map((conflict) => conflict.key)).toContain("density");
+      expect(shared).toBe(after);
+      // Saved, so the next start finds preferences, but not ones that were synced.
+      prefs.applySettingsPatch({ showGraphAvatars: !get(prefs).showGraphAvatars });
+      prefs.flush();
+    }
+  });
+
+  it("goes out when the person restores the defaults, which is a choice and not a loss", async () => {
+    interfaceStore.applySettingsPatch({ density: "spacious" });
+    await folderSync.sync();
+    interfaceStore.restoreUserDefaults();
+    await folderSync.sync();
+    expect([get(folderSync).conflicts, inFile().density]).toEqual([[], get(interfaceStore).density]);
+    expect(inFile().density).not.toBe("spacious");
+  });
+
+  it("is saved before a value from the folder counts as agreed", async () => {
+    await folderSync.sync();
+    const doc = JSON.parse(shared!);
+    doc.settings.density = "spacious";
+    shared = JSON.stringify(doc);
+    let atCommit: string | null = null;
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "cmd_settings_folder_commit") atCommit = [...stored.values()].join();
+      return answer(command, args);
+    });
+    await folderSync.sync();
+    expect(atCommit).toContain('"density":"spacious"');
+  });
+
+  it("is neither sent out nor agreed when it cannot be saved", async () => {
+    await folderSync.sync();
+    const [text, agreed] = [shared, base];
+    vi.stubGlobal("window", { localStorage: { ...storage(), setItem: () => { throw new Error("full"); } } });
+    interfaceStore.applySettingsPatch({ density: "spacious" });
+    await folderSync.sync();
+    expect([shared, base]).toEqual([text, agreed]);
+    expect(get(folderSync).problem).toMatch(/could not save its settings/);
+  });
+
+  it("waits for the shortcuts file, and does not count shortcuts it refused", async () => {
+    const theirs = readSyncedSettings().keybindings as { keys: { global: Record<string, string> } };
+    const incoming = { keybindings: { ...theirs, keys: { ...theirs.keys, global: { ...theirs.keys.global, "Alt+Shift+F": "git.fetch" } } } };
+    let finish: (written: boolean) => void = () => {};
+    keymapStore.setPersistenceHandler(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    let done = false;
+    const applying = applySyncedSettings(incoming).then((applied) => { done = true; return applied; });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(done).toBe(false);
+    finish(false);
+    expect(await applying).toMatchObject({ values: {}, problem: "Couldn't save the keyboard shortcuts." });
+    await folderSync.sync();
+    expect(inFile()).not.toHaveProperty("keybindings");
+  });
+
+  it("does not ask again about shortcuts after they are read back from their file", async () => {
+    await folderSync.sync();
+    const doc = JSON.parse(shared!);
+    // One computer's file without rows that loading adds back here.
+    const { global } = doc.settings.keybindings.keys;
+    for (const chord of Object.keys(global)) if (global[chord].startsWith("repo.")) delete global[chord];
+    global["Alt+Shift+F"] = "git.fetch";
+    shared = JSON.stringify(doc);
+    await folderSync.sync();
+    await folderSync.resolve(get(folderSync).conflicts, "file");
+    expect(get(folderSync).conflicts).toEqual([]);
+    const text = shared;
+    const { keys, preset, leaderKey } = keymapStore.getState();
+    keymapStore.applySnapshot({ ...keymapSnapshot(), keys: { ...keys, preset, leader_key: leaderKey } });
+    await folderSync.sync();
+    // Nor is what loading added sent out as a change made here.
+    expect([get(folderSync).conflicts, shared]).toEqual([[], text]);
   });
 });
 

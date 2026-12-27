@@ -563,6 +563,13 @@ export interface InterfacePrefs extends AppearancePrefs {
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
+  /**
+   * This computer's name in the settings folder these preferences were last
+   * synced with (`src/lib/settings/folderSync.ts`). It is kept beside them so
+   * that it is lost with them: without it, what is here may be the defaults
+   * and not the person's choices, and is not sent out unasked.
+   */
+  settingsFolderComputer: string;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
   savedProfiles: SavedInterfaceProfile[];
 }
@@ -809,6 +816,7 @@ const DEFAULTS: InterfacePrefs = {
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   activeProfileId: null,
+  settingsFolderComputer: "",
   savedProfiles: [],
 };
 
@@ -1135,6 +1143,10 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
           ? parsed.activeProfileId
           : null,
+      settingsFolderComputer:
+        typeof parsed.settingsFolderComputer === "string" && parsed.settingsFolderComputer.length <= 64
+          ? parsed.settingsFolderComputer
+          : "",
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
     };
   } catch {
@@ -1143,8 +1155,9 @@ function readPrefs(): InterfacePrefs {
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+/** Whether the preferences are now in storage. */
+function persist(prefs: InterfacePrefs): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return false;
   try {
     const payload = {
       ...preservedUnknownKeys,
@@ -1152,8 +1165,10 @@ function persist(prefs: InterfacePrefs) {
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
   } catch {
-    /* ignore quota / private-mode failures */
+    /* quota or private mode: the preferences last until the page closes */
+    return false;
   }
 }
 
@@ -1171,7 +1186,11 @@ function createInterfaceStore() {
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
   const { subscribe, set } = writable<InterfacePrefs>(current);
-  const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
+  let saved = false;
+  const save = () => {
+    saved = persist(current);
+  };
+  const pendingSave = createDeferredWrite(save, INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1188,7 +1207,7 @@ function createInterfaceStore() {
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
     current = next;
-    persist(next);
+    save();
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
@@ -1224,8 +1243,15 @@ function createInterfaceStore() {
 
   return {
     subscribe,
-    /** Saves a pending change now; the page-hide handler does the same. */
-    flush: () => pendingSave.flush(),
+    /**
+     * Saves a pending change now, as the page-hide handler does, and tries
+     * again one that failed. False when the preferences could not be saved.
+     */
+    flush: (): boolean => {
+      pendingSave.flush();
+      if (!saved) save();
+      return saved;
+    },
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),
@@ -1575,6 +1601,7 @@ function createInterfaceStore() {
         savedThemes: [...current.savedThemes],
         taskBoards: { ...current.taskBoards },
         savedProfiles: [...current.savedProfiles],
+        settingsFolderComputer: current.settingsFolderComputer,
       });
     },
     reset: () => {

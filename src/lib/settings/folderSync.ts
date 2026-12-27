@@ -60,18 +60,26 @@ export type WriteHistory = Readonly<Record<string, Readonly<Record<string, numbe
 /** Lists where only what is in them counts, not the order. */
 const UNORDERED = new Set(["disabledFeatures", "hiddenViews", "hiddenSections", "hiddenSurfaces"]);
 
+/** Kept in files that Rust reads, and not with the page's own preferences. */
+const IN_OWN_FILE = new Set(["disabledFeatures", "keybindings"]);
+
 /**
- * Settings that are never taken from the file without asking. A shortcut can
- * approve what an agent asks for, or push: whoever can write to the folder must
- * not be able to put one of those under a key without the person seeing it.
+ * What is never taken from the file without asking, because others may be able
+ * to write to the folder. A shortcut can approve what an agent asks for, or
+ * push. A feature that was turned off here may use the network or run on its
+ * own, so turning it back on is the person's to say; turning more off is not.
  */
-const ASKS_FIRST = new Set(["keybindings"]);
+function asksFirst(key: string, local: unknown, file: unknown): boolean {
+  if (key === "keybindings") return true;
+  if (key !== "disabledFeatures" || !Array.isArray(local) || !Array.isArray(file)) return false;
+  return local.some((id) => !file.includes(id));
+}
 
 export interface SettingConflict {
   key: string;
   local: unknown;
   file: unknown;
-  /** Not changed here: it is only that this setting is never taken unasked. */
+  /** Not changed here: it is only that this change is never taken unasked. */
   onlyFile?: true;
 }
 
@@ -106,6 +114,8 @@ export function planMerge(
   file: SettingValues,
   history: WriteHistory = {},
   computer = "",
+  /** The preferences here may be defaults that replaced lost ones: a difference is not an edit. */
+  lost = false,
 ): MergePlan {
   const plan: MergePlan = { incoming: {}, outgoing: {}, conflicts: [] };
   for (const key of Object.keys(local)) {
@@ -125,9 +135,9 @@ export function planMerge(
     // The file holds more than this computer could use, such as a shortcut for
     // another system: writing over it would take that away from the others.
     const partial = before !== null && before.file !== before.local;
-    if ((changedHere && (changedThere || partial)) || (changedThere && lostWrite)) {
+    if ((changedHere && (changedThere || partial)) || (changedThere && lostWrite) || (changedHere && lost && !IN_OWN_FILE.has(key))) {
       plan.conflicts.push({ key, local: local[key], file: file[key] });
-    } else if (changedThere && ASKS_FIRST.has(key)) {
+    } else if (changedThere && asksFirst(key, local[key], file[key])) {
       plan.conflicts.push({ key, local: local[key], file: file[key], onlyFile: true });
     } else if (changedThere) plan.incoming[key] = file[key];
     else if (changedHere) plan.outgoing[key] = local[key];
@@ -230,9 +240,17 @@ export interface FolderSyncDeps {
   chooseFolder(): Promise<SettingsFolderStatus>;
   stop(): Promise<SettingsFolderStatus>;
   commit(args: { folder: string; revision: string | null; text: string | null; base: string }): Promise<SettingsFolderCommit>;
-  /** Settings as they are here now. One that is not loaded yet, or not readable, is left out. */
-  read(): Record<string, unknown>;
-  /** Sets these here. */
+  /**
+   * Settings as they are here now, and saved here: one that a restart would
+   * undo must not be sent out or noted as agreed. One that is not loaded yet,
+   * or not readable, is left out.
+   */
+  read(): Record<string, unknown> | Promise<Record<string, unknown>>;
+  /** Whether the preferences here are still those that `computer` last synced. */
+  kept(computer: string): boolean;
+  /** Notes with the preferences that they are in step as `computer`. */
+  keep(computer: string): void;
+  /** Sets these here, and saves them before it answers. */
   apply(settings: SettingValues): Promise<Applied>;
   now(): number;
 }
@@ -307,10 +325,19 @@ export function createFolderSync(deps: FolderSyncDeps): FolderSync {
         state.update((now) => ({ ...now, loaded: true, folder, conflicts: [], problem: null, missing: true }));
         return;
       }
-      const shared = status.text === null ? EMPTY_FILE : parseSharedFile(status.text);
+      // The page's storage was cleared or damaged since the last sync, so the
+      // preferences here may be defaults. What was agreed stands in for what
+      // the file lacks, so that they are shown and never published unasked.
+      const lost = Object.keys(saved).length > 0 && !deps.kept(computer);
+      const read = status.text === null ? EMPTY_FILE : parseSharedFile(status.text);
+      const restored = lost ? Object.keys(saved).filter((key) => !has(read.settings, key)) : [];
+      const shared: SharedFile = {
+        ...read,
+        settings: { ...read.settings, ...Object.fromEntries(restored.map((key) => [key, JSON.parse(saved[key].file) as unknown])) },
+      };
       const file = shared.settings;
-      const before = deps.read();
-      const plan = planMerge(agreed, before, file, shared.history, computer);
+      const before = await deps.read();
+      const plan = planMerge(agreed, before, file, shared.history, computer, lost);
       const settled = new Set<string>();
       for (const { key, local, file: theirs } of options.settle?.conflicts ?? []) {
         const now = plan.conflicts.find((conflict) => conflict.key === key);
@@ -340,7 +367,7 @@ export function createFolderSync(deps: FolderSyncDeps): FolderSync {
       }
       taken = { ...taken, ...Object.fromEntries(Object.keys(plan.incoming).flatMap((key) => (next[key] ? [[key, next[key]]] : []))) };
       const base = canonical(next);
-      const changed = Object.keys(plan.outgoing).length > 0;
+      const changed = Object.keys(plan.outgoing).length > 0 || restored.length > 0;
       if (changed || base !== canonical(saved)) {
         const answer = await deps.commit({
           folder,
@@ -354,6 +381,8 @@ export function createFolderSync(deps: FolderSyncDeps): FolderSync {
           continue;
         }
       }
+      // Once the person has settled every difference, what is here is theirs again.
+      if (!lost || conflicts.every(({ key }) => IN_OWN_FILE.has(key))) deps.keep(computer);
       state.update((now) => ({
         ...now, loaded: true, folder, conflicts, problem: applied.problem, missing: false, lastSyncedAt: deps.now(),
         notUsed: [
