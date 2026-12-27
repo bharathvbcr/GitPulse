@@ -743,6 +743,9 @@ const ALL_CLIENT_SPECS: &[(&str, &str)] = &[
     ("github_desktop", "GitHub Desktop"),
     ("conductor", "Conductor"),
     ("t3_code", "T3 Code"),
+    // Files the person named, listed only when one was read.
+    ("code_workspace", "Workspace file"),
+    ("custom", "Custom file"),
 ];
 
 #[derive(Default)]
@@ -966,7 +969,8 @@ fn infer_custom_source(path: &Path) -> Option<&'static str> {
     let above = lower(parent.and_then(Path::parent).and_then(Path::file_name));
     match (folder.as_str(), name.as_str()) {
         ("com.fournova.tower3" | "com.fournova.tower2" | "com.fournova.tower", _)
-        | ("tower", "bookmarks.json") => Some("tower"),
+        | ("tower", "bookmarks.json" | "bookmarks.xml")
+        | (_, "bookmarks-v2.plist") => Some("tower"),
         ("com.danpristupov.fork", _) | ("fork", "repositories.json" | "workspace.json") => {
             Some("fork")
         }
@@ -1015,7 +1019,8 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
     if lower_name.ends_with(".code-workspace") {
         scan_code_workspace_file(path, "code_workspace", acc);
     } else if lower_name.ends_with(".plist") || lower_name.ends_with(".xml") {
-        scan_tower_plist_file(path, acc);
+        let source = infer_custom_source(path).unwrap_or("custom");
+        scan_tower_plist_file(path, source, acc);
     } else if lower_name.ends_with(".sublime_session") {
         scan_sublime_session(path, acc);
     } else if lower_name.ends_with(".sublime-project") || lower_name.ends_with(".sublime-workspace")
@@ -1875,26 +1880,27 @@ fn scan_tower(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
         if ext == "json" {
             scan_generic_client_json(&path, "tower", acc);
         } else {
-            scan_tower_plist_file(&path, acc);
+            scan_tower_plist_file(&path, "tower", acc);
         }
     }
 }
 
-fn scan_tower_plist_file(path: &Path, acc: &mut Accumulator) {
+/// Reads a property list in the shape of Tower's bookmarks.
+fn scan_tower_plist_file(path: &Path, source: &str, acc: &mut Accumulator) {
     acc.record_source(path);
-    acc.record_detected("tower");
+    acc.record_detected(source);
     let bytes = match read_bounded_bytes(path) {
         Ok(b) => b,
         Err(e) => {
-            acc.push_warning_for("tower", e);
+            acc.push_warning_for(source, e);
             return;
         }
     };
     if bytes.starts_with(b"bplist") {
         acc.push_warning_for(
-            "tower",
+            source,
             format!(
-                "Tower bookmarks at {} use binary plist format; convert to XML with `plutil -convert xml1` or supply a JSON export via custom path",
+                "Bookmarks at {} use binary plist format; convert to XML with `plutil -convert xml1` or supply a JSON export via custom path",
                 path.display()
             ),
         );
@@ -1904,17 +1910,17 @@ fn scan_tower_plist_file(path: &Path, acc: &mut Accumulator) {
         Ok(t) => t,
         Err(e) => {
             acc.push_warning_for(
-                "tower",
-                format!("Could not read Tower bookmarks {}: {e}", path.display()),
+                source,
+                format!("Could not read bookmarks {}: {e}", path.display()),
             );
             return;
         }
     };
     match parse_xml_plist_root(&text) {
-        Ok(root) => extract_tower_plist_node(&root, path, None, acc),
+        Ok(root) => extract_tower_plist_node(&root, path, source, None, acc),
         Err(err) => acc.push_warning_for(
-            "tower",
-            format!("Could not parse Tower bookmarks {}: {err}", path.display()),
+            source,
+            format!("Could not parse bookmarks {}: {err}", path.display()),
         ),
     }
 }
@@ -2130,13 +2136,14 @@ fn parse_xml_plist_root(text: &str) -> Result<PlistValue, String> {
 fn extract_tower_plist_node(
     node: &PlistValue,
     file: &Path,
+    source: &str,
     current_group: Option<&str>,
     acc: &mut Accumulator,
 ) {
     match node {
         PlistValue::Array(items) => {
             for item in items {
-                extract_tower_plist_node(item, file, current_group, acc);
+                extract_tower_plist_node(item, file, source, current_group, acc);
             }
         }
         PlistValue::Dict(_) => {
@@ -2156,7 +2163,7 @@ fn extract_tower_plist_node(
             if let Some(raw) = raw_path {
                 let group_id = current_group.map(|g| composite_group_id(file, g));
                 let group = current_group.zip(group_id.as_deref());
-                acc.push_repo(raw, name, "tower", group);
+                acc.push_repo(raw, name, source, group);
             }
 
             if let Some(children) = node
@@ -2170,7 +2177,7 @@ fn extract_tower_plist_node(
                     current_group
                 };
                 for child in children {
-                    extract_tower_plist_node(child, file, next_group, acc);
+                    extract_tower_plist_node(child, file, source, next_group, acc);
                 }
             }
         }
@@ -3638,6 +3645,51 @@ mod tests {
             Some("t3_code")
         );
         assert_eq!(source("/backup/statev2.sqlite"), Some("t3_code"));
+    }
+
+    #[test]
+    fn a_named_file_of_no_known_tool_is_listed_as_a_custom_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = |name: &str| {
+            let file = dir.path().join(name);
+            let found = preview_workspace_imports_with_roots(
+                None,
+                None,
+                ImportSourceFilter::All,
+                Some(&file),
+            )
+            .unwrap();
+            let listed: Vec<String> = found.detected_clients.into_iter().map(|c| c.id).collect();
+            (found.repositories[0].source.clone(), listed)
+        };
+        let plist = "<plist><dict><key>path</key><string>/code/one</string></dict></plist>";
+        for name in ["other.plist", "other.xml", "bookmarks-v2.plist"] {
+            std::fs::write(dir.path().join(name), plist).unwrap();
+        }
+        let conn = Connection::open(dir.path().join("other.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (path TEXT); INSERT INTO projects VALUES ('/code/one');",
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::write(
+            dir.path().join("mine.code-workspace"),
+            r#"{ "folders": [{ "path": "/code/one" }] }"#,
+        )
+        .unwrap();
+        for (name, source) in [
+            ("other.plist", "custom"),
+            ("other.xml", "custom"),
+            ("other.db", "custom"),
+            ("bookmarks-v2.plist", "tower"),
+            ("mine.code-workspace", "code_workspace"),
+        ] {
+            assert_eq!(
+                scan(name),
+                (source.to_owned(), vec![source.to_owned()]),
+                "{name}"
+            );
+        }
     }
 
     #[test]
