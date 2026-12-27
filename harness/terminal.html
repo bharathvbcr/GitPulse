@@ -3874,6 +3874,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return predicate();
       }
 
+      /**
+       * Focuses `el` as a person would, who can only do so in a window that has focus. In a
+       * window without it (a native runner can lose it mid-run) the browser moves
+       * `document.activeElement` but sends no event, so the page is sent the one it missed.
+       */
+      function focusAsPerson(el) {
+        el.focus();
+        if (!document.hasFocus()) el.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true }));
+      }
+
       /** Read one entry from the terminalSessions Svelte store regardless of container type. */
       function findSessionEntry(storeValue, tabId) {
         if (!storeValue) return null;
@@ -4116,10 +4126,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const paneBox = (id) => visible(`[role="tabpanel"][data-pane-id="${id}"]`)[0];
           const besideTerminal = [...paneBox(tabA).querySelectorAll('[data-testid="terminal-split-pane-header"] button')].find((el) => el.getClientRects().length);
           if (!besideTerminal) throw new Error(`Missing header button on ${tabA}`);
-          besideTerminal.focus();
+          focusAsPerson(besideTerminal);
           await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal);
+          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => paneBox(tabA)?.getAttribute("data-split-active") === "true" && document.activeElement === besideTerminal,
+            () => JSON.stringify({ active: paneBox(tabA)?.getAttribute("data-split-active"), kept: document.activeElement === besideTerminal, windowFocused: document.hasFocus() }));
           const outside = document.getElementById(`terminal-tab-${tabA}`);
           outside.focus();
           pushOutput(findSessionEntry(get(terminalSessions), tabA)?.sessionId, "\u001b]0;a new title\u0007");
